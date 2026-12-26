@@ -4,6 +4,7 @@
 mod support;
 
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use browser_common::{
@@ -998,6 +999,142 @@ box.setAttribute('data-x', '2');\
         dom.contains("id=\"out\">hello|120|child:1,attr:data-x:null,attr:data-x:1<"),
         "{dom}"
     );
+}
+
+#[test]
+fn js_resize_and_intersection_observers_fire_and_track_resize() {
+    let html = "<!doctype html><title>Observers</title><style>\
+html,body{margin:0}\
+#box{width:100%;height:40px}\
+#far{height:100px;margin-top:3000px}\
+</style><div id='box'></div><div id='far'></div><p id='out'>none</p><script type='module'>\
+window.__roWidth = 0;\
+window.__ioBox = 'none';\
+window.__ioFar = 'none';\
+function publish() {\
+  setTimeout(function () {\
+    document.getElementById('out').textContent = window.__roWidth + '|' + window.__ioBox + '|' + window.__ioFar;\
+  }, 0);\
+}\
+const ro = new ResizeObserver(function (entries) {\
+  window.__roWidth = Math.round(entries[0].contentRect.width);\
+  publish();\
+});\
+const io = new IntersectionObserver(function (entries) {\
+  for (let i = 0; i < entries.length; i++) {\
+    if (entries[i].target.id === 'box') window.__ioBox = entries[i].isIntersecting ? 'yes' : 'no';\
+    if (entries[i].target.id === 'far') window.__ioFar = entries[i].isIntersecting ? 'yes' : 'no';\
+  }\
+  publish();\
+});\
+ro.observe(document.getElementById('box'));\
+io.observe(document.getElementById('box'));\
+io.observe(document.getElementById('far'));\
+</script>";
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/js"), None);
+    let _ = engine.tick(now_ms().saturating_add(100));
+    assert!(
+        engine.dump_dom().contains("id=\"out\">1024|yes|no<"),
+        "{}",
+        engine.dump_dom()
+    );
+    let _ = engine.handle_command(UiToEngine::Resize {
+        tab_id: tab(),
+        width: 500,
+        height: 400,
+        scale_factor: 1.0,
+    });
+    let _ = engine.tick(now_ms().saturating_add(200));
+    assert!(
+        engine.dump_dom().contains("id=\"out\">500|yes|no<"),
+        "{}",
+        engine.dump_dom()
+    );
+}
+
+#[test]
+fn js_cross_origin_module_cors_allows_acao_and_rejects_missing() {
+    let asset_base = Arc::new(Mutex::new(String::new()));
+    let page_origin = Arc::new(Mutex::new(String::new()));
+    let page_origin_asset = Arc::clone(&page_origin);
+    let asset_server = TestServer::start(move |request| match request.path() {
+        "/wild.js" => {
+            TestResponse::bytes(b"export const value = 'wild';".to_vec(), "text/javascript")
+                .with_header("Access-Control-Allow-Origin", "*")
+        }
+        "/exact.js" => {
+            let origin = page_origin_asset
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone();
+            TestResponse::bytes(b"export const value = 'exact';".to_vec(), "text/javascript")
+                .with_header("Access-Control-Allow-Origin", origin)
+        }
+        "/nocors.js" => TestResponse::bytes(
+            b"export const value = 'nocors';".to_vec(),
+            "text/javascript",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let base = asset_server
+        .url("/")
+        .as_str()
+        .trim_end_matches('/')
+        .to_string();
+    *asset_base
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = base.clone();
+    let asset_base_page = Arc::clone(&asset_base);
+    let page_server = TestServer::start(move |request| match request.path() {
+        "/ok" => {
+            let base = asset_base_page
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone();
+            TestResponse::html(format!(
+                "<!doctype html><title>CORS OK</title><p id='out'>none</p>\
+<script type='module'>\
+import {{ value as a }} from '{base}/wild.js';\
+import {{ value as b }} from '{base}/exact.js';\
+document.getElementById('out').textContent = a + '|' + b;\
+</script>"
+            ))
+        }
+        "/missing" => {
+            let base = asset_base_page
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone();
+            TestResponse::html(format!(
+                "<!doctype html><title>CORS Missing</title><p id='out'>none</p>\
+<script type='module'>\
+import {{ value }} from '{base}/nocors.js';\
+document.getElementById('out').textContent = value;\
+</script>"
+            ))
+        }
+        _ => TestResponse::not_found(),
+    });
+    *page_origin
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = page_server
+        .url("/")
+        .as_str()
+        .trim_end_matches('/')
+        .to_string();
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(page_server.url("/ok"), None);
+    let dom = engine.dump_dom();
+    assert!(dom.contains("id=\"out\">wild|exact<"), "{dom}");
+    assert_eq!(asset_server.requests_for("/wild.js").len(), 1);
+    assert_eq!(asset_server.requests_for("/exact.js").len(), 1);
+
+    let _ = engine.navigate(page_server.url("/missing"), None);
+    let dom = engine.dump_dom();
+    assert!(dom.contains("id=\"out\">none<"), "{dom}");
+    assert_eq!(asset_server.requests_for("/nocors.js").len(), 1);
 }
 
 #[test]

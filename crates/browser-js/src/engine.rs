@@ -67,6 +67,13 @@ pub trait JsEngine {
         false
     }
 
+    /// Checks active `ResizeObserver` / `IntersectionObserver` registrations
+    /// against the current layout and delivers any changed entries. The
+    /// embedding engine calls this after layout/geometry changes.
+    fn run_observers(&mut self, _host: &mut dyn DomHostBridge) -> Result<(), JsError> {
+        Ok(())
+    }
+
     /// Dispatches `event` at `target`: capture phase (window/document down to
     /// the parent), target phase, bubble phase (parent up to document/window).
     ///

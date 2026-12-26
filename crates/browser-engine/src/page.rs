@@ -810,6 +810,36 @@ impl PageEngine {
             || self.js.as_ref().is_some_and(|js| js.has_pending_work())
     }
 
+    /// Invoke active JS ResizeObserver/IntersectionObserver checks against the
+    /// current layout. Callbacks are drained as microtasks by `run_observers`.
+    pub(crate) fn notify_js_observers(&mut self) {
+        if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
+            return;
+        }
+        let result = self.with_js_host(|js, host| js.run_observers(host));
+        if let Some(Err(error)) = result {
+            self.note_js_error(error);
+        }
+    }
+
+    /// Notify observers and, if their callbacks mutated the DOM, rebuild
+    /// styles/layout/display list. Bounded to avoid observer-induced loops.
+    pub(crate) fn settle_js_observers(&mut self, max_rounds: u32) {
+        for _ in 0..max_rounds {
+            if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
+                break;
+            }
+            self.notify_js_observers();
+            if self.dom.generation() == self.last_built_generation {
+                break;
+            }
+            forms::ensure_form_states(&mut self.dom);
+            self.rebuild_styles();
+            self.rebuild_layout();
+            self.rebuild_display_list();
+        }
+    }
+
     /// Bounded headless settle: tick timers/microtasks/dynamic scripts on a
     /// virtual clock up to `max_ms`, stopping as soon as no queued work remains.
     pub(crate) fn settle_js(&mut self, max_ms: u64) {
@@ -830,6 +860,7 @@ impl PageEngine {
             if navigated {
                 break;
             }
+            self.settle_js_observers(2);
             if !self.has_pending_js_work() || elapsed >= max_ms {
                 break;
             }
@@ -1076,9 +1107,21 @@ impl PageEngine {
             return;
         };
         let media = self.media_context();
-        self.container_sizes.clear();
+        // Keep the previous container sizes for the initial geometry pass:
+        // if containers do not actually change size (e.g. fixed-width
+        // containers on a viewport resize), rebuild_layout can stop after the
+        // first layout instead of forcing extra convergence passes.
+        let container_sizes = if self.container_sizes.is_empty() {
+            None
+        } else {
+            Some(&self.container_sizes)
+        };
         self.styles = browser_css::compute_styles_with_index_and_container_sizes(
-            &self.dom, &sheets, &media, &index, None,
+            &self.dom,
+            &sheets,
+            &media,
+            &index,
+            container_sizes,
         );
         self.cached_sheets = Some(sheets);
         self.cached_style_index = Some(index);
@@ -1200,7 +1243,11 @@ impl PageEngine {
                 .iter()
                 .any(|(_, style)| style.container_type() != browser_css::ContainerType::Normal);
         if uses_container {
-            for _ in 0..2 {
+            // One convergence pass is enough for viewport/media resizes in
+            // practice: use the first layout's container sizes to restyle and
+            // re-layout once. The previous loop allowed two extra restyle +
+            // layout passes, tripling style-compute cost on GitHub-scale CSS.
+            for _ in 0..1 {
                 let sizes = self.collect_container_sizes(&layout);
                 if sizes == self.container_sizes {
                     break;
@@ -1978,11 +2025,43 @@ impl PageEngine {
     }
 
     pub(crate) fn relayout_and_paint(&mut self) -> RenderedFrame {
+        self.relayout_and_paint_with_seed(true)
+    }
+
+    /// Like [`Self::relayout_and_paint`], optionally skipping scroll-tile
+    /// seeding for interactive geometry changes (resize/zoom) where seeding
+    /// the full frame into tiles would compete with the resize work.
+    pub(crate) fn relayout_and_paint_with_seed(&mut self, seed_tiles: bool) -> RenderedFrame {
         forms::ensure_form_states(&mut self.dom);
+        // On resize/zoom, container-query pages need container sizes from a
+        // layout pass. Use the previous styles for that cheap layout pass to
+        // obtain fresh container dimensions, then perform a single restyle
+        // with the new media context and those dimensions. This avoids doing a
+        // full restyle with stale container sizes followed by another full
+        // restyle in rebuild_layout's convergence pass.
+        let uses_container = self
+            .cached_style_index
+            .as_ref()
+            .is_some_and(|index| index.uses_container())
+            || self
+                .styles
+                .iter()
+                .any(|(_, style)| style.container_type() != browser_css::ContainerType::Normal);
+        let cache_valid = self.cached_sheets.is_some()
+            && self.cached_style_index.is_some()
+            && self.dom.generation() == self.last_built_generation
+            && !self.has_media_style_elements();
+        if uses_container && cache_valid && !self.container_sizes.is_empty() {
+            let pre_layout = self.layout_pass();
+            let sizes = self.collect_container_sizes(&pre_layout);
+            if !sizes.is_empty() {
+                self.container_sizes = sizes;
+            }
+        }
         self.restyle_for_geometry();
         self.rebuild_layout();
         self.rebuild_display_list();
-        self.paint_frame()
+        self.paint_frame_with_seed(seed_tiles)
     }
 
     pub(crate) fn memory_event(&self) -> browser_common::EngineToUi {

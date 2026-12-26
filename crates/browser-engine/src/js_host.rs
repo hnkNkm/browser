@@ -906,6 +906,13 @@ impl DomHostBridge for JsHost<'_> {
         self.layout.node_rect(node)
     }
 
+    fn node_content_rect(&mut self, node: NodeId) -> Option<Rect> {
+        if !self.is_connected(node) || self.dom.node(node).is_none() {
+            return None;
+        }
+        self.layout.node_content_rect(node)
+    }
+
     fn node_client_rects(&mut self, node: NodeId) -> Vec<Rect> {
         if !self.is_connected(node) || self.dom.node(node).is_none() {
             return Vec::new();
@@ -1294,14 +1301,13 @@ impl DomHostBridge for JsHost<'_> {
         ) {
             return Err("blocked by same-origin policy".to_string());
         }
+        let mut cross_origin = false;
         if matches!(source.scheme(), "http" | "https") {
             if !matches!(target.scheme(), "http" | "https" | "data") {
                 return Err("blocked by same-origin policy".to_string());
             }
-            if matches!(target.scheme(), "http" | "https")
-                && origin_of(&source) != origin_of(&target)
-            {
-                return Err("blocked by same-origin policy".to_string());
+            if matches!(target.scheme(), "http" | "https") {
+                cross_origin = origin_of(&source) != origin_of(&target);
             }
         }
         if let Some(csp) = &self.csp {
@@ -1311,18 +1317,46 @@ impl DomHostBridge for JsHost<'_> {
         }
         let mut request = FetchRequest::document(target.clone())
             .with_resource_type(ResourceType::Script)
-            .with_source_url(source);
+            .with_source_url(source.clone());
+        if cross_origin {
+            // Module script fetches default to same-origin credentials; a
+            // cross-origin request must be made without credentials and must
+            // be explicitly authorized by CORS response headers.
+            request = request.with_credentials(false);
+        }
         if let Some(token) = &self.cancellation {
             request = request.with_cancellation(token.clone());
         }
         match self.net.fetch_blocking(request) {
-            Ok(response) => Ok(FetchBridgeResponse {
-                status: response.status,
-                url: response.url.to_string(),
-                content_type: response.header("content-type").map(str::to_string),
-                body: response.body,
-                ok: (200..300).contains(&response.status),
-            }),
+            Ok(response) => {
+                if cross_origin {
+                    let source_origin = origin_of(&source).unwrap_or_default();
+                    let allowed =
+                        response
+                            .header("access-control-allow-origin")
+                            .is_some_and(|value| {
+                                value.split(',').any(|candidate| {
+                                    let candidate = candidate.trim();
+                                    candidate == "*"
+                                        || (!source_origin.is_empty()
+                                            && candidate.eq_ignore_ascii_case(&source_origin))
+                                })
+                            });
+                    if !allowed {
+                        return Err(format!(
+                            "blocked by CORS policy: response for {} has no matching Access-Control-Allow-Origin header",
+                            response.url
+                        ));
+                    }
+                }
+                Ok(FetchBridgeResponse {
+                    status: response.status,
+                    url: response.url.to_string(),
+                    content_type: response.header("content-type").map(str::to_string),
+                    body: response.body,
+                    ok: (200..300).contains(&response.status),
+                })
+            }
             Err(error) => Err(error.to_string()),
         }
     }

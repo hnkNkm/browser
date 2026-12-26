@@ -1249,6 +1249,292 @@
   }
 
   // -------------------------------------------------------------------
+  // ResizeObserver / IntersectionObserver
+  // -------------------------------------------------------------------
+
+  const resizeObservers = [];
+  const intersectionObservers = [];
+  let observerCheckScheduled = false;
+  let observerFlushScheduled = false;
+
+  function singleViewportRect(raw) {
+    const rects = viewportRectsFromFlat(raw);
+    return rects.length > 0 ? rects[0] : new DOMRect(0, 0, 0, 0);
+  }
+
+  function nodeContentRectViewport(node) {
+    if (!node || typeof node !== 'object' || typeof node.__nodeId !== 'number') {
+      return new DOMRect(0, 0, 0, 0);
+    }
+    return singleViewportRect(__native.nodeContentRect(node.__nodeId));
+  }
+
+  function nodeBorderRectViewport(node) {
+    if (!node || typeof node !== 'object' || typeof node.__nodeId !== 'number') {
+      return new DOMRect(0, 0, 0, 0);
+    }
+    return singleViewportRect(__native.nodeRect(node.__nodeId));
+  }
+
+  function scheduleObserverCheck() {
+    if (observerCheckScheduled) return;
+    observerCheckScheduled = true;
+    Promise.resolve().then(function () {
+      observerCheckScheduled = false;
+      runObserverChecks();
+    });
+  }
+
+  function scheduleObserverFlush() {
+    if (observerFlushScheduled) return;
+    observerFlushScheduled = true;
+    Promise.resolve().then(function () {
+      observerFlushScheduled = false;
+      const resize = resizeObservers.slice();
+      for (let i = 0; i < resize.length; i++) {
+        const observer = resize[i];
+        if (!observer._pending.length) continue;
+        const entries = observer._pending;
+        observer._pending = [];
+        try {
+          observer._callback.call(observer, entries, observer);
+        } catch (err) {
+          reportListenerError(err);
+        }
+      }
+      const intersect = intersectionObservers.slice();
+      for (let i = 0; i < intersect.length; i++) {
+        const observer = intersect[i];
+        if (!observer._pending.length) continue;
+        const entries = observer._pending;
+        observer._pending = [];
+        try {
+          observer._callback.call(observer, entries, observer);
+        } catch (err) {
+          reportListenerError(err);
+        }
+      }
+    });
+  }
+
+  function ResizeObserver(callback) {
+    if (!(this instanceof ResizeObserver)) {
+      throw new TypeError("Failed to construct 'ResizeObserver': Please use the 'new' operator.");
+    }
+    if (typeof callback !== 'function') {
+      throw new TypeError("Failed to construct 'ResizeObserver': parameter 1 is not a function.");
+    }
+    defineHidden(this, '_callback', callback, false);
+    defineHidden(this, '_targets', [], true);
+    defineHidden(this, '_pending', [], true);
+    resizeObservers.push(this);
+  }
+  ResizeObserver.prototype = Object.create(Object.prototype);
+  Object.defineProperty(ResizeObserver.prototype, 'constructor', {
+    value: ResizeObserver, writable: true, enumerable: false, configurable: true,
+  });
+  ResizeObserver.prototype.observe = function (target) {
+    if (!target || typeof target !== 'object' || typeof target.__nodeId !== 'number') {
+      throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
+    }
+    for (let i = 0; i < this._targets.length; i++) {
+      if (this._targets[i].target === target) return;
+    }
+    this._targets.push({ target: target, has: false, width: 0, height: 0 });
+    scheduleObserverCheck();
+  };
+  ResizeObserver.prototype.unobserve = function (target) {
+    this._targets = this._targets.filter(function (entry) { return entry.target !== target; });
+  };
+  ResizeObserver.prototype.disconnect = function () {
+    this._targets = [];
+    this._pending = [];
+  };
+
+  function parseRootMargin(value) {
+    if (value === undefined || value === null) return [0, 0, 0, 0];
+    const parts = String(value).trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return [0, 0, 0, 0];
+    const nums = parts.map(function (part) {
+      const n = parseFloat(part);
+      return isFinite(n) ? n : 0;
+    });
+    if (nums.length === 1) return [nums[0], nums[0], nums[0], nums[0]];
+    if (nums.length === 2) return [nums[0], nums[1], nums[0], nums[1]];
+    if (nums.length === 3) return [nums[0], nums[1], nums[2], nums[1]];
+    return [nums[0], nums[1], nums[2], nums[3]];
+  }
+
+  function normalizeThresholds(value) {
+    if (value === undefined) return [0];
+    const list = Array.isArray(value) ? value.slice() : [value];
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const n = Number(list[i]);
+      if (!isFinite(n) || n < 0 || n > 1) {
+        throw new RangeError('IntersectionObserver threshold must be between 0 and 1.');
+      }
+      out.push(n);
+    }
+    if (out.length === 0) out.push(0);
+    out.sort(function (a, b) { return a - b; });
+    return out;
+  }
+
+  function IntersectionObserver(callback, options) {
+    if (!(this instanceof IntersectionObserver)) {
+      throw new TypeError("Failed to construct 'IntersectionObserver': Please use the 'new' operator.");
+    }
+    if (typeof callback !== 'function') {
+      throw new TypeError("Failed to construct 'IntersectionObserver': parameter 1 is not a function.");
+    }
+    const opts = options && typeof options === 'object' ? options : {};
+    if (opts.root !== undefined && opts.root !== null && typeof opts.root.__nodeId !== 'number') {
+      throw new TypeError("Failed to construct 'IntersectionObserver': root must be an Element or Document.");
+    }
+    defineHidden(this, '_callback', callback, false);
+    defineHidden(this, '_root', opts.root === undefined ? null : opts.root, false);
+    defineHidden(this, '_rootMargin', parseRootMargin(opts.rootMargin), false);
+    defineHidden(this, '_thresholds', normalizeThresholds(opts.threshold), false);
+    defineHidden(this, '_targets', [], true);
+    defineHidden(this, '_pending', [], true);
+    intersectionObservers.push(this);
+  }
+  IntersectionObserver.prototype = Object.create(Object.prototype);
+  Object.defineProperty(IntersectionObserver.prototype, 'constructor', {
+    value: IntersectionObserver, writable: true, enumerable: false, configurable: true,
+  });
+  Object.defineProperty(IntersectionObserver.prototype, 'root', {
+    configurable: true, enumerable: true, get: function () { return this._root; },
+  });
+  Object.defineProperty(IntersectionObserver.prototype, 'rootMargin', {
+    configurable: true, enumerable: true,
+    get: function () { return this._rootMargin.map(function (n) { return n + 'px'; }).join(' '); },
+  });
+  Object.defineProperty(IntersectionObserver.prototype, 'thresholds', {
+    configurable: true, enumerable: true, get: function () { return this._thresholds.slice(); },
+  });
+  IntersectionObserver.prototype.observe = function (target) {
+    if (!target || typeof target !== 'object' || typeof target.__nodeId !== 'number') {
+      throw new TypeError("Failed to execute 'observe' on 'IntersectionObserver': parameter 1 is not of type 'Element'.");
+    }
+    for (let i = 0; i < this._targets.length; i++) {
+      if (this._targets[i].target === target) return;
+    }
+    this._targets.push({
+      target: target, has: false, isIntersecting: false, ratio: 0, thresholdIndex: -1,
+    });
+    scheduleObserverCheck();
+  };
+  IntersectionObserver.prototype.unobserve = function (target) {
+    this._targets = this._targets.filter(function (entry) { return entry.target !== target; });
+  };
+  IntersectionObserver.prototype.disconnect = function () {
+    this._targets = [];
+    this._pending = [];
+  };
+  IntersectionObserver.prototype.takeRecords = function () {
+    const records = this._pending;
+    this._pending = [];
+    return records;
+  };
+
+  function computeIntersection(observer, target) {
+    const margin = observer._rootMargin;
+    let rootRect;
+    if (observer._root && typeof observer._root.getBoundingClientRect === 'function') {
+      rootRect = observer._root.getBoundingClientRect();
+    } else {
+      rootRect = new DOMRect(0, 0, windowObj.innerWidth || 0, windowObj.innerHeight || 0);
+    }
+    const rootBounds = new DOMRect(
+      rootRect.x - margin[3],
+      rootRect.y - margin[0],
+      Math.max(0, rootRect.width + margin[3] + margin[1]),
+      Math.max(0, rootRect.height + margin[0] + margin[2])
+    );
+    const targetRect = target.getBoundingClientRect();
+    const x0 = Math.max(rootBounds.left, targetRect.left);
+    const y0 = Math.max(rootBounds.top, targetRect.top);
+    const x1 = Math.min(rootBounds.right, targetRect.right);
+    const y1 = Math.min(rootBounds.bottom, targetRect.bottom);
+    const iw = Math.max(0, x1 - x0);
+    const ih = Math.max(0, y1 - y0);
+    const intersectionRect = new DOMRect(x0, y0, iw, ih);
+    const targetArea = Math.max(0, targetRect.width) * Math.max(0, targetRect.height);
+    const ratio = targetArea > 0 ? Math.max(0, Math.min(1, (iw * ih) / targetArea)) : 0;
+    const isIntersecting = iw > 0 && ih > 0 && target.isConnected !== false;
+    return {
+      target: target,
+      boundingClientRect: targetRect,
+      intersectionRect: intersectionRect,
+      rootBounds: rootBounds,
+      isIntersecting: isIntersecting,
+      intersectionRatio: ratio,
+      time: performanceObj.now(),
+    };
+  }
+
+  function runObserverChecks() {
+    let queued = false;
+    const resize = resizeObservers.slice();
+    for (let i = 0; i < resize.length; i++) {
+      const observer = resize[i];
+      for (let j = 0; j < observer._targets.length; j++) {
+        const entry = observer._targets[j];
+        if (!entry.target || typeof entry.target.__nodeId !== 'number') continue;
+        const rect = nodeContentRectViewport(entry.target);
+        const width = Math.max(0, rect.width);
+        const height = Math.max(0, rect.height);
+        if (!entry.has || width !== entry.width || height !== entry.height) {
+          entry.has = true;
+          entry.width = width;
+          entry.height = height;
+          const border = nodeBorderRectViewport(entry.target);
+          observer._pending.push({
+            target: entry.target,
+            contentRect: rect,
+            borderBoxSize: [{ inlineSize: Math.max(0, border.width), blockSize: Math.max(0, border.height) }],
+            contentBoxSize: [{ inlineSize: width, blockSize: height }],
+            devicePixelContentBoxSize: [{ inlineSize: width, blockSize: height }],
+          });
+          queued = true;
+        }
+      }
+    }
+    const intersect = intersectionObservers.slice();
+    for (let i = 0; i < intersect.length; i++) {
+      const observer = intersect[i];
+      for (let j = 0; j < observer._targets.length; j++) {
+        const entry = observer._targets[j];
+        if (!entry.target || typeof entry.target.__nodeId !== 'number') continue;
+        const result = computeIntersection(observer, entry.target);
+        let thresholdIndex = -1;
+        for (let k = 0; k < observer._thresholds.length; k++) {
+          if (result.intersectionRatio >= observer._thresholds[k]) thresholdIndex = k;
+        }
+        const changed = !entry.has ||
+          entry.isIntersecting !== result.isIntersecting ||
+          entry.thresholdIndex !== thresholdIndex;
+        entry.has = true;
+        entry.isIntersecting = result.isIntersecting;
+        entry.ratio = result.intersectionRatio;
+        entry.thresholdIndex = thresholdIndex;
+        if (changed) {
+          observer._pending.push(result);
+          queued = true;
+        }
+      }
+    }
+    if (queued) scheduleObserverFlush();
+    return queued || observerFlushScheduled;
+  }
+
+  windowObj.__browser_run_observers = function () {
+    return runObserverChecks();
+  };
+
+  // -------------------------------------------------------------------
   // Node wrappers
   // -------------------------------------------------------------------
 
@@ -1764,6 +2050,10 @@
       const old = attrOrNull(__native.getAttribute(id, key));
       __native.setAttribute(id, key, String(value));
       notifyAttributeMutation(id, key, old);
+      if (this instanceof HTMLCanvasElement && this.__context2d &&
+          (key.toLowerCase() === 'width' || key.toLowerCase() === 'height')) {
+        this.__context2d._ensureSize();
+      }
     },
     removeAttribute(name) {
       const id = nodeIdOf(this);
@@ -1772,6 +2062,10 @@
       const old = attrOrNull(__native.getAttribute(id, key));
       __native.removeAttribute(id, key);
       if (old !== null) notifyAttributeMutation(id, key, old);
+      if (this instanceof HTMLCanvasElement && this.__context2d &&
+          (key.toLowerCase() === 'width' || key.toLowerCase() === 'height')) {
+        this.__context2d._ensureSize();
+      }
     },
     toggleAttribute(name, force) {
       const id = nodeIdOf(this);
@@ -2476,6 +2770,1300 @@
   });
 
   // -------------------------------------------------------------------
+  // Canvas 2D
+  // -------------------------------------------------------------------
+
+  const CANVAS_COLOR_CACHE = new Map();
+  const CANVAS_NAMED_COLORS = {
+    transparent: [0, 0, 0, 0], black: [0, 0, 0, 255], white: [255, 255, 255, 255],
+    red: [255, 0, 0, 255], green: [0, 128, 0, 255], blue: [0, 0, 255, 255],
+    yellow: [255, 255, 0, 255], cyan: [0, 255, 255, 255], aqua: [0, 255, 255, 255],
+    magenta: [255, 0, 255, 255], fuchsia: [255, 0, 255, 255], gray: [128, 128, 128, 255],
+    grey: [128, 128, 128, 255], silver: [192, 192, 192, 255], maroon: [128, 0, 0, 255],
+    olive: [128, 128, 0, 255], lime: [0, 255, 0, 255], teal: [0, 128, 128, 255],
+    navy: [0, 0, 128, 255], purple: [128, 0, 128, 255], orange: [255, 165, 0, 255],
+    pink: [255, 192, 203, 255], gold: [255, 215, 0, 255], coral: [255, 127, 80, 255],
+    salmon: [250, 128, 114, 255], tomato: [255, 99, 71, 255], brown: [165, 42, 42, 255],
+    beige: [245, 245, 220, 255], ivory: [255, 255, 240, 255], cream: [255, 253, 208, 255],
+  };
+
+  function clampByte(value) {
+    const n = Number(value);
+    if (!isFinite(n)) return 0;
+    return Math.max(0, Math.min(255, Math.round(n)));
+  }
+
+  function clampUnit(value) {
+    const n = Number(value);
+    if (!isFinite(n)) return 1;
+    return Math.max(0, Math.min(1, n));
+  }
+
+  function parseCanvasColor(value) {
+    if (value && typeof value === 'object' && value._isGradient) return value;
+    const key = String(value === undefined || value === null ? '' : value).trim().toLowerCase();
+    const cached = CANVAS_COLOR_CACHE.get(key);
+    if (cached) return cached;
+    let color = { r: 0, g: 0, b: 0, a: 1 };
+    if (key === 'transparent') {
+      color = { r: 0, g: 0, b: 0, a: 0 };
+    } else if (key.charAt(0) === '#') {
+      const hex = key.slice(1);
+      if (hex.length === 3 || hex.length === 4) {
+        const r = parseInt(hex.charAt(0) + hex.charAt(0), 16);
+        const g = parseInt(hex.charAt(1) + hex.charAt(1), 16);
+        const b = parseInt(hex.charAt(2) + hex.charAt(2), 16);
+        const a = hex.length === 4 ? parseInt(hex.charAt(3) + hex.charAt(3), 16) / 255 : 1;
+        if (isFinite(r) && isFinite(g) && isFinite(b)) color = { r: r, g: g, b: b, a: a };
+      } else if (hex.length === 6 || hex.length === 8) {
+        const r = parseInt(hex.slice(0, 2), 16);
+        const g = parseInt(hex.slice(2, 4), 16);
+        const b = parseInt(hex.slice(4, 6), 16);
+        const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1;
+        if (isFinite(r) && isFinite(g) && isFinite(b)) color = { r: r, g: g, b: b, a: a };
+      }
+    } else if (key.indexOf('rgb') === 0) {
+      const open = key.indexOf('(');
+      const close = key.lastIndexOf(')');
+      if (open >= 0 && close > open) {
+        const parts = key.slice(open + 1, close).replace(/\s*\/\s*/, ',').split(/[\s,]+/).filter(Boolean);
+        if (parts.length >= 3) {
+          const channel = function (part) {
+            return part.endsWith('%') ? clampByte(parseFloat(part) * 2.55) : clampByte(parseFloat(part));
+          };
+          let alpha = 1;
+          if (parts.length >= 4) {
+            alpha = parts[3].endsWith('%') ? clampUnit(parseFloat(parts[3]) / 100) : clampUnit(parseFloat(parts[3]));
+          }
+          color = { r: channel(parts[0]), g: channel(parts[1]), b: channel(parts[2]), a: alpha };
+        }
+      }
+    } else if (CANVAS_NAMED_COLORS[key]) {
+      const c = CANVAS_NAMED_COLORS[key];
+      color = { r: c[0], g: c[1], b: c[2], a: c[3] / 255 };
+    }
+    CANVAS_COLOR_CACHE.set(key, color);
+    return color;
+  }
+
+  function canvasMatrixApply(m, x, y) {
+    return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+  }
+
+  function canvasMatrixInvert(m) {
+    const det = m[0] * m[3] - m[1] * m[2];
+    if (!isFinite(det) || Math.abs(det) < 1.0e-12) return null;
+    return [
+      m[3] / det,
+      -m[1] / det,
+      -m[2] / det,
+      m[0] / det,
+      (m[2] * m[5] - m[3] * m[4]) / det,
+      (m[1] * m[4] - m[0] * m[5]) / det,
+    ];
+  }
+
+  function canvasMatrixMultiply(a, b) {
+    return [
+      a[0] * b[0] + a[2] * b[1],
+      a[1] * b[0] + a[3] * b[1],
+      a[0] * b[2] + a[2] * b[3],
+      a[1] * b[2] + a[3] * b[3],
+      a[0] * b[4] + a[2] * b[5] + a[4],
+      a[1] * b[4] + a[3] * b[5] + a[5],
+    ];
+  }
+
+  function CanvasGradient(type, args) {
+    if (!(this instanceof CanvasGradient)) {
+      throw new TypeError('Illegal constructor');
+    }
+    defineHidden(this, '_isGradient', true, false);
+    defineHidden(this, '_type', type, false);
+    defineHidden(this, '_args', args, false);
+    defineHidden(this, '_stops', [], true);
+  }
+  CanvasGradient.prototype.addColorStop = function (offset, color) {
+    const value = Number(offset);
+    if (!isFinite(value) || value < 0 || value > 1) {
+      throw new DOMException('The color stop offset must be between 0 and 1.', 'IndexSizeError');
+    }
+    this._stops.push({ offset: value, color: parseCanvasColor(color) });
+    this._stops.sort(function (a, b) { return a.offset - b.offset; });
+  };
+  CanvasGradient.prototype._colorAt = function (t) {
+    const stops = this._stops;
+    if (stops.length === 0) return { r: 0, g: 0, b: 0, a: 0 };
+    const pos = Math.max(0, Math.min(1, t));
+    if (pos <= stops[0].offset) return stops[0].color;
+    if (pos >= stops[stops.length - 1].offset) return stops[stops.length - 1].color;
+    for (let i = 1; i < stops.length; i++) {
+      if (pos <= stops[i].offset) {
+        const a = stops[i - 1];
+        const b = stops[i];
+        const span = b.offset - a.offset;
+        const f = span <= 0 ? 0 : (pos - a.offset) / span;
+        return {
+          r: a.color.r + (b.color.r - a.color.r) * f,
+          g: a.color.g + (b.color.g - a.color.g) * f,
+          b: a.color.b + (b.color.b - a.color.b) * f,
+          a: a.color.a + (b.color.a - a.color.a) * f,
+        };
+      }
+    }
+    return stops[stops.length - 1].color;
+  };
+  CanvasGradient.prototype._sample = function (deviceX, deviceY, inverse) {
+    let ux = deviceX;
+    let uy = deviceY;
+    if (inverse) {
+      const p = canvasMatrixApply(inverse, deviceX, deviceY);
+      ux = p[0];
+      uy = p[1];
+    }
+    const args = this._args;
+    if (this._type === 'linear') {
+      const x0 = args[0], y0 = args[1], x1 = args[2], y1 = args[3];
+      const dx = x1 - x0, dy = y1 - y0;
+      const len2 = dx * dx + dy * dy;
+      const t = len2 > 0 ? ((ux - x0) * dx + (uy - y0) * dy) / len2 : 0;
+      return this._colorAt(t);
+    }
+    const x0 = args[0], y0 = args[1], r0 = args[2], x1 = args[3], y1 = args[4], r1 = args[5];
+    const dist = Math.hypot(ux - x1, uy - y1);
+    const span = Math.max(0.0001, r1 - r0);
+    return this._colorAt((dist - r0) / span);
+  };
+
+  function sampleCanvasPaint(paint, inverse, deviceX, deviceY) {
+    if (paint && typeof paint === 'object' && paint._isGradient) {
+      return paint._sample(deviceX, deviceY, inverse);
+    }
+    return paint;
+  }
+
+  function ImageData(dataOrWidth, widthOrHeight, height) {
+    if (!(this instanceof ImageData)) {
+      throw new TypeError("Failed to construct 'ImageData': Please use the 'new' operator.");
+    }
+    let width;
+    let heightValue;
+    let data;
+    if (typeof dataOrWidth === 'number') {
+      width = Math.floor(dataOrWidth);
+      heightValue = Math.floor(widthOrHeight);
+      if (!isFinite(width) || !isFinite(heightValue) || width < 0 || heightValue < 0) {
+        throw new RangeError('ImageData dimensions must be non-negative.');
+      }
+      data = new Uint8ClampedArray(width * heightValue * 4);
+    } else {
+      data = dataOrWidth instanceof Uint8ClampedArray ? dataOrWidth : new Uint8ClampedArray(dataOrWidth);
+      width = Math.floor(widthOrHeight);
+      heightValue = Math.floor(height);
+      if (!isFinite(width) || !isFinite(heightValue) || width < 0 || heightValue < 0 ||
+          data.length !== width * heightValue * 4) {
+        throw new TypeError('ImageData data length does not match dimensions.');
+      }
+    }
+    defineHidden(this, 'width', width, false);
+    defineHidden(this, 'height', heightValue, false);
+    defineHidden(this, 'data', data, false);
+  }
+  ImageData.prototype = Object.create(Object.prototype);
+  Object.defineProperty(ImageData.prototype, 'constructor', {
+    value: ImageData, writable: true, enumerable: false, configurable: true,
+  });
+
+  function newCanvasState() {
+    return {
+      fillStyle: '#000000',
+      strokeStyle: '#000000',
+      fillPaint: parseCanvasColor('#000000'),
+      strokePaint: parseCanvasColor('#000000'),
+      lineWidth: 1,
+      lineCap: 'butt',
+      lineJoin: 'miter',
+      miterLimit: 10,
+      lineDash: [],
+      lineDashOffset: 0,
+      globalAlpha: 1,
+      globalCompositeOperation: 'source-over',
+      font: '10px sans-serif',
+      textAlign: 'start',
+      textBaseline: 'alphabetic',
+      shadowColor: 'rgba(0, 0, 0, 0)',
+      shadowBlur: 0,
+      shadowOffsetX: 0,
+      shadowOffsetY: 0,
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: 'low',
+      transform: [1, 0, 0, 1, 0, 0],
+      clip: null,
+    };
+  }
+
+  function cloneCanvasState(state) {
+    return {
+      fillStyle: state.fillStyle,
+      strokeStyle: state.strokeStyle,
+      fillPaint: state.fillPaint,
+      strokePaint: state.strokePaint,
+      lineWidth: state.lineWidth,
+      lineCap: state.lineCap,
+      lineJoin: state.lineJoin,
+      miterLimit: state.miterLimit,
+      lineDash: state.lineDash.slice(),
+      lineDashOffset: state.lineDashOffset,
+      globalAlpha: state.globalAlpha,
+      globalCompositeOperation: state.globalCompositeOperation,
+      font: state.font,
+      textAlign: state.textAlign,
+      textBaseline: state.textBaseline,
+      shadowColor: state.shadowColor,
+      shadowBlur: state.shadowBlur,
+      shadowOffsetX: state.shadowOffsetX,
+      shadowOffsetY: state.shadowOffsetY,
+      imageSmoothingEnabled: state.imageSmoothingEnabled,
+      imageSmoothingQuality: state.imageSmoothingQuality,
+      transform: state.transform.slice(),
+      clip: state.clip ? state.clip.slice() : null,
+    };
+  }
+
+  function CanvasRenderingContext2D() {
+    throw new TypeError('Illegal constructor');
+  }
+  CanvasRenderingContext2D.prototype = Object.create(Object.prototype);
+  Object.defineProperty(CanvasRenderingContext2D.prototype, 'constructor', {
+    value: CanvasRenderingContext2D, writable: true, enumerable: false, configurable: true,
+  });
+
+  function createCanvas2DContext(canvas) {
+    const ctx = Object.create(CanvasRenderingContext2D.prototype);
+    defineHidden(ctx, 'canvas', canvas, false);
+    defineHidden(ctx, '_state', newCanvasState(), true);
+    defineHidden(ctx, '_stack', [], true);
+    defineHidden(ctx, '_path', [], true);
+    defineHidden(ctx, '_currentSubpath', null, true);
+    defineHidden(ctx, '_width', 0, true);
+    defineHidden(ctx, '_height', 0, true);
+    defineHidden(ctx, '_pixels', new Uint8ClampedArray(0), true);
+    defineHidden(ctx, '_u32', new Uint32Array(0), true);
+    ctx._ensureSize();
+    return ctx;
+  }
+
+  function clampCanvasDimension(value, fallback) {
+    const n = Number(value);
+    if (!isFinite(n)) return fallback;
+    return Math.max(0, Math.min(32767, Math.floor(n)));
+  }
+
+  function readCanvasDimension(canvas, name, fallback) {
+    const id = nodeIdOf(canvas);
+    const raw = __native.getAttribute(id, name);
+    if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+    return clampCanvasDimension(raw, fallback);
+  }
+
+  CanvasRenderingContext2D.prototype._resizeBuffer = function (width, height) {
+    this._width = width;
+    this._height = height;
+    const len = Math.max(0, width * height * 4);
+    this._pixels = new Uint8ClampedArray(len);
+    this._u32 = new Uint32Array(this._pixels.buffer);
+    this._state = newCanvasState();
+    this._stack = [];
+    this._path = [];
+    this._currentSubpath = null;
+  };
+
+  CanvasRenderingContext2D.prototype._ensureSize = function () {
+    const width = readCanvasDimension(this.canvas, 'width', 300);
+    const height = readCanvasDimension(this.canvas, 'height', 150);
+    if (width !== this._width || height !== this._height) {
+      this._resizeBuffer(width, height);
+    }
+  };
+
+  Object.defineProperties(CanvasRenderingContext2D.prototype, {
+    fillStyle: {
+      configurable: true, enumerable: true,
+      get: function () { return this._state.fillStyle; },
+      set: function (value) {
+        this._state.fillStyle = value && typeof value === 'object' ? value : String(value);
+        this._state.fillPaint = parseCanvasColor(value);
+      },
+    },
+    strokeStyle: {
+      configurable: true, enumerable: true,
+      get: function () { return this._state.strokeStyle; },
+      set: function (value) {
+        this._state.strokeStyle = value && typeof value === 'object' ? value : String(value);
+        this._state.strokePaint = parseCanvasColor(value);
+      },
+    },
+    lineWidth: {
+      configurable: true, enumerable: true,
+      get: function () { return this._state.lineWidth; },
+      set: function (value) {
+        const n = Number(value);
+        if (isFinite(n) && n > 0) this._state.lineWidth = n;
+      },
+    },
+    lineCap: {
+      configurable: true, enumerable: true,
+      get: function () { return this._state.lineCap; },
+      set: function (value) { this._state.lineCap = String(value); },
+    },
+    lineJoin: {
+      configurable: true, enumerable: true,
+      get: function () { return this._state.lineJoin; },
+      set: function (value) { this._state.lineJoin = String(value); },
+    },
+    miterLimit: {
+      configurable: true, enumerable: true,
+      get: function () { return this._state.miterLimit; },
+      set: function (value) { const n = Number(value); if (isFinite(n) && n > 0) this._state.miterLimit = n; },
+    },
+    lineDashOffset: {
+      configurable: true, enumerable: true,
+      get: function () { return this._state.lineDashOffset; },
+      set: function (value) { const n = Number(value); if (isFinite(n)) this._state.lineDashOffset = n; },
+    },
+    globalAlpha: {
+      configurable: true, enumerable: true,
+      get: function () { return this._state.globalAlpha; },
+      set: function (value) { this._state.globalAlpha = clampUnit(value); },
+    },
+    globalCompositeOperation: {
+      configurable: true, enumerable: true,
+      get: function () { return this._state.globalCompositeOperation; },
+      set: function (value) { this._state.globalCompositeOperation = String(value); },
+    },
+    font: {
+      configurable: true, enumerable: true,
+      get: function () { return this._state.font; },
+      set: function (value) { this._state.font = String(value); },
+    },
+    textAlign: {
+      configurable: true, enumerable: true,
+      get: function () { return this._state.textAlign; },
+      set: function (value) { this._state.textAlign = String(value); },
+    },
+    textBaseline: {
+      configurable: true, enumerable: true,
+      get: function () { return this._state.textBaseline; },
+      set: function (value) { this._state.textBaseline = String(value); },
+    },
+    shadowColor: {
+      configurable: true, enumerable: true,
+      get: function () { return this._state.shadowColor; },
+      set: function (value) { this._state.shadowColor = String(value); },
+    },
+    shadowBlur: {
+      configurable: true, enumerable: true,
+      get: function () { return this._state.shadowBlur; },
+      set: function (value) { const n = Number(value); if (isFinite(n) && n >= 0) this._state.shadowBlur = n; },
+    },
+    shadowOffsetX: {
+      configurable: true, enumerable: true,
+      get: function () { return this._state.shadowOffsetX; },
+      set: function (value) { const n = Number(value); if (isFinite(n)) this._state.shadowOffsetX = n; },
+    },
+    shadowOffsetY: {
+      configurable: true, enumerable: true,
+      get: function () { return this._state.shadowOffsetY; },
+      set: function (value) { const n = Number(value); if (isFinite(n)) this._state.shadowOffsetY = n; },
+    },
+    imageSmoothingEnabled: {
+      configurable: true, enumerable: true,
+      get: function () { return this._state.imageSmoothingEnabled; },
+      set: function (value) { this._state.imageSmoothingEnabled = !!value; },
+    },
+    imageSmoothingQuality: {
+      configurable: true, enumerable: true,
+      get: function () { return this._state.imageSmoothingQuality; },
+      set: function (value) { this._state.imageSmoothingQuality = String(value); },
+    },
+  });
+
+  Object.defineProperties(HTMLCanvasElement.prototype, {
+    width: {
+      configurable: true, enumerable: true,
+      get: function () { return readCanvasDimension(this, 'width', 300); },
+      set: function (value) {
+        const next = clampCanvasDimension(value, 300);
+        __native.setAttribute(nodeIdOf(this), 'width', String(next));
+        if (this.__context2d) this.__context2d._ensureSize();
+      },
+    },
+    height: {
+      configurable: true, enumerable: true,
+      get: function () { return readCanvasDimension(this, 'height', 150); },
+      set: function (value) {
+        const next = clampCanvasDimension(value, 150);
+        __native.setAttribute(nodeIdOf(this), 'height', String(next));
+        if (this.__context2d) this.__context2d._ensureSize();
+      },
+    },
+    getContext: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (contextId, _options) {
+        if (String(contextId).toLowerCase() !== '2d') return null;
+        let ctx = this.__context2d;
+        if (!ctx) {
+          ctx = createCanvas2DContext(this);
+          defineHidden(this, '__context2d', ctx, true);
+        }
+        ctx._ensureSize();
+        return ctx;
+      },
+    },
+  });
+
+  const CANVAS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
+  function packCanvasColor(color, alpha) {
+    const r = clampByte(color.r);
+    const g = clampByte(color.g);
+    const b = clampByte(color.b);
+    const a = clampByte((color.a === undefined ? 1 : color.a) * alpha * 255);
+    if (CANVAS_LITTLE_ENDIAN) {
+      return ((r | (g << 8) | (b << 16) | (a << 24)) >>> 0);
+    }
+    return (((r << 24) | (g << 16) | (b << 8) | a) >>> 0);
+  }
+
+  function packedOpaqueCanvasColor(color) {
+    let packed = color._packed;
+    if (packed === undefined) {
+      packed = packCanvasColor(color, 1);
+      color._packed = packed;
+    }
+    return packed;
+  }
+
+  CanvasRenderingContext2D.prototype._ensureSize = function () {
+    const width = readCanvasDimension(this.canvas, 'width', 300);
+    const height = readCanvasDimension(this.canvas, 'height', 150);
+    if (width !== this._width || height !== this._height) {
+      this._resizeBuffer(width, height);
+    }
+  };
+
+  CanvasRenderingContext2D.prototype._clipBounds = function () {
+    const clip = this._state.clip;
+    if (clip) return clip;
+    return [0, 0, this._width, this._height];
+  };
+
+  CanvasRenderingContext2D.prototype._blendPixel = function (x, y, color, alpha) {
+    if (x < 0 || y < 0 || x >= this._width || y >= this._height) return;
+    const clip = this._state.clip;
+    if (clip && (x < clip[0] || y < clip[1] || x >= clip[2] || y >= clip[3])) return;
+    const sa = clampUnit((color.a === undefined ? 1 : color.a) * alpha);
+    if (sa <= 0) return;
+    const idx = (y * this._width + x) * 4;
+    const pixels = this._pixels;
+    const op = this._state.globalCompositeOperation;
+    if (op === 'lighter') {
+      pixels[idx] = Math.min(255, pixels[idx] + color.r * sa);
+      pixels[idx + 1] = Math.min(255, pixels[idx + 1] + color.g * sa);
+      pixels[idx + 2] = Math.min(255, pixels[idx + 2] + color.b * sa);
+      pixels[idx + 3] = Math.min(255, pixels[idx + 3] + 255 * sa);
+      return;
+    }
+    if (sa >= 0.999) {
+      pixels[idx] = clampByte(color.r);
+      pixels[idx + 1] = clampByte(color.g);
+      pixels[idx + 2] = clampByte(color.b);
+      pixels[idx + 3] = 255;
+      return;
+    }
+    const da = pixels[idx + 3] / 255;
+    const outA = sa + da * (1 - sa);
+    if (outA <= 0) {
+      pixels[idx] = 0;
+      pixels[idx + 1] = 0;
+      pixels[idx + 2] = 0;
+      pixels[idx + 3] = 0;
+      return;
+    }
+    const inv = 1 / outA;
+    pixels[idx] = clampByte((color.r * sa + pixels[idx] * da * (1 - sa)) * inv);
+    pixels[idx + 1] = clampByte((color.g * sa + pixels[idx + 1] * da * (1 - sa)) * inv);
+    pixels[idx + 2] = clampByte((color.b * sa + pixels[idx + 2] * da * (1 - sa)) * inv);
+    pixels[idx + 3] = clampByte(outA * 255);
+  };
+
+  CanvasRenderingContext2D.prototype._fillDeviceRect = function (x0, y0, x1, y1, paint, alpha) {
+    let ix0 = Math.floor(x0);
+    let iy0 = Math.floor(y0);
+    let ix1 = Math.ceil(x1);
+    let iy1 = Math.ceil(y1);
+    const clip = this._state.clip;
+    if (clip) {
+      if (ix0 < clip[0]) ix0 = clip[0];
+      if (iy0 < clip[1]) iy0 = clip[1];
+      if (ix1 > clip[2]) ix1 = clip[2];
+      if (iy1 > clip[3]) iy1 = clip[3];
+    } else {
+      if (ix0 < 0) ix0 = 0;
+      if (iy0 < 0) iy0 = 0;
+      if (ix1 > this._width) ix1 = this._width;
+      if (iy1 > this._height) iy1 = this._height;
+    }
+    if (ix1 <= ix0 || iy1 <= iy0) return;
+    const solid = !(paint && typeof paint === 'object' && paint._isGradient);
+    if (solid && alpha * paint.a >= 0.999 && this._state.globalCompositeOperation !== 'lighter') {
+      const packed = packedOpaqueCanvasColor(paint);
+      for (let y = iy0; y < iy1; y++) {
+        this._u32.fill(packed, y * this._width + ix0, y * this._width + ix1);
+      }
+      return;
+    }
+    const inverse = paint && paint._isGradient ? canvasMatrixInvert(this._state.transform) : null;
+    for (let y = iy0; y < iy1; y++) {
+      const cy = y + 0.5;
+      for (let x = ix0; x < ix1; x++) {
+        const color = sampleCanvasPaint(paint, inverse, x + 0.5, cy);
+        this._blendPixel(x, y, color, alpha);
+      }
+    }
+  };
+
+  CanvasRenderingContext2D.prototype._fillPolygonsDevice = function (polygons, paint, alpha) {
+    if (polygons.length === 0) return;
+    const edges = [];
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let p = 0; p < polygons.length; p++) {
+      const pts = polygons[p];
+      if (!pts || pts.length < 3) continue;
+      for (let i = 0; i < pts.length; i++) {
+        const a = pts[i];
+        const b = pts[(i + 1) % pts.length];
+        if (!isFinite(a[0]) || !isFinite(a[1]) || !isFinite(b[0]) || !isFinite(b[1])) continue;
+        edges.push([a[0], a[1], b[0], b[1]]);
+        if (a[1] < minY) minY = a[1];
+        if (a[1] > maxY) maxY = a[1];
+        if (b[1] < minY) minY = b[1];
+        if (b[1] > maxY) maxY = b[1];
+      }
+    }
+    if (edges.length === 0) return;
+    const clip = this._clipBounds();
+    const yStart = Math.max(clip[1], Math.floor(minY));
+    const yEnd = Math.min(clip[3], Math.ceil(maxY));
+    if (yEnd <= yStart) return;
+    const solid = !(paint && typeof paint === 'object' && paint._isGradient);
+    const inverse = solid ? null : canvasMatrixInvert(this._state.transform);
+    const packed = solid && alpha * paint.a >= 0.999 && this._state.globalCompositeOperation !== 'lighter'
+      ? packedOpaqueCanvasColor(paint)
+      : 0;
+    for (let y = yStart; y < yEnd; y++) {
+      const cy = y + 0.5;
+      const xs = [];
+      for (let e = 0; e < edges.length; e++) {
+        const edge = edges[e];
+        const ay = edge[1], by = edge[3];
+        if ((ay <= cy && by > cy) || (by <= cy && ay > cy)) {
+          const t = (cy - ay) / (by - ay);
+          xs.push(edge[0] + (edge[2] - edge[0]) * t);
+        }
+      }
+      if (xs.length < 2) continue;
+      xs.sort(function (a, b) { return a - b; });
+      for (let i = 0; i + 1 < xs.length; i += 2) {
+        const xStart = Math.max(clip[0], Math.floor(xs[i]));
+        const xEnd = Math.min(clip[2], Math.ceil(xs[i + 1]));
+        if (xEnd <= xStart) continue;
+        if (packed !== 0) {
+          this._u32.fill(packed, y * this._width + xStart, y * this._width + xEnd);
+        } else {
+          for (let x = xStart; x < xEnd; x++) {
+            const color = sampleCanvasPaint(paint, inverse, x + 0.5, cy);
+            this._blendPixel(x, y, color, alpha);
+          }
+        }
+      }
+    }
+  };
+
+  CanvasRenderingContext2D.prototype._strokeSegmentsDevice = function (segments, paint, alpha, lineWidth) {
+    if (segments.length === 0) return;
+    const clip = this._clipBounds();
+    const half = Math.max(0.5, lineWidth * 0.5);
+    const solid = !(paint && typeof paint === 'object' && paint._isGradient);
+    const inverse = solid ? null : canvasMatrixInvert(this._state.transform);
+    for (let s = 0; s < segments.length; s++) {
+      const seg = segments[s];
+      const x0 = seg[0], y0 = seg[1], x1 = seg[2], y1 = seg[3];
+      const minX = Math.max(clip[0], Math.floor(Math.min(x0, x1) - half - 1));
+      const maxX = Math.min(clip[2], Math.ceil(Math.max(x0, x1) + half + 1));
+      const minY = Math.max(clip[1], Math.floor(Math.min(y0, y1) - half - 1));
+      const maxY = Math.min(clip[3], Math.ceil(Math.max(y0, y1) + half + 1));
+      const dx = x1 - x0, dy = y1 - y0;
+      const len2 = dx * dx + dy * dy;
+      for (let y = minY; y < maxY; y++) {
+        const py = y + 0.5;
+        for (let x = minX; x < maxX; x++) {
+          const px = x + 0.5;
+          let t = len2 > 0 ? ((px - x0) * dx + (py - y0) * dy) / len2 : 0;
+          if (t < 0) t = 0; else if (t > 1) t = 1;
+          const cx = x0 + dx * t;
+          const cy = y0 + dy * t;
+          if ((px - cx) * (px - cx) + (py - cy) * (py - cy) <= half * half) {
+            const color = sampleCanvasPaint(paint, inverse, px, py);
+            this._blendPixel(x, y, color, alpha);
+          }
+        }
+      }
+    }
+  };
+
+  CanvasRenderingContext2D.prototype._transformSubpaths = function (subpaths) {
+    const m = this._state.transform;
+    const out = [];
+    for (let i = 0; i < subpaths.length; i++) {
+      const pts = subpaths[i].points;
+      const transformed = [];
+      for (let j = 0; j < pts.length; j++) {
+        transformed.push(canvasMatrixApply(m, pts[j][0], pts[j][1]));
+      }
+      out.push(transformed);
+    }
+    return out;
+  };
+
+  CanvasRenderingContext2D.prototype._pathBoundsDevice = function () {
+    const m = this._state.transform;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (let i = 0; i < this._path.length; i++) {
+      const pts = this._path[i].points;
+      for (let j = 0; j < pts.length; j++) {
+        const p = canvasMatrixApply(m, pts[j][0], pts[j][1]);
+        if (!isFinite(p[0]) || !isFinite(p[1])) continue;
+        if (p[0] < minX) minX = p[0];
+        if (p[0] > maxX) maxX = p[0];
+        if (p[1] < minY) minY = p[1];
+        if (p[1] > maxY) maxY = p[1];
+      }
+    }
+    if (!isFinite(minX) || !isFinite(minY)) return null;
+    return [minX, minY, maxX, maxY];
+  };
+
+  CanvasRenderingContext2D.prototype.setTransform = function (a, b, c, d, e, f) {
+    this._state.transform = [Number(a) || 0, Number(b) || 0, Number(c) || 0, Number(d) || 0, Number(e) || 0, Number(f) || 0];
+  };
+  CanvasRenderingContext2D.prototype.resetTransform = function () {
+    this._state.transform = [1, 0, 0, 1, 0, 0];
+  };
+  CanvasRenderingContext2D.prototype.transform = function (a, b, c, d, e, f) {
+    this._state.transform = canvasMatrixMultiply(this._state.transform, [
+      Number(a) || 0, Number(b) || 0, Number(c) || 0, Number(d) || 0, Number(e) || 0, Number(f) || 0,
+    ]);
+  };
+  CanvasRenderingContext2D.prototype.translate = function (x, y) {
+    this._state.transform = canvasMatrixMultiply(this._state.transform, [1, 0, 0, 1, Number(x) || 0, Number(y) || 0]);
+  };
+  CanvasRenderingContext2D.prototype.scale = function (x, y) {
+    this._state.transform = canvasMatrixMultiply(this._state.transform, [Number(x) || 0, 0, 0, Number(y) || 0, 0, 0]);
+  };
+  CanvasRenderingContext2D.prototype.rotate = function (angle) {
+    const a = Number(angle) || 0;
+    const c = Math.cos(a), s = Math.sin(a);
+    this._state.transform = canvasMatrixMultiply(this._state.transform, [c, s, -s, c, 0, 0]);
+  };
+  CanvasRenderingContext2D.prototype.save = function () {
+    this._stack.push(cloneCanvasState(this._state));
+  };
+  CanvasRenderingContext2D.prototype.restore = function () {
+    const prev = this._stack.pop();
+    if (prev) this._state = prev;
+  };
+
+  CanvasRenderingContext2D.prototype.clearRect = function (x, y, w, h) {
+    const x0 = Number(x), y0 = Number(y), ww = Number(w), hh = Number(h);
+    if (!isFinite(x0) || !isFinite(y0) || !isFinite(ww) || !isFinite(hh) || ww === 0 || hh === 0) return;
+    const m = this._state.transform;
+    const p0 = canvasMatrixApply(m, x0, y0);
+    const p1 = canvasMatrixApply(m, x0 + ww, y0);
+    const p2 = canvasMatrixApply(m, x0 + ww, y0 + hh);
+    const p3 = canvasMatrixApply(m, x0, y0 + hh);
+    const minX = Math.max(0, Math.floor(Math.min(p0[0], p1[0], p2[0], p3[0])));
+    const maxX = Math.min(this._width, Math.ceil(Math.max(p0[0], p1[0], p2[0], p3[0])));
+    const minY = Math.max(0, Math.floor(Math.min(p0[1], p1[1], p2[1], p3[1])));
+    const maxY = Math.min(this._height, Math.ceil(Math.max(p0[1], p1[1], p2[1], p3[1])));
+    for (let py = minY; py < maxY; py++) {
+      this._u32.fill(0, py * this._width + minX, py * this._width + maxX);
+    }
+  };
+
+  CanvasRenderingContext2D.prototype.fillRect = function (x, y, w, h) {
+    const x0 = Number(x), y0 = Number(y), ww = Number(w), hh = Number(h);
+    if (!isFinite(x0) || !isFinite(y0) || !isFinite(ww) || !isFinite(hh) || ww === 0 || hh === 0) return;
+    const state = this._state;
+    const paint = state.fillPaint;
+    const alpha = state.globalAlpha;
+    const m = state.transform;
+    if (m[1] === 0 && m[2] === 0) {
+      let xa = m[0] * x0 + m[4];
+      let xb = m[0] * (x0 + ww) + m[4];
+      let ya = m[3] * y0 + m[5];
+      let yb = m[3] * (y0 + hh) + m[5];
+      if (xa > xb) { const tmp = xa; xa = xb; xb = tmp; }
+      if (ya > yb) { const tmp = ya; ya = yb; yb = tmp; }
+      let ix0 = Math.floor(xa);
+      let iy0 = Math.floor(ya);
+      let ix1 = Math.ceil(xb);
+      let iy1 = Math.ceil(yb);
+      const clip = state.clip;
+      if (clip) {
+        if (ix0 < clip[0]) ix0 = clip[0];
+        if (iy0 < clip[1]) iy0 = clip[1];
+        if (ix1 > clip[2]) ix1 = clip[2];
+        if (iy1 > clip[3]) iy1 = clip[3];
+      } else {
+        if (ix0 < 0) ix0 = 0;
+        if (iy0 < 0) iy0 = 0;
+        if (ix1 > this._width) ix1 = this._width;
+        if (iy1 > this._height) iy1 = this._height;
+      }
+      if (ix1 <= ix0 || iy1 <= iy0) return;
+      if (!(paint && typeof paint === 'object' && paint._isGradient) &&
+          alpha * paint.a >= 0.999 && state.globalCompositeOperation !== 'lighter') {
+        const packed = packedOpaqueCanvasColor(paint);
+        const u32 = this._u32;
+        const width = this._width;
+        if (ix1 - ix0 <= 8) {
+          for (let y = iy0; y < iy1; y++) {
+            const row = y * width;
+            for (let x = ix0; x < ix1; x++) u32[row + x] = packed;
+          }
+        } else {
+          for (let y = iy0; y < iy1; y++) u32.fill(packed, y * width + ix0, y * width + ix1);
+        }
+        return;
+      }
+      this._fillDeviceRect(ix0, iy0, ix1, iy1, paint, alpha);
+      return;
+    }
+    const p0 = canvasMatrixApply(m, x0, y0);
+    const p1 = canvasMatrixApply(m, x0 + ww, y0);
+    const p2 = canvasMatrixApply(m, x0 + ww, y0 + hh);
+    const p3 = canvasMatrixApply(m, x0, y0 + hh);
+    this._fillPolygonsDevice([[p0, p1, p2, p3]], paint, alpha);
+  };
+
+  CanvasRenderingContext2D.prototype.strokeRect = function (x, y, w, h) {
+    const oldPath = this._path;
+    const oldCurrent = this._currentSubpath;
+    this._path = [];
+    this._currentSubpath = null;
+    this.rect(x, y, w, h);
+    this.stroke();
+    this._path = oldPath;
+    this._currentSubpath = oldCurrent;
+  };
+
+  CanvasRenderingContext2D.prototype.beginPath = function () {
+    this._path = [];
+    this._currentSubpath = null;
+  };
+  CanvasRenderingContext2D.prototype.moveTo = function (x, y) {
+    const sub = { points: [[Number(x) || 0, Number(y) || 0]], closed: false };
+    this._path.push(sub);
+    this._currentSubpath = sub;
+  };
+  CanvasRenderingContext2D.prototype.lineTo = function (x, y) {
+    if (!this._currentSubpath) {
+      this.moveTo(x, y);
+      return;
+    }
+    this._currentSubpath.points.push([Number(x) || 0, Number(y) || 0]);
+  };
+  CanvasRenderingContext2D.prototype.closePath = function () {
+    if (this._currentSubpath) this._currentSubpath.closed = true;
+  };
+  CanvasRenderingContext2D.prototype.rect = function (x, y, w, h) {
+    const x0 = Number(x) || 0, y0 = Number(y) || 0, ww = Number(w) || 0, hh = Number(h) || 0;
+    const sub = {
+      points: [[x0, y0], [x0 + ww, y0], [x0 + ww, y0 + hh], [x0, y0 + hh]],
+      closed: true,
+    };
+    this._path.push(sub);
+    this._currentSubpath = sub;
+  };
+  CanvasRenderingContext2D.prototype.roundRect = function (x, y, w, h, radii) {
+    const x0 = Number(x) || 0, y0 = Number(y) || 0, ww = Number(w) || 0, hh = Number(h) || 0;
+    let r = 0;
+    if (Array.isArray(radii)) r = Number(radii[0]) || 0;
+    else r = Number(radii) || 0;
+    r = Math.max(0, Math.min(Math.abs(ww) / 2, Math.abs(hh) / 2, r));
+    if (r <= 0) {
+      this.rect(x0, y0, ww, hh);
+      return;
+    }
+    const sub = { points: [], closed: true };
+    const corners = [
+      [x0 + ww - r, y0 + r, -Math.PI / 2, 0],
+      [x0 + ww - r, y0 + hh - r, 0, Math.PI / 2],
+      [x0 + r, y0 + hh - r, Math.PI / 2, Math.PI],
+      [x0 + r, y0 + r, Math.PI, Math.PI * 1.5],
+    ];
+    sub.points.push([x0 + r, y0]);
+    for (let c = 0; c < corners.length; c++) {
+      const corner = corners[c];
+      for (let i = 0; i <= 6; i++) {
+        const a = corner[2] + (corner[3] - corner[2]) * (i / 6);
+        sub.points.push([corner[0] + Math.cos(a) * r, corner[1] + Math.sin(a) * r]);
+      }
+    }
+    this._path.push(sub);
+    this._currentSubpath = sub;
+  };
+  CanvasRenderingContext2D.prototype.arc = function (cx, cy, r, start, end, ccw) {
+    const x = Number(cx) || 0, y = Number(cy) || 0, radius = Math.max(0, Number(r) || 0);
+    let a0 = Number(start) || 0;
+    let a1 = Number(end) || 0;
+    const anticlockwise = !!ccw;
+    let sweep = a1 - a0;
+    if (!anticlockwise && sweep < 0) sweep += Math.PI * 2;
+    if (anticlockwise && sweep > 0) sweep -= Math.PI * 2;
+    if (sweep === 0) sweep = Math.PI * 2;
+    const steps = Math.max(8, Math.ceil(Math.abs(sweep) / (Math.PI / 12)));
+    if (!this._currentSubpath) this.moveTo(x + Math.cos(a0) * radius, y + Math.sin(a0) * radius);
+    for (let i = 1; i <= steps; i++) {
+      const a = a0 + sweep * (i / steps);
+      this.lineTo(x + Math.cos(a) * radius, y + Math.sin(a) * radius);
+    }
+  };
+  CanvasRenderingContext2D.prototype.ellipse = function (cx, cy, rx, ry, rotation, start, end, ccw) {
+    const x = Number(cx) || 0, y = Number(cy) || 0;
+    const rx0 = Number(rx) || 0, ry0 = Number(ry) || 0;
+    const rot = Number(rotation) || 0;
+    let a0 = Number(start) || 0;
+    let a1 = Number(end) || 0;
+    const anticlockwise = !!ccw;
+    let sweep = a1 - a0;
+    if (!anticlockwise && sweep < 0) sweep += Math.PI * 2;
+    if (anticlockwise && sweep > 0) sweep -= Math.PI * 2;
+    if (sweep === 0) sweep = Math.PI * 2;
+    const steps = Math.max(8, Math.ceil(Math.abs(sweep) / (Math.PI / 12)));
+    const cosR = Math.cos(rot), sinR = Math.sin(rot);
+    const pointAt = function (a) {
+      const px = Math.cos(a) * rx0;
+      const py = Math.sin(a) * ry0;
+      return [x + px * cosR - py * sinR, y + px * sinR + py * cosR];
+    };
+    if (!this._currentSubpath) {
+      const first = pointAt(a0);
+      this.moveTo(first[0], first[1]);
+    }
+    for (let i = 1; i <= steps; i++) {
+      const p = pointAt(a0 + sweep * (i / steps));
+      this.lineTo(p[0], p[1]);
+    }
+  };
+  CanvasRenderingContext2D.prototype.arcTo = function (x1, y1, x2, y2, r) {
+    this.lineTo(Number(x1) || 0, Number(y1) || 0);
+    this.lineTo(Number(x2) || 0, Number(y2) || 0);
+  };
+  CanvasRenderingContext2D.prototype.quadraticCurveTo = function (cpx, cpy, x, y) {
+    const cur = this._currentSubpath && this._currentSubpath.points.length
+      ? this._currentSubpath.points[this._currentSubpath.points.length - 1]
+      : [0, 0];
+    const p0x = cur[0], p0y = cur[1];
+    const c1x = Number(cpx) || 0, c1y = Number(cpy) || 0;
+    const p1x = Number(x) || 0, p1y = Number(y) || 0;
+    for (let i = 1; i <= 12; i++) {
+      const t = i / 12, u = 1 - t;
+      this.lineTo(u * u * p0x + 2 * u * t * c1x + t * t * p1x, u * u * p0y + 2 * u * t * c1y + t * t * p1y);
+    }
+  };
+  CanvasRenderingContext2D.prototype.bezierCurveTo = function (cp1x, cp1y, cp2x, cp2y, x, y) {
+    const cur = this._currentSubpath && this._currentSubpath.points.length
+      ? this._currentSubpath.points[this._currentSubpath.points.length - 1]
+      : [0, 0];
+    const p0x = cur[0], p0y = cur[1];
+    const c1x = Number(cp1x) || 0, c1y = Number(cp1y) || 0;
+    const c2x = Number(cp2x) || 0, c2y = Number(cp2y) || 0;
+    const p1x = Number(x) || 0, p1y = Number(y) || 0;
+    for (let i = 1; i <= 16; i++) {
+      const t = i / 16, u = 1 - t;
+      const b0 = u * u * u, b1 = 3 * u * u * t, b2 = 3 * u * t * t, b3 = t * t * t;
+      this.lineTo(b0 * p0x + b1 * c1x + b2 * c2x + b3 * p1x, b0 * p0y + b1 * c1y + b2 * c2y + b3 * p1y);
+    }
+  };
+  CanvasRenderingContext2D.prototype.clip = function () {
+    const bounds = this._pathBoundsDevice();
+    if (!bounds) return;
+    const clip = this._state.clip || [0, 0, this._width, this._height];
+    this._state.clip = [
+      Math.max(clip[0], Math.floor(bounds[0])),
+      Math.max(clip[1], Math.floor(bounds[1])),
+      Math.min(clip[2], Math.ceil(bounds[2])),
+      Math.min(clip[3], Math.ceil(bounds[3])),
+    ];
+  };
+  CanvasRenderingContext2D.prototype.fill = function () {
+    const polygons = this._transformSubpaths(this._path);
+    this._fillPolygonsDevice(polygons, this._state.fillPaint, this._state.globalAlpha);
+  };
+  CanvasRenderingContext2D.prototype.stroke = function () {
+    const m = this._state.transform;
+    const det = Math.abs(m[0] * m[3] - m[1] * m[2]);
+    const scale = Math.sqrt(det);
+    const segments = [];
+    for (let i = 0; i < this._path.length; i++) {
+      const sub = this._path[i];
+      const pts = sub.points;
+      if (pts.length === 0) continue;
+      const transformed = [];
+      for (let j = 0; j < pts.length; j++) transformed.push(canvasMatrixApply(m, pts[j][0], pts[j][1]));
+      if (transformed.length === 1) {
+        segments.push([transformed[0][0], transformed[0][1], transformed[0][0] + 0.01, transformed[0][1]]);
+        continue;
+      }
+      for (let j = 0; j + 1 < transformed.length; j++) {
+        segments.push([transformed[j][0], transformed[j][1], transformed[j + 1][0], transformed[j + 1][1]]);
+      }
+      if (sub.closed) {
+        const last = transformed[transformed.length - 1];
+        const first = transformed[0];
+        segments.push([last[0], last[1], first[0], first[1]]);
+      }
+    }
+    this._strokeSegmentsDevice(segments, this._state.strokePaint, this._state.globalAlpha, this._state.lineWidth * scale);
+  };
+  CanvasRenderingContext2D.prototype.setLineDash = function (segments) {
+    if (!Array.isArray(segments)) throw new TypeError('setLineDash requires an array');
+    this._state.lineDash = segments.map(function (v) { return Number(v) || 0; });
+  };
+  CanvasRenderingContext2D.prototype.getLineDash = function () {
+    return this._state.lineDash.slice();
+  };
+
+  CanvasRenderingContext2D.prototype.createLinearGradient = function (x0, y0, x1, y1) {
+    return new CanvasGradient('linear', [Number(x0) || 0, Number(y0) || 0, Number(x1) || 0, Number(y1) || 0]);
+  };
+  CanvasRenderingContext2D.prototype.createRadialGradient = function (x0, y0, r0, x1, y1, r1) {
+    return new CanvasGradient('radial', [
+      Number(x0) || 0, Number(y0) || 0, Math.max(0, Number(r0) || 0),
+      Number(x1) || 0, Number(y1) || 0, Math.max(0, Number(r1) || 0),
+    ]);
+  };
+
+  function canvasSourcePixels(source) {
+    if (!source || typeof source !== 'object') return null;
+    if (source._pixels && typeof source._width === 'number') {
+      return { pixels: source._pixels, width: source._width, height: source._height };
+    }
+    if (source.data && typeof source.width === 'number' && typeof source.height === 'number' &&
+        typeof source.data.length === 'number') {
+      return { pixels: source.data, width: source.width, height: source.height };
+    }
+    if (source.canvas && typeof source.canvas.getContext === 'function') {
+      return canvasSourcePixels(source.canvas);
+    }
+    if (typeof source.getContext === 'function') {
+      const sourceCtx = source.getContext('2d');
+      if (sourceCtx) return { pixels: sourceCtx._pixels, width: sourceCtx._width, height: sourceCtx._height };
+    }
+    return null;
+  }
+
+  CanvasRenderingContext2D.prototype.drawImage = function (source) {
+    const src = canvasSourcePixels(source);
+    if (!src || src.width <= 0 || src.height <= 0) return;
+    let sx = 0, sy = 0, sw = src.width, sh = src.height;
+    let dx = 0, dy = 0, dw = src.width, dh = src.height;
+    if (arguments.length === 3) {
+      dx = Number(arguments[1]) || 0;
+      dy = Number(arguments[2]) || 0;
+      dw = sw; dh = sh;
+    } else if (arguments.length === 5) {
+      dx = Number(arguments[1]) || 0;
+      dy = Number(arguments[2]) || 0;
+      dw = Number(arguments[3]) || 0;
+      dh = Number(arguments[4]) || 0;
+    } else if (arguments.length >= 9) {
+      sx = Number(arguments[1]) || 0;
+      sy = Number(arguments[2]) || 0;
+      sw = Number(arguments[3]) || 0;
+      sh = Number(arguments[4]) || 0;
+      dx = Number(arguments[5]) || 0;
+      dy = Number(arguments[6]) || 0;
+      dw = Number(arguments[7]) || 0;
+      dh = Number(arguments[8]) || 0;
+    } else {
+      return;
+    }
+    if (!isFinite(dx) || !isFinite(dy) || !isFinite(dw) || !isFinite(dh) ||
+        sw <= 0 || sh <= 0 || dw === 0 || dh === 0) return;
+    const m = this._state.transform;
+    const inverse = canvasMatrixInvert(m);
+    if (!inverse) return;
+    const corners = [
+      canvasMatrixApply(m, dx, dy),
+      canvasMatrixApply(m, dx + dw, dy),
+      canvasMatrixApply(m, dx + dw, dy + dh),
+      canvasMatrixApply(m, dx, dy + dh),
+    ];
+    const clip = this._clipBounds();
+    const minX = Math.max(clip[0], Math.floor(Math.min(corners[0][0], corners[1][0], corners[2][0], corners[3][0])));
+    const maxX = Math.min(clip[2], Math.ceil(Math.max(corners[0][0], corners[1][0], corners[2][0], corners[3][0])));
+    const minY = Math.max(clip[1], Math.floor(Math.min(corners[0][1], corners[1][1], corners[2][1], corners[3][1])));
+    const maxY = Math.min(clip[3], Math.ceil(Math.max(corners[0][1], corners[1][1], corners[2][1], corners[3][1])));
+    const alpha = this._state.globalAlpha;
+    const srcPixels = src.pixels;
+    const srcWidth = src.width;
+    const srcHeight = src.height;
+    const axisAligned = m[1] === 0 && m[2] === 0;
+    const srcU32 = axisAligned && alpha >= 0.999 && this._state.globalCompositeOperation !== 'lighter'
+      ? new Uint32Array(srcPixels.buffer, srcPixels.byteOffset, Math.floor(srcPixels.byteLength / 4))
+      : null;
+    for (let y = minY; y < maxY; y++) {
+      const py = y + 0.5;
+      for (let x = minX; x < maxX; x++) {
+        const px = x + 0.5;
+        let ux;
+        let uy;
+        if (axisAligned) {
+          ux = (px - m[4]) / m[0];
+          uy = (py - m[5]) / m[3];
+        } else {
+          const u = canvasMatrixApply(inverse, px, py);
+          ux = u[0];
+          uy = u[1];
+        }
+        if (ux < dx || ux >= dx + dw || uy < dy || uy >= dy + dh) continue;
+        let sxp = sx + (ux - dx) / dw * sw;
+        let syp = sy + (uy - dy) / dh * sh;
+        sxp = Math.max(0, Math.min(srcWidth - 1, Math.floor(sxp)));
+        syp = Math.max(0, Math.min(srcHeight - 1, Math.floor(syp)));
+        const sidx = syp * srcWidth + sxp;
+        if (srcU32) {
+          const value = srcU32[sidx];
+          const sa = CANVAS_LITTLE_ENDIAN ? (value >>> 24) : (value & 255);
+          if (sa === 255) {
+            const clipState = this._state.clip;
+            if (!clipState || (x >= clipState[0] && y >= clipState[1] && x < clipState[2] && y < clipState[3])) {
+              this._u32[y * this._width + x] = value;
+            }
+            continue;
+          }
+          if (sa === 0) continue;
+        }
+        const pidx = sidx * 4;
+        const sa = srcPixels[pidx + 3];
+        if (sa === 0) continue;
+        const color = {
+          r: srcPixels[pidx], g: srcPixels[pidx + 1], b: srcPixels[pidx + 2], a: sa / 255,
+        };
+        this._blendPixel(x, y, color, alpha);
+      }
+    }
+  };
+
+  function parseCanvasFontSize(font) {
+    const match = /([0-9]+(?:\.[0-9]+)?)px/i.exec(String(font || ''));
+    const size = match ? parseFloat(match[1]) : 10;
+    return isFinite(size) && size > 0 ? size : 10;
+  }
+
+  const CANVAS_GLYPHS = {
+    ' ': '00000/00000/00000/00000/00000/00000/00000',
+    '0': '01110/10001/10011/10101/11001/10001/01110',
+    '1': '00100/01100/00100/00100/00100/00100/01110',
+    '2': '01110/10001/00001/00010/00100/01000/11111',
+    '3': '11111/00010/00100/00010/00001/10001/01110',
+    '4': '00010/00110/01010/10010/11111/00010/00010',
+    '5': '11111/10000/11110/00001/00001/10001/01110',
+    '6': '00110/01000/10000/11110/10001/10001/01110',
+    '7': '11111/00001/00010/00100/01000/01000/01000',
+    '8': '01110/10001/10001/01110/10001/10001/01110',
+    '9': '01110/10001/10001/01111/00001/00010/01100',
+    'A': '01110/10001/10001/11111/10001/10001/10001',
+    'B': '11110/10001/10001/11110/10001/10001/11110',
+    'C': '01110/10001/10000/10000/10000/10001/01110',
+    'D': '11100/10010/10001/10001/10001/10010/11100',
+    'E': '11111/10000/10000/11110/10000/10000/11111',
+    'F': '11111/10000/10000/11110/10000/10000/10000',
+    'G': '01110/10001/10000/10111/10001/10001/01111',
+    'H': '10001/10001/10001/11111/10001/10001/10001',
+    'I': '01110/00100/00100/00100/00100/00100/01110',
+    'J': '00111/00010/00010/00010/00010/10010/01100',
+    'K': '10001/10010/10100/11000/10100/10010/10001',
+    'L': '10000/10000/10000/10000/10000/10000/11111',
+    'M': '10001/11011/10101/10101/10001/10001/10001',
+    'N': '10001/11001/10101/10011/10001/10001/10001',
+    'O': '01110/10001/10001/10001/10001/10001/01110',
+    'P': '11110/10001/10001/11110/10000/10000/10000',
+    'Q': '01110/10001/10001/10001/10101/10010/01101',
+    'R': '11110/10001/10001/11110/10100/10010/10001',
+    'S': '01111/10000/10000/01110/00001/00001/11110',
+    'T': '11111/00100/00100/00100/00100/00100/00100',
+    'U': '10001/10001/10001/10001/10001/10001/01110',
+    'V': '10001/10001/10001/10001/10001/01010/00100',
+    'W': '10001/10001/10001/10101/10101/11011/10001',
+    'X': '10001/10001/01010/00100/01010/10001/10001',
+    'Y': '10001/10001/01010/00100/00100/00100/00100',
+    'Z': '11111/00001/00010/00100/01000/10000/11111',
+    '.': '00000/00000/00000/00000/00000/00110/00110',
+    ',': '00000/00000/00000/00000/00110/00110/00100',
+    '!': '00100/00100/00100/00100/00100/00000/00100',
+    '?': '01110/10001/00001/00010/00100/00000/00100',
+    '-': '00000/00000/00000/11111/00000/00000/00000',
+    '+': '00000/00100/00100/11111/00100/00100/00000',
+    ':': '00000/00110/00110/00000/00110/00110/00000',
+    '/': '00001/00010/00010/00100/01000/01000/10000',
+  };
+
+  function canvasGlyphFor(ch) {
+    const key = ch.toUpperCase();
+    if (CANVAS_GLYPHS[key]) return CANVAS_GLYPHS[key];
+    return '11111/10001/10001/10001/10001/10001/11111';
+  }
+
+  CanvasRenderingContext2D.prototype.measureText = function (text) {
+    const size = parseCanvasFontSize(this._state.font);
+    const value = String(text === undefined ? '' : text);
+    const width = value.length * size * 0.6;
+    return {
+      width: width,
+      actualBoundingBoxAscent: size * 0.8,
+      actualBoundingBoxDescent: size * 0.2,
+      actualBoundingBoxLeft: 0,
+      actualBoundingBoxRight: width,
+      fontBoundingBoxAscent: size * 0.8,
+      fontBoundingBoxDescent: size * 0.2,
+      alphabeticBaseline: 0,
+      hangingBaseline: size * 0.8,
+      ideographicBaseline: size * 0.2,
+    };
+  };
+
+  function drawCanvasText(ctx, text, x, y, stroke) {
+    const value = String(text === undefined ? '' : text);
+    if (value.length === 0) return;
+    const state = ctx._state;
+    const fontSize = parseCanvasFontSize(state.font);
+    const m = state.transform;
+    const origin = canvasMatrixApply(m, Number(x) || 0, Number(y) || 0);
+    const scale = Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2])) || 1;
+    const size = fontSize * scale;
+    const unit = Math.max(1, size / 7);
+    const advance = unit * 6;
+    const totalWidth = value.length * advance;
+    let startX = origin[0];
+    if (state.textAlign === 'center') startX -= totalWidth / 2;
+    else if (state.textAlign === 'right' || state.textAlign === 'end') startX -= totalWidth;
+    let baseY = origin[1];
+    if (state.textBaseline === 'top' || state.textBaseline === 'hanging') baseY += size * 0.1;
+    else if (state.textBaseline === 'middle') baseY -= size * 0.5;
+    else if (state.textBaseline === 'bottom' || state.textBaseline === 'ideographic') baseY -= size;
+    else baseY -= size * 0.8;
+    const paint = stroke ? state.strokePaint : state.fillPaint;
+    const alpha = state.globalAlpha;
+    for (let i = 0; i < value.length; i++) {
+      const glyph = canvasGlyphFor(value.charAt(i));
+      const rows = glyph.split('/');
+      const gx = Math.floor(startX + i * advance);
+      for (let row = 0; row < rows.length; row++) {
+        const rowBits = rows[row];
+        for (let col = 0; col < rowBits.length; col++) {
+          const bit = rowBits.charAt(col) === '1';
+          if (!bit) {
+            if (!stroke) continue;
+            let neighbor = false;
+            for (let dr = -1; dr <= 1 && !neighbor; dr++) {
+              for (let dc = -1; dc <= 1 && !neighbor; dc++) {
+                if (dr === 0 && dc === 0) continue;
+                const rr = row + dr, cc = col + dc;
+                if (rr >= 0 && rr < rows.length && cc >= 0 && cc < rowBits.length &&
+                    rows[rr].charAt(cc) === '1') neighbor = true;
+              }
+            }
+            if (!neighbor) continue;
+          }
+          const px0 = Math.floor(gx + col * unit);
+          const py0 = Math.floor(baseY + row * unit);
+          const px1 = Math.max(px0 + 1, Math.ceil(gx + (col + 1) * unit));
+          const py1 = Math.max(py0 + 1, Math.ceil(baseY + (row + 1) * unit));
+          if (paint && typeof paint === 'object' && paint._isGradient) {
+            ctx._fillDeviceRect(px0, py0, px1, py1, paint, alpha);
+          } else {
+            ctx._fillDeviceRect(px0, py0, px1, py1, paint, alpha);
+          }
+        }
+      }
+    }
+  }
+
+  CanvasRenderingContext2D.prototype.fillText = function (text, x, y) {
+    drawCanvasText(this, text, x, y, false);
+  };
+  CanvasRenderingContext2D.prototype.strokeText = function (text, x, y) {
+    drawCanvasText(this, text, x, y, true);
+  };
+
+  CanvasRenderingContext2D.prototype.createImageData = function (w, h) {
+    if (w && typeof w === 'object' && typeof w.width === 'number') {
+      return new ImageData(w.width, w.height);
+    }
+    return new ImageData(Number(w) || 0, Number(h) || 0);
+  };
+  CanvasRenderingContext2D.prototype.getImageData = function (x, y, w, h) {
+    const sx = Math.floor(Number(x) || 0);
+    const sy = Math.floor(Number(y) || 0);
+    const sw = Math.max(0, Math.floor(Number(w) || 0));
+    const sh = Math.max(0, Math.floor(Number(h) || 0));
+    const out = new ImageData(sw, sh);
+    const dst = out.data;
+    for (let row = 0; row < sh; row++) {
+      const srcY = sy + row;
+      if (srcY < 0 || srcY >= this._height) continue;
+      for (let col = 0; col < sw; col++) {
+        const srcX = sx + col;
+        if (srcX < 0 || srcX >= this._width) continue;
+        const si = (srcY * this._width + srcX) * 4;
+        const di = (row * sw + col) * 4;
+        dst[di] = this._pixels[si];
+        dst[di + 1] = this._pixels[si + 1];
+        dst[di + 2] = this._pixels[si + 2];
+        dst[di + 3] = this._pixels[si + 3];
+      }
+    }
+    return out;
+  };
+  CanvasRenderingContext2D.prototype.putImageData = function (imageData, dx, dy) {
+    if (!imageData || !imageData.data) throw new TypeError('putImageData requires ImageData');
+    const ox = Math.floor(Number(dx) || 0);
+    const oy = Math.floor(Number(dy) || 0);
+    const w = Math.floor(Number(imageData.width) || 0);
+    const h = Math.floor(Number(imageData.height) || 0);
+    const data = imageData.data;
+    for (let row = 0; row < h; row++) {
+      const ty = oy + row;
+      if (ty < 0 || ty >= this._height) continue;
+      for (let col = 0; col < w; col++) {
+        const tx = ox + col;
+        if (tx < 0 || tx >= this._width) continue;
+        const si = (row * w + col) * 4;
+        const di = (ty * this._width + tx) * 4;
+        this._pixels[di] = data[si];
+        this._pixels[di + 1] = data[si + 1];
+        this._pixels[di + 2] = data[si + 2];
+        this._pixels[di + 3] = data[si + 3];
+      }
+    }
+  };
+
+  // -------------------------------------------------------------------
   // document
   // -------------------------------------------------------------------
 
@@ -2871,7 +4459,142 @@
     return this._ranges.length ? this._ranges[0].toString() : '';
   };
 
+  const NodeFilter = {
+    SHOW_ALL: 0xFFFFFFFF,
+    SHOW_ELEMENT: 0x1,
+    SHOW_ATTRIBUTE: 0x2,
+    SHOW_TEXT: 0x4,
+    SHOW_CDATA_SECTION: 0x8,
+    SHOW_ENTITY_REFERENCE: 0x10,
+    SHOW_ENTITY: 0x20,
+    SHOW_PROCESSING_INSTRUCTION: 0x40,
+    SHOW_COMMENT: 0x80,
+    SHOW_DOCUMENT: 0x100,
+    SHOW_DOCUMENT_TYPE: 0x200,
+    SHOW_DOCUMENT_FRAGMENT: 0x400,
+    SHOW_NOTATION: 0x800,
+    FILTER_ACCEPT: 1,
+    FILTER_REJECT: 2,
+    FILTER_SKIP: 3,
+  };
+
+  function NodeIterator() {
+    throw new TypeError('Illegal constructor');
+  }
+  NodeIterator.prototype = Object.create(Object.prototype);
+  Object.defineProperty(NodeIterator.prototype, 'constructor', {
+    value: NodeIterator, writable: true, enumerable: false, configurable: true,
+  });
+  function nodeIteratorShowBit(node) {
+    const type = node && node.nodeType;
+    if (type === 1) return NodeFilter.SHOW_ELEMENT;
+    if (type === 3) return NodeFilter.SHOW_TEXT;
+    if (type === 8) return NodeFilter.SHOW_COMMENT;
+    if (type === 9) return NodeFilter.SHOW_DOCUMENT;
+    if (type === 10) return NodeFilter.SHOW_DOCUMENT_TYPE;
+    if (type === 11) return NodeFilter.SHOW_DOCUMENT_FRAGMENT;
+    return 0;
+  }
+  function nodeIteratorAccept(iterator, node) {
+    if ((iterator._whatToShow & nodeIteratorShowBit(node)) === 0) return NodeFilter.FILTER_SKIP;
+    if (!iterator._filter) return NodeFilter.FILTER_ACCEPT;
+    let result;
+    if (typeof iterator._filter === 'function') {
+      result = iterator._filter(node);
+    } else if (typeof iterator._filter.acceptNode === 'function') {
+      result = iterator._filter.acceptNode(node);
+    } else {
+      return NodeFilter.FILTER_ACCEPT;
+    }
+    return Number(result);
+  }
+  function nodeIteratorNextInOrder(node, root) {
+    const child = node.firstChild;
+    if (child) return child;
+    if (node === root) return null;
+    let cur = node;
+    while (cur && cur !== root) {
+      const next = cur.nextSibling;
+      if (next) return next;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+  function nodeIteratorPreviousInOrder(node, root) {
+    if (node === root) return null;
+    const prev = node.previousSibling;
+    if (prev) {
+      let cur = prev;
+      let last = cur.lastChild;
+      while (last) {
+        cur = last;
+        last = cur.lastChild;
+      }
+      return cur;
+    }
+    return node.parentNode;
+  }
+  function createNodeIteratorInternal(root, whatToShow, filter) {
+    const iterator = Object.create(NodeIterator.prototype);
+    defineHidden(iterator, '_root', root, false);
+    defineHidden(iterator, '_referenceNode', root, true);
+    defineHidden(iterator, '_pointerBeforeReferenceNode', true, true);
+    defineHidden(iterator, '_whatToShow', whatToShow >>> 0, false);
+    defineHidden(iterator, '_filter', filter === undefined ? null : filter, false);
+    return iterator;
+  }
+  Object.defineProperties(NodeIterator.prototype, {
+    root: { configurable: true, enumerable: true, get: function () { return this._root; } },
+    referenceNode: {
+      configurable: true, enumerable: true, get: function () { return this._referenceNode; },
+    },
+    pointerBeforeReferenceNode: {
+      configurable: true, enumerable: true,
+      get: function () { return this._pointerBeforeReferenceNode; },
+    },
+    whatToShow: { configurable: true, enumerable: true, get: function () { return this._whatToShow; } },
+    filter: { configurable: true, enumerable: true, get: function () { return this._filter; } },
+  });
+  NodeIterator.prototype.nextNode = function () {
+    let candidate = this._pointerBeforeReferenceNode
+      ? this._referenceNode
+      : nodeIteratorNextInOrder(this._referenceNode, this._root);
+    let guard = 0;
+    while (candidate && guard++ < 200000) {
+      if (nodeIteratorAccept(this, candidate) === NodeFilter.FILTER_ACCEPT) {
+        this._referenceNode = candidate;
+        this._pointerBeforeReferenceNode = false;
+        return candidate;
+      }
+      candidate = nodeIteratorNextInOrder(candidate, this._root);
+    }
+    return null;
+  };
+  NodeIterator.prototype.previousNode = function () {
+    let candidate = this._pointerBeforeReferenceNode
+      ? nodeIteratorPreviousInOrder(this._referenceNode, this._root)
+      : this._referenceNode;
+    let guard = 0;
+    while (candidate && guard++ < 200000) {
+      if (nodeIteratorAccept(this, candidate) === NodeFilter.FILTER_ACCEPT) {
+        this._referenceNode = candidate;
+        this._pointerBeforeReferenceNode = true;
+        return candidate;
+      }
+      candidate = nodeIteratorPreviousInOrder(candidate, this._root);
+    }
+    return null;
+  };
+  NodeIterator.prototype.detach = function () {};
+
   const documentObj = {
+    createNodeIterator(root, whatToShow, filter, _entityReferenceExpansion) {
+      if (!root || typeof root !== 'object' || typeof root.__nodeId !== 'number') {
+        throw new TypeError("Failed to execute 'createNodeIterator' on 'Document': parameter 1 is not of type 'Node'.");
+      }
+      const show = whatToShow === undefined || whatToShow === null ? 0xFFFFFFFF : Number(whatToShow);
+      return createNodeIteratorInternal(root, show, filter);
+    },
     createRange() {
       return createRangeInternal();
     },
@@ -3280,6 +5003,22 @@
     if (typeof value === 'undefined') return 'undefined';
     if (value === null) return 'null';
     if (typeof value === 'object' || typeof value === 'function') {
+      // Errors (including DOMException and Error subclasses) stringify as
+      // JSON `{}` because name/message/stack are non-enumerable. Format them
+      // explicitly so caught exceptions are diagnosable in logs.
+      try {
+        if (value instanceof Error || (typeof value.stack === 'string' && typeof value.name === 'string')) {
+          const name = value.name === undefined || value.name === null ? 'Error' : String(value.name);
+          const message = value.message === undefined || value.message === null ? '' : String(value.message);
+          let text = message ? name + ': ' + message : name;
+          if (typeof value.stack === 'string' && value.stack !== '') {
+            text += '\n' + value.stack;
+          }
+          return text;
+        }
+      } catch (_e) {
+        // fall through
+      }
       try {
         const s = JSON.stringify(value);
         if (s !== undefined) return s;
@@ -5347,9 +7086,16 @@
   windowObj.DOMException = DOMException;
   windowObj.Range = Range;
   windowObj.Selection = Selection;
+  windowObj.NodeFilter = NodeFilter;
+  windowObj.NodeIterator = NodeIterator;
   windowObj.MutationObserver = MutationObserver;
+  windowObj.ResizeObserver = ResizeObserver;
+  windowObj.IntersectionObserver = IntersectionObserver;
   windowObj.DOMRect = DOMRect;
   windowObj.DOMRectReadOnly = DOMRectReadOnly;
+  windowObj.CanvasRenderingContext2D = CanvasRenderingContext2D;
+  windowObj.CanvasGradient = CanvasGradient;
+  windowObj.ImageData = ImageData;
   windowObj.Node = Node;
   windowObj.Element = Element;
   windowObj.HTMLElement = HTMLElement;

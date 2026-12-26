@@ -155,6 +155,7 @@ impl PageEngine {
             }
             self.rebuild_layout();
             self.rebuild_display_list();
+            self.settle_js_observers(2);
             // Seed scroll tiles after hover repaints too: rebuild_layout resets
             // the tile cache, and skipping seeding made the first scroll after
             // a hover pay a full viewport rasterization.
@@ -188,7 +189,12 @@ impl PageEngine {
         if unchanged {
             return Vec::new();
         }
-        let frame = self.paint_scroll_frame();
+        self.notify_js_observers();
+        let frame = if self.dom.generation() != self.last_built_generation {
+            self.relayout_and_paint()
+        } else {
+            self.paint_scroll_frame()
+        };
         vec![EngineToUi::FrameReady {
             tab_id: self.tab_id,
             frame,
@@ -229,7 +235,14 @@ impl PageEngine {
             self.last_frame = None;
             return Vec::new();
         }
-        let frame = self.relayout_and_paint();
+        let before_generation = self.dom.generation();
+        let frame = self.relayout_and_paint_with_seed(false);
+        self.settle_js_observers(2);
+        let frame = if self.dom.generation() != before_generation {
+            self.paint_frame()
+        } else {
+            frame
+        };
         // Memory reports are intentionally omitted from resize frames: they
         // scan the DOM/style/layout trees and resize bursts are already
         // coalesced by the worker/app. Load, visibility and trim still report.
@@ -248,7 +261,7 @@ impl PageEngine {
             return Vec::new();
         }
         self.zoom = zoom;
-        let frame = self.relayout_and_paint();
+        let frame = self.relayout_and_paint_with_seed(false);
         vec![
             EngineToUi::FrameReady {
                 tab_id: self.tab_id,

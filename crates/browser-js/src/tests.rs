@@ -1790,4 +1790,118 @@ globalThis.__report = function () { console.log('afterTick', got, idleRan, xhr.r
             ]
         );
     }
+
+    #[test]
+    fn console_error_formatting_includes_name_message_and_stack() {
+        let mut host = MockHost::with_html("<body></body>");
+        let mut engine = new_engine(JsLimits::default());
+        engine
+            .eval_script(
+                "console.error(new Error('boom')); console.error(new DOMException('bad', 'NotSupportedError'));",
+                "err.js",
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(host.logs.len(), 2);
+        assert_eq_error(&host.logs[0].1, "Error: boom");
+        assert_eq_error(&host.logs[1].1, "NotSupportedError: bad");
+    }
+
+    fn assert_eq_error(message: &str, expected_prefix: &str) {
+        assert!(
+            message.starts_with(expected_prefix),
+            "expected {expected_prefix:?} in {message:?}"
+        );
+        assert!(
+            message.contains("\n"),
+            "formatted error should include a stack trace: {message:?}"
+        );
+    }
+
+    #[test]
+    fn canvas_2d_pixel_ops_and_gradients() {
+        let mut host = MockHost::with_html("<body></body>");
+        let mut engine = new_engine(JsLimits::default());
+        engine
+            .eval_script(
+                r#"
+const canvas = document.createElement('canvas');
+canvas.width = 4;
+canvas.height = 4;
+const ctx = canvas.getContext('2d');
+const is2d = ctx instanceof CanvasRenderingContext2D && ctx.canvas === canvas;
+const noWebgl = canvas.getContext('webgl2') === null;
+ctx.fillStyle = '#ff0000';
+ctx.fillRect(0, 0, 2, 2);
+const img = ctx.getImageData(0, 0, 4, 4);
+const red = [img.data[0], img.data[1], img.data[2], img.data[3]].join(',');
+const transparent = img.data[(0 * 4 + 3) * 4 + 3];
+ctx.clearRect(0, 0, 1, 1);
+const cleared = ctx.getImageData(0, 0, 1, 1).data[3];
+const grad = ctx.createLinearGradient(0, 0, 4, 0);
+grad.addColorStop(0, '#000000');
+grad.addColorStop(1, '#ffffff');
+ctx.fillStyle = grad;
+ctx.fillRect(0, 3, 4, 1);
+const mid = ctx.getImageData(2, 3, 1, 1).data[0];
+const data = ctx.createImageData(1, 1);
+data.data[0] = 255; data.data[1] = 255; data.data[2] = 0; data.data[3] = 255;
+ctx.putImageData(data, 3, 2);
+const yellow = ctx.getImageData(3, 2, 1, 1).data;
+const off = document.createElement('canvas');
+off.width = 2; off.height = 2;
+const octx = off.getContext('2d');
+octx.fillStyle = '#123456'; octx.fillRect(0, 0, 2, 2);
+ctx.drawImage(off, 2, 0);
+const copied = ctx.getImageData(2, 0, 1, 1).data;
+ctx.fillStyle = '#00ff00';
+ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(4, 0); ctx.lineTo(0, 4); ctx.closePath(); ctx.fill();
+const pathPixel = ctx.getImageData(1, 1, 1, 1).data;
+const width = ctx.measureText('Hello').width;
+const beforeText = ctx.getImageData(0, 0, 4, 4).data;
+ctx.fillStyle = '#ffffff'; ctx.fillText('A', 0, 4);
+const afterText = ctx.getImageData(0, 0, 4, 4).data;
+let changedByText = false;
+for (let i = 0; i < beforeText.length; i++) if (beforeText[i] !== afterText[i]) { changedByText = true; break; }
+console.log('canvas', is2d, noWebgl, red, transparent, cleared, mid > 80 && mid < 180, yellow[0], yellow[1], yellow[2], yellow[3], copied[0], copied[1], copied[2], copied[3], pathPixel[0], pathPixel[1], pathPixel[3], width > 0, changedByText);
+"#,
+                "canvas.js",
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(
+            host.messages(),
+            vec![
+                "canvas true true 255,0,0,255 0 0 true 255 255 0 255 18 52 86 255 0 255 255 true true"
+            ]
+        );
+    }
+
+    #[test]
+    fn node_iterator_filters_and_traverses_dom() {
+        let mut host = MockHost::with_html(
+            "<div id='root'><p class='a'>one</p><span class='b'>two</span></div>",
+        );
+        let mut engine = new_engine(JsLimits::default());
+        engine
+            .eval_script(
+                r#"
+const root = document.getElementById('root');
+const iter = document.createNodeIterator(root, NodeFilter.SHOW_ELEMENT, {
+  acceptNode: function (n) { return n.tagName === 'SPAN' ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP; }
+});
+const first = iter.nextNode();
+const second = iter.nextNode();
+const back = iter.previousNode();
+const textIter = document.createNodeIterator(root, NodeFilter.SHOW_TEXT, null);
+const t1 = textIter.nextNode();
+const t2 = textIter.nextNode();
+console.log('iter', first && first.tagName, second === null, back === first, t1 && t1.textContent, t2 && t2.textContent, NodeFilter.FILTER_ACCEPT, NodeFilter.SHOW_TEXT);
+"#,
+                "iter.js",
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(host.messages(), vec!["iter SPAN true true one two 1 4"]);
+    }
 }

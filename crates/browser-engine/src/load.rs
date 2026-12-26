@@ -638,6 +638,7 @@ impl PageEngine {
                 script_navs.extend(std::mem::take(&mut self.pending_js_nav));
             }
         }
+        self.settle_js_observers(3);
         if self.dom.generation() != self.last_built_generation {
             forms::ensure_form_states(&mut self.dom);
             self.rebuild_styles();
@@ -2181,15 +2182,15 @@ impl PageEngine {
             events.append(&mut produced);
             return true;
         }
-        if self.apply_pending_js_scroll()
-            && self.visible
-            && self.dom.generation() == self.last_built_generation
-        {
-            let frame = self.paint_scroll_frame();
-            events.push(EngineToUi::FrameReady {
-                tab_id: self.tab_id,
-                frame,
-            });
+        if self.apply_pending_js_scroll() {
+            self.settle_js_observers(1);
+            if self.visible && self.dom.generation() == self.last_built_generation {
+                let frame = self.paint_scroll_frame();
+                events.push(EngineToUi::FrameReady {
+                    tab_id: self.tab_id,
+                    frame,
+                });
+            }
         }
         false
     }

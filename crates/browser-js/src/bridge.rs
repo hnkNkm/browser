@@ -289,6 +289,14 @@ pub trait DomHostBridge {
         None
     }
 
+    /// Returns the content-box rectangle of `node` in unzoomed content CSS
+    /// pixels, or `None` when the node is detached or has no layout box.
+    ///
+    /// The default falls back to [`Self::node_rect`].
+    fn node_content_rect(&mut self, node: NodeId) -> Option<Rect> {
+        self.node_rect(node)
+    }
+
     /// Returns the border-box fragments of `node` in unzoomed content CSS
     /// pixels. Inline elements may produce multiple line fragments. The
     /// default exposes at most the single box from [`Self::node_rect`].

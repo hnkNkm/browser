@@ -606,6 +606,24 @@ impl JsEngine for QuickJsEngine {
         })
     }
 
+    fn run_observers(&mut self, host: &mut dyn DomHostBridge) -> Result<(), JsError> {
+        let _scope = HostScope::new(host);
+        let _guard = self.begin_execution();
+        let interrupted = self.interrupted.clone();
+        let context = self.context.clone();
+        context.with(|ctx| {
+            let hook: Function = match ctx.globals().get("__browser_run_observers") {
+                Ok(hook) => hook,
+                Err(_) => return Ok(()),
+            };
+            match hook.call::<_, bool>(()) {
+                Ok(true) => drain_jobs(&ctx, &interrupted),
+                Ok(false) => Ok(()),
+                Err(err) => Err(map_eval_error(&ctx, err, interrupted.get())),
+            }
+        })
+    }
+
     fn dispatch_event(
         &mut self,
         target: NodeId,
@@ -1024,6 +1042,22 @@ fn register_native<'js>(
         })
     })?;
     native.set("nodeRect", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> Vec<f64> {
+        host_or(Vec::new(), |h| {
+            h.node_content_rect(node_id(node))
+                .map(|rect| {
+                    vec![
+                        f64::from(rect.x),
+                        f64::from(rect.y),
+                        f64::from(rect.width),
+                        f64::from(rect.height),
+                    ]
+                })
+                .unwrap_or_default()
+        })
+    })?;
+    native.set("nodeContentRect", f)?;
 
     let f = Function::new(ctx.clone(), |node: u32| -> Vec<f64> {
         host_or(Vec::new(), |h| {
