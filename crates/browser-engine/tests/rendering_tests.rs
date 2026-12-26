@@ -567,3 +567,110 @@ fn checked_menu_slides_in_with_transform_and_links_stay_clickable() {
     );
     assert_eq!(engine.url().fragment(), Some("history"));
 }
+
+#[test]
+fn hover_combinators_inheritance_and_has_recompute_on_tick() {
+    let server = data_server(
+        r#"<!doctype html><title>Hover combinators</title><style>
+            html, body { margin: 0; padding: 0; background: #fff; }
+            #a { width: 120px; height: 60px; background: #eeeeee; }
+            #b { width: 120px; height: 20px; background: rgb(1, 2, 3); }
+            #c { width: 120px; height: 20px; background: rgb(4, 5, 6); }
+            #d { width: 120px; height: 20px; background: rgb(7, 8, 9); }
+            .card { width: 120px; height: 30px; background: rgb(10, 11, 12); }
+            #a:hover { color: rgb(11, 22, 33); }
+            #a:hover > #b { background: rgb(255, 0, 0); }
+            #a:hover + #c { background: rgb(0, 255, 0); }
+            #a:hover ~ #d { background: rgb(0, 0, 255); }
+            .card:has(.icon:hover) { background: rgb(255, 255, 0); }
+        </style>
+        <div id="a"><div id="b"></div></div><div id="c"></div><div id="d"></div>
+        <div class="card" id="card"><span class="icon" id="icon">i</span></div>"#,
+    );
+    let mut engine = make_engine(Size::new(400.0, 300.0), 1.0);
+    let _ = engine.navigate(server.url("/page"), None);
+    let b = engine.dom().get_element_by_id("b").unwrap();
+    let c = engine.dom().get_element_by_id("c").unwrap();
+    let d = engine.dom().get_element_by_id("d").unwrap();
+    let card = engine.dom().get_element_by_id("card").unwrap();
+
+    let (ax, ay) = node_center(&engine, "a");
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: ax,
+        y: ay,
+    });
+    let tick = engine.tick(1_000);
+    assert!(
+        tick.iter()
+            .any(|event| matches!(event, EngineToUi::FrameReady { .. })),
+        "hover style change must paint on tick: {tick:?}"
+    );
+    assert_eq!(
+        engine.styles().get(b).unwrap().background_color(),
+        Color::rgb(255, 0, 0)
+    );
+    assert_eq!(
+        engine.styles().get(c).unwrap().background_color(),
+        Color::rgb(0, 255, 0)
+    );
+    assert_eq!(
+        engine.styles().get(d).unwrap().background_color(),
+        Color::rgb(0, 0, 255)
+    );
+    assert_eq!(
+        engine.styles().get(b).unwrap().color(),
+        Color::rgb(11, 22, 33)
+    );
+    assert_eq!(
+        engine.styles().get(card).unwrap().background_color(),
+        Color::rgb(10, 11, 12)
+    );
+
+    let (ix, iy) = node_center(&engine, "icon");
+    let icon = engine.dom().get_element_by_id("icon").unwrap();
+    assert_eq!(
+        engine.layout().hit_test(Point::new(ix, iy), Point::ZERO),
+        Some(icon),
+        "icon hit test at ({ix}, {iy})"
+    );
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: ix,
+        y: iy,
+    });
+    let tick = engine.tick(2_000);
+    assert!(
+        tick.iter()
+            .any(|event| matches!(event, EngineToUi::FrameReady { .. })),
+        "hover transfer must paint on tick: {tick:?}"
+    );
+    assert_eq!(
+        engine.styles().get(b).unwrap().background_color(),
+        Color::rgb(1, 2, 3)
+    );
+    assert_eq!(
+        engine.styles().get(c).unwrap().background_color(),
+        Color::rgb(4, 5, 6)
+    );
+    assert_eq!(
+        engine.styles().get(d).unwrap().background_color(),
+        Color::rgb(7, 8, 9)
+    );
+    assert_eq!(
+        engine.styles().get(card).unwrap().background_color(),
+        Color::rgb(255, 255, 0),
+        ":has() hover must trigger recomputation"
+    );
+
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 390.0,
+        y: 290.0,
+    });
+    let _ = engine.tick(3_000);
+    assert_eq!(
+        engine.styles().get(card).unwrap().background_color(),
+        Color::rgb(10, 11, 12)
+    );
+}

@@ -303,6 +303,23 @@ pub enum DisplayItem {
         /// Whether this is an inset shadow.
         inset: bool,
     },
+    /// Rounded box shadow with border-box corner radii.
+    BoxShadowRounded {
+        /// Border box of the element.
+        rect: Rect,
+        /// Shadow offset.
+        offset: Point,
+        /// Blur radius (logical pixels); approximated.
+        blur: f32,
+        /// Spread radius (logical pixels).
+        spread: f32,
+        /// Straight-alpha shadow color.
+        color: Color,
+        /// Whether this is an inset shadow.
+        inset: bool,
+        /// Border-box corner radii.
+        border_radius: BorderRadii,
+    },
     /// Draw a run of shaped text.
     ///
     /// `origin` is the **baseline at the left edge of the first glyph** in

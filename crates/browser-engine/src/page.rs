@@ -441,6 +441,10 @@ pub struct PageEngine {
     /// Parsed document stylesheets from the last full style rebuild, reused
     /// for hover-only style recomputation without re-parsing CSS.
     pub(crate) cached_sheets: Option<Vec<StyleSheet>>,
+    /// Compiled selector/property index for `cached_sheets`.
+    pub(crate) cached_style_index: Option<browser_css::StyleIndex>,
+    /// Laid-out query-container content sizes from the last layout pass.
+    pub(crate) container_sizes: browser_css::ContainerSizeMap,
     pub(crate) layout: LayoutTree,
     pub(crate) display_list: DisplayList,
     /// Filtered display list containing sticky/fixed overlay scopes plus the
@@ -599,6 +603,8 @@ impl PageEngine {
             dom,
             styles,
             cached_sheets: None,
+            cached_style_index: None,
+            container_sizes: browser_css::ContainerSizeMap::default(),
             layout,
             display_list: DisplayList::new(),
             overlay_display_list: None,
@@ -1018,8 +1024,16 @@ impl PageEngine {
             &media,
             Some(self.base_url.as_str()),
         );
-        self.styles = browser_css::compute_styles(&self.dom, &sheets, &media);
+        let index = browser_css::StyleIndex::new(&sheets);
+        // Any full style rebuild (navigation, resize, DOM mutation, snapshot
+        // restore) invalidates cached container dimensions; rebuild_layout
+        // re-establishes them with its convergence pass when needed.
+        self.container_sizes.clear();
+        self.styles = browser_css::compute_styles_with_index_and_container_sizes(
+            &self.dom, &sheets, &media, &index, None,
+        );
         self.cached_sheets = Some(sheets);
+        self.cached_style_index = Some(index);
         self.pending_hover_generation = None;
     }
 
@@ -1029,12 +1043,40 @@ impl PageEngine {
     /// Used for hover-only DOM flag updates, which never change stylesheet
     /// sources. Falls back to a full rebuild when no cached sheets exist.
     pub(crate) fn recompute_hover_styles(&mut self) -> bool {
+        if self
+            .cached_style_index
+            .as_ref()
+            .is_some_and(|index| !index.uses_hover())
+        {
+            self.pending_hover_generation = None;
+            return false;
+        }
         let media = self.media_context();
         let Some(sheets) = self.cached_sheets.take() else {
             self.rebuild_styles();
             return true;
         };
-        let styles = browser_css::compute_styles(&self.dom, &sheets, &media);
+        let container_sizes = if self.container_sizes.is_empty() {
+            None
+        } else {
+            Some(&self.container_sizes)
+        };
+        let styles = if let Some(index) = self.cached_style_index.as_ref() {
+            browser_css::compute_styles_with_index_and_container_sizes(
+                &self.dom,
+                &sheets,
+                &media,
+                index,
+                container_sizes,
+            )
+        } else {
+            browser_css::compute_styles_with_container_sizes(
+                &self.dom,
+                &sheets,
+                &media,
+                container_sizes,
+            )
+        };
         self.cached_sheets = Some(sheets);
         if style_trees_equal(&self.styles, &styles) {
             false
@@ -1046,25 +1088,50 @@ impl PageEngine {
 
     pub(crate) fn rebuild_layout(&mut self) {
         self.clamp_scroll();
-        let ctx = LayoutContext {
-            viewport: self.viewport,
-            zoom: self.zoom,
-            media: self.media_context(),
-        };
-        let layout = {
-            let resolver = PageImageResolver {
-                node_images: &self.images,
-                url_images: &self.url_images,
-                base_url: &self.base_url,
-            };
-            LayoutTree::layout(
-                &self.dom,
-                &self.styles,
-                &ctx,
-                self.rasterizer.text_engine_mut(),
-                &resolver,
-            )
-        };
+        let mut layout = self.layout_pass();
+        let uses_container = self
+            .cached_style_index
+            .as_ref()
+            .is_some_and(|index| index.uses_container())
+            || self
+                .styles
+                .iter()
+                .any(|(_, style)| style.container_type() != browser_css::ContainerType::Normal);
+        if uses_container {
+            for _ in 0..2 {
+                let sizes = self.collect_container_sizes(&layout);
+                if sizes == self.container_sizes {
+                    break;
+                }
+                let Some(sheets) = self.cached_sheets.take() else {
+                    break;
+                };
+                let media = self.media_context();
+                let styles = if let Some(index) = self.cached_style_index.as_ref() {
+                    browser_css::compute_styles_with_index_and_container_sizes(
+                        &self.dom,
+                        &sheets,
+                        &media,
+                        index,
+                        Some(&sizes),
+                    )
+                } else {
+                    browser_css::compute_styles_with_container_sizes(
+                        &self.dom,
+                        &sheets,
+                        &media,
+                        Some(&sizes),
+                    )
+                };
+                self.cached_sheets = Some(sheets);
+                self.styles = styles;
+                self.container_sizes = sizes;
+                layout = self.layout_pass();
+            }
+            self.container_sizes = self.collect_container_sizes(&layout);
+        } else {
+            self.container_sizes.clear();
+        }
         self.layout = layout;
         self.clamp_scroll();
         self.refresh_find_matches();
@@ -1073,6 +1140,61 @@ impl PageEngine {
         self.last_built_generation = self.dom.generation();
         self.scroll_tiles.reset();
         self.pending_hover_generation = None;
+    }
+
+    fn layout_pass(&mut self) -> LayoutTree {
+        let ctx = LayoutContext {
+            viewport: self.viewport,
+            zoom: self.zoom,
+            media: self.media_context(),
+        };
+        let resolver = PageImageResolver {
+            node_images: &self.images,
+            url_images: &self.url_images,
+            base_url: &self.base_url,
+        };
+        LayoutTree::layout(
+            &self.dom,
+            &self.styles,
+            &ctx,
+            self.rasterizer.text_engine_mut(),
+            &resolver,
+        )
+    }
+
+    fn collect_container_sizes(&self, layout: &LayoutTree) -> browser_css::ContainerSizeMap {
+        let mut sizes = browser_css::ContainerSizeMap::default();
+        for node in self.dom.descendants(NodeId::ROOT) {
+            if !self.dom.is_element(node) {
+                continue;
+            }
+            let Some(style) = self.styles.get(node) else {
+                continue;
+            };
+            let container_type = style.container_type();
+            if container_type == browser_css::ContainerType::Normal {
+                continue;
+            }
+            let Some(rect) = layout.node_content_rect(node) else {
+                continue;
+            };
+            let width = if rect.width.is_finite() {
+                rect.width.max(0.0)
+            } else {
+                0.0
+            };
+            let height = if container_type == browser_css::ContainerType::Size {
+                Some(if rect.height.is_finite() {
+                    rect.height.max(0.0)
+                } else {
+                    0.0
+                })
+            } else {
+                None
+            };
+            sizes.insert(node, browser_css::ContainerSize { width, height });
+        }
+        sizes
     }
 
     pub(crate) fn refresh_find_matches(&mut self) {

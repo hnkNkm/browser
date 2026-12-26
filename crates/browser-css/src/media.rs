@@ -31,7 +31,39 @@ impl MediaContext {
             viewport_width: self.viewport_width,
             viewport_height: self.viewport_height,
             line_height: 16.0 * 1.2,
+            container_width: self.viewport_width,
+            container_height: self.viewport_height,
         }
+    }
+}
+
+/// A parsed `@container` query: optional container name and a condition using
+/// the same feature/range AST as media queries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContainerQuery {
+    pub name: Option<String>,
+    pub condition: MediaQuery,
+}
+
+impl ContainerQuery {
+    /// Evaluate this query against a container's content box.
+    ///
+    /// `height` is `None` for inline-size containers; height-dependent
+    /// conditions then evaluate to false.
+    pub fn matches(&self, width: f32, height: Option<f32>, media: &MediaContext) -> bool {
+        if !width.is_finite() || width < 0.0 {
+            return false;
+        }
+        if height.is_none() && media_query_uses_height(&self.condition) {
+            return false;
+        }
+        let ctx = MediaContext {
+            viewport_width: width,
+            viewport_height: height.unwrap_or(0.0),
+            prefers_dark: media.prefers_dark,
+            prefers_reduced_motion: media.prefers_reduced_motion,
+        };
+        self.condition.matches(&ctx)
     }
 }
 
@@ -110,7 +142,11 @@ fn parse_query(toks: &[Token]) -> MediaQuery {
             return MediaQuery::Not(Box::new(parse_query(rest)));
         }
     }
-    let mut p = MqParser { toks, pos: 0 };
+    let mut p = MqParser {
+        toks,
+        pos: 0,
+        container: false,
+    };
     match p.parse_or() {
         Some(q) => {
             p.skip_ws();
@@ -127,6 +163,7 @@ fn parse_query(toks: &[Token]) -> MediaQuery {
 struct MqParser<'a> {
     toks: &'a [Token],
     pos: usize,
+    container: bool,
 }
 
 impl<'a> MqParser<'a> {
@@ -184,6 +221,8 @@ impl<'a> MqParser<'a> {
                 if lower == "not" {
                     let inner = self.parse_primary()?;
                     Some(MediaQuery::Not(Box::new(inner)))
+                } else if self.container {
+                    None
                 } else if lower == "only" {
                     self.parse_primary()
                 } else if lower == "all" || lower == "screen" || lower == "print" {
@@ -272,6 +311,7 @@ fn parse_feature_or_condition(inner: &[Token]) -> Option<MediaQuery> {
     let mut p = MqParser {
         toks: inner,
         pos: 0,
+        container: false,
     };
     let q = p.parse_or()?;
     p.skip_ws();
@@ -279,6 +319,90 @@ fn parse_feature_or_condition(inner: &[Token]) -> Option<MediaQuery> {
         Some(q)
     } else {
         Some(MediaQuery::Never)
+    }
+}
+
+/// Parse an `@container` prelude: optional container name followed by a
+/// parenthesized condition (or logical combination of conditions).
+pub fn parse_container_query(toks: &[Token]) -> Option<ContainerQuery> {
+    let toks = trim_ws(toks);
+    if toks.is_empty() {
+        return None;
+    }
+    let mut pos = 0usize;
+    while matches!(toks.get(pos), Some(Token::Whitespace)) {
+        pos += 1;
+    }
+    let name = match toks.get(pos) {
+        Some(Token::Ident(s))
+            if !s.eq_ignore_ascii_case("not")
+                && !s.eq_ignore_ascii_case("and")
+                && !s.eq_ignore_ascii_case("or") =>
+        {
+            pos += 1;
+            Some(s.clone())
+        }
+        _ => None,
+    };
+    let condition_toks = trim_ws(&toks[pos..]);
+    if condition_toks.is_empty() {
+        return None;
+    }
+    let mut parser = MqParser {
+        toks: condition_toks,
+        pos: 0,
+        container: true,
+    };
+    let condition = parser.parse_or()?;
+    parser.skip_ws();
+    if parser.pos != condition_toks.len() {
+        return None;
+    }
+    if !container_condition_supported(&condition) {
+        return None;
+    }
+    Some(ContainerQuery { name, condition })
+}
+
+fn container_condition_supported(query: &MediaQuery) -> bool {
+    match query {
+        MediaQuery::Always => true,
+        MediaQuery::Never | MediaQuery::MediaType(_) => false,
+        MediaQuery::Feature { name, .. } => matches!(
+            name.as_str(),
+            "width"
+                | "height"
+                | "min-width"
+                | "max-width"
+                | "min-height"
+                | "max-height"
+                | "aspect-ratio"
+                | "min-aspect-ratio"
+                | "max-aspect-ratio"
+                | "orientation"
+        ),
+        MediaQuery::Not(inner) => container_condition_supported(inner),
+        MediaQuery::And(parts) | MediaQuery::Or(parts) => {
+            parts.iter().all(container_condition_supported)
+        }
+    }
+}
+
+fn media_query_uses_height(query: &MediaQuery) -> bool {
+    match query {
+        MediaQuery::Feature { name, .. } => matches!(
+            name.as_str(),
+            "height"
+                | "min-height"
+                | "max-height"
+                | "aspect-ratio"
+                | "min-aspect-ratio"
+                | "max-aspect-ratio"
+                | "orientation"
+        ),
+        MediaQuery::Not(inner) => media_query_uses_height(inner),
+        MediaQuery::And(parts) | MediaQuery::Or(parts) => parts.iter().any(media_query_uses_height),
+        _ => false,
     }
 }
 
@@ -643,5 +767,27 @@ mod tests {
         // evaluator accepts that internal round-trip form.
         assert!(matches("(width: >=768px)", &c));
         assert!(!matches("(width: >800px)", &c));
+    }
+
+    #[test]
+    fn container_query_parse_match_and_axis_limits() {
+        let c = ctx(800.0, 600.0);
+        let parse = |css: &str| {
+            let toks = crate::tokenizer::tokenize(css);
+            parse_container_query(&toks)
+        };
+        let q = parse("sidebar (width >= 400px)").expect("named container query");
+        assert_eq!(q.name.as_deref(), Some("sidebar"));
+        assert!(q.matches(500.0, None, &c));
+        assert!(!q.matches(300.0, None, &c));
+        let q = parse("(height > 100px)").expect("height container query");
+        assert!(q.name.is_none());
+        assert!(!q.matches(500.0, None, &c));
+        assert!(q.matches(500.0, Some(200.0), &c));
+        assert!(parse("not (width < 300px)").is_some());
+        assert!(parse("(width >= 300px) and (width <= 600px)").is_some());
+        assert!(parse("screen and (width >= 300px)").is_none());
+        assert!(parse("(resolution >= 2dppx)").is_none());
+        assert!(parse("(prefers-color-scheme: dark)").is_none());
     }
 }

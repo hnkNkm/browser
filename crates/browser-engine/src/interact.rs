@@ -76,6 +76,8 @@ impl PageEngine {
                 let snapshot = self.snapshot();
                 self.clear_for_suspend();
                 self.cached_sheets = None;
+                self.cached_style_index = None;
+                self.container_sizes.clear();
                 self.pending_hover_generation = None;
                 self.overlay_display_list = None;
                 self.clear_overlay_layer();
@@ -412,6 +414,8 @@ impl PageEngine {
                 self.scroll_tiles.reset();
                 self.clear_overlay_layer();
                 self.cached_sheets = None;
+                self.cached_style_index = None;
+                self.container_sizes.clear();
                 self.pending_hover_generation = None;
             }
         }

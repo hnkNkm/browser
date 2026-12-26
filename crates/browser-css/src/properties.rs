@@ -7,7 +7,7 @@ use crate::parser::Declaration;
 use crate::style::*;
 use crate::tokenizer::{Token, tokenize};
 use crate::values::{
-    LengthValue, ResolveContext, parse_color_tokens, parse_length_value, split_commas,
+    LengthValue, ResolveContext, parse_color_tokens_with_current, parse_length_value, split_commas,
     split_whitespace, tokens_to_string, trim_ws,
 };
 
@@ -255,6 +255,23 @@ fn copy_from_parent(
         "table-layout" => box_m.table_layout = pb.table_layout,
         "transform" => box_m.transform = pb.transform.clone(),
         "transform-origin" => box_m.transform_origin = pb.transform_origin.clone(),
+        "translate" => box_m.translate = pb.translate.clone(),
+        "rotate" => box_m.rotate = pb.rotate,
+        "scale" => box_m.scale = pb.scale,
+        "container-type" => box_m.container_type = pb.container_type,
+        "container-name" => box_m.container_name = pb.container_name.clone(),
+        "container" => {
+            box_m.container_type = pb.container_type;
+            box_m.container_name = pb.container_name.clone();
+        }
+        "box-shadow" => box_m.box_shadows = pb.box_shadows.clone(),
+        "outline" => box_m.outline = pb.outline,
+        "outline-width" => box_m.outline.width = pb.outline.width,
+        "outline-style" => box_m.outline.style = pb.outline.style,
+        "outline-color" => box_m.outline.color = pb.outline.color,
+        "outline-offset" => box_m.outline.offset = pb.outline.offset,
+        "object-fit" => box_m.object_fit = pb.object_fit,
+        "text-overflow" => box_m.text_overflow = pb.text_overflow,
         "flex" => *flex = (**pf).clone(),
         "flex-direction" => flex.direction = pf.direction,
         "flex-wrap" => flex.wrap = pf.wrap,
@@ -295,13 +312,7 @@ fn copy_from_parent(
 
 /// Parse a color value, resolving `currentColor`.
 pub(crate) fn parse_color_value(toks: &[Token], current_color: Color) -> Option<Color> {
-    let toks = trim_ws(toks);
-    if let [Token::Ident(s)] = toks {
-        if s.eq_ignore_ascii_case("currentcolor") {
-            return Some(current_color);
-        }
-    }
-    parse_color_tokens(toks)
+    parse_color_tokens_with_current(toks, Some(current_color))
 }
 
 /// Parse a font-size value to px. `ctx.font_size` is the parent font size.
@@ -1645,6 +1656,123 @@ pub(crate) fn apply_property(
                 box_m.transform_origin = origin;
             }
         }
+        "translate" => {
+            let v = trim_ws(value);
+            if matches!(v, [Token::Ident(s)] if s.eq_ignore_ascii_case("none")) {
+                box_m.translate = None;
+            } else if let Some((x, y)) = parse_individual_translate(v, ctx) {
+                box_m.translate = Some((x, y));
+            }
+        }
+        "rotate" => {
+            let v = trim_ws(value);
+            if matches!(v, [Token::Ident(s)] if s.eq_ignore_ascii_case("none")) {
+                box_m.rotate = None;
+            } else if let Some(angle) = parse_transform_angle(v) {
+                box_m.rotate = Some(angle);
+            }
+        }
+        "scale" => {
+            let v = trim_ws(value);
+            if matches!(v, [Token::Ident(s)] if s.eq_ignore_ascii_case("none")) {
+                box_m.scale = None;
+            } else if let Some((sx, sy)) = parse_individual_scale(v) {
+                box_m.scale = Some((sx, sy));
+            }
+        }
+        "container-type" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                box_m.container_type = match s.to_ascii_lowercase().as_str() {
+                    "normal" => ContainerType::Normal,
+                    "inline-size" => ContainerType::InlineSize,
+                    "size" => ContainerType::Size,
+                    _ => return,
+                };
+            }
+        }
+        "container-name" => {
+            let parts = split_whitespace(trim_ws(value));
+            let mut names = Vec::new();
+            let mut valid = !parts.is_empty();
+            for part in parts {
+                if let [Token::Ident(s)] = trim_ws(part) {
+                    if s.eq_ignore_ascii_case("none") {
+                        if names.is_empty() {
+                            continue;
+                        }
+                        valid = false;
+                        break;
+                    }
+                    names.push(s.clone());
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid {
+                box_m.container_name = names;
+            }
+        }
+        "container" => {
+            if let Some((name, container_type)) = parse_container_shorthand(value) {
+                box_m.container_name = name;
+                box_m.container_type = container_type;
+            }
+        }
+        "box-shadow" => {
+            if let Some(shadows) = parse_box_shadow_layers(value, ctx, current_color) {
+                box_m.box_shadows = shadows;
+            }
+        }
+        "outline" => {
+            if let Some((width, style, color)) = parse_outline_shorthand(value, ctx, current_color)
+            {
+                box_m.outline.width = width;
+                box_m.outline.style = style;
+                box_m.outline.color = color;
+            }
+        }
+        "outline-width" => {
+            if let Some(width) = parse_border_width(value, ctx) {
+                box_m.outline.width = width;
+            }
+        }
+        "outline-style" => {
+            if let Some(style) = parse_outline_style(value) {
+                box_m.outline.style = style;
+            }
+        }
+        "outline-color" => {
+            if let Some(color) = parse_color_value(value, current_color) {
+                box_m.outline.color = color;
+            }
+        }
+        "outline-offset" => {
+            if let Some(offset) = parse_absolute_px(value, ctx) {
+                box_m.outline.offset = offset;
+            }
+        }
+        "object-fit" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                box_m.object_fit = match s.to_ascii_lowercase().as_str() {
+                    "fill" => ObjectFit::Fill,
+                    "contain" => ObjectFit::Contain,
+                    "cover" => ObjectFit::Cover,
+                    "none" => ObjectFit::None,
+                    "scale-down" => ObjectFit::ScaleDown,
+                    _ => return,
+                };
+            }
+        }
+        "text-overflow" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                box_m.text_overflow = match s.to_ascii_lowercase().as_str() {
+                    "clip" => TextOverflow::Clip,
+                    "ellipsis" => TextOverflow::Ellipsis,
+                    _ => return,
+                };
+            }
+        }
         // ---- flex ----
         "flex-direction" => {
             if let [Token::Ident(s)] = trim_ws(value) {
@@ -2611,6 +2739,208 @@ fn split_transform_args(toks: &[Token]) -> Vec<Vec<Token>> {
         out.push(cur);
     }
     out
+}
+
+fn parse_absolute_px(toks: &[Token], ctx: &ResolveContext) -> Option<f32> {
+    match parse_length_value(toks, ctx)? {
+        LengthValue::Px(px) if px.is_finite() => Some(px),
+        LengthValue::Calc(c) if c.percent == 0.0 && c.px.is_finite() => Some(c.px),
+        LengthValue::Math(e) => {
+            let a = e.resolve(0.0);
+            let b = e.resolve(100.0);
+            (a.is_finite() && b.is_finite() && (a - b).abs() < 0.001).then_some(a)
+        }
+        _ => None,
+    }
+}
+
+fn parse_outline_style(toks: &[Token]) -> Option<BorderStyle> {
+    if let [Token::Ident(s)] = trim_ws(toks) {
+        if s.eq_ignore_ascii_case("auto") {
+            return Some(BorderStyle::Solid);
+        }
+    }
+    parse_border_style(toks)
+}
+
+fn parse_outline_shorthand(
+    toks: &[Token],
+    ctx: &ResolveContext,
+    current_color: Color,
+) -> Option<(f32, BorderStyle, Color)> {
+    let parts = split_whitespace(trim_ws(toks));
+    if parts.is_empty() {
+        return None;
+    }
+    let mut width = None;
+    let mut style = None;
+    let mut color = None;
+    for part in parts {
+        let part = trim_ws(part);
+        if style.is_none() {
+            if let Some(value) = parse_outline_style(part) {
+                style = Some(value);
+                continue;
+            }
+        }
+        if width.is_none() {
+            if let Some(value) = parse_border_width(part, ctx) {
+                width = Some(value);
+                continue;
+            }
+        }
+        if color.is_none() {
+            if let Some(value) = parse_color_value(part, current_color) {
+                color = Some(value);
+                continue;
+            }
+        }
+        return None;
+    }
+    Some((
+        width.unwrap_or(3.0),
+        style.unwrap_or(BorderStyle::None),
+        color.unwrap_or(current_color),
+    ))
+}
+
+fn parse_box_shadow_layers(
+    toks: &[Token],
+    ctx: &ResolveContext,
+    current_color: Color,
+) -> Option<Vec<BoxShadow>> {
+    let toks = trim_ws(toks);
+    if let [Token::Ident(s)] = toks {
+        if s.eq_ignore_ascii_case("none") {
+            return Some(Vec::new());
+        }
+    }
+    let layers = split_commas(toks);
+    if layers.is_empty()
+        || layers.len() > 32
+        || layers.iter().any(|layer| trim_ws(layer).is_empty())
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let parts = split_whitespace(layer);
+        if parts.is_empty() {
+            return None;
+        }
+        let mut inset = false;
+        let mut color = None;
+        let mut lengths = Vec::new();
+        for part in parts {
+            let part = trim_ws(part);
+            if let [Token::Ident(s)] = part {
+                if s.eq_ignore_ascii_case("inset") {
+                    if inset {
+                        return None;
+                    }
+                    inset = true;
+                    continue;
+                }
+            }
+            if color.is_none() {
+                if let Some(value) = parse_color_value(part, current_color) {
+                    color = Some(value);
+                    continue;
+                }
+            }
+            if let Some(value) = parse_absolute_px(part, ctx) {
+                lengths.push(value);
+                continue;
+            }
+            return None;
+        }
+        if !(2..=4).contains(&lengths.len()) {
+            return None;
+        }
+        let blur = lengths.get(2).copied().unwrap_or(0.0);
+        if blur < 0.0 {
+            return None;
+        }
+        let spread = lengths.get(3).copied().unwrap_or(0.0);
+        out.push(BoxShadow {
+            offset_x: lengths[0],
+            offset_y: lengths[1],
+            blur,
+            spread,
+            color: color.unwrap_or(current_color),
+            inset,
+        });
+    }
+    Some(out)
+}
+
+fn parse_container_shorthand(toks: &[Token]) -> Option<(Vec<String>, ContainerType)> {
+    let toks = trim_ws(toks);
+    if toks.is_empty() {
+        return None;
+    }
+    let mut slash = None;
+    let mut depth = 0i32;
+    for (i, tok) in toks.iter().enumerate() {
+        match tok {
+            Token::LParen | Token::Function(_) => depth += 1,
+            Token::RParen => depth = (depth - 1).max(0),
+            Token::Delim('/') if depth == 0 => {
+                slash = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let name_toks = trim_ws(match slash {
+        Some(i) => &toks[..i],
+        None => toks,
+    });
+    let name = match name_toks {
+        [Token::Ident(s)] if s.eq_ignore_ascii_case("none") => Vec::new(),
+        [Token::Ident(s)] => vec![s.clone()],
+        _ => return None,
+    };
+    let container_type = match slash {
+        None => ContainerType::Normal,
+        Some(i) => match trim_ws(&toks[i + 1..]) {
+            [Token::Ident(s)] if s.eq_ignore_ascii_case("normal") => ContainerType::Normal,
+            [Token::Ident(s)] if s.eq_ignore_ascii_case("inline-size") => ContainerType::InlineSize,
+            [Token::Ident(s)] if s.eq_ignore_ascii_case("size") => ContainerType::Size,
+            _ => return None,
+        },
+    };
+    Some((name, container_type))
+}
+
+fn parse_individual_translate(
+    toks: &[Token],
+    ctx: &ResolveContext,
+) -> Option<(LengthValue, LengthValue)> {
+    let parts = split_whitespace(toks);
+    match parts.as_slice() {
+        [x] => Some((
+            parse_length_value(x, ctx).filter(|v| v.is_definite())?,
+            LengthValue::Px(0.0),
+        )),
+        [x, y] => Some((
+            parse_length_value(x, ctx).filter(|v| v.is_definite())?,
+            parse_length_value(y, ctx).filter(|v| v.is_definite())?,
+        )),
+        _ => None,
+    }
+}
+
+fn parse_individual_scale(toks: &[Token]) -> Option<(f32, f32)> {
+    let parts = split_whitespace(toks);
+    match parts.as_slice() {
+        [sx] => {
+            let sx = parse_transform_number(sx)?;
+            Some((sx, sx))
+        }
+        [sx, sy] => Some((parse_transform_number(sx)?, parse_transform_number(sy)?)),
+        _ => None,
+    }
 }
 
 fn parse_transform_number(toks: &[Token]) -> Option<f32> {

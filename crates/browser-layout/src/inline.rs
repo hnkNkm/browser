@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use browser_common::Rect;
 
-use browser_css::{ComputedStyle, TextAlign};
+use browser_css::{ComputedStyle, Overflow, TextAlign, TextOverflow};
 
 use crate::TextFragment;
 use crate::boxtree::BoxId;
@@ -287,6 +287,92 @@ impl<'a> LayoutState<'a> {
         ls.last_was_space = false;
     }
 
+    fn truncate_line_with_ellipsis(&mut self, ls: &mut LineState) {
+        let content_end = ls.items.last().map(|i| i.x + i.width).unwrap_or(ls.left);
+        if content_end <= ls.right + 0.01 {
+            return;
+        }
+        let Some(template) = ls.items.iter().find_map(|item| match &item.kind {
+            ItemKind::Text(atom) => Some(atom.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let ellipsis = "…";
+        let ellipsis_width = self.text.measure(ellipsis, &template.style).width.max(0.0);
+        let target = (ls.right - ellipsis_width).max(ls.left);
+        let mut kept: Vec<LineItem> = Vec::new();
+        for item in std::mem::take(&mut ls.items) {
+            if item.x >= target - 0.01 {
+                break;
+            }
+            match &item.kind {
+                ItemKind::Text(_) | ItemKind::Space(_) => {
+                    let available = target - item.x;
+                    if item.width <= available + 0.01 {
+                        kept.push(item);
+                        continue;
+                    }
+                    let a = match &item.kind {
+                        ItemKind::Text(atom) | ItemKind::Space(atom) => atom.clone(),
+                        _ => break,
+                    };
+                    if available > 0.0 && !a.text.is_empty() {
+                        let mut text = String::new();
+                        let mut width = 0.0f32;
+                        for ch in a.text.chars() {
+                            let mut buf = [0u8; 4];
+                            let piece = ch.encode_utf8(&mut buf);
+                            let advance = self.text.measure(piece, &a.style).width.max(0.0);
+                            if width + advance > available + 0.01 {
+                                break;
+                            }
+                            text.push(ch);
+                            width += advance;
+                        }
+                        if !text.is_empty() {
+                            let mut split = a;
+                            split.text = text;
+                            split.width = width;
+                            split.collapsible_space = false;
+                            split.break_after = false;
+                            kept.push(LineItem {
+                                x: item.x,
+                                width,
+                                kind: ItemKind::Text(split),
+                            });
+                        }
+                    }
+                    break;
+                }
+                ItemKind::Atomic(_) => {
+                    if item.x + item.width <= target + 0.01 {
+                        kept.push(item);
+                    } else {
+                        break;
+                    }
+                }
+                ItemKind::Spacer => kept.push(item),
+            }
+        }
+        let ellipsis_x = kept
+            .last()
+            .map(|item| item.x + item.width)
+            .unwrap_or(ls.left);
+        let mut ellipsis_atom = template;
+        ellipsis_atom.text = ellipsis.to_string();
+        ellipsis_atom.width = ellipsis_width;
+        ellipsis_atom.collapsible_space = false;
+        ellipsis_atom.break_after = false;
+        ellipsis_atom.wrap_allowed = false;
+        kept.push(LineItem {
+            x: ellipsis_x,
+            width: ellipsis_width,
+            kind: ItemKind::Text(ellipsis_atom),
+        });
+        ls.items = kept;
+    }
+
     /// Finalize the current line, emitting text fragments and translating atomics.
     fn finish_inline_line(
         &mut self,
@@ -301,6 +387,11 @@ impl<'a> LayoutState<'a> {
             } else {
                 break;
             }
+        }
+        if matches!(style.text_overflow(), TextOverflow::Ellipsis)
+            && style.overflow_x() != Overflow::Visible
+        {
+            self.truncate_line_with_ellipsis(ls);
         }
         ls.space_count = ls
             .items

@@ -511,6 +511,104 @@ fn capability_buckets_still_correct() {
 }
 
 #[test]
+fn has_relative_selector_matching_specificity_and_cascade() {
+    let mut dom = DomTree::new();
+    let body = dom.create_element("body");
+    dom.append_child(NodeId::ROOT, body);
+    let card = dom.create_element("div");
+    dom.set_attribute(card, "class", "card");
+    dom.append_child(body, card);
+    let img = dom.create_element("img");
+    dom.append_child(card, img);
+    let section = dom.create_element("section");
+    dom.append_child(card, section);
+    let label = dom.create_element("span");
+    dom.set_attribute(label, "class", "label");
+    dom.append_child(section, label);
+    let after = dom.create_element("p");
+    dom.set_attribute(after, "class", "after");
+    dom.append_child(body, after);
+    let later = dom.create_element("div");
+    dom.set_attribute(later, "class", "later");
+    dom.append_child(body, later);
+
+    let list = parse_selector_list(".card:has(> img)").unwrap();
+    assert!(matches_selector_list(&dom, card, &list));
+    let list = parse_selector_list(".card:has(img)").unwrap();
+    assert!(matches_selector_list(&dom, card, &list));
+    let list = parse_selector_list(".card:has(> .label)").unwrap();
+    assert!(!matches_selector_list(&dom, card, &list));
+    let list = parse_selector_list(".card:has(section > .label)").unwrap();
+    assert!(matches_selector_list(&dom, card, &list));
+    let list = parse_selector_list(".card:has(> img, > video)").unwrap();
+    assert!(matches_selector_list(&dom, card, &list));
+    let list = parse_selector_list(".card:has(+ .after)").unwrap();
+    assert!(matches_selector_list(&dom, card, &list));
+    let list = parse_selector_list(".card:has(~ .later)").unwrap();
+    assert!(matches_selector_list(&dom, card, &list));
+    let list = parse_selector_list(".after:has(+ .later)").unwrap();
+    assert!(matches_selector_list(&dom, after, &list));
+    let list = parse_selector_list(".after:has(~ .later)").unwrap();
+    assert!(matches_selector_list(&dom, after, &list));
+    let list = parse_selector_list(".after:has(+ .missing)").unwrap();
+    assert!(!matches_selector_list(&dom, after, &list));
+    let list = parse_selector_list(".card:not(:has(> video))").unwrap();
+    assert!(matches_selector_list(&dom, card, &list));
+    dom.node_mut(img).unwrap().flags.set_hovered(true);
+    let list = parse_selector_list(".card:has(img:hover)").unwrap();
+    assert!(matches_selector_list(&dom, card, &list));
+    dom.node_mut(img).unwrap().flags.set_hovered(false);
+
+    let specificity = parse_selector_list(".card:has(> #x, .y)")
+        .unwrap()
+        .selectors[0]
+        .specificity;
+    assert_eq!(
+        specificity,
+        Specificity {
+            id: 1,
+            class: 1,
+            tag: 0
+        }
+    );
+    assert!(parse_selector_list(":has(:has(img))").is_err());
+    assert!(parse_selector_list(":has(::before)").is_err());
+    assert!(parse_selector_list(":has()").is_err());
+    assert!(parse_selector_list(":has(> )").is_err());
+
+    let sheet = parse_stylesheet(
+        ".card:has(> img) { color: rgb(1, 2, 3); } \
+         .card:has(> .label) { color: rgb(4, 5, 6); }",
+        Origin::Author,
+    );
+    let tree = compute_styles(&dom, &[sheet], &MediaContext::default());
+    assert_eq!(tree.get(card).unwrap().color(), Color::rgb(1, 2, 3));
+}
+
+#[test]
+fn has_budget_is_bounded_on_deep_dom() {
+    let mut dom = DomTree::new();
+    let body = dom.create_element("body");
+    dom.append_child(NodeId::ROOT, body);
+    let root = dom.create_element("div");
+    dom.set_attribute(root, "class", "root");
+    dom.append_child(body, root);
+    let mut parent = root;
+    for _ in 0..2000 {
+        let child = dom.create_element("div");
+        dom.append_child(parent, child);
+        parent = child;
+    }
+    let needle = dom.create_element("span");
+    dom.set_attribute(needle, "class", "needle");
+    dom.append_child(parent, needle);
+    let list = parse_selector_list(".root:has(.needle)").unwrap();
+    assert!(matches_selector_list(&dom, root, &list));
+    let list = parse_selector_list(".root:has(.missing)").unwrap();
+    assert!(!matches_selector_list(&dom, root, &list));
+}
+
+#[test]
 fn malformed_selectors_are_lenient() {
     assert!(parse_selector_list("div >").is_err());
     assert!(parse_selector_list("> div").is_err());

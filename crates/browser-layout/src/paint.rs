@@ -1,10 +1,11 @@
 //! Display list construction in CSS 2.1 stacking order.
 
-use browser_common::{Affine2D, BorderRadii, Color, EdgeSizes, Point, Rect, Size};
+use browser_common::{Affine2D, BorderRadii, Color, CornerRadii, EdgeSizes, Point, Rect, Size};
 use browser_css::{
-    BackgroundImage, BackgroundPosition, BackgroundRepeat, BackgroundSize, BorderStyle, Display,
-    GradientKind as CssGradientKind, GradientSpec as CssGradientSpec, LengthValue, Overflow,
-    Position, RadialShape, RadialSize, Visibility,
+    BackgroundImage, BackgroundPosition, BackgroundRepeat, BackgroundSize, BorderStyle,
+    BoxShadow as CssBoxShadow, Display, GradientKind as CssGradientKind,
+    GradientSpec as CssGradientSpec, LengthValue, ObjectFit, Overflow, Position, RadialShape,
+    RadialSize, Visibility,
 };
 use browser_dom::DomTree;
 use browser_gfx::{
@@ -166,7 +167,7 @@ impl<'a> Painter<'a> {
             let op = cb.style.opacity();
             let is_positioned = !matches!(pos, Position::Static);
             let z_applies = z.is_some() && (is_positioned || parent_flex_grid);
-            let has_transform = !cb.style.transform().is_empty();
+            let has_transform = cb.style.has_transform();
             let creates_sc = z_applies || has_transform || (op.is_finite() && op < 1.0);
             if is_positioned || creates_sc {
                 let zz = z.unwrap_or(0);
@@ -217,6 +218,9 @@ impl<'a> Painter<'a> {
             self.clips.pop();
             self.list.push(DisplayItem::PopClip);
         }
+        if visible {
+            self.paint_outline(b);
+        }
         if opacity_group {
             self.list.push(DisplayItem::PopOpacity);
         }
@@ -260,13 +264,23 @@ impl<'a> Painter<'a> {
             BoxKind::Element | BoxKind::Pseudo(_) => {
                 self.paint_box_decoration(b);
                 if let Some(img) = b.image {
-                    let dest = b.content_rect();
-                    if dest.width > 0.0 && dest.height > 0.0 {
+                    let content = b.content_rect();
+                    if content.width > 0.0 && content.height > 0.0 {
+                        let (dest, clip) = fit_image_rect(b.style.object_fit(), content, img.size);
+                        if clip {
+                            self.list.push(DisplayItem::PushClip {
+                                rect: content,
+                                border_radius: BorderRadii::ZERO,
+                            });
+                        }
                         self.list.push(DisplayItem::DrawImage {
                             dest,
                             image_id: img.id,
                             sampling: ImageSampling::Linear,
                         });
+                        if clip {
+                            self.list.push(DisplayItem::PopClip);
+                        }
                     }
                 }
                 if let Some(form) = &b.form {
@@ -304,6 +318,9 @@ impl<'a> Painter<'a> {
                 continue;
             }
             let r = if multi { BorderRadii::ZERO } else { radii };
+            for shadow in style.box_shadows().iter().rev().filter(|s| !s.inset) {
+                push_box_shadow(&mut self.list, *rect, shadow, false, r);
+            }
             if bg.a > 0 {
                 self.list.push(DisplayItem::FillRect {
                     rect: *rect,
@@ -312,6 +329,9 @@ impl<'a> Painter<'a> {
                 });
             }
             paint_background_layers(&mut self.list, b, *rect, r);
+            for shadow in style.box_shadows().iter().rev().filter(|s| s.inset) {
+                push_box_shadow(&mut self.list, *rect, shadow, true, r);
+            }
             if has_border {
                 let widths = if multi {
                     let mut w = b.border;
@@ -352,6 +372,61 @@ impl<'a> Painter<'a> {
                     radii: r,
                 });
             }
+        }
+    }
+
+    fn paint_outline(&mut self, b: &LayoutBox) {
+        let style = &b.style;
+        let outline = style.outline();
+        if matches!(outline.style, BorderStyle::None | BorderStyle::Hidden)
+            || outline.width <= 0.0
+            || outline.color.a == 0
+            || !outline.width.is_finite()
+            || !outline.offset.is_finite()
+        {
+            return;
+        }
+        let fragments: &[Rect] = if matches!(b.kind, BoxKind::Element | BoxKind::Pseudo(_))
+            && !b.inline_fragments.is_empty()
+        {
+            &b.inline_fragments
+        } else {
+            std::slice::from_ref(&b.rect)
+        };
+        let multi = fragments.len() > 1;
+        let radii = style.border_radius();
+        for rect in fragments {
+            if rect.width <= 0.0 || rect.height <= 0.0 {
+                continue;
+            }
+            let expand = outline.offset + outline.width;
+            let outer = Rect::new(
+                rect.x - expand,
+                rect.y - expand,
+                rect.width + expand * 2.0,
+                rect.height + expand * 2.0,
+            );
+            if !outer.x.is_finite()
+                || !outer.y.is_finite()
+                || !outer.width.is_finite()
+                || !outer.height.is_finite()
+                || outer.width <= 0.0
+                || outer.height <= 0.0
+            {
+                continue;
+            }
+            let r = if multi {
+                BorderRadii::ZERO
+            } else {
+                expand_paint_radii(radii, expand.max(0.0), outer.width, outer.height)
+            };
+            self.list.push(DisplayItem::StrokeBorder {
+                rect: outer,
+                widths: EdgeSizes::uniform(outline.width),
+                colors: BorderColors::uniform(outline.color),
+                styles: BorderStyles::uniform(map_border_style(outline.style)),
+                radii: r,
+            });
         }
     }
 
@@ -954,6 +1029,88 @@ impl EdgeSizesAlias {
     fn into_gfx(self) -> EdgeSizes {
         EdgeSizes::new(self.top, self.right, self.bottom, self.left)
     }
+}
+
+fn expand_paint_radii(radii: BorderRadii, by: f32, width: f32, height: f32) -> BorderRadii {
+    if by <= 0.0 || radii.is_zero() {
+        return radii;
+    }
+    let cap = (width.min(height) * 0.5).max(0.0);
+    let grow =
+        |corner: CornerRadii| CornerRadii::new((corner.x + by).min(cap), (corner.y + by).min(cap));
+    BorderRadii {
+        top_left: grow(radii.top_left),
+        top_right: grow(radii.top_right),
+        bottom_right: grow(radii.bottom_right),
+        bottom_left: grow(radii.bottom_left),
+    }
+}
+
+fn push_box_shadow(
+    list: &mut DisplayList,
+    rect: Rect,
+    shadow: &CssBoxShadow,
+    inset: bool,
+    radii: BorderRadii,
+) {
+    let offset = Point::new(shadow.offset_x, shadow.offset_y);
+    if radii.is_zero() {
+        list.push(DisplayItem::BoxShadow {
+            rect,
+            offset,
+            blur: shadow.blur,
+            spread: shadow.spread,
+            color: shadow.color,
+            inset,
+        });
+    } else {
+        list.push(DisplayItem::BoxShadowRounded {
+            rect,
+            offset,
+            blur: shadow.blur,
+            spread: shadow.spread,
+            color: shadow.color,
+            inset,
+            border_radius: radii,
+        });
+    }
+}
+
+fn fit_image_rect(fit: ObjectFit, content: Rect, intrinsic: Size) -> (Rect, bool) {
+    let iw = intrinsic.width;
+    let ih = intrinsic.height;
+    if !iw.is_finite() || !ih.is_finite() || iw <= 0.0 || ih <= 0.0 {
+        return (content, false);
+    }
+    let (w, h) = match fit {
+        ObjectFit::Fill => return (content, false),
+        ObjectFit::Contain => {
+            let scale = (content.width / iw).min(content.height / ih).max(0.0);
+            (iw * scale, ih * scale)
+        }
+        ObjectFit::Cover => {
+            let scale = (content.width / iw).max(content.height / ih).max(0.0);
+            (iw * scale, ih * scale)
+        }
+        ObjectFit::None => (iw, ih),
+        ObjectFit::ScaleDown => {
+            let scale = (content.width / iw)
+                .min(content.height / ih)
+                .clamp(0.0, 1.0);
+            (iw * scale, ih * scale)
+        }
+    };
+    let dest = Rect::new(
+        content.x + (content.width - w) * 0.5,
+        content.y + (content.height - h) * 0.5,
+        w,
+        h,
+    );
+    let clipped = matches!(
+        fit,
+        ObjectFit::Cover | ObjectFit::None | ObjectFit::ScaleDown
+    );
+    (dest, clipped)
 }
 
 fn map_border_style(bs: BorderStyle) -> BorderLineStyle {

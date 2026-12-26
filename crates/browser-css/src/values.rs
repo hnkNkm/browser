@@ -138,12 +138,10 @@ impl CssLength {
                 self.value * ctx.viewport_width / 100.0
             }
             LengthUnit::Lh => self.value * ctx.line_height,
-            // No container context is threaded through computed styles yet, so
-            // container query units resolve against the viewport as a fallback.
-            LengthUnit::Cqw | LengthUnit::Cqi => self.value * ctx.viewport_width / 100.0,
-            LengthUnit::Cqh | LengthUnit::Cqb => self.value * ctx.viewport_height / 100.0,
-            LengthUnit::Cqmin => self.value * ctx.viewport_width.min(ctx.viewport_height) / 100.0,
-            LengthUnit::Cqmax => self.value * ctx.viewport_width.max(ctx.viewport_height) / 100.0,
+            LengthUnit::Cqw | LengthUnit::Cqi => self.value * ctx.container_width / 100.0,
+            LengthUnit::Cqh | LengthUnit::Cqb => self.value * ctx.container_height / 100.0,
+            LengthUnit::Cqmin => self.value * ctx.container_width.min(ctx.container_height) / 100.0,
+            LengthUnit::Cqmax => self.value * ctx.container_width.max(ctx.container_height) / 100.0,
             LengthUnit::Ch => self.value * ctx.font_size * 0.5,
             LengthUnit::Ex => self.value * ctx.font_size * 0.5,
             LengthUnit::Percent => return None,
@@ -163,6 +161,12 @@ pub struct ResolveContext {
     /// the element's inherited line-height; standalone callers default to
     /// `font_size * 1.2`.
     pub line_height: f32,
+    /// Nearest query-container content width in px used by `cqw`/`cqi` (and
+    /// `cqmin`/`cqmax`). Falls back to the viewport when no container exists.
+    pub container_width: f32,
+    /// Nearest query-container content height in px used by `cqh`/`cqb` (and
+    /// `cqmin`/`cqmax`). Falls back to the viewport when unavailable.
+    pub container_height: f32,
 }
 
 impl Default for ResolveContext {
@@ -173,6 +177,8 @@ impl Default for ResolveContext {
             viewport_width: 800.0,
             viewport_height: 600.0,
             line_height: 16.0 * 1.2,
+            container_width: 800.0,
+            container_height: 600.0,
         }
     }
 }
@@ -870,17 +876,39 @@ fn split_first_comma(toks: &[Token]) -> (&[Token], Option<&[Token]>) {
 }
 
 /// Parse a CSS color from a token slice (supports hex, named colors, rgb/rgba,
-/// hsl/hsla, `transparent`). Returns `None` for `currentColor` or invalid values.
+/// hsl/hsla, `transparent`, and nested `color-mix()`). Returns `None` for
+/// `currentColor` or invalid values.
 pub fn parse_color_tokens(toks: &[Token]) -> Option<Color> {
+    parse_color_tokens_with_current(toks, None)
+}
+
+/// Like [`parse_color_tokens`], resolving `currentColor` when a current color
+/// is supplied (for property values and `color-mix()` operands).
+pub fn parse_color_tokens_with_current(
+    toks: &[Token],
+    current_color: Option<Color>,
+) -> Option<Color> {
+    parse_color_tokens_depth(toks, current_color, 0)
+}
+
+fn parse_color_tokens_depth(
+    toks: &[Token],
+    current_color: Option<Color>,
+    depth: u32,
+) -> Option<Color> {
+    if depth > 16 {
+        return None;
+    }
     let toks = trim_ws(toks);
     if toks.len() != 1 {
         // Function form spans multiple tokens; handle below.
-        return parse_color_function(toks);
+        return parse_color_function_depth(toks, current_color, depth + 1);
     }
     match &toks[0] {
         Token::Hash(h) => parse_hex_color(h),
+        Token::Ident(name) if name.eq_ignore_ascii_case("currentcolor") => current_color,
         Token::Ident(name) => parse_named_color(name),
-        Token::Function(_) => parse_color_function(toks),
+        Token::Function(_) => parse_color_function_depth(toks, current_color, depth + 1),
         _ => None,
     }
 }
@@ -917,7 +945,14 @@ fn parse_hex_color(h: &str) -> Option<Color> {
     }
 }
 
-fn parse_color_function(toks: &[Token]) -> Option<Color> {
+fn parse_color_function_depth(
+    toks: &[Token],
+    current_color: Option<Color>,
+    depth: u32,
+) -> Option<Color> {
+    if depth > 16 {
+        return None;
+    }
     let Token::Function(name) = toks.first()? else {
         return None;
     };
@@ -928,6 +963,7 @@ fn parse_color_function(toks: &[Token]) -> Option<Color> {
     let args = split_commas(inner);
     let lname = name.to_ascii_lowercase();
     match lname.as_str() {
+        "color-mix" => parse_color_mix(inner, current_color, depth + 1),
         "rgb" | "rgba" => {
             if args.len() < 3 {
                 // Space-separated syntax: rgb(255 0 0 / 50%).
@@ -956,6 +992,121 @@ fn parse_color_function(toks: &[Token]) -> Option<Color> {
         }
         _ => None,
     }
+}
+
+struct MixStop {
+    color: Color,
+    percent: Option<f32>,
+}
+
+fn parse_mix_stop(arg: &[Token], current_color: Option<Color>, depth: u32) -> Option<MixStop> {
+    let arg = trim_ws(arg);
+    if arg.is_empty() {
+        return None;
+    }
+    let (color_toks, percent) = match arg.last() {
+        Some(Token::Percentage(p)) => {
+            if arg.len() < 2 || !arg[arg.len() - 2].is_whitespace() {
+                return None;
+            }
+            if !p.is_finite() || *p < 0.0 || *p > 100.0 {
+                return None;
+            }
+            (trim_ws(&arg[..arg.len() - 1]), Some(*p))
+        }
+        _ => (arg, None),
+    };
+    if color_toks.is_empty() {
+        return None;
+    }
+    let color = parse_color_tokens_depth(color_toks, current_color, depth)?;
+    Some(MixStop { color, percent })
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn parse_color_mix(inner: &[Token], current_color: Option<Color>, depth: u32) -> Option<Color> {
+    let args = split_commas(inner);
+    if args.len() != 3 || args.iter().any(|a| trim_ws(a).is_empty()) {
+        return None;
+    }
+    let space_parts = split_whitespace(trim_ws(args[0]));
+    if space_parts.len() != 2 {
+        return None;
+    }
+    let kw = match trim_ws(space_parts[0]) {
+        [Token::Ident(kw)] => kw,
+        _ => return None,
+    };
+    if !kw.eq_ignore_ascii_case("in") {
+        return None;
+    }
+    let space = match trim_ws(space_parts[1]) {
+        [Token::Ident(space)] => space.to_ascii_lowercase(),
+        _ => return None,
+    };
+    let linear = match space.as_str() {
+        "srgb" => false,
+        "srgb-linear" => true,
+        _ => return None,
+    };
+    let stop1 = parse_mix_stop(args[1], current_color, depth)?;
+    let stop2 = parse_mix_stop(args[2], current_color, depth)?;
+    let (p1, p2) = match (stop1.percent, stop2.percent) {
+        (None, None) => (50.0, 50.0),
+        (Some(p), None) => (p, 100.0 - p),
+        (None, Some(p)) => (100.0 - p, p),
+        (Some(a), Some(b)) => (a, b),
+    };
+    let sum = p1 + p2;
+    if !sum.is_finite() || sum <= 0.0 {
+        return None;
+    }
+    let w1 = p1 / sum;
+    let w2 = p2 / sum;
+    let alpha_scale = (sum / 100.0).min(1.0);
+    let channel = |c: u8| -> f32 {
+        let v = f32::from(c) / 255.0;
+        if linear { srgb_to_linear(v) } else { v }
+    };
+    let a1 = f32::from(stop1.color.a) / 255.0;
+    let a2 = f32::from(stop2.color.a) / 255.0;
+    let alpha = a1 * w1 + a2 * w2;
+    if !alpha.is_finite() || alpha <= 1e-6 {
+        return Some(Color::TRANSPARENT);
+    }
+    let mix = |c1: u8, c2: u8| -> f32 {
+        let premul = channel(c1) * a1 * w1 + channel(c2) * a2 * w2;
+        let v = (premul / alpha).clamp(0.0, 1.0);
+        if linear { linear_to_srgb(v) } else { v }
+    };
+    let out_alpha = (alpha * alpha_scale).clamp(0.0, 1.0);
+    Some(Color::rgba(
+        (mix(stop1.color.r, stop2.color.r) * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (mix(stop1.color.g, stop2.color.g) * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (mix(stop1.color.b, stop2.color.b) * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (out_alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+    ))
 }
 
 fn split_slash(toks: &[Token]) -> Vec<&[Token]> {
@@ -1277,6 +1428,67 @@ mod tests {
     }
 
     #[test]
+    fn color_mix_srgb_linear_percentages_and_current_color() {
+        assert_eq!(
+            parse_color_tokens(&toks("color-mix(in srgb, red, blue)")),
+            Some(Color::rgb(128, 0, 128))
+        );
+        assert_eq!(
+            parse_color_tokens(&toks("color-mix(in srgb, red 25%, blue 75%)")),
+            Some(Color::rgb(64, 0, 191))
+        );
+        assert_eq!(
+            parse_color_tokens(&toks("color-mix(in srgb, red 20%, blue 30%)")),
+            Some(Color::rgba(102, 0, 153, 128))
+        );
+        assert_eq!(
+            parse_color_tokens(&toks("color-mix(in srgb, red, blue 20%)")),
+            Some(Color::rgb(204, 0, 51))
+        );
+        assert_eq!(
+            parse_color_tokens(&toks(
+                "color-mix(in srgb, rgba(255, 0, 0, 0.5), rgba(0, 0, 255, 0.5))"
+            )),
+            Some(Color::rgba(128, 0, 128, 128))
+        );
+        let linear = parse_color_tokens(&toks("color-mix(in srgb-linear, red, blue)")).unwrap();
+        assert_eq!((linear.r, linear.g, linear.b), (188, 0, 188));
+        assert_eq!(
+            parse_color_tokens(&toks(
+                "color-mix(in srgb, color-mix(in srgb, red, white), black)"
+            )),
+            Some(Color::rgb(128, 64, 64))
+        );
+        assert_eq!(
+            parse_color_tokens_with_current(
+                &toks("color-mix(in srgb, currentColor, white)"),
+                Some(Color::rgb(255, 0, 0))
+            ),
+            Some(Color::rgb(255, 128, 128))
+        );
+        assert_eq!(
+            parse_color_tokens(&toks("color-mix(in oklab, red, blue)")),
+            None
+        );
+        assert_eq!(
+            parse_color_tokens(&toks("color-mix(in srgb, red 0%, blue 0%)")),
+            None
+        );
+        assert_eq!(
+            parse_color_tokens(&toks("color-mix(in srgb, red 101%, blue)")),
+            None
+        );
+        assert_eq!(
+            parse_color_tokens(&toks("color-mix(in srgb, red 30%, blue 80%, green)")),
+            None
+        );
+        assert_eq!(
+            parse_color_tokens(&toks("color-mix(in srgb, red, blue 30% blue)")),
+            None
+        );
+    }
+
+    #[test]
     fn lengths_and_calc() {
         let ctx = ResolveContext::default();
         assert_eq!(
@@ -1447,5 +1659,29 @@ mod tests {
             parse_length_value(&toks("min(10lh, 1dvh)"), &lh_ctx),
             Some(LengthValue::Px(6.0))
         );
+        let container_ctx = ResolveContext {
+            container_width: 400.0,
+            container_height: 200.0,
+            ..ctx
+        };
+        for (input, expected) in [
+            ("25cqw", 100.0),
+            ("25cqi", 100.0),
+            ("25cqh", 50.0),
+            ("25cqb", 50.0),
+            ("25cqmin", 50.0),
+            ("25cqmax", 100.0),
+            ("calc(10cqw + 10cqh)", 60.0),
+        ] {
+            match parse_length_value(&toks(input), &container_ctx) {
+                Some(LengthValue::Px(px)) => {
+                    assert!(
+                        (px - expected).abs() < 0.01,
+                        "{input}: expected {expected}, got {px}"
+                    )
+                }
+                other => panic!("{input}: unexpected {other:?}"),
+            }
+        }
     }
 }

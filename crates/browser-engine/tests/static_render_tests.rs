@@ -2,6 +2,7 @@
 
 mod support;
 
+use browser_common::{EngineToUi, TabId, UiToEngine};
 use browser_gfx::DisplayItem;
 use browser_storage::Config;
 use support::{TestResponse, TestServer, last_frame, make_engine, pixel};
@@ -191,4 +192,108 @@ fn imported_stylesheet_background_resolves_relative_to_import_url() {
         !server.requests_for("/css/bg.svg").is_empty(),
         "imported stylesheet relative background must be requested at /css/bg.svg"
     );
+}
+
+#[test]
+fn container_queries_and_units_converge_and_update_on_resize() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            r#"<!doctype html><style>
+                html, body { margin: 0; padding: 0; background: #fff; }
+                #wrap { container-type: inline-size; width: 100%; height: 120px; }
+                #child { width: 50cqw; height: 40px; background: #ff0000; }
+                #fixed { container-type: inline-size; width: 300px; height: 20px; }
+                #unit { width: 50cqw; height: 10px; }
+                @container (min-width: 700px) { #child { background: #00ff00; } }
+            </style><div id="wrap"><div id="child"></div></div>
+            <div id="fixed"><div id="unit"></div></div>"#,
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let events = engine.navigate(server.url("/page"), None);
+    let frame = last_frame(&events).expect("load frame");
+    let child = engine.dom().get_element_by_id("child").expect("child");
+    let rect = engine.layout().node_rect(child).expect("child rect");
+    assert!((rect.width - 512.0).abs() < 1.0, "50cqw of 1024: {rect:?}");
+    let unit = engine.dom().get_element_by_id("unit").expect("unit");
+    let unit_rect = engine.layout().node_rect(unit).expect("unit rect");
+    assert!(
+        (unit_rect.width - 150.0).abs() < 1.0,
+        "50cqw of fixed 300px container: {unit_rect:?}"
+    );
+    assert_eq!(pixel(&frame, 10, 10), [0, 255, 0, 255]);
+
+    let events = engine.handle_command(UiToEngine::Resize {
+        tab_id: TabId(1),
+        width: 400,
+        height: 300,
+        scale_factor: 1.0,
+    });
+    let frame = last_frame(&events).expect("resize frame");
+    let rect = engine
+        .layout()
+        .node_rect(child)
+        .expect("child rect after resize");
+    assert!((rect.width - 200.0).abs() < 1.0, "50cqw of 400: {rect:?}");
+    assert_eq!(pixel(&frame, 10, 10), [255, 0, 0, 255]);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, EngineToUi::FrameReady { .. })),
+        "resize must repaint"
+    );
+}
+
+#[test]
+fn color_mix_and_property_registration_render() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            r#"<!doctype html><style>
+                @property --accent {
+                    syntax: "<color>";
+                    inherits: false;
+                    initial-value: rgb(255, 0, 0);
+                }
+                html, body { margin: 0; padding: 0; background: #fff; }
+                #a, #b, #c { display: block; width: 40px; height: 40px; }
+                #a { background: var(--accent); }
+                #p { --accent: rgb(0, 0, 255); }
+                #p #b { background: var(--accent); }
+                #c { --accent: rgb(0, 0, 255); background: color-mix(in srgb, var(--accent), white); }
+            </style>
+            <div id="a"></div><div id="p"><div id="b"></div></div><div id="c"></div>"#,
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let events = engine.navigate(server.url("/page"), None);
+    let frame = last_frame(&events).expect("load frame");
+    assert_eq!(pixel(&frame, 10, 10), [255, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 10, 50), [255, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 10, 90), [128, 128, 255, 255]);
+}
+
+#[test]
+fn individual_transforms_paint_and_hit_test_in_engine() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            r#"<!doctype html><style>
+                html, body { margin: 0; padding: 0; background: #fff; }
+                #box { width: 40px; height: 40px; background: #ff0000; translate: 60px 20px; }
+            </style><div id="box"></div>"#,
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let events = engine.navigate(server.url("/page"), None);
+    let frame = last_frame(&events).expect("load frame");
+    assert_eq!(pixel(&frame, 5, 5), [255, 255, 255, 255]);
+    assert_eq!(pixel(&frame, 70, 30), [255, 0, 0, 255]);
+    let box_node = engine.dom().get_element_by_id("box").expect("box");
+    let hit = engine.layout().hit_test(
+        browser_common::Point::new(70.0, 30.0),
+        browser_common::Point::ZERO,
+    );
+    assert_eq!(hit, Some(box_node));
 }

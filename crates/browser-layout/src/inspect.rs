@@ -234,7 +234,7 @@ fn collect_hit_entries(
         let opacity = cb.style.opacity();
         let is_positioned = !matches!(pos, Position::Static);
         let z_applies = z.is_some() && (is_positioned || parent_flex_grid);
-        let has_transform = !cb.style.transform().is_empty();
+        let has_transform = cb.style.has_transform();
         let creates_sc = z_applies || has_transform || opacity < 1.0;
         if is_positioned || creates_sc {
             let zz = z.unwrap_or(0);

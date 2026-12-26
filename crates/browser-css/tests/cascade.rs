@@ -615,13 +615,15 @@ fn supports_rules() {
     let notbad = add(&mut dom, body, "div", &[("id", "notbad")]);
     let combo = add(&mut dom, body, "div", &[("id", "combo")]);
     let selector = add(&mut dom, body, "div", &[("id", "selector")]);
-    let css = "@supports (display: grid) { #grid { display: grid } }                @supports (display: bogus) { #bad { display: block } }                @supports not (display: bogus) { #notbad { display: block } }                @supports (display: grid) and (color: red) { #combo { display: flex } }                @supports selector(div > p) { #selector { display: block } }";
+    let mix = add(&mut dom, body, "div", &[("id", "mix")]);
+    let css = "@supports (display: grid) { #grid { display: grid } }                @supports (display: bogus) { #bad { display: block } }                @supports not (display: bogus) { #notbad { display: block } }                @supports (display: grid) and (color: red) { #combo { display: flex } }                @supports selector(div > p) { #selector { display: block } }                @supports (color: color-mix(in srgb, red, blue)) { #mix { display: block } }";
     let tree = compute(&dom, css);
     assert_eq!(tree.get(grid).unwrap().display(), Display::Grid);
     assert_eq!(tree.get(bad).unwrap().display(), Display::Inline);
     assert_eq!(tree.get(notbad).unwrap().display(), Display::Block);
     assert_eq!(tree.get(combo).unwrap().display(), Display::Flex);
     assert_eq!(tree.get(selector).unwrap().display(), Display::Block);
+    assert_eq!(tree.get(mix).unwrap().display(), Display::Block);
 }
 
 #[test]
@@ -993,6 +995,50 @@ fn transform_and_origin_parsing() {
 }
 
 #[test]
+fn individual_transform_properties_parse_and_reset() {
+    let (mut dom, _, body) = make_dom();
+    let el = add(&mut dom, body, "div", &[("class", "x")]);
+    let tree = compute(
+        &dom,
+        ".x { translate: 10% 20px; rotate: 90deg; scale: 2 3; }",
+    );
+    let s = tree.get(el).unwrap();
+    assert_eq!(
+        s.translate(),
+        Some(&(LengthValue::Percent(10.0), LengthValue::Px(20.0)))
+    );
+    assert_eq!(s.rotate(), Some(std::f32::consts::FRAC_PI_2));
+    assert_eq!(s.scale(), Some((2.0, 3.0)));
+    assert!(s.has_transform());
+    assert!(is_supported_property("translate"));
+    assert!(is_supported_property("rotate"));
+    assert!(is_supported_property("scale"));
+
+    let tree = compute(
+        &dom,
+        ".x { translate: 10px; rotate: 0.5turn; scale: 150%; }",
+    );
+    let s = tree.get(el).unwrap();
+    assert_eq!(
+        s.translate(),
+        Some(&(LengthValue::Px(10.0), LengthValue::Px(0.0)))
+    );
+    assert_eq!(s.rotate(), Some(std::f32::consts::PI));
+    assert_eq!(s.scale(), Some((1.5, 1.5)));
+
+    let tree = compute(
+        &dom,
+        ".x { translate: 10px; rotate: 45deg; scale: 2; } \
+         .x { translate: none; rotate: none; scale: none; }",
+    );
+    let s = tree.get(el).unwrap();
+    assert_eq!(s.translate(), None);
+    assert_eq!(s.rotate(), None);
+    assert_eq!(s.scale(), None);
+    assert!(!s.has_transform());
+}
+
+#[test]
 fn custom_properties_are_copy_on_write_shared() {
     let (mut dom, _, body) = make_dom();
     let root = add(&mut dom, body, "div", &[("id", "root")]);
@@ -1154,4 +1200,351 @@ fn media_range_queries_cascade() {
     let tree = compute_ctx(&dom, css, &narrow);
     // The later matching rule wins.
     assert_eq!(tree.get(b).unwrap().color(), Color::rgb(128, 0, 128));
+}
+
+#[test]
+fn property_rule_initial_values_inherits_false_and_sharing() {
+    let (mut dom, html, body) = make_dom();
+    let parent = add(&mut dom, body, "div", &[("id", "parent")]);
+    let child = add(&mut dom, parent, "div", &[("id", "child")]);
+    let grand = add(&mut dom, child, "div", &[("id", "grand")]);
+    let inherited = add(&mut dom, body, "div", &[("id", "inherited")]);
+    let inherited_child = add(&mut dom, inherited, "div", &[("id", "inherited-child")]);
+    let css = r#"
+        @property --brand {
+            syntax: "<color>";
+            inherits: false;
+            initial-value: rgb(1, 2, 3);
+        }
+        @property --theme {
+            syntax: "<color>";
+            inherits: true;
+            initial-value: rgb(4, 5, 6);
+        }
+        @property --size {
+            syntax: "<length>";
+            inherits: false;
+            initial-value: 12px;
+        }
+        #parent { --brand: rgb(255, 0, 0); --theme: rgb(0, 255, 0); }
+        #child { color: var(--brand); }
+        #grand { --brand: inherit; --size: initial; }
+        #inherited { --theme: rgb(0, 0, 255); }
+    "#;
+    let tree = compute(&dom, css);
+    let parent_style = tree.get(parent).unwrap();
+    assert_eq!(
+        parent_style.custom_property("--brand").as_deref(),
+        Some("rgb(255, 0, 0)")
+    );
+    assert_eq!(
+        parent_style.custom_property("--theme").as_deref(),
+        Some("rgb(0, 255, 0)")
+    );
+    let child_style = tree.get(child).unwrap();
+    // inherits:false resets to the registered initial value on the child.
+    assert_eq!(child_style.color(), Color::rgb(1, 2, 3));
+    assert_eq!(
+        child_style.custom_property("--brand").as_deref(),
+        Some("rgb(1, 2, 3)")
+    );
+    assert_eq!(
+        child_style.custom_property("--theme").as_deref(),
+        Some("rgb(0, 255, 0)")
+    );
+    assert_eq!(
+        child_style.custom_property("--size").as_deref(),
+        Some("12px")
+    );
+    let grand_style = tree.get(grand).unwrap();
+    assert_eq!(
+        grand_style.custom_property("--brand").as_deref(),
+        Some("rgb(1, 2, 3)")
+    );
+    assert_eq!(
+        grand_style.custom_property("--size").as_deref(),
+        Some("12px")
+    );
+    let inherited_style = tree.get(inherited).unwrap();
+    let inherited_child_style = tree.get(inherited_child).unwrap();
+    assert_eq!(
+        inherited_style.custom_property("--theme").as_deref(),
+        Some("rgb(0, 0, 255)")
+    );
+    assert_eq!(
+        inherited_child_style.custom_property("--theme").as_deref(),
+        Some("rgb(0, 0, 255)")
+    );
+    assert!(Arc::ptr_eq(
+        &inherited_style.inherited.custom_props,
+        &inherited_child_style.inherited.custom_props
+    ));
+    // Non-inherited reset map is shared by descendants whose value stays initial.
+    assert!(Arc::ptr_eq(
+        &child_style.inherited.custom_props,
+        &grand_style.inherited.custom_props
+    ));
+    assert!(!Arc::ptr_eq(
+        &parent_style.inherited.custom_props,
+        &child_style.inherited.custom_props
+    ));
+    // Root/body receive registered initial values.
+    let body_style = tree.get(body).unwrap();
+    assert_eq!(
+        body_style.custom_property("--brand").as_deref(),
+        Some("rgb(1, 2, 3)")
+    );
+    assert_eq!(
+        body_style.custom_property("--theme").as_deref(),
+        Some("rgb(4, 5, 6)")
+    );
+    let html_style = tree.get(html).unwrap();
+    assert_eq!(
+        html_style.custom_property("--theme").as_deref(),
+        Some("rgb(4, 5, 6)")
+    );
+}
+
+#[test]
+fn property_rule_unset_initial_validation_and_media() {
+    let (mut dom, _, body) = make_dom();
+    let el = add(&mut dom, body, "div", &[("id", "el")]);
+    let kid = add(&mut dom, el, "div", &[("id", "kid")]);
+    let css = r#"
+        @property --flag {
+            syntax: "*";
+            inherits: false;
+            initial-value: 10px;
+        }
+        @property --flag-inherit {
+            syntax: "*";
+            inherits: true;
+            initial-value: 20px;
+        }
+        #el {
+            --flag: 30px;
+            --flag-inherit: 40px;
+            --flag-unset: unset;
+        }
+        #el > div { --flag: unset; --flag-inherit: unset; }
+        @media (min-width: 1000px) {
+            @property --wide {
+                syntax: "<number>";
+                inherits: false;
+                initial-value: 7;
+            }
+        }
+    "#;
+    let narrow = MediaContext::default();
+    let tree = compute_ctx(&dom, css, &narrow);
+    let style = tree.get(el).unwrap();
+    assert_eq!(style.custom_property("--flag").as_deref(), Some("30px"));
+    assert_eq!(
+        style.custom_property("--flag-inherit").as_deref(),
+        Some("40px")
+    );
+    assert_eq!(style.custom_property("--wide"), None);
+    let kid_style = tree.get(kid).unwrap();
+    assert_eq!(kid_style.custom_property("--flag").as_deref(), Some("10px"));
+    assert_eq!(
+        kid_style.custom_property("--flag-inherit").as_deref(),
+        Some("40px")
+    );
+
+    let wide = MediaContext {
+        viewport_width: 1200.0,
+        ..narrow
+    };
+    let tree = compute_ctx(&dom, css, &wide);
+    assert_eq!(
+        tree.get(el).unwrap().custom_property("--wide").as_deref(),
+        Some("7")
+    );
+
+    // Invalid registrations are ignored: var(), currentColor, bad syntax,
+    // and a mismatched initial value type.
+    let invalid = parse_stylesheet(
+        r#"
+        @property --bad-var { syntax: "<color>"; inherits: false; initial-value: var(--x); }
+        @property --bad-current { syntax: "<color>"; inherits: false; initial-value: currentColor; }
+        @property --bad-type { syntax: "<length>"; inherits: false; initial-value: red; }
+        @property --bad-syntax { syntax: "<transform-list>"; inherits: false; initial-value: none; }
+        @property --no-inherits { syntax: "*"; initial-value: red; }
+        "#,
+        Origin::Author,
+    );
+    assert!(invalid.properties.is_empty());
+}
+
+#[test]
+fn container_queries_and_units_resolve_against_sizes() {
+    let (mut dom, _, body) = make_dom();
+    let wrap = add(&mut dom, body, "div", &[("id", "wrap")]);
+    let inner = add(&mut dom, wrap, "div", &[("id", "inner")]);
+    let child = add(&mut dom, inner, "div", &[("id", "child")]);
+    let css = r#"
+        #wrap { container: card / inline-size; }
+        #inner { container: small / inline-size; }
+        @container card (min-width: 500px) { #child { color: rgb(1, 2, 3); width: 50cqw; } }
+        @container small (max-width: 400px) { #child { height: 25cqh; } }
+        @container card (height > 100px) { #child { background-color: rgb(9, 9, 9); } }
+        @container (width >= 100px) { #child { padding-left: 10px; } }
+    "#;
+    let sheet = parse_stylesheet(css, Origin::Author);
+    let media = MediaContext::default();
+    let mut sizes = ContainerSizeMap::default();
+    sizes.insert(
+        wrap,
+        ContainerSize {
+            width: 600.0,
+            height: None,
+        },
+    );
+    sizes.insert(
+        inner,
+        ContainerSize {
+            width: 300.0,
+            height: None,
+        },
+    );
+    let tree = compute_styles_with_container_sizes(
+        &dom,
+        std::slice::from_ref(&sheet),
+        &media,
+        Some(&sizes),
+    );
+    let style = tree.get(child).unwrap();
+    assert_eq!(style.color(), Color::rgb(1, 2, 3));
+    assert_eq!(style.width(), &LengthValue::Px(150.0));
+    assert_eq!(style.padding().left, LengthValue::Px(10.0));
+    // Inline-size containers have no queryable height.
+    assert_eq!(style.background_color(), Color::TRANSPARENT);
+    assert_eq!(style.height(), &LengthValue::Px(150.0)); // 25% of viewport fallback height 600
+
+    let mut small = sizes.clone();
+    small.insert(
+        wrap,
+        ContainerSize {
+            width: 300.0,
+            height: None,
+        },
+    );
+    let tree = compute_styles_with_container_sizes(&dom, &[sheet], &media, Some(&small));
+    let style = tree.get(child).unwrap();
+    assert_eq!(style.color(), Color::BLACK);
+    assert_eq!(style.width(), &LengthValue::Auto);
+
+    let size_css = r#"
+        #wrap { container-type: size; container-name: box; }
+        @container box (height > 100px) { #child { background-color: rgb(7, 8, 9); } }
+        @container box (aspect-ratio <= 4/1) { #child { color: rgb(4, 5, 6); } }
+    "#;
+    let size_sheet = parse_stylesheet(size_css, Origin::Author);
+    let mut size_map = ContainerSizeMap::default();
+    size_map.insert(
+        wrap,
+        ContainerSize {
+            width: 600.0,
+            height: Some(200.0),
+        },
+    );
+    let tree = compute_styles_with_container_sizes(
+        &dom,
+        std::slice::from_ref(&size_sheet),
+        &media,
+        Some(&size_map),
+    );
+    let style = tree.get(child).unwrap();
+    assert_eq!(style.background_color(), Color::rgb(7, 8, 9));
+    assert_eq!(style.color(), Color::rgb(4, 5, 6));
+    let wrap_style = tree.get(wrap).unwrap();
+    assert_eq!(wrap_style.container_type(), ContainerType::Size);
+    assert_eq!(wrap_style.container_name(), &["box".to_string()]);
+
+    size_map.insert(
+        wrap,
+        ContainerSize {
+            width: 600.0,
+            height: Some(50.0),
+        },
+    );
+    let tree = compute_styles_with_container_sizes(&dom, &[size_sheet], &media, Some(&size_map));
+    let style = tree.get(child).unwrap();
+    assert_eq!(style.background_color(), Color::TRANSPARENT);
+    assert_eq!(style.color(), Color::BLACK);
+}
+
+#[test]
+fn style_index_metadata_and_indexed_compute_parity() {
+    let (mut dom, _, body) = make_dom();
+    let el = add(&mut dom, body, "div", &[("id", "el"), ("class", "card")]);
+    let child = add(&mut dom, el, "div", &[("id", "child")]);
+    let css = r#"
+        @property --x { syntax: "*"; inherits: false; initial-value: 1; }
+        .card:hover { color: rgb(1, 2, 3); }
+        .card:has(> #child) { width: 20px; }
+        .card { container-type: inline-size; }
+        @container (width >= 10px) { #child { height: 10px; } }
+    "#;
+    let sheet = parse_stylesheet(css, Origin::Author);
+    let index = StyleIndex::new(std::slice::from_ref(&sheet));
+    assert!(index.uses_hover());
+    assert!(index.uses_has());
+    assert!(index.uses_container());
+    let media = MediaContext::default();
+    let full = compute_styles(&dom, std::slice::from_ref(&sheet), &media);
+    let indexed = compute_styles_with_index(&dom, std::slice::from_ref(&sheet), &media, &index);
+    for node in [el, child] {
+        let a = full.get(node).unwrap();
+        let b = indexed.get(node).unwrap();
+        assert_eq!(a.color(), b.color());
+        assert_eq!(a.width(), b.width());
+        assert_eq!(a.height(), b.height());
+        assert_eq!(a.custom_property("--x"), b.custom_property("--x"));
+    }
+    let plain = StyleIndex::new(std::slice::from_ref(&parse_stylesheet(
+        "#el { color: red; }",
+        Origin::Author,
+    )));
+    assert!(!plain.uses_hover());
+    assert!(!plain.uses_has());
+    assert!(!plain.uses_container());
+}
+
+#[test]
+fn container_shorthand_and_media_wrapped_container_rule() {
+    let (mut dom, _, body) = make_dom();
+    let wrap = add(&mut dom, body, "div", &[("id", "wrap")]);
+    let child = add(&mut dom, wrap, "div", &[("id", "child")]);
+    let css = r#"
+        #wrap { container: card / size; }
+        @media (min-width: 1000px) {
+            @container card (width >= 500px) { #child { color: rgb(1, 2, 3); } }
+        }
+    "#;
+    let sheet = parse_stylesheet(css, Origin::Author);
+    assert!(sheet.rules[1].media.is_some());
+    assert_eq!(sheet.rules[1].container_queries.len(), 1);
+    let media = MediaContext::default();
+    let mut sizes = ContainerSizeMap::default();
+    sizes.insert(
+        wrap,
+        ContainerSize {
+            width: 600.0,
+            height: Some(300.0),
+        },
+    );
+    let tree = compute_styles_with_container_sizes(
+        &dom,
+        std::slice::from_ref(&sheet),
+        &media,
+        Some(&sizes),
+    );
+    assert_eq!(tree.get(child).unwrap().color(), Color::BLACK);
+    let wide = MediaContext {
+        viewport_width: 1200.0,
+        ..media
+    };
+    let tree = compute_styles_with_container_sizes(&dom, &[sheet], &wide, Some(&sizes));
+    assert_eq!(tree.get(child).unwrap().color(), Color::rgb(1, 2, 3));
 }

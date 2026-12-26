@@ -89,8 +89,7 @@ pub(crate) fn collapse_margins(a: f32, b: f32) -> f32 {
 /// percentages resolve against the border box width/height; transforms rotate
 /// and scale about `transform-origin` (default 50% 50%).
 pub(crate) fn transform_matrix(style: &ComputedStyle, rect: Rect) -> Option<Affine2D> {
-    let funcs = style.transform();
-    if funcs.is_empty() {
+    if !style.has_transform() {
         return None;
     }
     let w = if rect.width.is_finite() {
@@ -104,7 +103,22 @@ pub(crate) fn transform_matrix(style: &ComputedStyle, rect: Rect) -> Option<Affi
         0.0
     };
     let mut m = Affine2D::IDENTITY;
-    for func in funcs {
+    if let Some((tx, ty)) = style.translate() {
+        m = m * Affine2D::translate(resolve_or_zero(tx, w), resolve_or_zero(ty, h));
+    }
+    if let Some(rad) = style.rotate() {
+        if !rad.is_finite() {
+            return None;
+        }
+        m = m * Affine2D::rotate(rad);
+    }
+    if let Some((sx, sy)) = style.scale() {
+        if !sx.is_finite() || !sy.is_finite() {
+            return None;
+        }
+        m = m * Affine2D::scale(sx, sy);
+    }
+    for func in style.transform() {
         let fm = match func {
             TransformFunction::TranslateX(x) => Affine2D::translate(resolve_or_zero(x, w), 0.0),
             TransformFunction::TranslateY(y) => Affine2D::translate(0.0, resolve_or_zero(y, h)),

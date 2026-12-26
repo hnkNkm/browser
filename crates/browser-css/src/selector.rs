@@ -6,6 +6,7 @@
 
 use browser_common::NodeId;
 use browser_dom::{DomTree, NodeData, NodeFlags};
+use rustc_hash::FxHashMap;
 
 use crate::error::CssError;
 use crate::style::PseudoElement;
@@ -155,6 +156,8 @@ pub enum PseudoClass {
     Not(SelectorList),
     Is(SelectorList),
     Where(SelectorList),
+    /// `:has(<relative-selector-list>)`.
+    Has(Vec<RelativeSelector>),
     Root,
     Checked,
     Disabled,
@@ -162,6 +165,16 @@ pub enum PseudoClass {
     Empty,
     Target,
     Unknown(String),
+}
+
+/// One relative selector inside `:has()`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RelativeSelector {
+    /// Relationship from the subject element to the selector's leftmost
+    /// compound (`Descendant` when omitted).
+    pub leading: Combinator,
+    /// Selector applied starting at the related element.
+    pub selector: ComplexSelector,
 }
 
 /// One compound selector (e.g. `div#main.foo[data-x]:hover`).
@@ -498,6 +511,15 @@ impl<'a> SelParser<'a> {
                 };
                 Some((pc, spec))
             }
+            "has" => {
+                let list = parse_relative_selector_list_tokens(args)?;
+                let spec = list
+                    .iter()
+                    .map(|relative| relative.selector.specificity)
+                    .max()
+                    .unwrap_or(Specificity::ZERO);
+                Some((PseudoClass::Has(list), spec))
+            }
             "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
                 // Strip an optional `of <selector>` (unsupported for matching; reject).
                 let nth = parse_nth(args)?;
@@ -651,6 +673,11 @@ fn pseudo_specificity(pc: &PseudoClass) -> Specificity {
     match pc {
         PseudoClass::Where(_) => Specificity::ZERO,
         PseudoClass::Not(list) | PseudoClass::Is(list) => list.max_specificity(),
+        PseudoClass::Has(list) => list
+            .iter()
+            .map(|relative| relative.selector.specificity)
+            .max()
+            .unwrap_or(Specificity::ZERO),
         PseudoClass::Unknown(_) => Specificity::ZERO,
         _ => Specificity {
             id: 0,
@@ -658,6 +685,90 @@ fn pseudo_specificity(pc: &PseudoClass) -> Specificity {
             tag: 0,
         },
     }
+}
+
+fn parse_relative_selector_list_tokens(toks: &[Token]) -> Option<Vec<RelativeSelector>> {
+    let parts = split_commas(toks);
+    if parts.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        let mut pos = 0usize;
+        while matches!(part.get(pos), Some(Token::Whitespace)) {
+            pos += 1;
+        }
+        let leading = match part.get(pos) {
+            Some(Token::Delim('>')) => {
+                pos += 1;
+                Combinator::Child
+            }
+            Some(Token::Delim('+')) => {
+                pos += 1;
+                Combinator::NextSibling
+            }
+            Some(Token::Delim('~')) => {
+                pos += 1;
+                Combinator::SubsequentSibling
+            }
+            _ => Combinator::Descendant,
+        };
+        let rest = trim_ws(&part[pos..]);
+        if rest.is_empty() {
+            return None;
+        }
+        let selector = parse_complex_selector(rest)?;
+        if selector.pseudo_element.is_some() || complex_selector_uses_has(&selector) {
+            return None;
+        }
+        out.push(RelativeSelector { leading, selector });
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn pseudo_uses_has(pc: &PseudoClass) -> bool {
+    match pc {
+        PseudoClass::Has(_) => true,
+        PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
+            selector_list_uses_has(list)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn complex_selector_uses_has(sel: &ComplexSelector) -> bool {
+    sel.compounds
+        .iter()
+        .any(|compound| compound.pseudos.iter().any(pseudo_uses_has))
+}
+
+/// Whether any selector in `list` contains `:has()`.
+pub(crate) fn selector_list_uses_has(list: &SelectorList) -> bool {
+    list.selectors.iter().any(complex_selector_uses_has)
+}
+
+fn pseudo_uses_hover(pc: &PseudoClass) -> bool {
+    match pc {
+        PseudoClass::Hover => true,
+        PseudoClass::Has(list) => list
+            .iter()
+            .any(|relative| complex_selector_uses_hover(&relative.selector)),
+        PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
+            selector_list_uses_hover(list)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn complex_selector_uses_hover(sel: &ComplexSelector) -> bool {
+    sel.compounds
+        .iter()
+        .any(|compound| compound.pseudos.iter().any(pseudo_uses_hover))
+}
+
+/// Whether any selector in `list` contains `:hover`.
+pub(crate) fn selector_list_uses_hover(list: &SelectorList) -> bool {
+    list.selectors.iter().any(complex_selector_uses_hover)
 }
 
 /// Parse an `An+B` expression.
@@ -794,23 +905,67 @@ fn parse_signed_int(s: &str) -> Option<(i32, usize)> {
     i32::try_from(v).ok().map(|v| (v, i))
 }
 
+/// Per-pass selector matching state: bounds `:has()` traversal work and
+/// caches repeated `:has()` evaluations for the same subject/selector pair.
+pub(crate) struct MatchState {
+    has_budget: u32,
+    has_cache: FxHashMap<(NodeId, usize), bool>,
+}
+
+impl MatchState {
+    pub(crate) fn new() -> Self {
+        Self {
+            has_budget: 250_000,
+            has_cache: FxHashMap::default(),
+        }
+    }
+}
+
+fn consume_has_budget(state: &mut MatchState) -> bool {
+    if state.has_budget == 0 {
+        return false;
+    }
+    state.has_budget -= 1;
+    true
+}
+
 /// Check whether any selector in `list` matches `node`.
 pub fn matches_selector_list(dom: &DomTree, node: NodeId, list: &SelectorList) -> bool {
+    let mut state = MatchState::new();
+    matches_selector_list_state(dom, node, list, &mut state)
+}
+
+pub(crate) fn matches_selector_list_state(
+    dom: &DomTree,
+    node: NodeId,
+    list: &SelectorList,
+    state: &mut MatchState,
+) -> bool {
     list.selectors
         .iter()
-        .any(|sel| matches_complex(dom, node, sel))
+        .any(|sel| matches_complex_state(dom, node, sel, state))
 }
 
 /// Match a single complex selector against an element (pseudo-elements never
 /// match the element itself).
 pub fn matches_complex(dom: &DomTree, node: NodeId, sel: &ComplexSelector) -> bool {
-    if sel.pseudo_element.is_some() {
+    let mut state = MatchState::new();
+    matches_complex_state(dom, node, sel, &mut state)
+}
+
+pub(crate) fn matches_complex_state(
+    dom: &DomTree,
+    node: NodeId,
+    sel: &ComplexSelector,
+    state: &mut MatchState,
+) -> bool {
+    if sel.pseudo_element.is_some() || sel.compounds.is_empty() {
         return false;
     }
     if !dom.is_element(node) {
         return false;
     }
-    match_from(dom, node, sel, sel.compounds.len() - 1)
+    match_from_state(dom, node, sel, sel.compounds.len() - 1, state)
 }
 
 /// Match a complex selector's element part, ignoring any trailing
@@ -820,14 +975,30 @@ pub fn matches_complex_ignoring_pseudo_element(
     node: NodeId,
     sel: &ComplexSelector,
 ) -> bool {
+    let mut state = MatchState::new();
+    matches_complex_ignoring_pseudo_element_state(dom, node, sel, &mut state)
+}
+
+pub(crate) fn matches_complex_ignoring_pseudo_element_state(
+    dom: &DomTree,
+    node: NodeId,
+    sel: &ComplexSelector,
+    state: &mut MatchState,
+) -> bool {
     if sel.compounds.is_empty() || !dom.is_element(node) {
         return false;
     }
-    match_from(dom, node, sel, sel.compounds.len() - 1)
+    match_from_state(dom, node, sel, sel.compounds.len() - 1, state)
 }
 
-fn match_from(dom: &DomTree, node: NodeId, sel: &ComplexSelector, idx: usize) -> bool {
-    if !matches_compound(dom, node, &sel.compounds[idx]) {
+fn match_from_state(
+    dom: &DomTree,
+    node: NodeId,
+    sel: &ComplexSelector,
+    idx: usize,
+    state: &mut MatchState,
+) -> bool {
+    if !matches_compound_state(dom, node, &sel.compounds[idx], state) {
         return false;
     }
     if idx == 0 {
@@ -836,13 +1007,13 @@ fn match_from(dom: &DomTree, node: NodeId, sel: &ComplexSelector, idx: usize) ->
     let comb = sel.combinators[idx - 1];
     match comb {
         Combinator::Child => match dom.parent(node) {
-            Some(p) if dom.is_element(p) => match_from(dom, p, sel, idx - 1),
+            Some(p) if dom.is_element(p) => match_from_state(dom, p, sel, idx - 1, state),
             _ => false,
         },
         Combinator::Descendant => {
             let mut cur = dom.parent(node);
             while let Some(p) = cur {
-                if dom.is_element(p) && match_from(dom, p, sel, idx - 1) {
+                if dom.is_element(p) && match_from_state(dom, p, sel, idx - 1, state) {
                     return true;
                 }
                 cur = dom.parent(p);
@@ -850,16 +1021,153 @@ fn match_from(dom: &DomTree, node: NodeId, sel: &ComplexSelector, idx: usize) ->
             false
         }
         Combinator::NextSibling => match prev_element_sibling(dom, node) {
-            Some(p) => match_from(dom, p, sel, idx - 1),
+            Some(p) => match_from_state(dom, p, sel, idx - 1, state),
             None => false,
         },
         Combinator::SubsequentSibling => {
             let mut cur = prev_element_sibling(dom, node);
             while let Some(p) = cur {
-                if match_from(dom, p, sel, idx - 1) {
+                if match_from_state(dom, p, sel, idx - 1, state) {
                     return true;
                 }
                 cur = prev_element_sibling(dom, p);
+            }
+            false
+        }
+    }
+}
+
+fn matches_relative(
+    dom: &DomTree,
+    subject: NodeId,
+    relative: &RelativeSelector,
+    state: &mut MatchState,
+    depth: u32,
+) -> bool {
+    if depth > 64 || !dom.is_element(subject) || relative.selector.compounds.is_empty() {
+        return false;
+    }
+    let sel = &relative.selector;
+    let first = &sel.compounds[0];
+    let try_candidate = |candidate: NodeId, state: &mut MatchState| -> bool {
+        if !consume_has_budget(state) {
+            return false;
+        }
+        matches_compound_state(dom, candidate, first, state)
+            && match_forward(dom, candidate, sel, 0, state, depth + 1)
+    };
+    match relative.leading {
+        Combinator::Child => {
+            for child in dom.children(subject) {
+                if dom.is_element(child) && try_candidate(child, state) {
+                    return true;
+                }
+            }
+            false
+        }
+        Combinator::NextSibling => match next_element_sibling(dom, subject) {
+            Some(next) => try_candidate(next, state),
+            None => false,
+        },
+        Combinator::SubsequentSibling => {
+            let mut cur = next_element_sibling(dom, subject);
+            while let Some(next) = cur {
+                if try_candidate(next, state) {
+                    return true;
+                }
+                cur = next_element_sibling(dom, next);
+            }
+            false
+        }
+        Combinator::Descendant => {
+            let mut stack = dom.children(subject);
+            while let Some(candidate) = stack.pop() {
+                if dom.is_element(candidate) && try_candidate(candidate, state) {
+                    return true;
+                }
+                let mut children = dom.children(candidate);
+                children.reverse();
+                stack.extend(children);
+            }
+            false
+        }
+    }
+}
+
+fn match_forward(
+    dom: &DomTree,
+    node: NodeId,
+    sel: &ComplexSelector,
+    idx: usize,
+    state: &mut MatchState,
+    depth: u32,
+) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    let Some(comb) = sel.combinators.get(idx).copied() else {
+        return true;
+    };
+    let Some(next_compound) = sel.compounds.get(idx + 1) else {
+        return true;
+    };
+    match comb {
+        Combinator::Child => {
+            for child in dom.children(node) {
+                if dom.is_element(child) {
+                    if !consume_has_budget(state) {
+                        return false;
+                    }
+                    if matches_compound_state(dom, child, next_compound, state)
+                        && match_forward(dom, child, sel, idx + 1, state, depth + 1)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        Combinator::Descendant => {
+            let mut stack = dom.children(node);
+            while let Some(candidate) = stack.pop() {
+                if dom.is_element(candidate) {
+                    if !consume_has_budget(state) {
+                        return false;
+                    }
+                    if matches_compound_state(dom, candidate, next_compound, state)
+                        && match_forward(dom, candidate, sel, idx + 1, state, depth + 1)
+                    {
+                        return true;
+                    }
+                }
+                let mut children = dom.children(candidate);
+                children.reverse();
+                stack.extend(children);
+            }
+            false
+        }
+        Combinator::NextSibling => match next_element_sibling(dom, node) {
+            Some(next) => {
+                if !consume_has_budget(state) {
+                    return false;
+                }
+                matches_compound_state(dom, next, next_compound, state)
+                    && match_forward(dom, next, sel, idx + 1, state, depth + 1)
+            }
+            None => false,
+        },
+        Combinator::SubsequentSibling => {
+            let mut cur = next_element_sibling(dom, node);
+            while let Some(next) = cur {
+                if !consume_has_budget(state) {
+                    return false;
+                }
+                if matches_compound_state(dom, next, next_compound, state)
+                    && match_forward(dom, next, sel, idx + 1, state, depth + 1)
+                {
+                    return true;
+                }
+                cur = next_element_sibling(dom, next);
             }
             false
         }
@@ -972,6 +1280,16 @@ fn type_index(dom: &DomTree, node: NodeId) -> Option<(i32, i32)> {
 
 /// Match a compound selector against an element.
 pub fn matches_compound(dom: &DomTree, node: NodeId, compound: &CompoundSelector) -> bool {
+    let mut state = MatchState::new();
+    matches_compound_state(dom, node, compound, &mut state)
+}
+
+fn matches_compound_state(
+    dom: &DomTree,
+    node: NodeId,
+    compound: &CompoundSelector,
+    state: &mut MatchState,
+) -> bool {
     let Some(node_ref) = dom.node(node) else {
         return false;
     };
@@ -1019,7 +1337,7 @@ pub fn matches_compound(dom: &DomTree, node: NodeId, compound: &CompoundSelector
         }
     }
     for pc in &compound.pseudos {
-        if !matches_pseudo(dom, node, pc, node_ref.flags) {
+        if !matches_pseudo_state(dom, node, pc, node_ref.flags, state) {
             return false;
         }
     }
@@ -1139,7 +1457,13 @@ fn is_disabled(dom: &DomTree, node: NodeId) -> bool {
     false
 }
 
-fn matches_pseudo(dom: &DomTree, node: NodeId, pc: &PseudoClass, flags: NodeFlags) -> bool {
+fn matches_pseudo_state(
+    dom: &DomTree,
+    node: NodeId,
+    pc: &PseudoClass,
+    flags: NodeFlags,
+    state: &mut MatchState,
+) -> bool {
     match pc {
         PseudoClass::Hover => flags.contains(NodeFlags::IS_HOVERED),
         PseudoClass::Active => flags.contains(NodeFlags::IS_ACTIVE),
@@ -1160,8 +1484,30 @@ fn matches_pseudo(dom: &DomTree, node: NodeId, pc: &PseudoClass, flags: NodeFlag
         PseudoClass::NthLastOfType(nth) => {
             type_index(dom, node).is_some_and(|(i, t)| nth.matches(t - i + 1))
         }
-        PseudoClass::Not(list) => !matches_selector_list(dom, node, list),
-        PseudoClass::Is(list) | PseudoClass::Where(list) => matches_selector_list(dom, node, list),
+        PseudoClass::Not(list) => !matches_selector_list_state(dom, node, list, state),
+        PseudoClass::Is(list) | PseudoClass::Where(list) => {
+            matches_selector_list_state(dom, node, list, state)
+        }
+        PseudoClass::Has(list) => {
+            for relative in list {
+                let key = (node, std::ptr::from_ref(relative) as usize);
+                if let Some(&matched) = state.has_cache.get(&key) {
+                    if matched {
+                        return true;
+                    }
+                    continue;
+                }
+                let budget_before = state.has_budget;
+                let matched = matches_relative(dom, node, relative, state, 0);
+                if state.has_budget > 0 || budget_before == 0 {
+                    state.has_cache.insert(key, matched);
+                }
+                if matched {
+                    return true;
+                }
+            }
+            false
+        }
         PseudoClass::Root => match dom.parent(node) {
             None => true,
             Some(p) => {
@@ -1214,9 +1560,10 @@ pub fn query_selector(dom: &DomTree, selector: &str) -> Option<NodeId> {
     let Ok(list) = parse_selector_list(selector) else {
         return None;
     };
-    dom.descendants(NodeId::ROOT)
-        .into_iter()
-        .find(|&node| dom.is_element(node) && matches_selector_list(dom, node, &list))
+    let mut state = MatchState::new();
+    dom.descendants(NodeId::ROOT).into_iter().find(|&node| {
+        dom.is_element(node) && matches_selector_list_state(dom, node, &list, &mut state)
+    })
 }
 
 /// Find all elements matching `selector` in document order.
@@ -1224,9 +1571,10 @@ pub fn query_selector_all(dom: &DomTree, selector: &str) -> Vec<NodeId> {
     let Ok(list) = parse_selector_list(selector) else {
         return Vec::new();
     };
+    let mut state = MatchState::new();
     let mut out = Vec::new();
     for node in dom.descendants(NodeId::ROOT) {
-        if dom.is_element(node) && matches_selector_list(dom, node, &list) {
+        if dom.is_element(node) && matches_selector_list_state(dom, node, &list, &mut state) {
             out.push(node);
         }
     }

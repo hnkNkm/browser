@@ -416,6 +416,59 @@ fn box_shadow_outer_and_inset_are_painted() {
 }
 
 #[test]
+fn rounded_box_shadow_supports_outer_and_inset_radii() {
+    let mut outer_list = DisplayList::new();
+    outer_list.push(DisplayItem::BoxShadowRounded {
+        rect: Rect::new(10.0, 10.0, 20.0, 20.0),
+        offset: Point::ZERO,
+        blur: 0.0,
+        spread: 0.0,
+        color: Color::rgb(0, 0, 0),
+        inset: false,
+        border_radius: BorderRadii::uniform(10.0),
+    });
+    let mut raster = Rasterizer::new();
+    let frame = raster.render(
+        &outer_list,
+        Size::new(40.0, 40.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    assert_eq!(
+        pixel(&frame, 10, 10),
+        [255, 255, 255, 255],
+        "rounded outer shadow must not paint the clipped corner"
+    );
+    assert_eq!(pixel(&frame, 20, 20), [0, 0, 0, 255]);
+
+    let mut inset_list = DisplayList::new();
+    inset_list.push(DisplayItem::BoxShadowRounded {
+        rect: Rect::new(10.0, 10.0, 20.0, 20.0),
+        offset: Point::ZERO,
+        blur: 4.0,
+        spread: 0.0,
+        color: Color::rgb(0, 0, 0),
+        inset: true,
+        border_radius: BorderRadii::uniform(10.0),
+    });
+    let frame = raster.render(
+        &inset_list,
+        Size::new(40.0, 40.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    assert_eq!(
+        pixel(&frame, 11, 11),
+        [255, 255, 255, 255],
+        "rounded inset shadow must preserve the outer corner"
+    );
+    assert_eq!(pixel(&frame, 20, 11), [0, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 20, 20), [255, 255, 255, 255]);
+}
+
+#[test]
 fn text_measurement_latin_and_japanese() {
     let mut engine = TextEngine::new();
     let style = TextStyle::default();

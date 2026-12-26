@@ -764,6 +764,14 @@ impl Rasterizer {
                             spread,
                             inset,
                             ..
+                        }
+                        | DisplayItem::BoxShadowRounded {
+                            rect,
+                            offset,
+                            blur,
+                            spread,
+                            inset,
+                            ..
                         } => {
                             if *inset {
                                 Some(*rect)
@@ -1508,38 +1516,45 @@ impl Rasterizer {
                     color,
                     inset,
                 } => {
-                    let mut cull = *rect;
-                    if !*inset {
-                        let extra = if blur.is_finite() { blur.abs() } else { 0.0 }
-                            + if spread.is_finite() {
-                                spread.abs()
-                            } else {
-                                0.0
-                            };
-                        let ox = if offset.x.is_finite() { offset.x } else { 0.0 };
-                        let oy = if offset.y.is_finite() { offset.y } else { 0.0 };
-                        cull = Rect::new(
-                            rect.x + ox - extra,
-                            rect.y + oy - extra,
-                            rect.width + extra * 2.0,
-                            rect.height + extra * 2.0,
-                        );
-                    }
-                    if bounds_intersect_viewport(cull, current_transform, width, height, 2.0) {
-                        draw_box_shadow(
-                            pixmap,
-                            &mut scratch,
-                            *rect,
-                            *offset,
-                            *blur,
-                            *spread,
-                            *color,
-                            *inset,
-                            current_transform,
-                            current_opacity,
-                            &current_clip,
-                        );
-                    }
+                    draw_box_shadow_item(
+                        pixmap,
+                        &mut scratch,
+                        *rect,
+                        *offset,
+                        *blur,
+                        *spread,
+                        *color,
+                        *inset,
+                        BorderRadii::ZERO,
+                        current_transform,
+                        current_opacity,
+                        &current_clip,
+                    );
+                    stats.items_drawn = stats.items_drawn.saturating_add(1);
+                }
+                DisplayItem::BoxShadowRounded {
+                    rect,
+                    offset,
+                    blur,
+                    spread,
+                    color,
+                    inset,
+                    border_radius,
+                } => {
+                    draw_box_shadow_item(
+                        pixmap,
+                        &mut scratch,
+                        *rect,
+                        *offset,
+                        *blur,
+                        *spread,
+                        *color,
+                        *inset,
+                        *border_radius,
+                        current_transform,
+                        current_opacity,
+                        &current_clip,
+                    );
                     stats.items_drawn = stats.items_drawn.saturating_add(1);
                 }
                 DisplayItem::DrawText {
@@ -2812,7 +2827,12 @@ fn overlay_cache_supported(list: &DisplayList) -> bool {
                         return false;
                     }
                 }
-                DisplayItem::BoxShadow { color, .. } if color.a != 255 => return false,
+                DisplayItem::BoxShadow { color, .. }
+                | DisplayItem::BoxShadowRounded { color, .. }
+                    if color.a != 255 =>
+                {
+                    return false;
+                }
                 DisplayItem::DrawText { style, .. } if style.color.a != 255 => return false,
                 _ => {}
             },
@@ -4139,6 +4159,171 @@ fn draw_edge_strip(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn expand_shadow_radii(radii: BorderRadii, by: f32, width: f32, height: f32) -> BorderRadii {
+    if by <= 0.0 || radii.is_zero() {
+        return radii;
+    }
+    let cap = (width.min(height) * 0.5).max(0.0);
+    let grow =
+        |corner: CornerRadii| CornerRadii::new((corner.x + by).min(cap), (corner.y + by).min(cap));
+    BorderRadii {
+        top_left: grow(radii.top_left),
+        top_right: grow(radii.top_right),
+        bottom_right: grow(radii.bottom_right),
+        bottom_left: grow(radii.bottom_left),
+    }
+}
+
+fn shrink_shadow_radii(radii: BorderRadii, by: f32) -> BorderRadii {
+    if by <= 0.0 || radii.is_zero() {
+        return radii;
+    }
+    let shrink =
+        |corner: CornerRadii| CornerRadii::new((corner.x - by).max(0.0), (corner.y - by).max(0.0));
+    BorderRadii {
+        top_left: shrink(radii.top_left),
+        top_right: shrink(radii.top_right),
+        bottom_right: shrink(radii.bottom_right),
+        bottom_left: shrink(radii.bottom_left),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_logical_ring(
+    pixmap: &mut Pixmap,
+    scratch: &mut Scratch,
+    outer: Rect,
+    outer_radii: BorderRadii,
+    thickness: f32,
+    color: Color,
+    transform: Affine2D,
+    opacity: f32,
+    clip: &ClipState,
+) {
+    let Some(outer_path) = rounded_rect_path(outer, outer_radii) else {
+        return;
+    };
+    let inner = outer.inset(EdgeSizes::uniform(thickness.max(0.0)));
+    if inner.width <= 0.0 || inner.height <= 0.0 {
+        return;
+    }
+    let Some(inner_path) =
+        rounded_rect_path(inner, shrink_shadow_radii(outer_radii, thickness.max(0.0)))
+    else {
+        return;
+    };
+    let mut builder = PathBuilder::new();
+    builder.push_path(&outer_path);
+    builder.push_path(&inner_path);
+    let Some(path) = builder.finish() else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.set_color(to_skia_color(color, opacity));
+    paint.anti_alias = true;
+    let shape_physical = transform.transform_rect(outer);
+    if !shape_physical.x.is_finite()
+        || !shape_physical.y.is_finite()
+        || !shape_physical.right().is_finite()
+        || !shape_physical.bottom().is_finite()
+    {
+        return;
+    }
+    let shape_rect = PhysicalRect::new(
+        shape_physical.x,
+        shape_physical.y,
+        shape_physical.right(),
+        shape_physical.bottom(),
+    );
+    let shape_in_pixmap = shape_rect.x0 >= 0.0
+        && shape_rect.y0 >= 0.0
+        && shape_rect.x1 <= pixmap.width() as f32
+        && shape_rect.y1 <= pixmap.height() as f32;
+    if shape_in_pixmap
+        && (clip.full || (clip.mask.is_none() && clip.contains_physical_rect(shape_rect)))
+    {
+        pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::EvenOdd,
+            to_skia_transform(transform),
+            None,
+        );
+        return;
+    }
+    let viewport = PixelRect::from_viewport(pixmap.width(), pixmap.height());
+    let bbox = shape_rect
+        .pixel_bounds(pixmap.width(), pixmap.height())
+        .intersect(viewport)
+        .intersect(clip.bounds);
+    if bbox.is_empty() {
+        return;
+    }
+    let (origin_x, origin_y, bbox_w, bbox_h) = (
+        i64::from(bbox.x0),
+        i64::from(bbox.y0),
+        bbox.width(),
+        bbox.height(),
+    );
+    let shifted = Affine2D::translate(-(origin_x as f32), -(origin_y as f32)) * transform;
+    if scratch
+        .render(bbox_w, bbox_h, |scratch_pixmap| {
+            scratch_pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::EvenOdd,
+                to_skia_transform(shifted),
+                None,
+            );
+        })
+        .is_none()
+    {
+        return;
+    }
+    scratch.composite_onto(pixmap, origin_x, origin_y, bbox_w, bbox_h, clip);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_box_shadow_item(
+    pixmap: &mut Pixmap,
+    scratch: &mut Scratch,
+    rect: Rect,
+    offset: Point,
+    blur: f32,
+    spread: f32,
+    color: Color,
+    inset: bool,
+    radii: BorderRadii,
+    transform: Affine2D,
+    opacity: f32,
+    clip: &ClipState,
+) {
+    let mut cull = rect;
+    if !inset {
+        let extra = if blur.is_finite() { blur.abs() } else { 0.0 }
+            + if spread.is_finite() {
+                spread.abs()
+            } else {
+                0.0
+            };
+        let ox = if offset.x.is_finite() { offset.x } else { 0.0 };
+        let oy = if offset.y.is_finite() { offset.y } else { 0.0 };
+        cull = Rect::new(
+            rect.x + ox - extra,
+            rect.y + oy - extra,
+            rect.width + extra * 2.0,
+            rect.height + extra * 2.0,
+        );
+    }
+    if bounds_intersect_viewport(cull, transform, pixmap.width(), pixmap.height(), 2.0) {
+        draw_box_shadow(
+            pixmap, scratch, rect, offset, blur, spread, color, inset, radii, transform, opacity,
+            clip,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_box_shadow(
     pixmap: &mut Pixmap,
     scratch: &mut Scratch,
@@ -4148,6 +4333,7 @@ fn draw_box_shadow(
     spread: f32,
     color: Color,
     inset: bool,
+    radii: BorderRadii,
     transform: Affine2D,
     opacity: f32,
     clip: &ClipState,
@@ -4177,6 +4363,12 @@ fn draw_box_shadow(
     if inset {
         let max_thickness = (clamped.width.min(clamped.height) * 0.5).max(1.0);
         let thickness = (blur + spread.abs()).clamp(1.0, max_thickness);
+        if !radii.is_zero() {
+            fill_logical_ring(
+                pixmap, scratch, clamped, radii, thickness, color, transform, opacity, clip,
+            );
+            return;
+        }
         let top = Rect::new(clamped.x, clamped.y, clamped.width, thickness);
         let bottom = Rect::new(
             clamped.x,
@@ -4217,11 +4409,12 @@ fn draw_box_shadow(
         }
         let shadow = Rect::new(x, y, width, height);
         if rect_is_valid(shadow) {
+            let shadow_radii = expand_shadow_radii(radii, expand.max(0.0), width, height);
             fill_logical_rect(
                 pixmap,
                 scratch,
                 shadow,
-                BorderRadii::ZERO,
+                shadow_radii,
                 color,
                 transform,
                 opacity,

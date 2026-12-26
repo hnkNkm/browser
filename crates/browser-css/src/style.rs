@@ -51,10 +51,11 @@ use browser_dom::DomTree;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::media::MediaContext;
-use crate::parser::{Declaration, MAX_RULES, Origin, StyleRule, StyleSheet};
+use crate::parser::{Declaration, MAX_RULES, Origin, PropertyRegistration, StyleRule, StyleSheet};
 use crate::selector::{
-    ComplexSelector, SelectorKey, Specificity, matches_complex,
-    matches_complex_ignoring_pseudo_element,
+    ComplexSelector, MatchState, SelectorKey, Specificity, complex_selector_uses_has,
+    complex_selector_uses_hover, matches_complex_ignoring_pseudo_element_state,
+    matches_complex_state,
 };
 use crate::tokenizer::Token;
 use crate::values::{LengthValue, ResolveContext, trim_ws};
@@ -426,6 +427,77 @@ pub enum Content {
     Parts(Vec<ContentItem>),
 }
 
+/// `object-fit` values for replaced elements.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum ObjectFit {
+    #[default]
+    Fill,
+    Contain,
+    Cover,
+    None,
+    ScaleDown,
+}
+
+/// `text-overflow` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum TextOverflow {
+    #[default]
+    Clip,
+    Ellipsis,
+}
+
+/// One parsed `box-shadow` layer.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct BoxShadow {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub blur: f32,
+    pub spread: f32,
+    pub color: Color,
+    pub inset: bool,
+}
+
+/// Parsed `outline` longhands.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Outline {
+    pub width: f32,
+    pub style: BorderStyle,
+    pub color: Color,
+    pub offset: f32,
+}
+
+impl Default for Outline {
+    fn default() -> Self {
+        Self {
+            width: 3.0,
+            style: BorderStyle::None,
+            color: Color::BLACK,
+            offset: 0.0,
+        }
+    }
+}
+
+/// CSS `container-type` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum ContainerType {
+    #[default]
+    Normal,
+    InlineSize,
+    Size,
+}
+
+/// Laid-out content-box size of a query container, used by container queries
+/// and container query length units.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ContainerSize {
+    pub width: f32,
+    /// `None` for inline-size containers (height is not queryable/available).
+    pub height: Option<f32>,
+}
+
+/// Map from DOM node to its laid-out query-container content size.
+pub type ContainerSizeMap = FxHashMap<NodeId, ContainerSize>;
+
 /// One CSS transform function in a `transform` list.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TransformFunction {
@@ -752,6 +824,24 @@ pub struct BoxModelStyle {
     /// CSS `transform` function list (applied visually only).
     pub transform: Vec<TransformFunction>,
     pub transform_origin: TransformOrigin,
+    /// Individual CSS `translate` property (visual-only).
+    pub translate: Option<(LengthValue, LengthValue)>,
+    /// Individual CSS `rotate` property in radians (visual-only).
+    pub rotate: Option<f32>,
+    /// Individual CSS `scale` property (visual-only).
+    pub scale: Option<(f32, f32)>,
+    /// CSS `container-type`.
+    pub container_type: ContainerType,
+    /// CSS `container-name` list.
+    pub container_name: Vec<String>,
+    /// Parsed `box-shadow` layers (first layer paints on top).
+    pub box_shadows: Vec<BoxShadow>,
+    /// Parsed `outline` properties.
+    pub outline: Outline,
+    /// `object-fit` for replaced content.
+    pub object_fit: ObjectFit,
+    /// `text-overflow` for overflowing inline content.
+    pub text_overflow: TextOverflow,
     /// Parsed `aspect-ratio` as width / height (`None` for `auto`/`none`).
     pub aspect_ratio: Option<f32>,
 }
@@ -798,6 +888,15 @@ impl Default for BoxModelStyle {
             table_layout: TableLayout::Auto,
             transform: Vec::new(),
             transform_origin: TransformOrigin::default(),
+            translate: None,
+            rotate: None,
+            scale: None,
+            container_type: ContainerType::Normal,
+            container_name: Vec::new(),
+            box_shadows: Vec::new(),
+            outline: Outline::default(),
+            object_fit: ObjectFit::Fill,
+            text_overflow: TextOverflow::Clip,
             aspect_ratio: None,
         }
     }
@@ -1015,6 +1114,41 @@ impl ComputedStyle {
     }
     pub fn transform_origin(&self) -> &TransformOrigin {
         &self.box_model.transform_origin
+    }
+    pub fn translate(&self) -> Option<&(LengthValue, LengthValue)> {
+        self.box_model.translate.as_ref()
+    }
+    pub fn rotate(&self) -> Option<f32> {
+        self.box_model.rotate
+    }
+    pub fn scale(&self) -> Option<(f32, f32)> {
+        self.box_model.scale
+    }
+    pub fn container_type(&self) -> ContainerType {
+        self.box_model.container_type
+    }
+    pub fn container_name(&self) -> &[String] {
+        &self.box_model.container_name
+    }
+    pub fn box_shadows(&self) -> &[BoxShadow] {
+        &self.box_model.box_shadows
+    }
+    pub fn outline(&self) -> &Outline {
+        &self.box_model.outline
+    }
+    pub fn object_fit(&self) -> ObjectFit {
+        self.box_model.object_fit
+    }
+    pub fn text_overflow(&self) -> TextOverflow {
+        self.box_model.text_overflow
+    }
+    /// Whether any transform-affecting property is set (used for stacking
+    /// contexts and hit testing).
+    pub fn has_transform(&self) -> bool {
+        !self.box_model.transform.is_empty()
+            || self.box_model.translate.is_some()
+            || self.box_model.rotate.is_some()
+            || self.box_model.scale.is_some()
     }
     pub fn pointer_events(&self) -> PointerEvents {
         self.box_model.pointer_events
@@ -1288,6 +1422,67 @@ impl RuleIndex {
     }
 }
 
+/// Compiled, reusable index over a document's stylesheets.
+///
+/// Caches the selector buckets, `@property` registrations, and cheap
+/// dependency metadata so hover recomputation can skip work or avoid
+/// rebuilding the index.
+pub struct StyleIndex {
+    index: RuleIndex,
+    uses_hover: bool,
+    uses_has: bool,
+    uses_container: bool,
+    registrations: Vec<PropertyRegistration>,
+}
+
+impl StyleIndex {
+    pub fn new(sheets: &[StyleSheet]) -> Self {
+        let index = RuleIndex::new(sheets);
+        let mut uses_hover = false;
+        let mut uses_has = false;
+        let mut uses_container = false;
+        let mut registrations = Vec::new();
+        for sheet in sheets {
+            registrations.extend(sheet.properties.iter().cloned());
+            for rule in &sheet.rules {
+                if !rule.container_queries.is_empty() {
+                    uses_container = true;
+                }
+                for selector in &rule.selectors.selectors {
+                    uses_hover |= complex_selector_uses_hover(selector);
+                    uses_has |= complex_selector_uses_has(selector);
+                }
+            }
+        }
+        Self {
+            index,
+            uses_hover,
+            uses_has,
+            uses_container,
+            registrations,
+        }
+    }
+
+    /// Whether any selector depends on `:hover`.
+    pub fn uses_hover(&self) -> bool {
+        self.uses_hover
+    }
+
+    /// Whether any selector contains `:has()`.
+    pub fn uses_has(&self) -> bool {
+        self.uses_has
+    }
+
+    /// Whether any rule is wrapped in `@container`.
+    pub fn uses_container(&self) -> bool {
+        self.uses_container
+    }
+
+    fn registrations(&self) -> &[PropertyRegistration] {
+        &self.registrations
+    }
+}
+
 fn insert_decl(
     map: &mut PropMap,
     name: &str,
@@ -1316,6 +1511,8 @@ fn cascade_element(
     sheets: &[StyleSheet],
     index: &RuleIndex,
     media: &MediaContext,
+    containers: &[ContainerInfo],
+    match_state: &mut MatchState,
 ) -> (PropMap, FxHashMap<PseudoElement, PropMap>) {
     let mut prop_map: PropMap = FxHashMap::default();
     let mut pseudo_maps: FxHashMap<PseudoElement, PropMap> = FxHashMap::default();
@@ -1357,13 +1554,21 @@ fn cascade_element(
                 continue;
             }
         }
+        if !rule.container_queries.is_empty()
+            && !rule
+                .container_queries
+                .iter()
+                .all(|query| container_query_matches(query, containers, media))
+        {
+            continue;
+        }
         let Some(sel): Option<&ComplexSelector> = rule.selectors.selectors.get(cand.selector)
         else {
             continue;
         };
         let matched = match cand.pseudo {
-            Some(_) => matches_complex_ignoring_pseudo_element(dom, node, sel),
-            None => matches_complex(dom, node, sel),
+            Some(_) => matches_complex_ignoring_pseudo_element_state(dom, node, sel, match_state),
+            None => matches_complex_state(dom, node, sel, match_state),
         };
         if !matched {
             continue;
@@ -1457,11 +1662,170 @@ struct ComputeEnv<'a> {
     is_root: bool,
     viewport_width: f32,
     viewport_height: f32,
+    container_width: f32,
+    container_height: f32,
+}
+
+#[derive(Clone, Debug)]
+struct ContainerInfo {
+    container_type: ContainerType,
+    names: Vec<String>,
+    size: Option<ContainerSize>,
+}
+
+fn container_query_matches(
+    query: &crate::media::ContainerQuery,
+    containers: &[ContainerInfo],
+    media: &MediaContext,
+) -> bool {
+    let Some(info) = containers.iter().find(|info| {
+        query
+            .name
+            .as_ref()
+            .is_none_or(|name| info.names.iter().any(|candidate| candidate == name))
+    }) else {
+        return false;
+    };
+    let width = info
+        .size
+        .map(|size| size.width)
+        .filter(|width| width.is_finite() && *width >= 0.0)
+        .unwrap_or(media.viewport_width);
+    let height = match info.container_type {
+        ContainerType::Size => Some(
+            info.size
+                .and_then(|size| size.height)
+                .filter(|height| height.is_finite() && *height >= 0.0)
+                .unwrap_or(media.viewport_height),
+        ),
+        ContainerType::Normal | ContainerType::InlineSize => None,
+    };
+    query.matches(width, height, media)
+}
+
+fn container_dimensions(containers: &[ContainerInfo], media: &MediaContext) -> (f32, f32) {
+    match containers.first() {
+        Some(info) => {
+            let width = info
+                .size
+                .map(|size| size.width)
+                .filter(|width| width.is_finite() && *width >= 0.0)
+                .unwrap_or(media.viewport_width);
+            let height = match info.container_type {
+                ContainerType::Size => info
+                    .size
+                    .and_then(|size| size.height)
+                    .filter(|height| height.is_finite() && *height >= 0.0)
+                    .unwrap_or(media.viewport_height),
+                ContainerType::Normal | ContainerType::InlineSize => media.viewport_height,
+            };
+            (width, height)
+        }
+        None => (media.viewport_width, media.viewport_height),
+    }
+}
+
+/// Effective `@property` registrations for a style computation.
+#[derive(Clone, Debug, Default)]
+pub struct PropertyRegistry {
+    entries: FxHashMap<String, PropertyRegistration>,
+}
+
+impl PropertyRegistry {
+    /// Collect matching registrations from `sheets` in cascade order (later
+    /// registrations win).
+    pub fn from_sheets(sheets: &[StyleSheet], media: &MediaContext) -> Self {
+        let registrations: Vec<PropertyRegistration> = sheets
+            .iter()
+            .flat_map(|sheet| sheet.properties.iter().cloned())
+            .collect();
+        Self::from_registrations(&registrations, media)
+    }
+
+    /// Collect matching registrations from a pre-collected ordered list.
+    pub fn from_registrations(
+        registrations: &[PropertyRegistration],
+        media: &MediaContext,
+    ) -> Self {
+        let mut registry = Self::default();
+        for registration in registrations {
+            if registration
+                .media
+                .as_ref()
+                .is_none_or(|query| query.matches(media))
+            {
+                registry
+                    .entries
+                    .insert(registration.name.clone(), registration.clone());
+            }
+        }
+        registry
+    }
+
+    /// Look up a registered custom property.
+    pub fn get(&self, name: &str) -> Option<&PropertyRegistration> {
+        self.entries.get(name)
+    }
+
+    /// Iterate registered properties.
+    pub fn iter(&self) -> impl Iterator<Item = &PropertyRegistration> {
+        self.entries.values()
+    }
+
+    /// Number of active registrations.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether there are no active registrations.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CustomWide {
+    Initial,
+    Inherit,
+    Unset,
+}
+
+fn custom_wide(raw: &[Token]) -> Option<CustomWide> {
+    let [Token::Ident(s)] = trim_ws(raw) else {
+        return None;
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "initial" => Some(CustomWide::Initial),
+        "inherit" => Some(CustomWide::Inherit),
+        "unset" | "revert" => Some(CustomWide::Unset),
+        _ => None,
+    }
+}
+
+fn record_custom_change(
+    current: &FxHashMap<String, Vec<Token>>,
+    changes: &mut Vec<(String, Option<Vec<Token>>)>,
+    name: &str,
+    desired: Option<&[Token]>,
+) {
+    let existing = current.get(name).map(Vec::as_slice);
+    let same = match (existing, desired) {
+        (None, None) => true,
+        (Some(a), Some(b)) => trim_ws(a) == trim_ws(b),
+        _ => false,
+    };
+    if !same {
+        changes.push((
+            name.to_string(),
+            desired.map(|value| trim_ws(value).to_vec()),
+        ));
+    }
 }
 
 fn compute_style_from_decls(
     prop_map: &PropMap,
     env: &ComputeEnv<'_>,
+    registrations: &PropertyRegistry,
     pseudo: Option<PseudoElement>,
 ) -> ComputedStyle {
     let mut inherited: InheritedStyle = match env.parent {
@@ -1473,46 +1837,68 @@ fn compute_style_from_decls(
     let mut grid = GridStyle::default();
 
     // --- Custom properties (copy-on-write) ---
+    // Registered properties contribute initial values and, when
+    // `inherits:false`, reset to their initial value on every element unless
+    // explicitly declared. Unregistered properties retain normal inheritance.
     let custom_decls: Vec<(&str, &[Token])> = prop_map
         .iter()
         .filter(|(name, _)| name.starts_with("--"))
         .map(|(name, (_, raw, _))| (name.as_str(), raw.as_slice()))
         .collect();
-    if !custom_decls.is_empty() {
-        let needs_mutation = custom_decls.iter().any(|(name, raw)| {
-            let raw = trim_ws(raw);
-            match raw {
-                [Token::Ident(s)] if s.eq_ignore_ascii_case("initial") => {
-                    inherited.custom_props.contains_key(*name)
+    if !custom_decls.is_empty() || !registrations.is_empty() {
+        let mut changes: Vec<(String, Option<Vec<Token>>)> = Vec::new();
+        for registration in registrations.iter() {
+            let name = registration.name.as_str();
+            let current = inherited.custom_props.get(name).map(Vec::as_slice);
+            let desired: Option<&[Token]> = match prop_map.get(name) {
+                Some((_, raw, _)) => match custom_wide(raw) {
+                    Some(CustomWide::Initial) => Some(&registration.initial_value),
+                    Some(CustomWide::Inherit) => current.or(Some(&registration.initial_value)),
+                    Some(CustomWide::Unset) => {
+                        if registration.inherits {
+                            current.or(Some(&registration.initial_value))
+                        } else {
+                            Some(&registration.initial_value)
+                        }
+                    }
+                    None => Some(trim_ws(raw)),
+                },
+                None => {
+                    if registration.inherits {
+                        current.or(Some(&registration.initial_value))
+                    } else {
+                        Some(&registration.initial_value)
+                    }
                 }
-                [Token::Ident(s)]
-                    if s.eq_ignore_ascii_case("inherit") || s.eq_ignore_ascii_case("unset") =>
-                {
-                    false
-                }
-                _ => inherited.custom_props.get(*name).map(Vec::as_slice) != Some(raw),
+            };
+            record_custom_change(&inherited.custom_props, &mut changes, name, desired);
+        }
+        for (name, raw) in custom_decls {
+            if registrations.get(name).is_some() {
+                continue;
             }
-        });
-        if needs_mutation {
+            match custom_wide(raw) {
+                Some(CustomWide::Initial) => {
+                    record_custom_change(&inherited.custom_props, &mut changes, name, None)
+                }
+                Some(CustomWide::Inherit) | Some(CustomWide::Unset) => {
+                    // Unregistered custom properties inherit; the inherited map
+                    // already contains the effective value.
+                }
+                None => {
+                    record_custom_change(&inherited.custom_props, &mut changes, name, Some(raw))
+                }
+            }
+        }
+        if !changes.is_empty() {
             let map = Arc::make_mut(&mut inherited.custom_props);
-            for (name, raw) in custom_decls {
-                let raw = trim_ws(raw);
-                let wide = match raw {
-                    [Token::Ident(s)] if s.eq_ignore_ascii_case("initial") => Some(0u8),
-                    [Token::Ident(s)]
-                        if s.eq_ignore_ascii_case("inherit") || s.eq_ignore_ascii_case("unset") =>
-                    {
-                        Some(1u8)
+            for (name, value) in changes {
+                match value {
+                    Some(value) => {
+                        map.insert(name, value);
                     }
-                    _ => None,
-                };
-                match wide {
-                    Some(0) => {
-                        map.remove(name);
-                    }
-                    Some(1) => {} // inherit/unset: keep inherited value
-                    _ => {
-                        map.insert(name.to_string(), raw.to_vec());
+                    None => {
+                        map.remove(&name);
                     }
                 }
             }
@@ -1570,6 +1956,8 @@ fn compute_style_from_decls(
         viewport_width: env.viewport_width,
         viewport_height: env.viewport_height,
         line_height: parent_line_height,
+        container_width: env.container_width,
+        container_height: env.container_height,
     };
     for (_prio, name, value, _base) in &resolved {
         match *name {
@@ -1635,6 +2023,8 @@ fn compute_style_from_decls(
         viewport_width: env.viewport_width,
         viewport_height: env.viewport_height,
         line_height: resolved_line_height(inherited.font_size, inherited.line_height),
+        container_width: env.container_width,
+        container_height: env.container_height,
     };
     let current_color = inherited.color;
     // Initial border-color is currentColor.
@@ -1905,9 +2295,46 @@ fn resolved_line_height(font_size: f32, lh: LineHeight) -> f32 {
 
 /// Compute computed styles for every element in the document.
 pub fn compute_styles(dom: &DomTree, sheets: &[StyleSheet], media: &MediaContext) -> StyleTree {
-    let index = RuleIndex::new(sheets);
+    let index = StyleIndex::new(sheets);
+    compute_styles_with_index_and_container_sizes(dom, sheets, media, &index, None)
+}
+
+/// Like [`compute_styles`], reusing a previously built [`StyleIndex`].
+pub fn compute_styles_with_index(
+    dom: &DomTree,
+    sheets: &[StyleSheet],
+    media: &MediaContext,
+    index: &StyleIndex,
+) -> StyleTree {
+    compute_styles_with_index_and_container_sizes(dom, sheets, media, index, None)
+}
+
+/// Like [`compute_styles`], resolving `@container` queries and container query
+/// length units from laid-out container sizes when supplied.
+pub fn compute_styles_with_container_sizes(
+    dom: &DomTree,
+    sheets: &[StyleSheet],
+    media: &MediaContext,
+    container_sizes: Option<&ContainerSizeMap>,
+) -> StyleTree {
+    let index = StyleIndex::new(sheets);
+    compute_styles_with_index_and_container_sizes(dom, sheets, media, &index, container_sizes)
+}
+
+/// Combined indexed/container-aware style computation used by the engine's
+/// two-pass container convergence loop.
+pub fn compute_styles_with_index_and_container_sizes(
+    dom: &DomTree,
+    sheets: &[StyleSheet],
+    media: &MediaContext,
+    index: &StyleIndex,
+    container_sizes: Option<&ContainerSizeMap>,
+) -> StyleTree {
+    let registrations = PropertyRegistry::from_registrations(index.registrations(), media);
     let mut tree = StyleTree::with_capacity(dom.nodes().len());
     let mut root_font_size = 16.0f32;
+    let mut match_state = MatchState::new();
+    let mut container_map: FxHashMap<NodeId, Vec<ContainerInfo>> = FxHashMap::default();
 
     for node in dom.descendants(NodeId::ROOT) {
         if !dom.is_element(node) {
@@ -1915,35 +2342,75 @@ pub fn compute_styles(dom: &DomTree, sheets: &[StyleSheet], media: &MediaContext
         }
         let parent_node = nearest_element_ancestor(dom, node);
         let parent_style = parent_node.and_then(|p| tree.get(p).map(Arc::clone));
+        let containers = parent_node
+            .and_then(|p| container_map.get(&p).cloned())
+            .unwrap_or_default();
         let is_root = parent_style.is_none();
+        let (container_width, container_height) = container_dimensions(&containers, media);
         let env = ComputeEnv {
             parent: parent_style.as_deref(),
             root_font_size,
             is_root,
             viewport_width: media.viewport_width,
             viewport_height: media.viewport_height,
+            container_width,
+            container_height,
         };
-        let (prop_map, pseudo_maps) = cascade_element(dom, node, sheets, &index, media);
-        let style = Arc::new(compute_style_from_decls(&prop_map, &env, None));
+        let (prop_map, pseudo_maps) = cascade_element(
+            dom,
+            node,
+            sheets,
+            &index.index,
+            media,
+            &containers,
+            &mut match_state,
+        );
+        let style = Arc::new(compute_style_from_decls(
+            &prop_map,
+            &env,
+            &registrations,
+            None,
+        ));
         if is_root {
             root_font_size = style.inherited.font_size;
         }
-        // Pseudo-elements inherit from the element.
+        let mut self_containers = containers;
+        if style.container_type() != ContainerType::Normal {
+            self_containers.insert(
+                0,
+                ContainerInfo {
+                    container_type: style.container_type(),
+                    names: style.container_name().to_vec(),
+                    size: container_sizes.and_then(|sizes| sizes.get(&node).copied()),
+                },
+            );
+        }
+        // Pseudo-elements inherit from the element and see it as a query
+        // container when applicable.
         let elem_style_ref = Some(&*style);
+        let (pseudo_cw, pseudo_ch) = container_dimensions(&self_containers, media);
         let env_pseudo = ComputeEnv {
             parent: elem_style_ref,
             root_font_size,
             is_root: false,
             viewport_width: media.viewport_width,
             viewport_height: media.viewport_height,
+            container_width: pseudo_cw,
+            container_height: pseudo_ch,
         };
         for (pe, pmap) in &pseudo_maps {
             if pmap.is_empty() {
                 continue;
             }
-            let pstyle = Arc::new(compute_style_from_decls(pmap, &env_pseudo, Some(*pe)));
+            let pstyle = Arc::new(compute_style_from_decls(
+                pmap,
+                &env_pseudo,
+                &registrations,
+                Some(*pe),
+            ));
             tree.set_pseudo(node, *pe, pstyle);
         }
+        container_map.insert(node, self_containers);
         tree.set(node, style);
     }
     tree

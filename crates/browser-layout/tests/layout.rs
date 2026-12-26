@@ -364,6 +364,203 @@ fn replaced_image_intrinsic_and_css_sizing() {
     )));
 }
 
+#[test]
+fn object_fit_modes_size_and_clip_replaced_content() {
+    let ids = ["fill", "contain", "cover", "none", "scale"];
+    let body = ids
+        .iter()
+        .map(|id| format!(r#"<img id="{id}" src="{id}.png">"#))
+        .collect::<String>();
+    let css = r#"
+        html, body { margin: 0; padding: 0; }
+        img { display: block; width: 200px; height: 100px; }
+        #fill { object-fit: fill; }
+        #contain { object-fit: contain; }
+        #cover { object-fit: cover; }
+        #none { object-fit: none; }
+        #scale { object-fit: scale-down; }
+    "#;
+    let dom = parse_document(&format!("<!DOCTYPE html><html><body>{body}</body></html>"));
+    let media = browser_css::MediaContext::default();
+    let sheets = build_document_stylesheets(&dom, &[(css.to_string(), Origin::Author)], "", &media);
+    let styles = compute_styles(&dom, &sheets, &media);
+    let mut map = Vec::new();
+    for (index, id) in ids.iter().enumerate() {
+        let node = dom.get_element_by_id(id).unwrap();
+        map.push((node, ImageId((index + 1) as u64), Size::new(100.0, 100.0)));
+    }
+    let images = Images { map };
+    let mut text = TextEngine::new();
+    let ctx = LayoutContext::default();
+    let layout = LayoutTree::layout(&dom, &styles, &ctx, &mut text, &images);
+    let dl = layout.build_display_list(&dom, &styles, None);
+    let dest_for = |id: ImageId| {
+        dl.items()
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::DrawImage { dest, image_id, .. } if *image_id == id => Some(*dest),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let fill = dest_for(ImageId(1));
+    rect_approx(fill, 0.0, 0.0, 200.0, 100.0);
+    let contain = dest_for(ImageId(2));
+    rect_approx(contain, 50.0, 100.0, 100.0, 100.0);
+    let cover = dest_for(ImageId(3));
+    rect_approx(cover, 0.0, 150.0, 200.0, 200.0);
+    let none = dest_for(ImageId(4));
+    rect_approx(none, 50.0, 300.0, 100.0, 100.0);
+    let scale = dest_for(ImageId(5));
+    rect_approx(scale, 50.0, 400.0, 100.0, 100.0);
+    let clips = dl
+        .items()
+        .iter()
+        .filter(|item| matches!(item, DisplayItem::PushClip { .. }))
+        .count();
+    assert!(clips >= 3, "cover/none/scale-down must clip to content box");
+}
+
+#[test]
+fn box_shadow_outline_and_text_overflow_paint() {
+    let f = html_doc(
+        r#"<div id="a"></div><div id="t">This is a long line of text that must truncate</div>"#,
+        r#"
+        #a {
+            width: 100px; height: 40px;
+            background: rgb(1, 2, 3);
+            border-radius: 8px;
+            box-shadow: 2px 3px 4px 1px rgb(10, 20, 30), inset 0 0 2px rgb(40, 50, 60);
+            outline: 3px solid rgb(70, 80, 90);
+            outline-offset: 2px;
+        }
+        #t {
+            width: 100px; height: 20px; margin-top: 20px;
+            white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+            font-size: 16px;
+        }
+        "#,
+        400.0,
+        300.0,
+    );
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let shadows: Vec<_> = dl
+        .items()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| match item {
+            DisplayItem::BoxShadow {
+                rect,
+                offset,
+                blur,
+                spread,
+                color,
+                inset,
+            } => Some((
+                index,
+                *rect,
+                *offset,
+                *blur,
+                *spread,
+                *color,
+                *inset,
+                browser_common::BorderRadii::ZERO,
+            )),
+            DisplayItem::BoxShadowRounded {
+                rect,
+                offset,
+                blur,
+                spread,
+                color,
+                inset,
+                border_radius,
+            } => Some((
+                index,
+                *rect,
+                *offset,
+                *blur,
+                *spread,
+                *color,
+                *inset,
+                *border_radius,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shadows.len(), 2);
+    let outer = shadows.iter().find(|s| !s.6).unwrap();
+    assert_eq!(outer.2, Point::new(2.0, 3.0));
+    assert_eq!(outer.3, 4.0);
+    assert_eq!(outer.4, 1.0);
+    assert_eq!(outer.5, browser_common::Color::rgb(10, 20, 30));
+    assert_eq!(outer.7.top_left.x, 8.0);
+    let inset = shadows.iter().find(|s| s.6).unwrap();
+    assert_eq!(inset.5, browser_common::Color::rgb(40, 50, 60));
+    assert_eq!(inset.7.top_left.x, 8.0);
+    let bg_index = dl
+        .items()
+        .iter()
+        .position(|item| matches!(item, DisplayItem::FillRect { color, .. } if *color == browser_common::Color::rgb(1, 2, 3)))
+        .unwrap();
+    assert!(outer.0 < bg_index);
+    assert!(inset.0 > bg_index);
+    let outline = dl
+        .items()
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::StrokeBorder {
+                rect,
+                widths,
+                colors,
+                ..
+            } if colors.top == browser_common::Color::rgb(70, 80, 90) => Some((*rect, *widths)),
+            _ => None,
+        })
+        .expect("outline must paint via StrokeBorder");
+    rect_approx(outline.0, -5.0, -5.0, 110.0, 50.0);
+    approx(outline.1.top, 3.0);
+
+    let texts: Vec<String> = dl
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::DrawText { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    let truncated = texts
+        .iter()
+        .find(|t| t.starts_with("This is"))
+        .expect("text run");
+    assert!(truncated.ends_with('…'), "expected ellipsis: {truncated:?}");
+    assert!(texts.iter().all(|t| t.chars().count() <= 100));
+    let text_clip = dl.items().iter().any(|item| match item {
+        DisplayItem::PushClip { rect, .. } => (rect.width - 100.0).abs() < 0.5,
+        _ => false,
+    });
+    assert!(text_clip, "overflow hidden must clip the ellipsized line");
+
+    let fits = html_doc(
+        r#"<div id="t">Short text</div>"#,
+        "#t { width: 500px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }",
+        400.0,
+        200.0,
+    );
+    let dl = fits
+        .layout
+        .build_display_list(&fits.dom, &fits.styles, None);
+    let text = dl
+        .items()
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::DrawText { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(text, "Short text");
+    assert!(!text.ends_with('…'));
+}
+
 // ---- Flexbox ----
 
 #[test]
@@ -1531,6 +1728,49 @@ fn transform_paints_visually_without_changing_layout_geometry() {
     approx(mc.d, 0.0);
     approx(mc.e, 130.0);
     approx(mc.f, 30.0);
+}
+
+#[test]
+fn individual_transform_properties_are_visual_only_and_hit_testable() {
+    let f = html_doc(
+        r#"<div id="a"></div>"#,
+        r#"
+        #a {
+            width: 100px; height: 40px; margin-left: 10px;
+            background: rgb(1, 2, 3);
+            translate: 20px 5px; rotate: 0deg; scale: 2;
+            transform-origin: 0 0;
+        }
+        "#,
+        400.0,
+        300.0,
+    );
+    let a = rect_of(&f, "a");
+    rect_approx(a, 10.0, 0.0, 100.0, 40.0);
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let matrix = dl
+        .items()
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::PushTransform { matrix } => Some(*matrix),
+            _ => None,
+        })
+        .expect("individual transform must emit PushTransform");
+    approx(matrix.a, 2.0);
+    approx(matrix.d, 2.0);
+    approx(matrix.b, 0.0);
+    approx(matrix.c, 0.0);
+    approx(matrix.e, 10.0);
+    approx(matrix.f, 5.0);
+    let node = f.dom.get_element_by_id("a").unwrap();
+    assert_eq!(
+        f.layout.hit_test(Point::new(30.0, 5.0), Point::ZERO),
+        Some(node)
+    );
+    assert_ne!(
+        f.layout.hit_test(Point::new(15.0, 5.0), Point::ZERO),
+        Some(node)
+    );
 }
 
 #[test]

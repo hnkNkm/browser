@@ -7,11 +7,14 @@
 use browser_dom::DomTree;
 
 use crate::error::CssError;
-use crate::media::{MediaContext, MediaQuery, parse_media_query_list};
+use crate::media::{
+    ContainerQuery, MediaContext, MediaQuery, parse_container_query, parse_media_query_list,
+};
 use crate::selector::parse_selector_list_tokens;
 use crate::tokenizer::{Token, tokenize};
 use crate::values::{
-    ResolveContext, parse_color_tokens, parse_length_value, split_commas, tokens_to_string, trim_ws,
+    ResolveContext, parse_color_tokens_with_current, parse_length_value, split_commas,
+    tokens_to_string, trim_ws,
 };
 
 /// Maximum number of style rules kept per stylesheet.
@@ -56,6 +59,8 @@ pub struct StyleRule {
     pub layer: Option<String>,
     /// `@media` condition wrapping this rule, if any.
     pub media: Option<MediaQuery>,
+    /// Enclosing `@container` conditions (outermost to innermost).
+    pub container_queries: Vec<ContainerQuery>,
 }
 
 /// One source entry from an `@font-face` `src` descriptor.
@@ -81,6 +86,30 @@ pub struct FontFace {
     pub style: Option<String>,
 }
 
+/// Syntax category accepted by a CSS `@property` registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropertySyntax {
+    Any,
+    Color,
+    Length,
+    LengthPercentage,
+    Percentage,
+    Number,
+    Integer,
+    Angle,
+}
+
+/// A parsed CSS `@property` registration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PropertyRegistration {
+    pub name: String,
+    pub syntax: PropertySyntax,
+    pub inherits: bool,
+    pub initial_value: Vec<Token>,
+    /// `@media` condition wrapping this registration, if any.
+    pub media: Option<MediaQuery>,
+}
+
 /// A parsed stylesheet.
 #[derive(Clone, Debug, Default)]
 pub struct StyleSheet {
@@ -92,6 +121,8 @@ pub struct StyleSheet {
     pub layer_order: Vec<String>,
     /// Parsed `@font-face` descriptors.
     pub font_faces: Vec<FontFace>,
+    /// Parsed `@property` registrations in source order.
+    pub properties: Vec<PropertyRegistration>,
     /// Base URL of the source stylesheet (used to resolve relative `url()`s).
     pub base_url: Option<String>,
     /// Non-fatal parse errors encountered.
@@ -133,6 +164,7 @@ pub fn parse_stylesheet(css: &str, origin: Origin) -> StyleSheet {
         toks: &toks,
         pos: 0,
         anon_counter: 0,
+        containers: Vec::new(),
     };
     parser.parse_rule_list(
         &mut sheet,
@@ -337,6 +369,7 @@ struct RuleListParser<'a> {
     toks: &'a [Token],
     pos: usize,
     anon_counter: u32,
+    containers: Vec<ContainerQuery>,
 }
 
 impl<'a> RuleListParser<'a> {
@@ -415,6 +448,7 @@ impl<'a> RuleListParser<'a> {
                             source_order,
                             layer: current_layer.clone(),
                             media: current_media.clone(),
+                            container_queries: self.containers.clone(),
                         });
                     } else if matches!(self.peek(), None | Some(Token::Eof)) {
                         // End of input: nothing left to recover.
@@ -579,6 +613,7 @@ impl<'a> RuleListParser<'a> {
                     origin,
                     current_layer,
                     combined,
+                    self.containers.clone(),
                     depth + 1,
                     register_layer,
                 );
@@ -593,6 +628,7 @@ impl<'a> RuleListParser<'a> {
                         origin,
                         current_layer,
                         current_media,
+                        self.containers.clone(),
                         depth + 1,
                         register_layer,
                     );
@@ -628,6 +664,7 @@ impl<'a> RuleListParser<'a> {
                             origin,
                             Some(full),
                             current_media,
+                            self.containers.clone(),
                             depth + 1,
                             register_layer,
                         );
@@ -642,8 +679,37 @@ impl<'a> RuleListParser<'a> {
                     sheet.font_faces.push(font_face_from_decls(&decls));
                 }
             }
+            "property" => {
+                let (prelude, block) = self.consume_at_rule_prelude();
+                if let Some(block) = block {
+                    if let Some(registration) =
+                        parse_property_registration(&prelude, &block, current_media.as_ref())
+                    {
+                        sheet.properties.push(registration);
+                    }
+                }
+            }
+            "container" => {
+                let (prelude, block) = self.consume_at_rule_prelude();
+                let Some(block) = block else { return };
+                let Some(query) = parse_container_query(&prelude) else {
+                    return;
+                };
+                let mut containers = self.containers.clone();
+                containers.push(query);
+                self.parse_nested_block(
+                    &block,
+                    sheet,
+                    origin,
+                    current_layer,
+                    current_media,
+                    containers,
+                    depth + 1,
+                    register_layer,
+                );
+            }
             "keyframes" | "-webkit-keyframes" | "-moz-keyframes" | "page" | "counter-style"
-            | "property" | "scope" | "container" | "starting-style" => {
+            | "scope" | "starting-style" => {
                 let _ = self.consume_at_rule_prelude();
             }
             _ => {
@@ -661,6 +727,7 @@ impl<'a> RuleListParser<'a> {
         origin: Origin,
         layer: Option<String>,
         media: Option<MediaQuery>,
+        containers: Vec<ContainerQuery>,
         depth: usize,
         register_layer: &mut dyn FnMut(&mut StyleSheet, &str),
     ) {
@@ -668,6 +735,7 @@ impl<'a> RuleListParser<'a> {
             toks: block,
             pos: 0,
             anon_counter: self.anon_counter,
+            containers,
         };
         nested.parse_rule_list(sheet, origin, layer, media, depth, register_layer);
         self.anon_counter = nested.anon_counter;
@@ -724,6 +792,132 @@ fn parse_import_prelude(prelude: &[Token]) -> Option<(String, Option<MediaQuery>
         parse_media_query_list(rest)
     };
     Some((url, media))
+}
+
+fn parse_property_registration(
+    prelude: &[Token],
+    block: &[Token],
+    media: Option<&MediaQuery>,
+) -> Option<PropertyRegistration> {
+    let name = match trim_ws(prelude) {
+        [Token::Ident(s)] if s.starts_with("--") && s.len() > 2 => s.clone(),
+        _ => return None,
+    };
+    let mut syntax = None;
+    let mut inherits = None;
+    let mut initial_value = None;
+    for decl in parse_declaration_list(block) {
+        if decl.important {
+            return None;
+        }
+        match decl.name.as_str() {
+            "syntax" => {
+                let value = trim_ws(&decl.value);
+                let raw = match value {
+                    [Token::String(s)] => s.trim().to_ascii_lowercase(),
+                    _ => return None,
+                };
+                syntax = Some(match raw.as_str() {
+                    "*" => PropertySyntax::Any,
+                    "<color>" => PropertySyntax::Color,
+                    "<length>" => PropertySyntax::Length,
+                    "<length-percentage>" => PropertySyntax::LengthPercentage,
+                    "<percentage>" => PropertySyntax::Percentage,
+                    "<number>" => PropertySyntax::Number,
+                    "<integer>" => PropertySyntax::Integer,
+                    "<angle>" => PropertySyntax::Angle,
+                    _ => return None,
+                });
+            }
+            "inherits" => {
+                inherits = match trim_ws(&decl.value) {
+                    [Token::Ident(s)] if s.eq_ignore_ascii_case("true") => Some(true),
+                    [Token::Ident(s)] if s.eq_ignore_ascii_case("false") => Some(false),
+                    _ => return None,
+                };
+            }
+            "initial-value" => {
+                let value = trim_ws(&decl.value).to_vec();
+                if value.is_empty() {
+                    return None;
+                }
+                initial_value = Some(value);
+            }
+            _ => {}
+        }
+    }
+    let syntax = syntax?;
+    let inherits = inherits?;
+    let initial_value = initial_value?;
+    if contains_var(&initial_value)
+        || initial_value
+            .iter()
+            .any(|token| matches!(token, Token::Ident(s) if s.eq_ignore_ascii_case("currentcolor")))
+    {
+        return None;
+    }
+    if !validate_property_initial_value(syntax, &initial_value) {
+        return None;
+    }
+    Some(PropertyRegistration {
+        name,
+        syntax,
+        inherits,
+        initial_value,
+        media: media.cloned(),
+    })
+}
+
+fn validate_property_initial_value(syntax: PropertySyntax, toks: &[Token]) -> bool {
+    let toks = trim_ws(toks);
+    if toks.is_empty() {
+        return false;
+    }
+    let ctx = ResolveContext::default();
+    match syntax {
+        PropertySyntax::Any => true,
+        PropertySyntax::Color => parse_color_tokens_with_current(toks, None).is_some(),
+        PropertySyntax::Length | PropertySyntax::LengthPercentage => {
+            let allow_percent = syntax == PropertySyntax::LengthPercentage;
+            match parse_length_value(toks, &ctx) {
+                Some(crate::values::LengthValue::Px(_)) => true,
+                Some(crate::values::LengthValue::Percent(_)) => allow_percent,
+                Some(crate::values::LengthValue::Calc(c)) => allow_percent || c.percent == 0.0,
+                Some(crate::values::LengthValue::Math(e)) => {
+                    if allow_percent {
+                        e.resolve(100.0).is_finite()
+                    } else {
+                        let a = e.resolve(0.0);
+                        let b = e.resolve(100.0);
+                        a.is_finite() && b.is_finite() && (a - b).abs() < 0.001
+                    }
+                }
+                _ => false,
+            }
+        }
+        PropertySyntax::Percentage => match parse_length_value(toks, &ctx) {
+            Some(crate::values::LengthValue::Percent(_)) => true,
+            Some(crate::values::LengthValue::Calc(c)) => c.px == 0.0 && c.percent != 0.0,
+            Some(crate::values::LengthValue::Math(e)) => {
+                let a = e.resolve(0.0);
+                let b = e.resolve(100.0);
+                a.is_finite() && b.is_finite() && a.abs() < 0.001 && b != 0.0
+            }
+            _ => false,
+        },
+        PropertySyntax::Number => matches!(toks, [Token::Number(n)] if n.is_finite()),
+        PropertySyntax::Integer => {
+            matches!(toks, [Token::Number(n)] if n.is_finite() && n.fract() == 0.0)
+        }
+        PropertySyntax::Angle => match toks {
+            [Token::Number(n)] => *n == 0.0,
+            [Token::Dimension(n, unit)] if n.is_finite() => matches!(
+                unit.to_ascii_lowercase().as_str(),
+                "deg" | "rad" | "grad" | "turn"
+            ),
+            _ => false,
+        },
+    }
 }
 
 fn font_face_from_decls(decls: &[Declaration]) -> FontFace {
@@ -947,7 +1141,7 @@ impl<'a> SupportsParser<'a> {
                 let mut depth = 1i32;
                 while let Some(t) = self.toks.get(self.pos) {
                     match t {
-                        Token::LParen => depth += 1,
+                        Token::LParen | Token::Function(_) => depth += 1,
                         Token::RParen => {
                             depth -= 1;
                             if depth == 0 {
@@ -1157,11 +1351,8 @@ fn supports_declaration(name: &str, value_toks: &[Token]) -> bool {
             ) || parse_length_value(value_toks, &rctx).is_some()
         }
         "color" | "background-color" | "border-color" => {
-            let toks: &[Token] = value_toks;
-            parse_color_tokens(toks).is_some()
-                || tokens_to_string(toks)
-                    .trim()
-                    .eq_ignore_ascii_case("currentcolor")
+            parse_color_tokens_with_current(value_toks, Some(browser_common::Color::BLACK))
+                .is_some()
         }
         _ => true,
     }
@@ -1308,13 +1499,23 @@ pub fn is_supported_property(name: &str) -> bool {
             | "overflow-wrap"
             | "transform"
             | "transform-origin"
+            | "translate"
+            | "rotate"
+            | "scale"
             | "box-shadow"
             | "text-shadow"
             | "outline"
+            | "outline-width"
+            | "outline-style"
+            | "outline-color"
+            | "outline-offset"
             | "resize"
             | "user-select"
             | "object-fit"
             | "aspect-ratio"
+            | "container-type"
+            | "container-name"
+            | "container"
     )
 }
 
@@ -1414,6 +1615,37 @@ mod tests {
         assert!(sheet.rules[0].declarations[1].important);
         assert_eq!(sheet.rules[0].declarations[0].name, "color");
         assert_eq!(sheet.rules[1].source_order, 1);
+    }
+
+    #[test]
+    fn property_rule_parsed_with_syntax_inherits_initial_and_media() {
+        let sheet = parse_stylesheet(
+            r#"
+            @property --c {
+                syntax: "<color>";
+                inherits: false;
+                initial-value: red;
+            }
+            @media (min-width: 500px) {
+                @property --n {
+                    syntax: "<number>";
+                    inherits: true;
+                    initial-value: 2;
+                }
+            }
+            "#,
+            Origin::Author,
+        );
+        assert_eq!(sheet.properties.len(), 2);
+        assert_eq!(sheet.properties[0].name, "--c");
+        assert_eq!(sheet.properties[0].syntax, PropertySyntax::Color);
+        assert!(!sheet.properties[0].inherits);
+        assert_eq!(tokens_to_string(&sheet.properties[0].initial_value), "red");
+        assert!(sheet.properties[0].media.is_none());
+        assert_eq!(sheet.properties[1].name, "--n");
+        assert_eq!(sheet.properties[1].syntax, PropertySyntax::Number);
+        assert!(sheet.properties[1].inherits);
+        assert!(sheet.properties[1].media.is_some());
     }
 
     #[test]
