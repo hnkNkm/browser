@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! Binary entry point for the Browser application.
 //!
 //! Initializes the mimalloc global allocator and tracing subscriber, parses
@@ -26,7 +26,52 @@ use crate::cli::{Cli, CliOutcome, Mode};
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Tune mimalloc for low idle RSS before any Rust allocation happens.
+///
+/// mimalloc normally keeps arenas eagerly committed and delays purging freed
+/// pages, which leaves the process RSS high after short-lived startup
+/// allocations. Setting `mi_option_arena_eager_commit` = 0 and
+/// `mi_option_purge_delay` = 0 matches running with
+/// `MIMALLOC_ARENA_EAGER_COMMIT=0 MIMALLOC_PURGE_DELAY=0` before startup, which
+/// cuts idle 1-tab `about:blank` RSS substantially (verified experimentally).
+///
+/// Calling this at the start of `main()` alone proved too late: dependency
+/// constructors (e.g. in the windowing stack) had already initialized mimalloc
+/// arenas, so RSS only dropped to ~44 MB instead of the ~35 MB seen when the
+/// equivalent environment variables were set before the process started. The
+/// `.init_array` constructor below therefore applies the options first; the
+/// call at the top of `main()` remains as a harmless fallback for linkers that
+/// strip constructors.
+///
+/// This FFI call is the only `unsafe` in the application crate; everything else
+/// stays under `#![deny(unsafe_code)]`.
+#[allow(unsafe_code)]
+fn configure_mimalloc() {
+    use mimalloc::sys::{
+        mi_option_arena_eager_commit, mi_option_purge_delay, mi_option_set, mi_option_set_enabled,
+    };
+
+    // SAFETY: `mi_option_set_enabled` and `mi_option_set` are plain C setters
+    // over mimalloc's global option table with no pointer arguments. They are
+    // invoked on the main thread before normal Rust runtime allocations (via
+    // the `.init_array` constructor below), using option ids/types from
+    // libmimalloc-sys 3.7.3.
+    unsafe {
+        mi_option_set_enabled(mi_option_arena_eager_commit, false);
+        mi_option_set(mi_option_purge_delay, 0);
+    }
+}
+
+/// Apply mimalloc tuning as an ELF `.init_array` / Mach-O constructor so the
+/// options take effect before any dependency constructor allocates through
+/// the global allocator.
+#[ctor::ctor(unsafe)]
+fn init_mimalloc() {
+    configure_mimalloc();
+}
+
 fn main() -> ExitCode {
+    configure_mimalloc();
     match run() {
         Ok(code) => code,
         Err(error) => {

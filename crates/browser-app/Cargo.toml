@@ -25,6 +25,7 @@ browser-gfx.workspace = true
 browser-blocker.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+ctor.workspace = true
 winit.workspace = true
 softbuffer.workspace = true
 mimalloc.workspace = true

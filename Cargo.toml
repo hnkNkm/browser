@@ -90,6 +90,7 @@ toml = { version = "=1.2.3", default-features = false, features = ["std", "serde
 rquickjs = "=0.15.0"
 
 # Application
+ctor = { version = "=0.10.1", default-features = false, features = ["std", "proc_macro"] }
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
 softbuffer = { version = "=0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
 mimalloc = { version = "=3.7.3", default-features = false }
