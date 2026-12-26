@@ -1,0 +1,1086 @@
+//! Headless integration tests for the graphics layer (no display server,
+//! no X11/Wayland, system fonts optional).
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::field_reassign_with_default
+)]
+
+use std::io::Cursor;
+use std::time::Instant;
+
+use browser_common::{
+    Affine2D, BorderRadii, Color, CornerRadii, EdgeSizes, ImageId, MemoryUsage, Point, Rect, Size,
+};
+use browser_gfx::{
+    BorderColors, BorderLineStyle, BorderStyles, CanvasBackend, DisplayItem, DisplayList, GfxError,
+    ImageCache, ImageData, ImageSampling, Rasterizer, TextDecorations, TextEngine, TextStyle,
+    decode_image, decode_svg,
+};
+
+fn pixel(frame: &browser_common::RenderedFrame, x: u32, y: u32) -> [u8; 4] {
+    assert!(frame.is_valid(), "frame buffer length mismatch");
+    let idx = ((y * frame.width + x) * 4) as usize;
+    [
+        frame.pixels[idx],
+        frame.pixels[idx + 1],
+        frame.pixels[idx + 2],
+        frame.pixels[idx + 3],
+    ]
+}
+
+fn fill(rect: Rect, color: Color) -> DisplayItem {
+    DisplayItem::FillRect {
+        rect,
+        color,
+        border_radius: BorderRadii::ZERO,
+    }
+}
+
+#[test]
+fn fill_rect_lands_on_expected_pixels() {
+    let mut list = DisplayList::new();
+    list.push(fill(Rect::new(5.0, 5.0, 10.0, 10.0), Color::rgb(255, 0, 0)));
+
+    let mut raster = Rasterizer::new();
+    let frame = raster.render(&list, Size::new(20.0, 20.0), Point::ZERO, 1.0, Color::WHITE);
+    assert_eq!((frame.width, frame.height), (20, 20));
+    assert_eq!(pixel(&frame, 10, 10), [255, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 5, 5), [255, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 2, 2), [255, 255, 255, 255]);
+    assert_eq!(pixel(&frame, 19, 19), [255, 255, 255, 255]);
+}
+
+#[test]
+fn scale_factor_and_scroll_are_applied() {
+    let mut list = DisplayList::new();
+    list.push(fill(Rect::new(0.0, 0.0, 10.0, 10.0), Color::rgb(0, 0, 255)));
+
+    let mut raster = Rasterizer::new();
+    let frame = raster.render(&list, Size::new(10.0, 10.0), Point::ZERO, 2.0, Color::WHITE);
+    assert_eq!((frame.width, frame.height), (20, 20));
+    assert_eq!(frame.scale_factor, 2.0);
+    assert_eq!(pixel(&frame, 19, 19), [0, 0, 255, 255]);
+
+    let scrolled = raster.render(
+        &list,
+        Size::new(10.0, 10.0),
+        Point::new(4.0, 3.0),
+        1.0,
+        Color::WHITE,
+    );
+    assert_eq!(pixel(&scrolled, 2, 2), [0, 0, 255, 255]);
+    assert_eq!(pixel(&scrolled, 7, 7), [255, 255, 255, 255]);
+}
+
+#[test]
+fn clip_restricts_subsequent_drawing() {
+    let mut list = DisplayList::new();
+    list.push(DisplayItem::PushClip {
+        rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+        border_radius: BorderRadii::ZERO,
+    });
+    list.push(fill(Rect::new(0.0, 0.0, 20.0, 20.0), Color::rgb(0, 0, 255)));
+    list.push(DisplayItem::PopClip);
+    list.push(fill(Rect::new(12.0, 12.0, 4.0, 4.0), Color::rgb(0, 255, 0)));
+
+    let mut raster = Rasterizer::new();
+    let frame = raster.render(&list, Size::new(20.0, 20.0), Point::ZERO, 1.0, Color::WHITE);
+    assert_eq!(pixel(&frame, 5, 5), [0, 0, 255, 255]);
+    assert_eq!(pixel(&frame, 17, 17), [255, 255, 255, 255]);
+    assert_eq!(pixel(&frame, 13, 13), [0, 255, 0, 255]);
+}
+
+#[test]
+fn nested_clip_intersection_and_rounded_clip() {
+    let mut list = DisplayList::new();
+    list.push(DisplayItem::PushClip {
+        rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+        border_radius: BorderRadii::ZERO,
+    });
+    list.push(DisplayItem::PushClip {
+        rect: Rect::new(5.0, 5.0, 10.0, 10.0),
+        border_radius: BorderRadii::ZERO,
+    });
+    list.push(fill(Rect::new(0.0, 0.0, 20.0, 20.0), Color::rgb(255, 0, 0)));
+    list.push(DisplayItem::PopClip);
+    list.push(DisplayItem::PopClip);
+
+    let mut combined = list.clone();
+    combined.push(DisplayItem::PushClip {
+        rect: Rect::new(30.0, 0.0, 10.0, 10.0),
+        border_radius: BorderRadii::uniform(5.0),
+    });
+    combined.push(fill(
+        Rect::new(30.0, 0.0, 10.0, 10.0),
+        Color::rgb(0, 128, 0),
+    ));
+    combined.push(DisplayItem::PopClip);
+
+    let mut raster = Rasterizer::new();
+    let frame = raster.render(
+        &combined,
+        Size::new(40.0, 20.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    assert_eq!(pixel(&frame, 8, 8), [255, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 2, 2), [255, 255, 255, 255]);
+    assert_eq!(pixel(&frame, 19, 19), [255, 255, 255, 255]);
+    // Rounded clip: corner outside the circle, centre inside.
+    assert_eq!(pixel(&frame, 30, 0), [255, 255, 255, 255]);
+    assert_eq!(pixel(&frame, 35, 5), [0, 128, 0, 255]);
+}
+
+#[test]
+fn full_viewport_clip_does_not_restrict_drawing() {
+    let mut list = DisplayList::new();
+    list.push(DisplayItem::PushClip {
+        rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+        border_radius: BorderRadii::ZERO,
+    });
+    list.push(fill(
+        Rect::new(0.0, 0.0, 20.0, 20.0),
+        Color::rgb(10, 20, 30),
+    ));
+    list.push(DisplayItem::PopClip);
+
+    let mut raster = Rasterizer::new();
+    let frame = raster.render(&list, Size::new(20.0, 20.0), Point::ZERO, 1.0, Color::WHITE);
+    assert_eq!(pixel(&frame, 0, 0), [10, 20, 30, 255]);
+    assert_eq!(pixel(&frame, 19, 19), [10, 20, 30, 255]);
+}
+
+#[test]
+fn clip_applies_to_text_and_images() {
+    let mut raster = Rasterizer::new();
+    let has_fonts = raster.text_engine().has_fonts();
+
+    // 2x2 solid red image stretched to 8x8, clipped to the left half.
+    let red = decode_image(&make_png(2, 2, [255, 0, 0, 255].repeat(4))).unwrap();
+    raster.insert_image(ImageId(42), red);
+
+    let mut list = DisplayList::new();
+    list.push(DisplayItem::PushClip {
+        rect: Rect::new(0.0, 0.0, 10.0, 40.0),
+        border_radius: BorderRadii::ZERO,
+    });
+    list.push(DisplayItem::DrawImage {
+        dest: Rect::new(0.0, 0.0, 40.0, 10.0),
+        image_id: ImageId(42),
+        sampling: ImageSampling::Nearest,
+    });
+    if has_fonts {
+        let mut style = TextStyle::default();
+        style.font_size = 24.0;
+        list.push(DisplayItem::DrawText {
+            origin: Point::new(2.0, 32.0),
+            text: "Clipped text".into(),
+            style,
+        });
+    }
+    list.push(DisplayItem::PopClip);
+
+    let frame = raster.render(&list, Size::new(80.0, 48.0), Point::ZERO, 1.0, Color::WHITE);
+    assert_eq!(pixel(&frame, 5, 5), [255, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 15, 5), [255, 255, 255, 255]);
+    if has_fonts {
+        let ink_inside = (0..10u32)
+            .flat_map(|x| (16..40u32).map(move |y| (x, y)))
+            .filter(|&(x, y)| pixel(&frame, x, y) != [255, 255, 255, 255])
+            .count();
+        let ink_outside = (10..80u32)
+            .flat_map(|x| (16..40u32).map(move |y| (x, y)))
+            .filter(|&(x, y)| pixel(&frame, x, y) != [255, 255, 255, 255])
+            .count();
+        assert!(ink_inside > 0, "text inside clip should be visible");
+        assert_eq!(ink_outside, 0, "text outside clip must be masked");
+    }
+}
+
+#[test]
+fn opacity_blends_over_background() {
+    let mut list = DisplayList::new();
+    list.push(DisplayItem::PushOpacity { alpha: 0.5 });
+    list.push(fill(Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK));
+    list.push(DisplayItem::PopOpacity);
+
+    let mut raster = Rasterizer::new();
+    let frame = raster.render(&list, Size::new(10.0, 10.0), Point::ZERO, 1.0, Color::WHITE);
+    let p = pixel(&frame, 5, 5);
+    assert_eq!(p[3], 255);
+    assert!((126..=129).contains(&p[0]), "expected ~127 gray, got {p:?}");
+    assert_eq!(p[0], p[1]);
+    assert_eq!(p[1], p[2]);
+}
+
+#[test]
+fn semi_transparent_rect_over_white_unpremultiplies_correctly() {
+    let mut list = DisplayList::new();
+    list.push(fill(
+        Rect::new(0.0, 0.0, 10.0, 10.0),
+        Color::rgba(255, 0, 0, 128),
+    ));
+
+    let mut raster = Rasterizer::new();
+    let frame = raster.render(&list, Size::new(10.0, 10.0), Point::ZERO, 1.0, Color::WHITE);
+    let p = pixel(&frame, 5, 5);
+    assert_eq!(p[0], 255, "red channel {p:?}");
+    assert!((126..=129).contains(&p[1]), "green channel {p:?}");
+    assert!((126..=129).contains(&p[2]), "blue channel {p:?}");
+    assert_eq!(p[3], 255);
+
+    // Transparent clear color leaves straight RGBA output.
+    let transparent = raster.render(
+        &list,
+        Size::new(10.0, 10.0),
+        Point::ZERO,
+        1.0,
+        Color::TRANSPARENT,
+    );
+    let pt = pixel(&transparent, 5, 5);
+    assert!((127..=129).contains(&pt[3]), "alpha {pt:?}");
+}
+
+#[test]
+fn push_transform_translates_and_pops() {
+    let mut list = DisplayList::new();
+    list.push(DisplayItem::PushTransform {
+        matrix: Affine2D::translate(5.0, 4.0),
+    });
+    list.push(fill(Rect::new(0.0, 0.0, 5.0, 5.0), Color::rgb(255, 0, 0)));
+    list.push(DisplayItem::PopTransform);
+    list.push(fill(Rect::new(0.0, 0.0, 3.0, 3.0), Color::rgb(0, 0, 255)));
+
+    let mut raster = Rasterizer::new();
+    let frame = raster.render(&list, Size::new(20.0, 20.0), Point::ZERO, 1.0, Color::WHITE);
+    assert_eq!(pixel(&frame, 7, 6), [255, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 1, 1), [0, 0, 255, 255]);
+    assert_eq!(pixel(&frame, 15, 15), [255, 255, 255, 255]);
+}
+
+#[test]
+fn rounded_rect_leaves_corners_transparent() {
+    let mut list = DisplayList::new();
+    list.push(DisplayItem::FillRect {
+        rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+        color: Color::rgb(255, 0, 0),
+        border_radius: BorderRadii::uniform(10.0),
+    });
+    let mut raster = Rasterizer::new();
+    let frame = raster.render(&list, Size::new(20.0, 20.0), Point::ZERO, 1.0, Color::WHITE);
+    assert_eq!(pixel(&frame, 0, 0), [255, 255, 255, 255]);
+    assert_eq!(pixel(&frame, 19, 19), [255, 255, 255, 255]);
+    assert_eq!(pixel(&frame, 10, 10), [255, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 10, 1), [255, 0, 0, 255]);
+
+    // Asymmetric elliptical radii still produce a valid shape.
+    let mut elliptical = DisplayList::new();
+    elliptical.push(DisplayItem::FillRect {
+        rect: Rect::new(0.0, 0.0, 30.0, 20.0),
+        color: Color::rgb(0, 0, 255),
+        border_radius: BorderRadii {
+            top_left: CornerRadii::new(15.0, 10.0),
+            top_right: CornerRadii::new(0.0, 0.0),
+            bottom_right: CornerRadii::new(15.0, 10.0),
+            bottom_left: CornerRadii::new(0.0, 0.0),
+        },
+    });
+    let frame = raster.render(
+        &elliptical,
+        Size::new(30.0, 20.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    assert_eq!(pixel(&frame, 0, 0), [255, 255, 255, 255]);
+    assert_eq!(pixel(&frame, 29, 0), [0, 0, 255, 255]);
+    assert_eq!(pixel(&frame, 15, 10), [0, 0, 255, 255]);
+}
+
+#[test]
+fn stroke_border_paints_per_edge_colors_and_styles() {
+    let mut list = DisplayList::new();
+    list.push(DisplayItem::StrokeBorder {
+        rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+        widths: EdgeSizes::uniform(2.0),
+        colors: BorderColors {
+            top: Color::rgb(255, 0, 0),
+            right: Color::rgb(0, 255, 0),
+            bottom: Color::rgb(0, 0, 255),
+            left: Color::rgb(0, 0, 0),
+        },
+        styles: BorderStyles::uniform(BorderLineStyle::Solid),
+        radii: BorderRadii::ZERO,
+    });
+
+    let mut raster = Rasterizer::new();
+    let frame = raster.render(&list, Size::new(20.0, 20.0), Point::ZERO, 1.0, Color::WHITE);
+    assert_eq!(pixel(&frame, 10, 1), [255, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 10, 18), [0, 0, 255, 255]);
+    assert_eq!(pixel(&frame, 18, 10), [0, 255, 0, 255]);
+    assert_eq!(pixel(&frame, 1, 10), [0, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 10, 10), [255, 255, 255, 255]);
+
+    // A None-style edge is skipped.
+    let mut none_edge = DisplayList::new();
+    none_edge.push(DisplayItem::StrokeBorder {
+        rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+        widths: EdgeSizes::uniform(2.0),
+        colors: BorderColors::uniform(Color::rgb(255, 0, 0)),
+        styles: BorderStyles {
+            top: BorderLineStyle::None,
+            right: BorderLineStyle::Solid,
+            bottom: BorderLineStyle::Dashed,
+            left: BorderLineStyle::Dotted,
+        },
+        radii: BorderRadii::ZERO,
+    });
+    let frame = raster.render(
+        &none_edge,
+        Size::new(20.0, 20.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    assert_eq!(pixel(&frame, 10, 1), [255, 255, 255, 255]);
+    assert_eq!(pixel(&frame, 18, 10), [255, 0, 0, 255]);
+    // Dashed/dotted edges still paint some pixels along their length.
+    let bottom_has_ink = (0..20).any(|x| pixel(&frame, x, 18) != [255, 255, 255, 255]);
+    let left_has_ink = (0..20).any(|y| pixel(&frame, 1, y) != [255, 255, 255, 255]);
+    assert!(bottom_has_ink, "dashed bottom edge should paint");
+    assert!(left_has_ink, "dotted left edge should paint");
+}
+
+#[test]
+fn stroke_border_rounded_outer_corners() {
+    let mut list = DisplayList::new();
+    list.push(DisplayItem::StrokeBorder {
+        rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+        widths: EdgeSizes::uniform(4.0),
+        colors: BorderColors::uniform(Color::rgb(255, 0, 0)),
+        styles: BorderStyles::uniform(BorderLineStyle::Solid),
+        radii: BorderRadii::uniform(10.0),
+    });
+    let mut raster = Rasterizer::new();
+    let frame = raster.render(&list, Size::new(20.0, 20.0), Point::ZERO, 1.0, Color::WHITE);
+    assert_eq!(pixel(&frame, 0, 0), [255, 255, 255, 255]);
+    assert_eq!(pixel(&frame, 10, 1), [255, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 10, 10), [255, 255, 255, 255]);
+}
+
+#[test]
+fn box_shadow_outer_and_inset_are_painted() {
+    let mut list = DisplayList::new();
+    list.push(DisplayItem::BoxShadow {
+        rect: Rect::new(10.0, 10.0, 10.0, 10.0),
+        offset: Point::new(4.0, 4.0),
+        blur: 2.0,
+        spread: 1.0,
+        color: Color::rgba(0, 0, 0, 128),
+        inset: false,
+    });
+    let mut raster = Rasterizer::new();
+    let frame = raster.render(&list, Size::new(30.0, 30.0), Point::ZERO, 1.0, Color::WHITE);
+    let shadow_px = pixel(&frame, 22, 22);
+    assert!(
+        shadow_px[0] < 200 && shadow_px[0] == shadow_px[1],
+        "expected translucent shadow, got {shadow_px:?}"
+    );
+    // Pixels outside the expanded, offset shadow stay clear.
+    assert_eq!(pixel(&frame, 10, 10), [255, 255, 255, 255]);
+    assert_eq!(pixel(&frame, 28, 28), [255, 255, 255, 255]);
+
+    let mut inset_list = DisplayList::new();
+    inset_list.push(DisplayItem::BoxShadow {
+        rect: Rect::new(5.0, 5.0, 20.0, 20.0),
+        offset: Point::ZERO,
+        blur: 4.0,
+        spread: 0.0,
+        color: Color::rgba(0, 0, 0, 128),
+        inset: true,
+    });
+    let frame = raster.render(
+        &inset_list,
+        Size::new(30.0, 30.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    let edge_px = pixel(&frame, 15, 6);
+    assert!(edge_px[0] < 200, "expected inset frame, got {edge_px:?}");
+    assert_eq!(pixel(&frame, 15, 15), [255, 255, 255, 255]);
+}
+
+#[test]
+fn text_measurement_latin_and_japanese() {
+    let mut engine = TextEngine::new();
+    let style = TextStyle::default();
+    let latin = engine.measure("Hello, browser!", &style);
+    assert!(latin.width > 0.0);
+    assert!(latin.height > 0.0);
+    assert!(latin.ascent > 0.0);
+    assert!(latin.descent > 0.0);
+    assert!((latin.ascent + latin.descent - latin.height).abs() < 0.05);
+
+    let jp = engine.measure("日本語のテキスト", &style);
+    assert!(jp.width > 0.0, "CJK width must be positive");
+    assert!(jp.height > 0.0);
+
+    let paragraph = engine.measure_paragraph(
+        "The quick brown fox jumps over the lazy dog",
+        &style,
+        Some(80.0),
+    );
+    assert!(paragraph.width > 0.0 && paragraph.width <= 81.0);
+    assert!(paragraph.height > latin.height);
+    assert!(engine.estimated_bytes() > 0);
+    engine.trim_memory();
+}
+
+#[test]
+fn rendered_text_and_baseline_placement() {
+    let mut raster = Rasterizer::new();
+    if !raster.text_engine().has_fonts() {
+        // Headless CI without system fonts: measurement fallback is already
+        // covered by text_measurement_latin_and_japanese.
+        return;
+    }
+    let mut style = TextStyle::default();
+    style.font_size = 24.0;
+    let metrics = raster.text_engine_mut().measure("Hello", &style);
+    assert!(metrics.ascent > 0.0);
+
+    let baseline = 40.0f32;
+    let mut list = DisplayList::new();
+    list.push(DisplayItem::DrawText {
+        origin: Point::new(5.0, baseline),
+        text: "Hello".into(),
+        style: style.clone(),
+    });
+    let frame = raster.render(
+        &list,
+        Size::new(120.0, 60.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut count = 0u32;
+    for y in 0..frame.height {
+        for x in 0..frame.width {
+            if pixel(&frame, x, y) != [255, 255, 255, 255] {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+                count += 1;
+            }
+        }
+    }
+    assert!(count > 20, "expected visible glyph pixels, got {count}");
+    assert!(
+        (min_x as f32) >= 3.0 && (min_x as f32) <= 8.0,
+        "left edge near origin: {min_x}"
+    );
+    assert!(
+        (min_y as f32) >= baseline - metrics.ascent - 4.0,
+        "glyphs too high: min_y={min_y}, ascent={}",
+        metrics.ascent
+    );
+    assert!(
+        (max_y as f32) <= baseline + metrics.descent + 4.0,
+        "glyphs too low: max_y={max_y}, baseline={baseline}, descent={}",
+        metrics.descent
+    );
+    assert!(
+        (max_y as f32) >= baseline - 2.0,
+        "glyphs should reach the baseline, max_y={max_y}"
+    );
+    assert!((max_x as f32) <= 5.0 + metrics.width + 6.0);
+    assert!(raster.stats().text_runs >= 1);
+    assert!(raster.estimated_bytes() > 0);
+}
+
+#[test]
+fn renders_japanese_text_when_fonts_available() {
+    let mut raster = Rasterizer::new();
+    if !raster.text_engine().has_fonts() {
+        return;
+    }
+    let mut style = TextStyle::default();
+    style.font_size = 28.0;
+    let mut list = DisplayList::new();
+    list.push(DisplayItem::DrawText {
+        origin: Point::new(4.0, 36.0),
+        text: "日本語".into(),
+        style,
+    });
+    let frame = raster.render(
+        &list,
+        Size::new(140.0, 60.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    let ink = (0..frame.width)
+        .flat_map(|x| (0..frame.height).map(move |y| (x, y)))
+        .filter(|&(x, y)| pixel(&frame, x, y) != [255, 255, 255, 255])
+        .count();
+    assert!(ink > 30, "expected Japanese glyph pixels, got {ink}");
+
+    // High-DPI rendering rasterizes glyphs at physical size and stays crisp.
+    let hi_dpi = raster.render(
+        &list,
+        Size::new(140.0, 60.0),
+        Point::ZERO,
+        2.0,
+        Color::WHITE,
+    );
+    assert_eq!((hi_dpi.width, hi_dpi.height), (280, 120));
+    let hi_ink = hi_dpi
+        .pixels
+        .chunks_exact(4)
+        .filter(|p| *p != [255, 255, 255, 255])
+        .count();
+    assert!(hi_ink > ink, "2x text should cover more physical pixels");
+}
+
+#[test]
+fn text_decorations_are_drawn() {
+    let mut raster = Rasterizer::new();
+    if !raster.text_engine().has_fonts() {
+        return;
+    }
+    let mut style = TextStyle::default();
+    style.font_size = 24.0;
+    style.decoration =
+        TextDecorations::UNDERLINE | TextDecorations::LINE_THROUGH | TextDecorations::OVERLINE;
+    let baseline = 40.0f32;
+    let mut list = DisplayList::new();
+    list.push(DisplayItem::DrawText {
+        origin: Point::new(5.0, baseline),
+        text: "H".into(),
+        style,
+    });
+    let frame = raster.render(&list, Size::new(60.0, 60.0), Point::ZERO, 1.0, Color::WHITE);
+    // Underline sits below the baseline.
+    let below = (0..frame.width)
+        .flat_map(|x| (0..frame.height).map(move |y| (x, y)))
+        .filter(|&(x, y)| {
+            (y as f32) > baseline + 2.0 && pixel(&frame, x, y) != [255, 255, 255, 255]
+        })
+        .count();
+    assert!(below > 0, "underline should paint below the baseline");
+    // Overline sits above the glyph top.
+    let top_ink = (0..frame.height)
+        .any(|y| (0..frame.width).any(|x| pixel(&frame, x, y) != [255, 255, 255, 255]));
+    assert!(top_ink);
+}
+
+fn make_png(width: u32, height: u32, pixels: Vec<u8>) -> Vec<u8> {
+    let img = image::RgbaImage::from_raw(width, height, pixels).unwrap();
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        .unwrap();
+    out
+}
+
+#[test]
+fn decodes_png_and_renders_image() {
+    let rgba = vec![
+        255, 0, 0, 255, // (0,0) red
+        0, 255, 0, 255, // (1,0) green
+        0, 0, 255, 255, // (0,1) blue
+        255, 255, 255, 255, // (1,1) white
+    ];
+    let png = make_png(2, 2, rgba.clone());
+    let image = decode_image(&png).unwrap();
+    assert_eq!((image.width, image.height), (2, 2));
+    assert_eq!(image.pixels, rgba);
+    assert!(image.is_valid());
+    assert!(image.estimated_bytes() >= 16);
+
+    let pixmap = image.to_pixmap().unwrap();
+    assert_eq!((pixmap.width(), pixmap.height()), (2, 2));
+    let px = pixmap.pixel(0, 0).unwrap();
+    assert_eq!(
+        [px.red(), px.green(), px.blue(), px.alpha()],
+        [255, 0, 0, 255]
+    );
+
+    let mut raster = Rasterizer::new();
+    raster.insert_encoded_image(ImageId(7), &png).unwrap();
+    let mut list = DisplayList::new();
+    list.push(DisplayItem::DrawImage {
+        dest: Rect::new(0.0, 0.0, 4.0, 4.0),
+        image_id: ImageId(7),
+        sampling: ImageSampling::Nearest,
+    });
+    let frame = raster.render(&list, Size::new(4.0, 4.0), Point::ZERO, 1.0, Color::BLACK);
+    assert_eq!(pixel(&frame, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 2, 0), [0, 255, 0, 255]);
+    assert_eq!(pixel(&frame, 0, 2), [0, 0, 255, 255]);
+    assert_eq!(pixel(&frame, 2, 2), [255, 255, 255, 255]);
+
+    // Bilinear 1x1 image is uniform when stretched.
+    let one = decode_image(&make_png(1, 1, vec![10, 20, 30, 255])).unwrap();
+    raster.insert_image(ImageId(8), one);
+    let mut linear_list = DisplayList::new();
+    linear_list.push(DisplayItem::DrawImage {
+        dest: Rect::new(1.0, 1.0, 6.0, 6.0),
+        image_id: ImageId(8),
+        sampling: ImageSampling::Linear,
+    });
+    let frame = raster.render(
+        &linear_list,
+        Size::new(10.0, 10.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    assert_eq!(pixel(&frame, 4, 4), [10, 20, 30, 255]);
+    assert_eq!(pixel(&frame, 0, 0), [255, 255, 255, 255]);
+}
+
+#[test]
+fn image_cache_lru_and_oversized_items() {
+    let img = |seed: u8| ImageData {
+        width: 4,
+        height: 4,
+        pixels: vec![seed; 4 * 4 * 4],
+    };
+    let one_size = img(1).estimated_bytes();
+    let budget = one_size * 2 + 16;
+    let mut cache = ImageCache::new(budget);
+    cache.insert(ImageId(1), img(1));
+    cache.insert(ImageId(2), img(2));
+    assert_eq!(cache.len(), 2);
+    // Touch 1 so 2 becomes least recently used.
+    assert!(cache.get(ImageId(1)).is_some());
+    cache.insert(ImageId(3), img(3));
+    assert_eq!(cache.len(), 2);
+    assert!(cache.peek(ImageId(2)).is_none(), "id 2 should be evicted");
+    assert!(cache.peek(ImageId(1)).is_some());
+    assert!(cache.peek(ImageId(3)).is_some());
+    assert!(cache.estimated_bytes() >= one_size);
+
+    // Replacing an id refreshes it.
+    cache.insert(ImageId(1), img(9));
+    assert_eq!(cache.peek(ImageId(1)).unwrap().pixels[0], 9);
+    assert!(cache.remove(ImageId(3)).is_some());
+    assert_eq!(cache.len(), 1);
+
+    // An item larger than the budget is dropped rather than evicting others.
+    let mut tiny = ImageCache::new(8);
+    tiny.insert(ImageId(5), img(5));
+    assert!(tiny.is_empty());
+    assert!(tiny.estimated_bytes() > 0);
+
+    cache.set_budget(0);
+    assert!(cache.is_empty());
+    cache.clear();
+    assert_eq!(cache.len(), 0);
+
+    // Repeated lookups (e.g. DrawImage every frame) must not grow bookkeeping
+    // without bound.
+    let mut hot = ImageCache::new(1024 * 1024);
+    hot.insert(ImageId(1), img(1));
+    hot.insert(ImageId(2), img(2));
+    for _ in 0..20_000 {
+        assert!(hot.get(ImageId(1)).is_some());
+        assert!(hot.get(ImageId(2)).is_some());
+    }
+    assert_eq!(hot.len(), 2);
+    assert!(
+        hot.estimated_bytes() < 32 * 1024,
+        "recency queue should stay compact: {} bytes",
+        hot.estimated_bytes()
+    );
+}
+
+#[test]
+fn decodes_jpeg_gif_and_webp() {
+    let rgba = vec![
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ];
+    let rgba_img = image::RgbaImage::from_raw(2, 2, rgba).unwrap();
+
+    let mut jpeg = Vec::new();
+    image::DynamicImage::ImageRgb8(image::DynamicImage::ImageRgba8(rgba_img.clone()).to_rgb8())
+        .write_to(&mut Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+        .unwrap();
+    let decoded_jpeg = decode_image(&jpeg).unwrap();
+    assert_eq!((decoded_jpeg.width, decoded_jpeg.height), (2, 2));
+    assert_eq!(decoded_jpeg.pixels.len(), 16);
+
+    // Minimal GIF89a: 1x1 transparent/black pixel.
+    const GIF_1X1: &[u8] = &[
+        71, 73, 70, 56, 57, 97, 1, 0, 1, 0, 128, 0, 0, 0, 0, 0, 255, 255, 255, 33, 249, 4, 1, 0, 0,
+        0, 0, 44, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 1, 68, 0, 59,
+    ];
+    let decoded_gif = decode_image(GIF_1X1).unwrap();
+    assert_eq!((decoded_gif.width, decoded_gif.height), (1, 1));
+    assert_eq!(decoded_gif.pixels.len(), 4);
+
+    // WebP encoding support depends on the encoder; verify decoding when the
+    // image crate can produce a WebP sample.
+    let mut webp = Vec::new();
+    if image::DynamicImage::ImageRgba8(rgba_img)
+        .write_to(&mut Cursor::new(&mut webp), image::ImageFormat::WebP)
+        .is_ok()
+    {
+        let decoded_webp = decode_image(&webp).unwrap();
+        assert_eq!((decoded_webp.width, decoded_webp.height), (2, 2));
+        assert_eq!(decoded_webp.pixels.len(), 16);
+    }
+}
+
+#[test]
+fn rejects_oversized_image_header_before_decode() {
+    // Craft a valid PNG signature + IHDR declaring 20000x20000.
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = if crc & 1 != 0 { 0xEDB8_8320 } else { 0 };
+                crc = (crc >> 1) ^ mask;
+            }
+        }
+        !crc
+    }
+    // Start from a valid 1x1 PNG and patch the IHDR dimensions + CRC so the
+    // rest of the stream stays structurally valid.
+    let mut png = make_png(1, 1, vec![0, 0, 0, 255]);
+    png[16..20].copy_from_slice(&20_000u32.to_be_bytes());
+    png[20..24].copy_from_slice(&20_000u32.to_be_bytes());
+    let crc = crc32(&png[12..29]);
+    png[29..33].copy_from_slice(&crc.to_be_bytes());
+
+    let err = decode_image(&png).unwrap_err();
+    assert!(matches!(err, GfxError::TooLarge(_)), "got {err:?}");
+
+    // Invalid and truncated bytes return errors instead of panicking.
+    assert!(decode_image(&[]).is_err());
+    assert!(decode_image(b"definitely not an image").is_err());
+    assert!(decode_image(&png[..12]).is_err());
+    assert!(decode_image(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0]).is_err());
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn decodes_simple_svg() {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##;
+    let image = decode_svg(svg, None, None).unwrap();
+    assert_eq!((image.width, image.height), (10, 10));
+    assert_eq!(&image.pixels[0..4], &[255, 0, 0, 255]);
+
+    let small = decode_svg(svg, Some(5), Some(5)).unwrap();
+    assert_eq!((small.width, small.height), (5, 5));
+    assert!(decode_svg(b"<not-svg", None, None).is_err());
+    // Intrinsic size above the dimension limit needs explicit downscaling.
+    let huge = br##"<svg xmlns="http://www.w3.org/2000/svg" width="20000" height="20000"><rect width="1" height="1" fill="red"/></svg>"##;
+    assert!(matches!(
+        decode_svg(huge, None, None),
+        Err(GfxError::TooLarge(_))
+    ));
+    let scaled = decode_svg(huge, Some(16), Some(16)).unwrap();
+    assert_eq!((scaled.width, scaled.height), (16, 16));
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn svg_does_not_load_external_file_hrefs() {
+    // Write a green PNG and reference it via a local path. Untrusted SVG must
+    // not read host files, so the <image> is skipped and the output stays
+    // fully transparent.
+    let png = make_png(2, 2, [0, 255, 0, 255].repeat(4));
+    let path = std::env::temp_dir().join(format!(
+        "browser-gfx-svg-href-{}-{}.png",
+        std::process::id(),
+        line!()
+    ));
+    std::fs::write(&path, &png).unwrap();
+    let href = path.to_string_lossy().replace('&', "&amp;");
+    let svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"><image href=\"{href}\" width=\"4\" height=\"4\"/></svg>"
+    );
+    let result = decode_svg(svg.as_bytes(), None, None);
+    let _ = std::fs::remove_file(&path);
+    let image = result.unwrap();
+    assert_eq!((image.width, image.height), (4, 4));
+    assert!(
+        image.pixels.chunks_exact(4).all(|p| p[3] == 0),
+        "external SVG href must not be loaded"
+    );
+}
+
+#[cfg(not(feature = "svg"))]
+#[test]
+fn svg_disabled_returns_unsupported() {
+    let err = decode_svg(b"<svg/>", None, None).unwrap_err();
+    assert!(matches!(err, GfxError::Unsupported(_)));
+}
+
+#[test]
+fn render_to_png_produces_valid_signature() {
+    let mut list = DisplayList::new();
+    list.push(fill(Rect::new(0.0, 0.0, 4.0, 4.0), Color::rgb(12, 34, 56)));
+    let mut raster = Rasterizer::new();
+    let png = raster
+        .render_to_png(&list, Size::new(8.0, 8.0), Point::ZERO, 1.0, Color::WHITE)
+        .unwrap();
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(png.len() > 20);
+
+    // Empty/invalid viewport yields a rasterization error, not a panic.
+    assert!(
+        raster
+            .render_to_png(&list, Size::ZERO, Point::ZERO, 1.0, Color::WHITE)
+            .is_err()
+    );
+}
+
+#[test]
+fn tiles_render_correct_subregions() {
+    let mut list = DisplayList::new();
+    list.push(fill(Rect::new(5.0, 5.0, 5.0, 5.0), Color::rgb(255, 0, 0)));
+    let mut raster = Rasterizer::new();
+    let tile00 = raster.render_tile(&list, 0, 0, 8, 1.0, Point::ZERO);
+    assert_eq!((tile00.width, tile00.height), (8, 8));
+    assert_eq!(pixel(&tile00, 6, 6), [255, 0, 0, 255]);
+    assert_eq!(pixel(&tile00, 1, 1), [255, 255, 255, 255]);
+
+    let tile10 = raster.render_tile(&list, 1, 0, 8, 1.0, Point::ZERO);
+    assert_eq!(pixel(&tile10, 0, 5), [255, 0, 0, 255]);
+    assert_eq!(pixel(&tile10, 3, 5), [255, 255, 255, 255]);
+    assert!(raster.stats().tiles_rendered >= 2);
+
+    let far = raster.render_tile(&list, 100_000_000, 0, 8, 1.0, Point::ZERO);
+    assert_eq!((far.width, far.height), (8, 8));
+    assert_eq!(pixel(&far, 0, 0), [255, 255, 255, 255]);
+}
+
+#[test]
+fn degenerate_inputs_do_not_panic() {
+    let mut list = DisplayList::new();
+    let nan = f32::NAN;
+    let inf = f32::INFINITY;
+    list.push(fill(Rect::new(nan, 0.0, 10.0, 10.0), Color::BLACK));
+    list.push(fill(Rect::new(0.0, inf, 10.0, 10.0), Color::BLACK));
+    list.push(fill(Rect::new(0.0, 0.0, -5.0, 10.0), Color::BLACK));
+    list.push(fill(Rect::new(0.0, 0.0, 0.0, 0.0), Color::BLACK));
+    list.push(DisplayItem::PushClip {
+        rect: Rect::new(nan, nan, nan, nan),
+        border_radius: BorderRadii::uniform(nan),
+    });
+    list.push(DisplayItem::PushOpacity { alpha: nan });
+    list.push(DisplayItem::PushTransform {
+        matrix: Affine2D::new(nan, nan, nan, nan, nan, nan),
+    });
+    list.push(DisplayItem::StrokeBorder {
+        rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+        widths: EdgeSizes::new(nan, -1.0, inf, 0.0),
+        colors: BorderColors::uniform(Color::BLACK),
+        styles: BorderStyles::uniform(BorderLineStyle::Dashed),
+        radii: BorderRadii::uniform(nan),
+    });
+    list.push(DisplayItem::BoxShadow {
+        rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+        offset: Point::new(nan, inf),
+        blur: nan,
+        spread: inf,
+        color: Color::rgba(0, 0, 0, 128),
+        inset: false,
+    });
+    list.push(DisplayItem::DrawText {
+        origin: Point::new(nan, nan),
+        text: "bad origin".into(),
+        style: TextStyle::default(),
+    });
+    let mut bad_style = TextStyle::default();
+    bad_style.font_size = nan;
+    list.push(DisplayItem::DrawText {
+        origin: Point::ZERO,
+        text: "bad size".into(),
+        style: bad_style,
+    });
+    list.push(DisplayItem::DrawText {
+        origin: Point::new(1.0, 20.0),
+        text: String::new(),
+        style: TextStyle::default(),
+    });
+    list.push(DisplayItem::DrawImage {
+        dest: Rect::new(0.0, 0.0, -1.0, 10.0),
+        image_id: ImageId(999),
+        sampling: ImageSampling::Linear,
+    });
+    list.push(DisplayItem::DrawImage {
+        dest: Rect::new(0.0, 0.0, 10.0, 10.0),
+        image_id: ImageId(999),
+        sampling: ImageSampling::Nearest,
+    });
+    list.push(DisplayItem::PopTransform);
+    list.push(DisplayItem::PopOpacity);
+    list.push(DisplayItem::PopClip);
+    list.push(DisplayItem::PopClip);
+    list.push(DisplayItem::PopTransform);
+    list.push(DisplayItem::PopOpacity);
+
+    let mut raster = Rasterizer::new();
+    let frame = raster.render(
+        &list,
+        Size::new(40.0, 40.0),
+        Point::new(nan, inf),
+        nan,
+        Color::WHITE,
+    );
+    assert!(frame.is_valid());
+    assert_eq!((frame.width, frame.height), (40, 40));
+
+    // Invalid viewports / oversized frames return valid blank frames.
+    let empty = raster.render(&list, Size::new(nan, 10.0), Point::ZERO, 1.0, Color::WHITE);
+    assert!(empty.is_valid());
+    assert_eq!((empty.width, empty.height), (0, 0));
+    let huge = raster.render(
+        &list,
+        Size::new(100_000.0, 100_000.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    assert!(huge.is_valid());
+    assert_eq!((huge.width, huge.height), (0, 0));
+    let zero_tile = raster.render_tile(&list, 0, 0, 0, 1.0, Point::ZERO);
+    assert_eq!((zero_tile.width, zero_tile.height), (0, 0));
+}
+
+#[test]
+fn glyph_cache_budget_and_trim_memory() {
+    let mut raster = Rasterizer::with_limits(1024 * 1024, 1);
+    if !raster.text_engine().has_fonts() {
+        return;
+    }
+    let mut list = DisplayList::new();
+    let mut style = TextStyle::default();
+    style.font_size = 32.0;
+    list.push(DisplayItem::DrawText {
+        origin: Point::new(2.0, 40.0),
+        text: "WWWWWW".into(),
+        style,
+    });
+    let frame = raster.render(
+        &list,
+        Size::new(200.0, 60.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    assert!(frame.is_valid());
+    // Budget of 1 byte forces the glyph cache to be flushed.
+    assert!(raster.glyph_cache_bytes() <= 1);
+    assert!(raster.stats().glyph_cache_evictions >= 1);
+    assert!(raster.estimated_bytes() > 0);
+
+    let _ = raster.render(
+        &list,
+        Size::new(200.0, 60.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    raster.trim_memory();
+    assert_eq!(raster.glyph_cache_bytes(), 0);
+    assert_eq!(raster.stats().last_frame_bytes, 0);
+}
+
+#[test]
+fn canvas_backend_trait_is_object_safe() {
+    let mut backend: Box<dyn CanvasBackend> = Box::new(Rasterizer::new());
+    let mut list = DisplayList::new();
+    list.push(fill(Rect::new(0.0, 0.0, 4.0, 4.0), Color::rgb(1, 2, 3)));
+    let frame = backend.render(&list, Size::new(4.0, 4.0), Point::ZERO, 1.0, Color::WHITE);
+    assert_eq!(pixel(&frame, 1, 1), [1, 2, 3, 255]);
+    backend.trim_memory();
+}
+
+#[test]
+fn offscreen_text_and_primitives_are_culled() {
+    let mut raster = Rasterizer::new();
+    let mut style = TextStyle::default();
+    style.font_size = 20.0;
+    let mut list = DisplayList::new();
+    list.push(DisplayItem::DrawText {
+        origin: Point::new(100_000.0, 100_000.0),
+        text: "offscreen".into(),
+        style: style.clone(),
+    });
+    list.push(DisplayItem::DrawText {
+        origin: Point::new(-100_000.0, 10.0),
+        text: "offscreen left".into(),
+        style: style.clone(),
+    });
+    list.push(fill(
+        Rect::new(100_000.0, 100_000.0, 10.0, 10.0),
+        Color::rgb(255, 0, 0),
+    ));
+    list.push(DisplayItem::DrawImage {
+        dest: Rect::new(100_000.0, 100_000.0, 10.0, 10.0),
+        image_id: ImageId(1234),
+        sampling: ImageSampling::Nearest,
+    });
+    list.push(fill(
+        Rect::new(10.0, 10.0, 10.0, 10.0),
+        Color::rgb(0, 255, 0),
+    ));
+    let frame = raster.render(&list, Size::new(50.0, 50.0), Point::ZERO, 1.0, Color::WHITE);
+    assert_eq!(pixel(&frame, 15, 15), [0, 255, 0, 255]);
+    assert_eq!(pixel(&frame, 2, 2), [255, 255, 255, 255]);
+    let stats = raster.stats();
+    assert_eq!(stats.text_runs, 0, "offscreen text should be culled");
+    assert_eq!(stats.images_drawn, 0, "offscreen image should be culled");
+}
+
+#[test]
+fn performance_sanity_800x600_many_items() {
+    let mut list = DisplayList::with_capacity(160);
+    for i in 0..100u32 {
+        let x = (i % 10) as f32 * 75.0;
+        let y = (i / 10) as f32 * 55.0;
+        list.push(fill(
+            Rect::new(x, y, 70.0, 50.0),
+            Color::rgba((i * 17) as u8, 80, 200, 200),
+        ));
+    }
+    let mut style = TextStyle::default();
+    style.font_size = 14.0;
+    style.color = Color::BLACK;
+    for i in 0..20u32 {
+        list.push(DisplayItem::DrawText {
+            origin: Point::new(10.0 + (i % 4) as f32 * 190.0, 30.0 + (i / 4) as f32 * 110.0),
+            text: format!("Rendering item {i} — 日本語"),
+            style: style.clone(),
+        });
+    }
+    let mut raster = Rasterizer::new();
+    let start = Instant::now();
+    let frame = raster.render(
+        &list,
+        Size::new(800.0, 600.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    let elapsed = start.elapsed();
+    assert!(frame.is_valid());
+    assert_eq!((frame.width, frame.height), (800, 600));
+    eprintln!("800x600 render with 100 rects + 20 text items: {elapsed:?}");
+}

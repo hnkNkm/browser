@@ -10,6 +10,7 @@ description = "Ad and tracker filter parser and fast request matcher"
 browser-common.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

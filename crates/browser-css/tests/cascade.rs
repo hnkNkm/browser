@@ -1,0 +1,903 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::Arc;
+
+use browser_common::{Color, EdgeSizes, MemoryUsage, NodeId};
+use browser_css::*;
+use browser_dom::DomTree;
+
+fn make_dom() -> (DomTree, NodeId, NodeId) {
+    let mut dom = DomTree::new();
+    let html = dom.create_element("html");
+    let head = dom.create_element("head");
+    let body = dom.create_element("body");
+    dom.append_child(NodeId::ROOT, html);
+    dom.append_child(html, head);
+    dom.append_child(html, body);
+    (dom, html, body)
+}
+
+fn add(dom: &mut DomTree, parent: NodeId, tag: &str, attrs: &[(&str, &str)]) -> NodeId {
+    let id = dom.create_element(tag);
+    for (k, v) in attrs {
+        dom.set_attribute(id, k, v);
+    }
+    dom.append_child(parent, id);
+    id
+}
+
+fn add_text(dom: &mut DomTree, parent: NodeId, text: &str) -> NodeId {
+    let t = dom.create_text(text);
+    dom.append_child(parent, t);
+    t
+}
+
+fn compute(dom: &DomTree, css: &str) -> StyleTree {
+    let sheet = parse_stylesheet(css, Origin::Author);
+    let media = MediaContext::default();
+    compute_styles(dom, &[sheet], &media)
+}
+
+fn compute_ctx(dom: &DomTree, css: &str, media: &MediaContext) -> StyleTree {
+    let sheet = parse_stylesheet(css, Origin::Author);
+    compute_styles(dom, &[sheet], media)
+}
+
+fn ua_only(dom: &DomTree) -> StyleTree {
+    let media = MediaContext::default();
+    build_doc_tree(dom, &media)
+}
+
+fn build_doc_tree(dom: &DomTree, media: &MediaContext) -> StyleTree {
+    let sheets = build_document_stylesheets(dom, &[], "", media);
+    compute_styles(dom, &sheets, media)
+}
+
+fn px(lv: &LengthValue) -> Option<f32> {
+    match lv {
+        LengthValue::Px(p) => Some(*p),
+        _ => None,
+    }
+}
+
+fn approx(a: f32, b: f32) {
+    assert!((a - b).abs() < 0.01, "expected {b}, got {a}");
+}
+
+#[test]
+fn ua_defaults_for_common_elements() {
+    let (mut dom, html, body) = make_dom();
+    let h1 = add(&mut dom, body, "h1", &[]);
+    let p = add(&mut dom, body, "p", &[]);
+    let ul = add(&mut dom, body, "ul", &[]);
+    let li = add(&mut dom, ul, "li", &[]);
+    let ol = add(&mut dom, body, "ol", &[]);
+    let table = add(&mut dom, body, "table", &[]);
+    let thead = add(&mut dom, table, "thead", &[]);
+    let tbody = add(&mut dom, table, "tbody", &[]);
+    let tr = add(&mut dom, tbody, "tr", &[]);
+    let td = add(&mut dom, tr, "td", &[]);
+    let th = add(&mut dom, tr, "th", &[]);
+    let a = add(&mut dom, body, "a", &[("href", "https://x")]);
+    let b = add(&mut dom, body, "b", &[]);
+    let i = add(&mut dom, body, "i", &[]);
+    let pre = add(&mut dom, body, "pre", &[]);
+    let code = add(&mut dom, body, "code", &[]);
+    let img = add(&mut dom, body, "img", &[]);
+    let input = add(&mut dom, body, "input", &[("type", "text")]);
+    let hidden_input = add(&mut dom, body, "input", &[("type", "hidden")]);
+    let button = add(&mut dom, body, "button", &[]);
+    let textarea = add(&mut dom, body, "textarea", &[]);
+    let script = add(&mut dom, body, "script", &[]);
+    let style = add(&mut dom, body, "style", &[]);
+    let br = add(&mut dom, body, "br", &[]);
+    let small = add(&mut dom, body, "small", &[]);
+    let sub = add(&mut dom, body, "sub", &[]);
+
+    let tree = ua_only(&dom);
+    let st = |n: NodeId| tree.get(n).unwrap().as_ref();
+
+    assert_eq!(st(html).display(), Display::Block);
+    assert_eq!(st(body).display(), Display::Block);
+    assert_eq!(px(&st(body).margin().top), Some(8.0));
+    assert_eq!(px(&st(body).margin().left), Some(8.0));
+    approx(st(body).font_size(), 16.0);
+
+    assert_eq!(st(h1).display(), Display::Block);
+    approx(st(h1).font_size(), 32.0);
+    assert_eq!(st(h1).font_weight(), 700);
+    approx(px(&st(h1).margin().top).unwrap(), 21.44);
+
+    assert_eq!(st(p).display(), Display::Block);
+    approx(px(&st(p).margin().top).unwrap(), 16.0);
+    approx(px(&st(p).margin().bottom).unwrap(), 16.0);
+
+    assert_eq!(st(ul).display(), Display::Block);
+    approx(px(&st(ul).padding().left).unwrap(), 40.0);
+    assert_eq!(st(ul).inherited.list_style_type, ListStyleType::Disc);
+    assert_eq!(st(li).display(), Display::ListItem);
+    assert_eq!(st(ol).inherited.list_style_type, ListStyleType::Decimal);
+
+    assert_eq!(st(table).display(), Display::Table);
+    assert_eq!(
+        st(table).box_model.border_collapse,
+        BorderCollapse::Separate
+    );
+    assert_eq!(st(table).box_model.border_spacing, (2.0, 2.0));
+    assert_eq!(st(thead).display(), Display::TableHeaderGroup);
+    assert_eq!(st(tbody).display(), Display::TableRowGroup);
+    assert_eq!(st(tr).display(), Display::TableRow);
+    assert_eq!(st(td).display(), Display::TableCell);
+    assert_eq!(st(th).display(), Display::TableCell);
+    assert_eq!(st(th).font_weight(), 700);
+    assert_eq!(st(th).text_align(), TextAlign::Center);
+    approx(px(&st(td).padding().top).unwrap(), 1.0);
+
+    assert_eq!(st(a).color(), Color::rgb(0, 0, 0xee));
+    assert!(st(a).text_decoration().underline);
+    assert_eq!(st(b).font_weight(), 700);
+    assert_eq!(st(i).font_style(), FontStyle::Italic);
+    assert_eq!(st(pre).white_space(), WhiteSpace::Pre);
+    assert!(st(pre).font_family().iter().any(|f| f == "monospace"));
+    assert!(st(code).font_family().iter().any(|f| f == "monospace"));
+    assert_eq!(st(img).display(), Display::InlineBlock);
+    assert_eq!(st(br).display(), Display::Inline);
+
+    assert_eq!(st(input).display(), Display::InlineBlock);
+    assert_eq!(st(hidden_input).display(), Display::None);
+    assert_eq!(st(input).box_model.border_width.top, 1.0);
+    assert_eq!(st(input).box_model.border_style.top, BorderStyle::Solid);
+    assert_eq!(st(input).background_color(), Color::WHITE);
+    assert_eq!(st(button).background_color(), Color::rgb(0xef, 0xef, 0xef));
+    assert_eq!(st(textarea).white_space(), WhiteSpace::PreWrap);
+    assert!(st(textarea).font_family().iter().any(|f| f == "monospace"));
+    assert_eq!(st(script).display(), Display::None);
+    assert_eq!(st(style).display(), Display::None);
+
+    approx(st(small).font_size(), 12.8);
+    assert_eq!(st(sub).box_model.vertical_align, VerticalAlign::Sub);
+    assert_eq!(st(sub).display(), Display::Inline);
+}
+
+#[test]
+fn hidden_attribute_is_important() {
+    let (mut dom, _, body) = make_dom();
+    let d = add(&mut dom, body, "div", &[("hidden", "")]);
+    let age = add(&mut dom, body, "div", &[("hidden", "")]);
+    let normal = add(&mut dom, body, "div", &[]);
+    let sheet_prop = parse_stylesheet(
+        "div { display: block; } #age { display: grid; }",
+        Origin::Author,
+    );
+    let sheet_blk = parse_stylesheet("#age { display: flex; }", Origin::Blocker);
+    let media = MediaContext::default();
+    let sheets = build_document_stylesheets(&dom, &[], "", &media);
+    let mut all = sheets;
+    all.push(sheet_prop);
+    all.push(sheet_blk);
+    let tree = compute_styles(&dom, &all, &media);
+    assert_eq!(tree.get(d).unwrap().display(), Display::None);
+    assert_eq!(tree.get(age).unwrap().display(), Display::None);
+    assert_eq!(tree.get(normal).unwrap().display(), Display::Block);
+}
+
+#[test]
+fn cascade_specificity_source_order_and_inline() {
+    let (mut dom, _, body) = make_dom();
+    let p = add(
+        &mut dom,
+        body,
+        "p",
+        &[("id", "id"), ("class", "x"), ("style", "color: purple")],
+    );
+    let p2 = add(&mut dom, body, "p", &[("class", "x")]);
+    let p3 = add(&mut dom, body, "p", &[]);
+    let css = "p { color: red; } .x { color: green; } #id { color: blue; } p { color: yellow; }";
+    let tree = compute(&dom, css);
+    // Inline normal beats all stylesheet normal rules.
+    assert_eq!(tree.get(p).unwrap().color(), Color::hex(0x800080));
+    assert_eq!(tree.get(p2).unwrap().color(), Color::rgb(0, 128, 0));
+    assert_eq!(tree.get(p3).unwrap().color(), Color::rgb(255, 255, 0));
+}
+
+#[test]
+fn important_vs_inline_and_origins_and_blocker() {
+    let (mut dom, _, body) = make_dom();
+    let inline_normal = add(
+        &mut dom,
+        body,
+        "div",
+        &[("id", "a"), ("style", "display: inline")],
+    );
+    let inline_imp = add(
+        &mut dom,
+        body,
+        "div",
+        &[("id", "b"), ("style", "display: inline !important")],
+    );
+    let blocker_target = add(&mut dom, body, "div", &[("id", "ad")]);
+    let blocker_normal = add(
+        &mut dom,
+        body,
+        "div",
+        &[("id", "cosmetic"), ("class", "ad")],
+    );
+    let user_target = add(&mut dom, body, "div", &[("id", "u")]);
+
+    let author = parse_stylesheet(
+        "#a { display: block !important; } #b { display: flex !important; } \
+         #ad { display: block !important; } #cosmetic { display: block; } #u { color: red; }",
+        Origin::Author,
+    );
+    let blocker = parse_stylesheet(
+        "#ad { display: none !important; } .ad { display: none; }",
+        Origin::Blocker,
+    );
+    let user = parse_stylesheet("#u { color: blue; }", Origin::User);
+    let media = MediaContext::default();
+    let tree = compute_styles(&dom, &[user, author, blocker], &media);
+    // Stylesheet important beats inline normal.
+    assert_eq!(tree.get(inline_normal).unwrap().display(), Display::Block);
+    // Inline important beats stylesheet important.
+    assert_eq!(tree.get(inline_imp).unwrap().display(), Display::Inline);
+    // Blocker !important beats author !important.
+    assert_eq!(tree.get(blocker_target).unwrap().display(), Display::None);
+    // Blocker normal beats author normal.
+    assert_eq!(tree.get(blocker_normal).unwrap().display(), Display::None);
+    // Author normal beats user normal.
+    assert_eq!(
+        tree.get(user_target).unwrap().color(),
+        Color::rgb(255, 0, 0)
+    );
+}
+
+#[test]
+fn layers_cascade_order() {
+    let (mut dom, _, body) = make_dom();
+    let a = add(&mut dom, body, "div", &[("class", "a")]);
+    let b = add(&mut dom, body, "div", &[("class", "b")]);
+    let c = add(&mut dom, body, "div", &[("class", "c")]);
+    let d = add(&mut dom, body, "div", &[("class", "d")]);
+
+    // Layered normal loses to unlayered normal.
+    let tree = compute(
+        &dom,
+        "@layer base { .a { color: red; } } .a { color: green; }",
+    );
+    assert_eq!(tree.get(a).unwrap().color(), Color::rgb(0, 128, 0));
+
+    // Layer order beats specificity for normal rules (later layer wins).
+    let css = "@layer base, theme; @layer base { #x { color: red; } } @layer theme { .b { color: blue; } }";
+    let (mut dom2, _, body2) = make_dom();
+    let bx = add(&mut dom2, body2, "div", &[("id", "x"), ("class", "b")]);
+    let tree = compute(&dom2, css);
+    assert_eq!(tree.get(bx).unwrap().color(), Color::rgb(0, 0, 255));
+
+    // Important layer order is reversed; layered important beats unlayered important.
+    let css = "@layer base, theme; @layer base { .c { color: red !important; } } \
+               @layer theme { #y { color: blue !important; } } .c { color: green !important; }";
+    let (mut dom3, _, body3) = make_dom();
+    let cy = add(&mut dom3, body3, "div", &[("id", "y"), ("class", "c")]);
+    let tree = compute(&dom3, css);
+    assert_eq!(tree.get(cy).unwrap().color(), Color::rgb(255, 0, 0));
+
+    // Nested layer registers a distinct layer after its parent.
+    let css = "@layer outer { @layer inner { .d { color: teal; } } .d { color: orange; } }";
+    let tree = compute(&dom, css);
+    // outer.inner (rank 1) beats rules directly in outer (rank 0) under our order.
+    assert_eq!(tree.get(d).unwrap().color(), Color::rgb(0, 128, 128));
+    let _ = (b, c);
+}
+
+#[test]
+fn inheritance_and_wide_keywords() {
+    let (mut dom, _, body) = make_dom();
+    let parent = add(&mut dom, body, "div", &[("class", "parent")]);
+    let child = add(&mut dom, parent, "div", &[("class", "child")]);
+    let grand = add(&mut dom, child, "span", &[("class", "grand")]);
+    let inherit_display = add(&mut dom, parent, "span", &[("class", "disp-inherit")]);
+    let initial_inh = add(&mut dom, child, "div", &[("class", "init")]);
+    let unset_inh = add(&mut dom, child, "div", &[("class", "unset")]);
+
+    let css = ".parent { color: rgb(1, 2, 3); text-align: center; display: flex; } \
+               .child { text-align: initial; display: block; } \
+               .grand { color: inherit; } \
+               .disp-inherit { display: inherit; } \
+               .init { text-align: initial; } \
+               .unset { text-align: unset; }";
+
+    let tree = compute(&dom, css);
+    let pst = tree.get(parent).unwrap().as_ref();
+    assert_eq!(pst.color(), Color::rgb(1, 2, 3));
+    // Inherited from parent.
+    assert_eq!(tree.get(child).unwrap().color(), Color::rgb(1, 2, 3));
+    assert_eq!(tree.get(grand).unwrap().color(), Color::rgb(1, 2, 3));
+    // text-align initial on child -> start; grand does not set it -> inherits start.
+    assert_eq!(tree.get(child).unwrap().text_align(), TextAlign::Start);
+    assert_eq!(tree.get(grand).unwrap().text_align(), TextAlign::Start);
+    // Non-inherited property with inherit keyword copies parent's computed value.
+    assert_eq!(tree.get(inherit_display).unwrap().display(), Display::Flex);
+    // initial resets inherited property at parent level.
+    assert_eq!(
+        tree.get(initial_inh).unwrap().text_align(),
+        TextAlign::Start
+    );
+    // unset on inherited property means inherit.
+    assert_eq!(tree.get(unset_inh).unwrap().text_align(), TextAlign::Start);
+
+    // Inherit of non-inherited property on child of block.
+    let (mut dom2, _, body2) = make_dom();
+    let blk = add(&mut dom2, body2, "div", &[]);
+    let kid = add(&mut dom2, blk, "span", &[("style", "display: inherit")]);
+    let init = add(&mut dom2, blk, "div", &[("style", "display: initial")]);
+    let unset = add(&mut dom2, blk, "span", &[("style", "display: unset")]);
+    let ua = parse_stylesheet(default_ua_css(), Origin::UserAgent);
+    let tree = compute_styles(&dom2, &[ua], &MediaContext::default());
+    assert_eq!(tree.get(kid).unwrap().display(), Display::Block);
+    assert_eq!(tree.get(init).unwrap().display(), Display::Inline);
+    assert_eq!(tree.get(unset).unwrap().display(), Display::Inline);
+}
+
+#[test]
+fn units_em_rem_vw_vh_percent_calc() {
+    let (mut dom, html, body) = make_dom();
+    let div = add(&mut dom, body, "div", &[("id", "d")]);
+    let kid = add(&mut dom, div, "div", &[("id", "k")]);
+    let css = "html { font-size: 20px; } \
+               body { font-size: 1.5rem; } \
+               #d { font-size: 2em; margin-left: 2em; width: 50vw; height: 10vh; \
+                    min-width: calc(2em + 10px); max-width: calc(100% - 20px); \
+                    padding: 10%; } \
+               #k { font-size: 150%; }";
+    let tree = compute(&dom, css);
+    let h = tree.get(html).unwrap();
+    approx(h.font_size(), 20.0);
+    approx(tree.get(body).unwrap().font_size(), 30.0);
+    let d = tree.get(div).unwrap();
+    approx(d.font_size(), 60.0);
+    approx(px(&d.margin().left).unwrap(), 120.0);
+    assert_eq!(px(d.width()), Some(400.0));
+    assert_eq!(px(d.height()), Some(60.0));
+    // min-width calc resolves against element's own font-size (60px).
+    assert_eq!(px(&d.box_model.min_width), Some(130.0));
+    assert_eq!(
+        d.box_model.max_width,
+        LengthValue::Calc(CalcValue {
+            px: -20.0,
+            percent: 100.0
+        })
+    );
+    assert_eq!(d.padding().top, LengthValue::Percent(10.0));
+    assert_eq!(d.padding().left, LengthValue::Percent(10.0));
+    approx(tree.get(kid).unwrap().font_size(), 90.0);
+
+    // rem on root font-size resolves against initial 16px.
+    let (dom2, html2, _) = make_dom();
+    let tree2 = compute(&dom2, "html { font-size: 2rem; } body { font-size: 1rem; }");
+    approx(tree2.get(html2).unwrap().font_size(), 32.0);
+}
+
+#[test]
+fn current_color_and_invalid_values_fallback() {
+    let (mut dom, _, body) = make_dom();
+    let parent = add(&mut dom, body, "div", &[("style", "color: blue")]);
+    let child = add(&mut dom, parent, "div", &[("class", "c")]);
+    let css = ".c { color: red; border: 2px solid currentColor; background-color: currentcolor; width: calc(10px + nope); display: nonsense; font-size: -5px; }";
+    let tree = compute(&dom, css);
+    let c = tree.get(child).unwrap();
+    assert_eq!(c.color(), Color::rgb(255, 0, 0));
+    assert_eq!(c.box_model.border_color.top, Color::rgb(255, 0, 0));
+    assert_eq!(c.background_color(), Color::rgb(255, 0, 0));
+    assert_eq!(c.box_model.border_width.top, 2.0);
+    // Invalid values are ignored -> initial/inherited.
+    assert_eq!(c.width(), &LengthValue::Auto);
+    assert_eq!(c.display(), Display::Inline);
+    approx(c.font_size(), 16.0);
+
+    // Invalid color inherits parent color.
+    let (mut dom2, _, body2) = make_dom();
+    let p2 = add(&mut dom2, body2, "div", &[("style", "color: green")]);
+    let c2 = add(&mut dom2, p2, "div", &[("style", "color: notacolor")]);
+    let tree2 = compute(&dom2, "");
+    assert_eq!(tree2.get(c2).unwrap().color(), Color::rgb(0, 128, 0));
+}
+
+#[test]
+fn custom_properties_var_and_fallbacks() {
+    let (mut dom, _, body) = make_dom();
+    let div = add(&mut dom, body, "div", &[("id", "d")]);
+    let parent = add(&mut dom, body, "div", &[("class", "p")]);
+    let child = add(&mut dom, parent, "div", &[("class", "c")]);
+    let css = ":root { --main: #ff0000; --gap: 10px; } \
+               #d { color: var(--main); padding: var(--gap) calc(var(--gap) * 2); \
+                    border: var(--bw, 3px) solid var(--main); display: var(--display, block); } \
+               .p { --c: rgb(1, 2, 3); } .c { color: var(--c); }";
+    let tree = compute(&dom, css);
+    let d = tree.get(div).unwrap();
+    assert_eq!(d.color(), Color::rgb(255, 0, 0));
+    assert_eq!(px(&d.padding().top), Some(10.0));
+    assert_eq!(px(&d.padding().right), Some(20.0));
+    assert_eq!(px(&d.padding().bottom), Some(10.0));
+    assert_eq!(px(&d.padding().left), Some(20.0));
+    assert_eq!(d.box_model.border_width.top, 3.0);
+    assert_eq!(d.box_model.border_color.top, Color::rgb(255, 0, 0));
+    assert_eq!(d.display(), Display::Block);
+    // Inherited custom property.
+    assert_eq!(tree.get(child).unwrap().color(), Color::rgb(1, 2, 3));
+    assert_eq!(
+        tree.get(parent).unwrap().custom_property("--c").as_deref(),
+        Some("rgb(1, 2, 3)")
+    );
+}
+
+#[test]
+fn custom_property_nested_fallback_and_cycles() {
+    let (mut dom, _, body) = make_dom();
+    let parent = add(&mut dom, body, "div", &[("style", "color: blue")]);
+    let d = add(&mut dom, parent, "div", &[("id", "d")]);
+    let e = add(&mut dom, parent, "div", &[("id", "e")]);
+    let f = add(&mut dom, parent, "div", &[("id", "f")]);
+    let g = add(&mut dom, parent, "div", &[("id", "g")]);
+    let css = ":root { --a: var(--b, var(--c, purple)); --x: red; --X: blue; } \
+               #d { color: var(--a); } \
+               #e { --p: var(--q); --q: var(--p); color: var(--p, orange); } \
+               #f { --p: var(--q); --q: var(--p); color: var(--p); } \
+               #g { color: var(--x); padding: var(--missing); background-color: var(--X, yellow); background-color: var(--X); }";
+    let tree = compute(&dom, css);
+    // Nested fallback resolves to purple.
+    assert_eq!(tree.get(d).unwrap().color(), Color::rgb(128, 0, 128));
+    // Cycle with fallback -> fallback.
+    assert_eq!(tree.get(e).unwrap().color(), Color::rgb(255, 165, 0));
+    // Cycle without fallback -> invalid at computed-value time -> inherit parent.
+    assert_eq!(tree.get(f).unwrap().color(), Color::rgb(0, 0, 255));
+    // Custom property names are case-sensitive.
+    assert_eq!(tree.get(g).unwrap().color(), Color::rgb(255, 0, 0));
+    assert_eq!(
+        tree.get(g).unwrap().background_color(),
+        Color::rgb(0, 0, 255)
+    );
+    // Missing custom property without fallback leaves padding at initial 0.
+    assert_eq!(px(&tree.get(g).unwrap().padding().top), Some(0.0));
+}
+
+#[test]
+fn custom_property_depth_cap_is_bounded() {
+    let (mut dom, _, body) = make_dom();
+    let d = add(&mut dom, body, "div", &[("id", "d")]);
+    let mut css = String::from(":root {");
+    for i in 0..40 {
+        css.push_str(&format!("--v{i}: var(--v{});", i + 1));
+    }
+    css.push_str("--v40: red; } #d { color: var(--v0, teal); }");
+    let tree = compute(&dom, &css);
+    assert_eq!(tree.get(d).unwrap().color(), Color::rgb(0, 128, 128));
+    assert_eq!(StyleTree::estimated_bytes(&tree), tree.estimated_bytes());
+}
+
+#[test]
+fn pseudo_elements_are_separate_styles() {
+    let (mut dom, _, body) = make_dom();
+    let div = add(&mut dom, body, "div", &[("class", "box")]);
+    let plain = add(&mut dom, body, "div", &[]);
+    let css = ".box { color: green; display: flex; }                .box::before { content: \"hello\"; color: red; display: block; }                .box:after { content: \"!\"; font-weight: bold; }";
+    let tree = compute(&dom, css);
+    let el = tree.get(div).unwrap();
+    assert_eq!(el.display(), Display::Flex);
+    assert_eq!(el.color(), Color::rgb(0, 128, 0));
+    // Pseudo-element rules do not apply to the element itself.
+    assert_eq!(el.content(), &Content::Normal);
+
+    let before = tree.get_pseudo(div, PseudoElement::Before).unwrap();
+    assert_eq!(before.color(), Color::rgb(255, 0, 0));
+    assert_eq!(before.display(), Display::Block);
+    assert_eq!(before.content(), &Content::Text("hello".into()));
+    assert_eq!(before.pseudo, Some(PseudoElement::Before));
+    // Inherits font-size and other inherited values from the element.
+    approx(before.font_size(), 16.0);
+
+    let after = tree.get_pseudo(div, PseudoElement::After).unwrap();
+    assert_eq!(after.content(), &Content::Text("!".into()));
+    assert_eq!(after.font_weight(), 700);
+    assert_eq!(after.display(), Display::Inline);
+
+    assert!(tree.get_pseudo(plain, PseudoElement::Before).is_none());
+    assert_eq!(tree.pseudo_len(), 2);
+}
+
+#[test]
+fn presentational_hints_low_priority() {
+    let (mut dom, _, body) = make_dom();
+    dom.set_attribute(body, "bgcolor", "#ff0000");
+    dom.set_attribute(body, "align", "center");
+    let img = add(
+        &mut dom,
+        body,
+        "img",
+        &[("width", "120"), ("height", "50%")],
+    );
+    let img2 = add(&mut dom, body, "img", &[("width", "80")]);
+    let table = add(
+        &mut dom,
+        body,
+        "table",
+        &[("bgcolor", "blue"), ("border", "2")],
+    );
+    let td = add(&mut dom, table, "tr", &[]);
+    let cell = add(&mut dom, td, "td", &[("align", "right")]);
+
+    let author = parse_stylesheet(
+        "#override { width: 10px; } img { width: auto; }",
+        Origin::Author,
+    );
+    let media = MediaContext::default();
+    let ua = parse_stylesheet(default_ua_css(), Origin::UserAgent);
+    let tree = compute_styles(&dom, &[ua, author], &media);
+    assert_eq!(
+        tree.get(body).unwrap().background_color(),
+        Color::rgb(255, 0, 0)
+    );
+    assert_eq!(tree.get(body).unwrap().text_align(), TextAlign::Center);
+    // Author `img { width: auto }` overrides the width attribute hint.
+    assert_eq!(tree.get(img).unwrap().width(), &LengthValue::Auto);
+    assert_eq!(tree.get(img).unwrap().height(), &LengthValue::Percent(50.0));
+    assert_eq!(tree.get(img2).unwrap().width(), &LengthValue::Auto);
+    // Without overriding author rule, hint applies.
+    let tree2 = compute_styles_with_hints(&dom);
+    assert_eq!(px(tree2.get(img).unwrap().width()), Some(120.0));
+    assert_eq!(px(tree2.get(img2).unwrap().width()), Some(80.0));
+    assert_eq!(
+        tree2.get(table).unwrap().background_color(),
+        Color::rgb(0, 0, 255)
+    );
+    assert_eq!(tree2.get(table).unwrap().box_model.border_width.top, 2.0);
+    assert_eq!(
+        tree2.get(table).unwrap().box_model.border_style.top,
+        BorderStyle::Solid
+    );
+    assert_eq!(tree2.get(cell).unwrap().text_align(), TextAlign::Right);
+}
+
+fn compute_styles_with_hints(dom: &DomTree) -> StyleTree {
+    let media = MediaContext::default();
+    let ua = parse_stylesheet(default_ua_css(), Origin::UserAgent);
+    compute_styles(dom, &[ua], &media)
+}
+
+#[test]
+fn media_queries_evaluate_against_context() {
+    let (mut dom, _, body) = make_dom();
+    let wide = add(&mut dom, body, "div", &[("id", "wide")]);
+    let dark = add(&mut dom, body, "div", &[("id", "dark")]);
+    let screen = add(&mut dom, body, "div", &[("id", "screen")]);
+    let print = add(&mut dom, body, "div", &[("id", "print")]);
+    let unknown = add(&mut dom, body, "div", &[("id", "unknown")]);
+    let list = add(&mut dom, body, "div", &[("id", "list")]);
+    let css = "@media screen and (min-width: 600px) and (max-width: 1000px) { #wide { color: red } }                @media (prefers-color-scheme: dark) { #dark { color: white } }                @media screen { #screen { display: block } }                @media print { #print { display: block } }                @media (unknown-feature: 1) { #unknown { display: block } }                @media print, (min-height: 500px) { #list { display: block } }                @media not print { #dark { display: block } }";
+    let light = MediaContext::default();
+    let tree = compute_ctx(&dom, css, &light);
+    assert_eq!(tree.get(wide).unwrap().color(), Color::rgb(255, 0, 0));
+    assert_eq!(tree.get(dark).unwrap().color(), Color::BLACK);
+    assert_eq!(tree.get(screen).unwrap().display(), Display::Block);
+    assert_eq!(tree.get(print).unwrap().display(), Display::Inline);
+    assert_eq!(tree.get(unknown).unwrap().display(), Display::Inline);
+    assert_eq!(tree.get(list).unwrap().display(), Display::Block);
+    assert_eq!(tree.get(dark).unwrap().display(), Display::Block);
+
+    let dark_ctx = MediaContext {
+        viewport_width: 500.0,
+        viewport_height: 600.0,
+        prefers_dark: true,
+        prefers_reduced_motion: true,
+    };
+    let tree = compute_ctx(&dom, css, &dark_ctx);
+    assert_eq!(tree.get(wide).unwrap().color(), Color::BLACK);
+    assert_eq!(tree.get(dark).unwrap().color(), Color::WHITE);
+
+    let tiny = MediaContext {
+        viewport_width: 400.0,
+        viewport_height: 400.0,
+        ..MediaContext::default()
+    };
+    let tree = compute_ctx(&dom, css, &tiny);
+    assert_eq!(tree.get(list).unwrap().display(), Display::Inline);
+
+    // @media print rules are preserved by parsing and can be evaluated later.
+    let sheet = parse_stylesheet("@media print { p { color: red } }", Origin::Author);
+    assert_eq!(sheet.rules.len(), 1);
+    assert!(!sheet.rules[0].media.as_ref().unwrap().matches(&light));
+}
+
+#[test]
+fn supports_rules() {
+    let (mut dom, _, body) = make_dom();
+    let grid = add(&mut dom, body, "div", &[("id", "grid")]);
+    let bad = add(&mut dom, body, "div", &[("id", "bad")]);
+    let notbad = add(&mut dom, body, "div", &[("id", "notbad")]);
+    let combo = add(&mut dom, body, "div", &[("id", "combo")]);
+    let selector = add(&mut dom, body, "div", &[("id", "selector")]);
+    let css = "@supports (display: grid) { #grid { display: grid } }                @supports (display: bogus) { #bad { display: block } }                @supports not (display: bogus) { #notbad { display: block } }                @supports (display: grid) and (color: red) { #combo { display: flex } }                @supports selector(div > p) { #selector { display: block } }";
+    let tree = compute(&dom, css);
+    assert_eq!(tree.get(grid).unwrap().display(), Display::Grid);
+    assert_eq!(tree.get(bad).unwrap().display(), Display::Inline);
+    assert_eq!(tree.get(notbad).unwrap().display(), Display::Block);
+    assert_eq!(tree.get(combo).unwrap().display(), Display::Flex);
+    assert_eq!(tree.get(selector).unwrap().display(), Display::Block);
+}
+
+#[test]
+fn flex_and_grid_properties() {
+    let (mut dom, _, body) = make_dom();
+    let f1 = add(&mut dom, body, "div", &[("id", "f1")]);
+    let f2 = add(&mut dom, body, "div", &[("id", "f2")]);
+    let g = add(&mut dom, body, "div", &[("id", "g")]);
+    let css = "#f1 { display: flex; flex-direction: column-reverse; flex-wrap: wrap;                     justify-content: space-between; align-items: center; align-self: flex-end;                     align-content: space-around; flex: 1; order: 3; gap: 10px 20px; }                #f2 { flex: 2 3 100px; }                #g { display: grid; grid-template-columns: 1fr minmax(100px, 1fr) repeat(3, 20px 1fr) auto;                     grid-template-rows: repeat(auto-fit, 40px); grid-column: 1 / 3;                     grid-row: span 2; grid-auto-flow: column dense; }";
+    let tree = compute(&dom, css);
+    let st = tree.get(f1).unwrap();
+    assert_eq!(st.flex.direction, FlexDirection::ColumnReverse);
+    assert_eq!(st.flex.wrap, FlexWrap::Wrap);
+    assert_eq!(st.flex.justify_content, JustifyContent::SpaceBetween);
+    assert_eq!(st.flex.align_items, AlignItems::Center);
+    assert_eq!(st.flex.align_self, AlignSelf::FlexEnd);
+    assert_eq!(st.flex.grow, 1.0);
+    assert_eq!(st.flex.shrink, 1.0);
+    assert_eq!(st.flex.basis, LengthValue::Percent(0.0));
+    assert_eq!(st.flex.order, 3);
+    assert_eq!(px(&st.flex.row_gap), Some(10.0));
+    assert_eq!(px(&st.flex.column_gap), Some(20.0));
+
+    let st2 = tree.get(f2).unwrap();
+    assert_eq!(st2.flex.grow, 2.0);
+    assert_eq!(st2.flex.shrink, 3.0);
+    assert_eq!(px(&st2.flex.basis), Some(100.0));
+
+    let gs = tree.get(g).unwrap();
+    assert_eq!(gs.display(), Display::Grid);
+    assert_eq!(gs.grid.template_columns.len(), 4);
+    assert!(matches!(gs.grid.template_columns[0], GridTrack::Fr(_)));
+    assert!(matches!(
+        gs.grid.template_columns[1],
+        GridTrack::MinMax(_, _)
+    ));
+    assert!(matches!(
+        gs.grid.template_columns[2],
+        GridTrack::Repeat {
+            count: RepeatCount::Count(3),
+            ..
+        }
+    ));
+    assert!(matches!(gs.grid.template_columns[3], GridTrack::Auto));
+    assert_eq!(gs.grid.column_start, Some(GridLine::Line(1)));
+    assert_eq!(gs.grid.column_end, Some(GridLine::Line(3)));
+    assert_eq!(gs.grid.row_start, Some(GridLine::Span(2)));
+    assert_eq!(gs.grid.auto_flow, GridAutoFlow::ColumnDense);
+
+    // Defaults.
+    let (mut d2, _, b2) = make_dom();
+    let plain = add(&mut d2, b2, "div", &[]);
+    let t2 = compute(&d2, "");
+    let p = t2.get(plain).unwrap();
+    assert_eq!(p.flex.direction, FlexDirection::Row);
+    assert_eq!(p.flex.wrap, FlexWrap::Nowrap);
+    assert_eq!(p.flex.grow, 0.0);
+    assert_eq!(p.flex.shrink, 1.0);
+    assert_eq!(p.flex.basis, LengthValue::Auto);
+    assert_eq!(p.z_index(), None);
+    assert_eq!(p.opacity(), 1.0);
+    assert_eq!(p.box_sizing(), BoxSizing::ContentBox);
+    assert_eq!(p.box_model.border_width, EdgeSizes::ZERO);
+}
+
+#[test]
+fn border_width_keywords_and_default_medium() {
+    let (mut dom, _, body) = make_dom();
+    let solid = add(&mut dom, body, "div", &[("id", "solid")]);
+    let thin = add(&mut dom, body, "div", &[("id", "thin")]);
+    let thick = add(&mut dom, body, "div", &[("id", "thick")]);
+    let none = add(&mut dom, body, "div", &[("id", "none")]);
+    let css = "#solid { border-style: solid; }                #thin { border: thin solid red; }                #thick { border-style: solid; border-width: thick; }                #none { border: 5px solid red; border-top-style: none; border-left-style: hidden; }";
+    let tree = compute(&dom, css);
+    // Initial border-width is medium = 3px once a style is present.
+    assert_eq!(tree.get(solid).unwrap().box_model.border_width.top, 3.0);
+    assert_eq!(tree.get(solid).unwrap().box_model.border_width.left, 3.0);
+    assert_eq!(tree.get(thin).unwrap().box_model.border_width.top, 1.0);
+    assert_eq!(tree.get(thick).unwrap().box_model.border_width.bottom, 5.0);
+    let n = tree.get(none).unwrap();
+    assert_eq!(n.box_model.border_width.right, 5.0);
+    assert_eq!(n.box_model.border_width.bottom, 5.0);
+    assert_eq!(n.box_model.border_width.top, 0.0);
+    assert_eq!(n.box_model.border_width.left, 0.0);
+}
+
+#[test]
+fn text_and_table_properties_and_shorthands() {
+    let (mut dom, _, body) = make_dom();
+    let d = add(&mut dom, body, "div", &[("id", "d")]);
+    let css = "#d { font: italic bold 20px/1.5 \"DejaVu Sans\", sans-serif;                     text-decoration: underline line-through; text-transform: uppercase;                     letter-spacing: 0.1em; word-spacing: 4px;                     visibility: hidden; cursor: pointer; pointer-events: none;                     list-style: square; vertical-align: middle;                     border-collapse: collapse; border-spacing: 3px 5px; table-layout: fixed;                     text-align: justify; white-space: pre-wrap;                     background: #112233 url(bg.png) no-repeat; }";
+    let tree = compute(&dom, css);
+    let s = tree.get(d).unwrap();
+    assert_eq!(s.font_style(), FontStyle::Italic);
+    assert_eq!(s.font_weight(), 700);
+    approx(s.font_size(), 20.0);
+    assert_eq!(s.line_height(), LineHeight::Number(1.5));
+    assert_eq!(
+        s.font_family(),
+        &["DejaVu Sans".to_string(), "sans-serif".to_string()]
+    );
+    assert!(s.text_decoration().underline);
+    assert!(s.text_decoration().line_through);
+    assert!(!s.text_decoration().overline);
+    assert_eq!(s.inherited.text_transform, TextTransform::Uppercase);
+    approx(s.inherited.letter_spacing, 2.0);
+    approx(s.inherited.word_spacing, 4.0);
+    assert_eq!(s.visibility(), Visibility::Hidden);
+    assert_eq!(s.cursor(), Cursor::Pointer);
+    assert_eq!(s.pointer_events(), PointerEvents::None);
+    assert_eq!(s.inherited.list_style_type, ListStyleType::Square);
+    assert_eq!(s.box_model.vertical_align, VerticalAlign::Middle);
+    assert_eq!(s.box_model.border_collapse, BorderCollapse::Collapse);
+    assert_eq!(s.box_model.border_spacing, (3.0, 5.0));
+    assert_eq!(s.box_model.table_layout, TableLayout::Fixed);
+    assert_eq!(s.text_align(), TextAlign::Justify);
+    assert_eq!(s.white_space(), WhiteSpace::PreWrap);
+    assert_eq!(s.background_color(), Color::hex(0x112233));
+    assert_eq!(s.box_model.background_image.as_deref(), Some("url(bg.png)"));
+
+    // line-height percent and px, and shorthand/longhand ordering.
+    let (mut d2, _, b2) = make_dom();
+    let p = add(&mut d2, b2, "p", &[("id", "p")]);
+    let css = "#p { font-size: 20px; line-height: 150%; margin: 5px; margin-top: 12px; border: 1px solid red; border-top-width: 4px; }";
+    let t2 = compute(&d2, css);
+    let s2 = t2.get(p).unwrap();
+    assert_eq!(s2.line_height(), LineHeight::Px(30.0));
+    assert_eq!(px(&s2.margin().top), Some(12.0));
+    assert_eq!(px(&s2.margin().right), Some(5.0));
+    assert_eq!(s2.box_model.border_width.top, 4.0);
+    assert_eq!(s2.box_model.border_width.right, 1.0);
+}
+
+#[test]
+fn presentational_ua_sheet_is_cached_and_exposed() {
+    assert!(default_ua_css().contains("display: block"));
+    let (dom, _, _) = make_dom();
+    let media = MediaContext::default();
+    let s1 = build_document_stylesheets(&dom, &[], "", &media);
+    let s2 = build_document_stylesheets(&dom, &[], "", &media);
+    assert_eq!(s1.len(), 1);
+    assert_eq!(s2.len(), 1);
+    assert_eq!(s1[0].origin, Origin::UserAgent);
+    assert_eq!(s1[0].rules.len(), s2[0].rules.len());
+}
+
+#[test]
+fn build_document_stylesheets_order_and_style_media() {
+    let (mut dom, html, body) = make_dom();
+    let _ = html;
+    let normal = add(&mut dom, body, "style", &[]);
+    add_text(&mut dom, normal, "p { color: red }");
+    let printed = add(&mut dom, body, "style", &[("media", "print")]);
+    add_text(&mut dom, printed, "p { color: green }");
+    let matching = add(
+        &mut dom,
+        body,
+        "style",
+        &[("media", "screen and (min-width: 100px)")],
+    );
+    add_text(&mut dom, matching, "p { color: blue }");
+    let media = MediaContext::default();
+    let sheets = build_document_stylesheets(
+        &dom,
+        &[
+            (".ext { display: block }".to_string(), Origin::Author),
+            (".ext2 { display: flex }".to_string(), Origin::Author),
+        ],
+        ".ad { display: none !important }",
+        &media,
+    );
+    let origins: Vec<Origin> = sheets.iter().map(|s| s.origin).collect();
+    assert_eq!(
+        origins,
+        vec![
+            Origin::UserAgent,
+            Origin::Blocker,
+            Origin::Author,
+            Origin::Author,
+            Origin::Author,
+            Origin::Author,
+        ]
+    );
+    let p = add(&mut dom, body, "p", &[]);
+    let tree = compute_styles(&dom, &sheets, &media);
+    // Later style element matching media wins over earlier style element.
+    assert_eq!(tree.get(p).unwrap().color(), Color::rgb(0, 0, 255));
+}
+
+#[test]
+fn arc_sharing_and_memory_estimate() {
+    let (mut dom, _, body) = make_dom();
+    let mut divs = Vec::new();
+    for _ in 0..200 {
+        divs.push(add(&mut dom, body, "div", &[]));
+    }
+    let tree = compute(&dom, "body { color: rgb(1, 2, 3); }");
+    assert_eq!(
+        tree.len(),
+        dom.nodes()
+            .iter()
+            .filter(|n| { matches!(n.data, browser_dom::NodeData::Element(_)) })
+            .count()
+    );
+    assert_eq!(tree.iter().count(), tree.len());
+    assert!(!tree.is_empty());
+
+    let first = tree.get(divs[0]).unwrap();
+    let mut distinct_inh = std::collections::HashSet::new();
+    let mut distinct_box = std::collections::HashSet::new();
+    let mut distinct_flex = std::collections::HashSet::new();
+    let mut distinct_grid = std::collections::HashSet::new();
+    for d in &divs {
+        let s = tree.get(*d).unwrap();
+        distinct_inh.insert(Arc::as_ptr(&s.inherited) as usize);
+        distinct_box.insert(Arc::as_ptr(&s.box_model) as usize);
+        distinct_flex.insert(Arc::as_ptr(&s.flex) as usize);
+        distinct_grid.insert(Arc::as_ptr(&s.grid) as usize);
+    }
+    assert_eq!(distinct_inh.len(), 1);
+    assert_eq!(tree.get(divs[0]).unwrap().color(), Color::rgb(1, 2, 3));
+    assert_eq!(distinct_box.len(), 1);
+    assert_eq!(
+        Arc::as_ptr(&tree.get(body).unwrap().inherited),
+        Arc::as_ptr(&tree.get(divs[0]).unwrap().inherited)
+    );
+    assert_eq!(distinct_flex.len(), 1);
+    assert_eq!(distinct_grid.len(), 1);
+
+    // Style sharing: same box arc pointer across siblings.
+    assert!(Arc::ptr_eq(
+        &tree.get(divs[0]).unwrap().box_model,
+        &first.box_model
+    ));
+
+    let bytes = tree.estimated_bytes();
+    assert!(bytes > 0);
+    assert!(
+        bytes < dom.nodes().len() * 600 + 4096,
+        "estimate too large: {bytes}"
+    );
+    assert_eq!(MemoryUsage::estimated_bytes(&tree), bytes);
+    assert!(MemoryUsage::estimated_bytes(first.as_ref()) > 0);
+
+    // Fallback for unknown node.
+    assert!(tree.get(NodeId(999_999)).is_none());
+    let fallback = tree.style_for(NodeId(999_999));
+    assert_eq!(fallback.display(), Display::Inline);
+}
+
+#[test]
+fn inline_style_attribute_parsing() {
+    let (mut dom, _, body) = make_dom();
+    let d = add(
+        &mut dom,
+        body,
+        "div",
+        &[(
+            "style",
+            "color: red; display: grid; broken; margin: 1px 2px",
+        )],
+    );
+    let tree = compute(&dom, "div { color: blue; display: block; margin: 9px; }");
+    let s = tree.get(d).unwrap();
+    assert_eq!(s.color(), Color::rgb(255, 0, 0));
+    assert_eq!(s.display(), Display::Grid);
+    assert_eq!(px(&s.margin().top), Some(1.0));
+    assert_eq!(px(&s.margin().right), Some(2.0));
+}
+
+#[test]
+fn rule_count_cap_does_not_panic() {
+    let mut css = String::with_capacity(1_400_000);
+    for _ in 0..100_050 {
+        css.push_str("a{color:red}\n");
+    }
+    let sheet = parse_stylesheet(&css, Origin::Author);
+    assert_eq!(sheet.rules.len(), MAX_RULES);
+}

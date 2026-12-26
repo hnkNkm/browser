@@ -1,9 +1,38 @@
 #![forbid(unsafe_code)]
-//! Network stack: HTTP/HTTPS/file/about fetcher, cookies, cache and downloads.
-//!
-//! Planned modules: request pipeline, hyper client with rustls, decompression,
-//! HTTP L1/L2 cache, cookie store, redirect handling, download manager,
-//! cancellation propagation and `about:` internal pages.
+//! Network stack: HTTP/HTTPS/data/file/about fetcher, cookies, two-tier HTTP
+//! cache, CSP parsing, downloads and the pre-request ad/tracker blocker hook.
 
-/// Placeholder version marker for the crate skeleton.
-pub const CRATE_READY: bool = true;
+pub mod about;
+mod cache;
+mod client;
+mod config;
+pub mod cookies;
+pub mod csp;
+mod data_url;
+mod decompress;
+pub mod download;
+mod error;
+pub mod file_loader;
+mod request;
+mod transport;
+mod util;
+
+#[cfg(test)]
+mod tests;
+
+pub use about::{AboutContext, about_page};
+pub use cache::CacheStats;
+pub use client::NetClient;
+pub use config::{
+    DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_DISK_CACHE_BYTES, DEFAULT_MAX_DECOMPRESSED_BYTES,
+    DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_MEMORY_CACHE_BYTES,
+    DEFAULT_REQUEST_TIMEOUT_MS, NetConfig,
+};
+pub use cookies::{Cookie, CookieJar, SameSite};
+pub use csp::{CspPolicy, CspSource};
+pub use download::{
+    DownloadEvent, DownloadId, DownloadManager, DownloadState, DownloadStatusSnapshot,
+    sanitize_filename, unique_path,
+};
+pub use error::NetError;
+pub use request::{CancellationToken, FetchRequest, HttpMethod, ResourceResponse};

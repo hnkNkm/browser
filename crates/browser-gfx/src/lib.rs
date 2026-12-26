@@ -1,9 +1,31 @@
 #![forbid(unsafe_code)]
-//! Display list, software rasterizer, font shaping, glyph and image caches.
+//! Browser graphics layer: display list, software rasterizer, text shaping
+//! and measurement, glyph cache and decoded image caches.
 //!
-//! Planned modules (Milestone 1): display list items, tiny-skia rasterizer,
-//! cosmic-text shaping and glyph cache, image decode and LRU cache, optional
-//! SVG rasterization behind the default `svg` feature, frame presenter.
+//! Designed to be consumed by `browser-layout` (text measurement via
+//! [`TextEngine`]), `browser-engine` (building [`DisplayList`]s), `browser-ui`
+//! and `browser-app` (rendering frames / PNG output via [`Rasterizer`]).
+//!
+//! The rasterizer targets `tiny-skia` on the CPU, works headlessly without a
+//! display server and never requires X11/Wayland headers.
 
-/// Placeholder version marker for the crate skeleton.
-pub const CRATE_READY: bool = true;
+pub mod display_list;
+pub mod error;
+pub mod image;
+pub mod raster;
+pub mod text;
+
+pub use display_list::{
+    BorderColors, BorderLineStyle, BorderStyles, DisplayItem, DisplayList, EdgeColors, EdgeStyles,
+    ImageSampling,
+};
+pub use error::GfxError;
+pub use image::{
+    DEFAULT_IMAGE_CACHE_BYTES, ImageCache, ImageData, MAX_IMAGE_BYTES, MAX_IMAGE_DIMENSION,
+    decode_image, decode_svg,
+};
+pub use raster::{
+    CanvasBackend, DEFAULT_GLYPH_CACHE_BYTES, MAX_FRAME_DIMENSION, MAX_FRAME_PIXELS, RasterStats,
+    Rasterizer,
+};
+pub use text::{TextDecorations, TextEngine, TextMetrics, TextStyle};

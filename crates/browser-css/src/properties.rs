@@ -1,0 +1,2173 @@
+//! Parsing of CSS property values and application to computed style groups.
+
+use browser_common::{BorderRadii, Color, CornerRadii, EdgeSizes, NodeId};
+use browser_dom::DomTree;
+
+use crate::parser::Declaration;
+use crate::style::*;
+use crate::tokenizer::{Token, tokenize};
+use crate::values::{
+    LengthValue, ResolveContext, parse_color_tokens, parse_length_value, split_commas,
+    split_whitespace, tokens_to_string, trim_ws,
+};
+
+/// CSS-wide keyword.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Wide {
+    Inherit,
+    Initial,
+    Unset,
+}
+
+/// Recognise a single CSS-wide keyword.
+pub(crate) fn wide_keyword(toks: &[Token]) -> Option<Wide> {
+    let toks = trim_ws(toks);
+    let [Token::Ident(s)] = toks else {
+        return None;
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "inherit" => Some(Wide::Inherit),
+        "initial" => Some(Wide::Initial),
+        "unset" | "revert" => Some(Wide::Unset),
+        _ => None,
+    }
+}
+
+/// Whether the named property is inherited by default.
+pub(crate) fn is_inherited_property(name: &str) -> bool {
+    matches!(
+        name,
+        "color"
+            | "font"
+            | "font-family"
+            | "font-size"
+            | "font-weight"
+            | "font-style"
+            | "line-height"
+            | "text-align"
+            | "white-space"
+            | "letter-spacing"
+            | "word-spacing"
+            | "text-decoration"
+            | "text-transform"
+            | "visibility"
+            | "list-style"
+            | "list-style-type"
+            | "cursor"
+    )
+}
+
+/// Reset an inherited property to its initial value.
+pub(crate) fn reset_inherited(inherited: &mut InheritedStyle, name: &str) {
+    let d = InheritedStyle::default();
+    match name {
+        "color" => inherited.color = d.color,
+        "font" => {
+            inherited.font_family = d.font_family;
+            inherited.font_size = d.font_size;
+            inherited.font_weight = d.font_weight;
+            inherited.font_style = d.font_style;
+            inherited.line_height = d.line_height;
+        }
+        "font-family" => inherited.font_family = d.font_family,
+        "font-size" => inherited.font_size = d.font_size,
+        "font-weight" => inherited.font_weight = d.font_weight,
+        "font-style" => inherited.font_style = d.font_style,
+        "line-height" => inherited.line_height = d.line_height,
+        "text-align" => inherited.text_align = d.text_align,
+        "white-space" => inherited.white_space = d.white_space,
+        "letter-spacing" => inherited.letter_spacing = d.letter_spacing,
+        "word-spacing" => inherited.word_spacing = d.word_spacing,
+        "text-decoration" => inherited.text_decoration = d.text_decoration,
+        "text-transform" => inherited.text_transform = d.text_transform,
+        "visibility" => inherited.visibility = d.visibility,
+        "list-style" | "list-style-type" => inherited.list_style_type = d.list_style_type,
+        "cursor" => inherited.cursor = d.cursor,
+        _ => {}
+    }
+}
+
+/// Copy an inherited property from the parent's computed style (or reset to
+/// initial when there is no parent).
+pub(crate) fn inherit_inherited(
+    inherited: &mut InheritedStyle,
+    name: &str,
+    parent: Option<&ComputedStyle>,
+) {
+    match parent {
+        None => reset_inherited(inherited, name),
+        Some(p) => {
+            let pi = &p.inherited;
+            match name {
+                "color" => inherited.color = pi.color,
+                "font" => {
+                    inherited.font_family = pi.font_family.clone();
+                    inherited.font_size = pi.font_size;
+                    inherited.font_weight = pi.font_weight;
+                    inherited.font_style = pi.font_style;
+                    inherited.line_height = pi.line_height;
+                }
+                "font-family" => inherited.font_family = pi.font_family.clone(),
+                "font-size" => inherited.font_size = pi.font_size,
+                "font-weight" => inherited.font_weight = pi.font_weight,
+                "font-style" => inherited.font_style = pi.font_style,
+                "line-height" => inherited.line_height = pi.line_height,
+                "text-align" => inherited.text_align = pi.text_align,
+                "white-space" => inherited.white_space = pi.white_space,
+                "letter-spacing" => inherited.letter_spacing = pi.letter_spacing,
+                "word-spacing" => inherited.word_spacing = pi.word_spacing,
+                "text-decoration" => inherited.text_decoration = pi.text_decoration,
+                "text-transform" => inherited.text_transform = pi.text_transform,
+                "visibility" => inherited.visibility = pi.visibility,
+                "list-style" | "list-style-type" => inherited.list_style_type = pi.list_style_type,
+                "cursor" => inherited.cursor = pi.cursor,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Copy a non-inherited property from the parent's computed style.
+fn copy_from_parent(
+    name: &str,
+    box_m: &mut BoxModelStyle,
+    flex: &mut FlexStyle,
+    grid: &mut GridStyle,
+    parent: &ComputedStyle,
+) {
+    let pb = &parent.box_model;
+    let pf = &parent.flex;
+    let pg = &parent.grid;
+    match name {
+        "display" => box_m.display = pb.display,
+        "position" => box_m.position = pb.position,
+        "float" => box_m.float = pb.float,
+        "clear" => box_m.clear = pb.clear,
+        "width" => box_m.width = pb.width.clone(),
+        "height" => box_m.height = pb.height.clone(),
+        "min-width" => box_m.min_width = pb.min_width.clone(),
+        "min-height" => box_m.min_height = pb.min_height.clone(),
+        "max-width" => box_m.max_width = pb.max_width.clone(),
+        "max-height" => box_m.max_height = pb.max_height.clone(),
+        "margin" => box_m.margin = pb.margin.clone(),
+        "margin-top" => box_m.margin.top = pb.margin.top.clone(),
+        "margin-right" => box_m.margin.right = pb.margin.right.clone(),
+        "margin-bottom" => box_m.margin.bottom = pb.margin.bottom.clone(),
+        "margin-left" => box_m.margin.left = pb.margin.left.clone(),
+        "padding" => box_m.padding = pb.padding.clone(),
+        "padding-top" => box_m.padding.top = pb.padding.top.clone(),
+        "padding-right" => box_m.padding.right = pb.padding.right.clone(),
+        "padding-bottom" => box_m.padding.bottom = pb.padding.bottom.clone(),
+        "padding-left" => box_m.padding.left = pb.padding.left.clone(),
+        "border" => {
+            box_m.border_width = pb.border_width;
+            box_m.border_style = pb.border_style;
+            box_m.border_color = pb.border_color;
+        }
+        "border-top" => {
+            box_m.border_width.top = pb.border_width.top;
+            box_m.border_style.top = pb.border_style.top;
+            box_m.border_color.top = pb.border_color.top;
+        }
+        "border-right" => {
+            box_m.border_width.right = pb.border_width.right;
+            box_m.border_style.right = pb.border_style.right;
+            box_m.border_color.right = pb.border_color.right;
+        }
+        "border-bottom" => {
+            box_m.border_width.bottom = pb.border_width.bottom;
+            box_m.border_style.bottom = pb.border_style.bottom;
+            box_m.border_color.bottom = pb.border_color.bottom;
+        }
+        "border-left" => {
+            box_m.border_width.left = pb.border_width.left;
+            box_m.border_style.left = pb.border_style.left;
+            box_m.border_color.left = pb.border_color.left;
+        }
+        "border-width" => box_m.border_width = pb.border_width,
+        "border-style" => box_m.border_style = pb.border_style,
+        "border-color" => box_m.border_color = pb.border_color,
+        "border-top-width" => box_m.border_width.top = pb.border_width.top,
+        "border-right-width" => box_m.border_width.right = pb.border_width.right,
+        "border-bottom-width" => box_m.border_width.bottom = pb.border_width.bottom,
+        "border-left-width" => box_m.border_width.left = pb.border_width.left,
+        "border-top-style" => box_m.border_style.top = pb.border_style.top,
+        "border-right-style" => box_m.border_style.right = pb.border_style.right,
+        "border-bottom-style" => box_m.border_style.bottom = pb.border_style.bottom,
+        "border-left-style" => box_m.border_style.left = pb.border_style.left,
+        "border-top-color" => box_m.border_color.top = pb.border_color.top,
+        "border-right-color" => box_m.border_color.right = pb.border_color.right,
+        "border-bottom-color" => box_m.border_color.bottom = pb.border_color.bottom,
+        "border-left-color" => box_m.border_color.left = pb.border_color.left,
+        "border-radius" => box_m.border_radius = pb.border_radius,
+        "border-top-left-radius" => box_m.border_radius.top_left = pb.border_radius.top_left,
+        "border-top-right-radius" => box_m.border_radius.top_right = pb.border_radius.top_right,
+        "border-bottom-right-radius" => {
+            box_m.border_radius.bottom_right = pb.border_radius.bottom_right;
+        }
+        "border-bottom-left-radius" => {
+            box_m.border_radius.bottom_left = pb.border_radius.bottom_left;
+        }
+        "box-sizing" => box_m.box_sizing = pb.box_sizing,
+        "top" => box_m.top = pb.top.clone(),
+        "right" => box_m.right = pb.right.clone(),
+        "bottom" => box_m.bottom = pb.bottom.clone(),
+        "left" => box_m.left = pb.left.clone(),
+        "overflow" => {
+            box_m.overflow_x = pb.overflow_x;
+            box_m.overflow_y = pb.overflow_y;
+        }
+        "overflow-x" => box_m.overflow_x = pb.overflow_x,
+        "overflow-y" => box_m.overflow_y = pb.overflow_y,
+        "z-index" => box_m.z_index = pb.z_index,
+        "opacity" => box_m.opacity = pb.opacity,
+        "background" => {
+            box_m.background_color = pb.background_color;
+            box_m.background_image = pb.background_image.clone();
+        }
+        "background-color" => box_m.background_color = pb.background_color,
+        "background-image" => box_m.background_image = pb.background_image.clone(),
+        "vertical-align" => box_m.vertical_align = pb.vertical_align,
+        "pointer-events" => box_m.pointer_events = pb.pointer_events,
+        "content" => box_m.content = pb.content.clone(),
+        "border-collapse" => box_m.border_collapse = pb.border_collapse,
+        "border-spacing" => box_m.border_spacing = pb.border_spacing,
+        "table-layout" => box_m.table_layout = pb.table_layout,
+        "flex" => *flex = (**pf).clone(),
+        "flex-direction" => flex.direction = pf.direction,
+        "flex-wrap" => flex.wrap = pf.wrap,
+        "justify-content" => flex.justify_content = pf.justify_content,
+        "align-items" => flex.align_items = pf.align_items,
+        "align-self" => flex.align_self = pf.align_self,
+        "align-content" => flex.align_content = pf.align_content,
+        "flex-grow" => flex.grow = pf.grow,
+        "flex-shrink" => flex.shrink = pf.shrink,
+        "flex-basis" => flex.basis = pf.basis.clone(),
+        "order" => flex.order = pf.order,
+        "gap" => {
+            flex.row_gap = pf.row_gap.clone();
+            flex.column_gap = pf.column_gap.clone();
+        }
+        "row-gap" => flex.row_gap = pf.row_gap.clone(),
+        "column-gap" => flex.column_gap = pf.column_gap.clone(),
+        "grid-template-columns" => grid.template_columns = pg.template_columns.clone(),
+        "grid-template-rows" => grid.template_rows = pg.template_rows.clone(),
+        "grid-column" => {
+            grid.column_start = pg.column_start;
+            grid.column_end = pg.column_end;
+        }
+        "grid-row" => {
+            grid.row_start = pg.row_start;
+            grid.row_end = pg.row_end;
+        }
+        "grid-column-start" => grid.column_start = pg.column_start,
+        "grid-column-end" => grid.column_end = pg.column_end,
+        "grid-row-start" => grid.row_start = pg.row_start,
+        "grid-row-end" => grid.row_end = pg.row_end,
+        "grid-auto-flow" => grid.auto_flow = pg.auto_flow,
+        _ => {}
+    }
+}
+
+/// Parse a color value, resolving `currentColor`.
+pub(crate) fn parse_color_value(toks: &[Token], current_color: Color) -> Option<Color> {
+    let toks = trim_ws(toks);
+    if let [Token::Ident(s)] = toks {
+        if s.eq_ignore_ascii_case("currentcolor") {
+            return Some(current_color);
+        }
+    }
+    parse_color_tokens(toks)
+}
+
+/// Parse a font-size value to px.
+pub(crate) fn parse_font_size(
+    toks: &[Token],
+    parent_font_size: f32,
+    rem_base: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> Option<f32> {
+    let toks = trim_ws(toks);
+    if let [Token::Ident(s)] = toks {
+        let v = match s.to_ascii_lowercase().as_str() {
+            "xx-small" => Some(9.0),
+            "x-small" => Some(10.0),
+            "small" => Some(13.0),
+            "medium" => Some(16.0),
+            "large" => Some(18.0),
+            "x-large" => Some(24.0),
+            "xx-large" => Some(32.0),
+            "xxx-large" => Some(48.0),
+            "smaller" => Some(parent_font_size * 0.8333),
+            "larger" => Some(parent_font_size * 1.2),
+            _ => None,
+        };
+        if let Some(v) = v {
+            return Some(v);
+        }
+    }
+    let ctx = ResolveContext {
+        font_size: parent_font_size,
+        root_font_size: rem_base,
+        viewport_width,
+        viewport_height,
+    };
+    match parse_length_value(toks, &ctx)? {
+        LengthValue::Px(px) if px >= 0.0 => Some(px),
+        LengthValue::Percent(p) if p >= 0.0 => Some(parent_font_size * p / 100.0),
+        LengthValue::Calc(c) if c.px + c.percent * parent_font_size / 100.0 >= 0.0 => {
+            Some(c.px + c.percent * parent_font_size / 100.0)
+        }
+        _ => None,
+    }
+}
+
+fn parse_len_auto(toks: &[Token], ctx: &ResolveContext) -> Option<LengthValue> {
+    let t = trim_ws(toks);
+    if let [Token::Ident(s)] = t {
+        if s.eq_ignore_ascii_case("auto") {
+            return Some(LengthValue::Auto);
+        }
+        return None;
+    }
+    parse_length_value(t, ctx)
+}
+
+fn parse_len_sizing(toks: &[Token], ctx: &ResolveContext) -> Option<LengthValue> {
+    let t = trim_ws(toks);
+    if let [Token::Ident(s)] = t {
+        let lower = s.to_ascii_lowercase();
+        match lower.as_str() {
+            "auto" => return Some(LengthValue::Auto),
+            "none" | "min-content" | "max-content" | "fit-content" => {
+                return Some(LengthValue::Keyword(lower));
+            }
+            _ => return None,
+        }
+    }
+    parse_length_value(t, ctx)
+}
+
+fn parse_four<T: Clone>(toks: &[Token], f: impl Fn(&[Token]) -> Option<T>) -> Option<[T; 4]> {
+    let parts = split_whitespace(toks);
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let vals: Vec<T> = parts.iter().map(|p| f(p)).collect::<Option<Vec<T>>>()?;
+    Some(match vals.len() {
+        1 => [
+            vals[0].clone(),
+            vals[0].clone(),
+            vals[0].clone(),
+            vals[0].clone(),
+        ],
+        2 => [
+            vals[0].clone(),
+            vals[1].clone(),
+            vals[0].clone(),
+            vals[1].clone(),
+        ],
+        3 => [
+            vals[0].clone(),
+            vals[1].clone(),
+            vals[2].clone(),
+            vals[1].clone(),
+        ],
+        _ => [
+            vals[0].clone(),
+            vals[1].clone(),
+            vals[2].clone(),
+            vals[3].clone(),
+        ],
+    })
+}
+
+fn parse_border_style(toks: &[Token]) -> Option<BorderStyle> {
+    let toks = trim_ws(toks);
+    let [Token::Ident(s)] = toks else {
+        return None;
+    };
+    Some(match s.to_ascii_lowercase().as_str() {
+        "none" => BorderStyle::None,
+        "hidden" => BorderStyle::Hidden,
+        "solid" => BorderStyle::Solid,
+        "dashed" => BorderStyle::Dashed,
+        "dotted" => BorderStyle::Dotted,
+        "double" => BorderStyle::Double,
+        "groove" => BorderStyle::Groove,
+        "ridge" => BorderStyle::Ridge,
+        "inset" => BorderStyle::Inset,
+        "outset" => BorderStyle::Outset,
+        _ => return None,
+    })
+}
+
+fn parse_border_width(toks: &[Token], ctx: &ResolveContext) -> Option<f32> {
+    let toks = trim_ws(toks);
+    if let [Token::Ident(s)] = toks {
+        return match s.to_ascii_lowercase().as_str() {
+            "thin" => Some(1.0),
+            "medium" => Some(3.0),
+            "thick" => Some(5.0),
+            _ => None,
+        };
+    }
+    match parse_length_value(toks, ctx)? {
+        LengthValue::Px(px) => Some(px.max(0.0)),
+        _ => None,
+    }
+}
+
+fn parse_display(toks: &[Token]) -> Option<Display> {
+    let toks = trim_ws(toks);
+    let [Token::Ident(s)] = toks else {
+        return None;
+    };
+    Some(match s.to_ascii_lowercase().as_str() {
+        "block" => Display::Block,
+        "inline" => Display::Inline,
+        "inline-block" => Display::InlineBlock,
+        "flex" => Display::Flex,
+        "inline-flex" => Display::InlineFlex,
+        "grid" => Display::Grid,
+        "inline-grid" => Display::InlineGrid,
+        "none" => Display::None,
+        "list-item" => Display::ListItem,
+        "table" => Display::Table,
+        "inline-table" => Display::InlineTable,
+        "table-row" => Display::TableRow,
+        "table-row-group" => Display::TableRowGroup,
+        "table-header-group" => Display::TableHeaderGroup,
+        "table-footer-group" => Display::TableFooterGroup,
+        "table-cell" => Display::TableCell,
+        "table-column" => Display::TableColumn,
+        "table-column-group" => Display::TableColumnGroup,
+        "table-caption" => Display::TableCaption,
+        "flow-root" => Display::FlowRoot,
+        "contents" => Display::Contents,
+        _ => return None,
+    })
+}
+
+fn parse_overflow(toks: &[Token]) -> Option<Overflow> {
+    let toks = trim_ws(toks);
+    let [Token::Ident(s)] = toks else {
+        return None;
+    };
+    Some(match s.to_ascii_lowercase().as_str() {
+        "visible" => Overflow::Visible,
+        "hidden" => Overflow::Hidden,
+        "scroll" => Overflow::Scroll,
+        "clip" => Overflow::Clip,
+        "auto" => Overflow::Auto,
+        _ => return None,
+    })
+}
+
+fn parse_font_family(toks: &[Token]) -> Option<Vec<String>> {
+    let toks = trim_ws(toks);
+    if toks.is_empty() {
+        return None;
+    }
+    let mut families = Vec::new();
+    for part in split_commas(toks) {
+        let part = trim_ws(part);
+        if part.is_empty() {
+            continue;
+        }
+        match part {
+            [Token::String(s)] => families.push(s.clone()),
+            _ => {
+                let s = tokens_to_string(part);
+                let s = s.trim().to_string();
+                if !s.is_empty() {
+                    families.push(s);
+                }
+            }
+        }
+    }
+    if families.is_empty() {
+        None
+    } else {
+        Some(families)
+    }
+}
+
+fn parse_line_height(toks: &[Token], font_size: f32, ctx: &ResolveContext) -> Option<LineHeight> {
+    let toks = trim_ws(toks);
+    if let [Token::Ident(s)] = toks {
+        if s.eq_ignore_ascii_case("normal") {
+            return Some(LineHeight::Normal);
+        }
+        return None;
+    }
+    if let [Token::Number(n)] = toks {
+        if *n >= 0.0 {
+            return Some(LineHeight::Number(*n));
+        }
+    }
+    match parse_length_value(toks, ctx)? {
+        LengthValue::Px(px) => Some(LineHeight::Px(px)),
+        LengthValue::Percent(p) => Some(LineHeight::Px(font_size * p / 100.0)),
+        LengthValue::Calc(c) => Some(LineHeight::Px(c.px + c.percent * font_size / 100.0)),
+        _ => None,
+    }
+}
+
+fn parse_single_number(toks: &[Token]) -> Option<f32> {
+    let toks = trim_ws(toks);
+    let [Token::Number(n)] = toks else {
+        return None;
+    };
+    Some(*n)
+}
+
+fn parse_single_int(toks: &[Token]) -> Option<i32> {
+    let n = parse_single_number(toks)?;
+    if n.fract() == 0.0 && n.abs() < 2e9 {
+        Some(n as i32)
+    } else {
+        None
+    }
+}
+
+fn parse_border_parts(
+    toks: &[Token],
+    ctx: &ResolveContext,
+    current_color: Color,
+) -> Option<(Option<f32>, Option<BorderStyle>, Option<Color>)> {
+    let parts = split_whitespace(toks);
+    if parts.is_empty() {
+        return None;
+    }
+    let mut width = None;
+    let mut style = None;
+    let mut color = None;
+    for part in parts {
+        if style.is_none() {
+            if let Some(s) = parse_border_style(part) {
+                style = Some(s);
+                continue;
+            }
+        }
+        if width.is_none() {
+            if let Some(w) = parse_border_width(part, ctx) {
+                width = Some(w);
+                continue;
+            }
+        }
+        if color.is_none() {
+            if let Some(c) = parse_color_value(part, current_color) {
+                color = Some(c);
+                continue;
+            }
+        }
+        return None;
+    }
+    Some((width, style, color))
+}
+
+fn parse_content(toks: &[Token]) -> Option<Content> {
+    let toks = trim_ws(toks);
+    if let [Token::Ident(s)] = toks {
+        if s.eq_ignore_ascii_case("none") {
+            return Some(Content::None);
+        }
+        if s.eq_ignore_ascii_case("normal") {
+            return Some(Content::Normal);
+        }
+    }
+    let mut text = String::new();
+    let mut found = false;
+    for t in toks {
+        if let Token::String(s) = t {
+            text.push_str(s);
+            found = true;
+        }
+    }
+    if found {
+        Some(Content::Text(text))
+    } else {
+        None
+    }
+}
+
+fn parse_grid_line(toks: &[Token]) -> Option<GridLine> {
+    let parts = split_whitespace(toks);
+    match parts.as_slice() {
+        [one] => match &one[..] {
+            [Token::Ident(s)] if s.eq_ignore_ascii_case("auto") => Some(GridLine::Auto),
+            [Token::Number(n)] if n.fract() == 0.0 => {
+                let n = *n as i32;
+                if n == 0 {
+                    None
+                } else {
+                    Some(GridLine::Line(n))
+                }
+            }
+            [Token::Ident(_)] => Some(GridLine::Auto), // named grid lines unsupported
+            _ => None,
+        },
+        [first, second] => match (&first[..], &second[..]) {
+            ([Token::Ident(s)], [Token::Number(n)])
+                if s.eq_ignore_ascii_case("span") && n.fract() == 0.0 =>
+            {
+                Some(GridLine::Span((*n as i32).max(1)))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Parse one `grid-template-columns/rows` track list.
+pub(crate) fn parse_grid_tracks(toks: &[Token], ctx: &ResolveContext) -> Option<Vec<GridTrack>> {
+    let toks = trim_ws(toks);
+    if toks.is_empty() {
+        return None;
+    }
+    if let [Token::Ident(s)] = toks {
+        if s.eq_ignore_ascii_case("none") {
+            return Some(Vec::new());
+        }
+    }
+    let mut tracks = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        if toks[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let (track, next) = parse_one_track(toks, i, ctx)?;
+        tracks.push(track);
+        i = next;
+    }
+    if tracks.is_empty() {
+        None
+    } else {
+        Some(tracks)
+    }
+}
+
+fn find_rparen(toks: &[Token], start: usize) -> Option<usize> {
+    let mut depth = 1i32;
+    let mut i = start;
+    while i < toks.len() {
+        match &toks[i] {
+            Token::Function(_) | Token::LParen => depth += 1,
+            Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            Token::Eof => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_one_track(toks: &[Token], pos: usize, ctx: &ResolveContext) -> Option<(GridTrack, usize)> {
+    match toks.get(pos)? {
+        Token::Function(name) if name.eq_ignore_ascii_case("minmax") => {
+            let end = find_rparen(toks, pos + 1)?;
+            let inner = &toks[pos + 1..end];
+            let args = split_commas(inner);
+            if args.len() != 2 {
+                return None;
+            }
+            let (a, an) = parse_one_track(trim_ws(args[0]), 0, ctx)?;
+            if an != trim_ws(args[0]).len() {
+                return None;
+            }
+            let (b, bn) = parse_one_track(trim_ws(args[1]), 0, ctx)?;
+            if bn != trim_ws(args[1]).len() {
+                return None;
+            }
+            Some((GridTrack::MinMax(Box::new(a), Box::new(b)), end + 1))
+        }
+        Token::Function(name) if name.eq_ignore_ascii_case("repeat") => {
+            let end = find_rparen(toks, pos + 1)?;
+            let inner = trim_ws(&toks[pos + 1..end]);
+            let args = split_commas(inner);
+            if args.len() < 2 {
+                return None;
+            }
+            let count = match trim_ws(args[0]) {
+                [Token::Number(n)] if n.fract() == 0.0 && *n >= 1.0 => {
+                    RepeatCount::Count(*n as u32)
+                }
+                [Token::Ident(s)] if s.eq_ignore_ascii_case("auto-fill") => RepeatCount::AutoFill,
+                [Token::Ident(s)] if s.eq_ignore_ascii_case_fit() => RepeatCount::AutoFit,
+                _ => return None,
+            };
+            let mut inner_tracks = Vec::new();
+            for arg in &args[1..] {
+                let arg_toks = trim_ws(arg);
+                let mut j = 0;
+                while j < arg_toks.len() {
+                    if arg_toks[j].is_whitespace() {
+                        j += 1;
+                        continue;
+                    }
+                    let (t, next) = parse_one_track(arg_toks, j, ctx)?;
+                    inner_tracks.push(t);
+                    j = next;
+                }
+            }
+            if inner_tracks.is_empty() {
+                return None;
+            }
+            Some((
+                GridTrack::Repeat {
+                    count,
+                    tracks: inner_tracks,
+                },
+                end + 1,
+            ))
+        }
+        Token::Function(name) if name.eq_ignore_ascii_case("fit-content") => {
+            let end = find_rparen(toks, pos + 1)?;
+            Some((GridTrack::Auto, end + 1))
+        }
+        Token::Dimension(n, u) if u.eq_ignore_ascii_case("fr") => {
+            Some((GridTrack::Fr(n.max(0.0)), pos + 1))
+        }
+        Token::Dimension(_, _) | Token::Percentage(_) | Token::Number(_) => {
+            match parse_length_value(&toks[pos..pos + 1], ctx)? {
+                LengthValue::Px(px) => Some((GridTrack::Px(px), pos + 1)),
+                LengthValue::Percent(p) => Some((GridTrack::Percent(p), pos + 1)),
+                LengthValue::Calc(c) => {
+                    if c.percent == 0.0 {
+                        Some((GridTrack::Px(c.px), pos + 1))
+                    } else if c.px == 0.0 {
+                        Some((GridTrack::Percent(c.percent), pos + 1))
+                    } else {
+                        Some((GridTrack::Px(c.px), pos + 1))
+                    }
+                }
+                _ => None,
+            }
+        }
+        Token::Ident(s) => {
+            let t = match s.to_ascii_lowercase().as_str() {
+                "auto" => GridTrack::Auto,
+                "min-content" => GridTrack::MinContent,
+                "max-content" => GridTrack::MaxContent,
+                _ => return None,
+            };
+            Some((t, pos + 1))
+        }
+        _ => None,
+    }
+}
+
+trait RepeatFitExt {
+    fn eq_ignore_ascii_case_fit(&self) -> bool;
+}
+impl RepeatFitExt for str {
+    fn eq_ignore_ascii_case_fit(&self) -> bool {
+        self.eq_ignore_ascii_case("auto-fit")
+    }
+}
+
+fn parse_px_len(toks: &[Token], ctx: &ResolveContext) -> Option<f32> {
+    match parse_length_value(toks, ctx)? {
+        LengthValue::Px(px) => Some(px),
+        LengthValue::Percent(p) => Some(0.0f32.max(p)),
+        _ => None,
+    }
+}
+
+/// Apply one declaration (already var-expanded) to the style groups.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_property(
+    name: &str,
+    value: &[Token],
+    wide: Option<Wide>,
+    inherited: &mut InheritedStyle,
+    box_m: &mut BoxModelStyle,
+    flex: &mut FlexStyle,
+    grid: &mut GridStyle,
+    parent: Option<&ComputedStyle>,
+    ctx: &ResolveContext,
+    current_color: Color,
+) {
+    if let Some(w) = wide {
+        if is_inherited_property(name) {
+            match w {
+                Wide::Initial => reset_inherited(inherited, name),
+                Wide::Inherit | Wide::Unset => inherit_inherited(inherited, name, parent),
+            }
+        } else {
+            match w {
+                Wide::Inherit => {
+                    if let Some(p) = parent {
+                        copy_from_parent(name, box_m, flex, grid, p);
+                    }
+                }
+                _ => {
+                    // Specified initial (border-width medium = 3px before
+                    // finalization) so `border-width: initial` behaves right.
+                    let mut initial = ComputedStyle::initial();
+                    initial.box_model = std::sync::Arc::new(BoxModelStyle::default());
+                    copy_from_parent(name, box_m, flex, grid, &initial);
+                }
+            }
+        }
+        return;
+    }
+
+    match name {
+        // ---- display / positioning ----
+        "display" => {
+            if let Some(v) = parse_display(value) {
+                box_m.display = v;
+            }
+        }
+        "position" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                box_m.position = match s.to_ascii_lowercase().as_str() {
+                    "static" => Position::Static,
+                    "relative" => Position::Relative,
+                    "absolute" => Position::Absolute,
+                    "fixed" => Position::Fixed,
+                    "sticky" => Position::Sticky,
+                    _ => return,
+                };
+            }
+        }
+        "float" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                box_m.float = match s.to_ascii_lowercase().as_str() {
+                    "left" | "inline-start" => Float::Left,
+                    "right" | "inline-end" => Float::Right,
+                    "none" => Float::None,
+                    _ => return,
+                };
+            }
+        }
+        "clear" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                box_m.clear = match s.to_ascii_lowercase().as_str() {
+                    "none" => Clear::None,
+                    "left" => Clear::Left,
+                    "right" => Clear::Right,
+                    "both" => Clear::Both,
+                    _ => return,
+                };
+            }
+        }
+        // ---- sizing ----
+        "width" => {
+            if let Some(v) = parse_len_sizing(value, ctx) {
+                box_m.width = v;
+            }
+        }
+        "height" => {
+            if let Some(v) = parse_len_sizing(value, ctx) {
+                box_m.height = v;
+            }
+        }
+        "min-width" => {
+            if let Some(v) = parse_len_sizing(value, ctx) {
+                box_m.min_width = v;
+            }
+        }
+        "min-height" => {
+            if let Some(v) = parse_len_sizing(value, ctx) {
+                box_m.min_height = v;
+            }
+        }
+        "max-width" => {
+            if let Some(v) = parse_len_sizing(value, ctx) {
+                box_m.max_width = v;
+            }
+        }
+        "max-height" => {
+            if let Some(v) = parse_len_sizing(value, ctx) {
+                box_m.max_height = v;
+            }
+        }
+        // ---- margins ----
+        "margin" => {
+            if let Some([t, r, b, l]) = parse_four(value, |p| parse_len_auto(p, ctx)) {
+                box_m.margin = EdgeLengths {
+                    top: t,
+                    right: r,
+                    bottom: b,
+                    left: l,
+                };
+            }
+        }
+        "margin-top" => {
+            if let Some(v) = parse_len_auto(value, ctx) {
+                box_m.margin.top = v;
+            }
+        }
+        "margin-right" => {
+            if let Some(v) = parse_len_auto(value, ctx) {
+                box_m.margin.right = v;
+            }
+        }
+        "margin-bottom" => {
+            if let Some(v) = parse_len_auto(value, ctx) {
+                box_m.margin.bottom = v;
+            }
+        }
+        "margin-left" => {
+            if let Some(v) = parse_len_auto(value, ctx) {
+                box_m.margin.left = v;
+            }
+        }
+        // ---- paddings ----
+        "padding" => {
+            if let Some([t, r, b, l]) = parse_four(value, |p| parse_length_value(p, ctx)) {
+                box_m.padding = EdgeLengths {
+                    top: t,
+                    right: r,
+                    bottom: b,
+                    left: l,
+                };
+            }
+        }
+        "padding-top" => {
+            if let Some(v) = parse_length_value(value, ctx) {
+                box_m.padding.top = v;
+            }
+        }
+        "padding-right" => {
+            if let Some(v) = parse_length_value(value, ctx) {
+                box_m.padding.right = v;
+            }
+        }
+        "padding-bottom" => {
+            if let Some(v) = parse_length_value(value, ctx) {
+                box_m.padding.bottom = v;
+            }
+        }
+        "padding-left" => {
+            if let Some(v) = parse_length_value(value, ctx) {
+                box_m.padding.left = v;
+            }
+        }
+        // ---- borders ----
+        "border" => {
+            if let Some((w, s, c)) = parse_border_parts(value, ctx, current_color) {
+                box_m.border_width = EdgeSizes::uniform(w.unwrap_or(3.0));
+                box_m.border_style = EdgeStyles {
+                    top: s.unwrap_or(BorderStyle::None),
+                    right: s.unwrap_or(BorderStyle::None),
+                    bottom: s.unwrap_or(BorderStyle::None),
+                    left: s.unwrap_or(BorderStyle::None),
+                };
+                box_m.border_color = EdgeColors::uniform(c.unwrap_or(current_color));
+            }
+        }
+        "border-top" | "border-right" | "border-bottom" | "border-left" => {
+            if let Some((w, s, c)) = parse_border_parts(value, ctx, current_color) {
+                apply_border_side(
+                    box_m,
+                    name,
+                    w.unwrap_or(3.0),
+                    s.unwrap_or(BorderStyle::None),
+                    c.unwrap_or(current_color),
+                );
+            }
+        }
+        "border-width" => {
+            if let Some([t, r, b, l]) = parse_four(value, |p| parse_border_width(p, ctx)) {
+                box_m.border_width = EdgeSizes::new(t, r, b, l);
+            }
+        }
+        "border-style" => {
+            if let Some([t, r, b, l]) = parse_four(value, parse_border_style) {
+                box_m.border_style = EdgeStyles {
+                    top: t,
+                    right: r,
+                    bottom: b,
+                    left: l,
+                };
+            }
+        }
+        "border-color" => {
+            if let Some([t, r, b, l]) = parse_four(value, |p| parse_color_value(p, current_color)) {
+                box_m.border_color = EdgeColors {
+                    top: t,
+                    right: r,
+                    bottom: b,
+                    left: l,
+                };
+            }
+        }
+        "border-top-width" => {
+            if let Some(w) = parse_border_width(value, ctx) {
+                box_m.border_width.top = w;
+            }
+        }
+        "border-right-width" => {
+            if let Some(w) = parse_border_width(value, ctx) {
+                box_m.border_width.right = w;
+            }
+        }
+        "border-bottom-width" => {
+            if let Some(w) = parse_border_width(value, ctx) {
+                box_m.border_width.bottom = w;
+            }
+        }
+        "border-left-width" => {
+            if let Some(w) = parse_border_width(value, ctx) {
+                box_m.border_width.left = w;
+            }
+        }
+        "border-top-style" => {
+            if let Some(s) = parse_border_style(value) {
+                box_m.border_style.top = s;
+            }
+        }
+        "border-right-style" => {
+            if let Some(s) = parse_border_style(value) {
+                box_m.border_style.right = s;
+            }
+        }
+        "border-bottom-style" => {
+            if let Some(s) = parse_border_style(value) {
+                box_m.border_style.bottom = s;
+            }
+        }
+        "border-left-style" => {
+            if let Some(s) = parse_border_style(value) {
+                box_m.border_style.left = s;
+            }
+        }
+        "border-top-color" => {
+            if let Some(c) = parse_color_value(value, current_color) {
+                box_m.border_color.top = c;
+            }
+        }
+        "border-right-color" => {
+            if let Some(c) = parse_color_value(value, current_color) {
+                box_m.border_color.right = c;
+            }
+        }
+        "border-bottom-color" => {
+            if let Some(c) = parse_color_value(value, current_color) {
+                box_m.border_color.bottom = c;
+            }
+        }
+        "border-left-color" => {
+            if let Some(c) = parse_color_value(value, current_color) {
+                box_m.border_color.left = c;
+            }
+        }
+        "border-radius" => {
+            if let Some(vals) = parse_four(value, |p| parse_px_len(p, ctx)) {
+                let c = |v: f32| CornerRadii::new(v.max(0.0), v.max(0.0));
+                box_m.border_radius = BorderRadii {
+                    top_left: c(vals[0]),
+                    top_right: c(vals[1]),
+                    bottom_right: c(vals[2]),
+                    bottom_left: c(vals[3]),
+                };
+            }
+        }
+        "border-top-left-radius" => {
+            if let Some(v) = parse_px_len(value, ctx) {
+                box_m.border_radius.top_left = CornerRadii::new(v.max(0.0), v.max(0.0));
+            }
+        }
+        "border-top-right-radius" => {
+            if let Some(v) = parse_px_len(value, ctx) {
+                box_m.border_radius.top_right = CornerRadii::new(v.max(0.0), v.max(0.0));
+            }
+        }
+        "border-bottom-right-radius" => {
+            if let Some(v) = parse_px_len(value, ctx) {
+                box_m.border_radius.bottom_right = CornerRadii::new(v.max(0.0), v.max(0.0));
+            }
+        }
+        "border-bottom-left-radius" => {
+            if let Some(v) = parse_px_len(value, ctx) {
+                box_m.border_radius.bottom_left = CornerRadii::new(v.max(0.0), v.max(0.0));
+            }
+        }
+        "box-sizing" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                match s.to_ascii_lowercase().as_str() {
+                    "content-box" => box_m.box_sizing = BoxSizing::ContentBox,
+                    "border-box" => box_m.box_sizing = BoxSizing::BorderBox,
+                    _ => {}
+                }
+            }
+        }
+        // ---- insets ----
+        "top" => {
+            if let Some(v) = parse_len_auto(value, ctx) {
+                box_m.top = v;
+            }
+        }
+        "right" => {
+            if let Some(v) = parse_len_auto(value, ctx) {
+                box_m.right = v;
+            }
+        }
+        "bottom" => {
+            if let Some(v) = parse_len_auto(value, ctx) {
+                box_m.bottom = v;
+            }
+        }
+        "left" => {
+            if let Some(v) = parse_len_auto(value, ctx) {
+                box_m.left = v;
+            }
+        }
+        // ---- overflow / stacking / opacity ----
+        "overflow" => {
+            let parts = split_whitespace(value);
+            if parts.len() == 1 {
+                if let Some(o) = parse_overflow(parts[0]) {
+                    box_m.overflow_x = o;
+                    box_m.overflow_y = o;
+                }
+            } else if parts.len() == 2 {
+                if let (Some(x), Some(y)) = (parse_overflow(parts[0]), parse_overflow(parts[1])) {
+                    box_m.overflow_x = x;
+                    box_m.overflow_y = y;
+                }
+            }
+        }
+        "overflow-x" => {
+            if let Some(o) = parse_overflow(value) {
+                box_m.overflow_x = o;
+            }
+        }
+        "overflow-y" => {
+            if let Some(o) = parse_overflow(value) {
+                box_m.overflow_y = o;
+            }
+        }
+        "z-index" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                if s.eq_ignore_ascii_case("auto") {
+                    box_m.z_index = None;
+                }
+            } else if let Some(n) = parse_single_int(value) {
+                box_m.z_index = Some(n);
+            }
+        }
+        "opacity" => {
+            let v = trim_ws(value);
+            let n = match v {
+                [Token::Number(n)] => Some(*n),
+                [Token::Percentage(p)] => Some(*p / 100.0),
+                _ => None,
+            };
+            if let Some(n) = n {
+                box_m.opacity = n.clamp(0.0, 1.0);
+            }
+        }
+        // ---- background ----
+        "background-color" => {
+            if let Some(c) = parse_color_value(value, current_color) {
+                box_m.background_color = c;
+            }
+        }
+        "background-image" => {
+            let t = trim_ws(value);
+            if let [Token::Ident(s)] = t {
+                if s.eq_ignore_ascii_case("none") {
+                    box_m.background_image = None;
+                }
+            } else if let Some(img) = extract_url_or_gradient(t) {
+                box_m.background_image = Some(img);
+            }
+        }
+        "background" => {
+            box_m.background_color = Color::TRANSPARENT;
+            box_m.background_image = None;
+            for part in split_whitespace(value) {
+                if let Some(c) = parse_color_value(part, current_color) {
+                    box_m.background_color = c;
+                } else if let Some(img) = extract_url_or_gradient(part) {
+                    box_m.background_image = Some(img);
+                } else if let [Token::Ident(s)] = part {
+                    if s.eq_ignore_ascii_case("none") {
+                        box_m.background_image = None;
+                    }
+                }
+            }
+        }
+        // ---- color / typography ----
+        "color" => {
+            if let Some(c) = parse_color_value(value, current_color) {
+                inherited.color = c;
+            }
+        }
+        "font-family" => {
+            if let Some(f) = parse_font_family(value) {
+                inherited.font_family = f;
+            }
+        }
+        "font-weight" => {
+            let t = trim_ws(value);
+            match t {
+                [Token::Ident(s)] => match s.to_ascii_lowercase().as_str() {
+                    "normal" => inherited.font_weight = 400,
+                    "bold" => inherited.font_weight = 700,
+                    "bolder" => {
+                        let base = parent.map(|p| p.inherited.font_weight).unwrap_or(400);
+                        inherited.font_weight = (base + 300).min(900);
+                    }
+                    "lighter" => {
+                        let base = parent.map(|p| p.inherited.font_weight).unwrap_or(400);
+                        inherited.font_weight = base.saturating_sub(300).max(100);
+                    }
+                    _ => {}
+                },
+                [Token::Number(n)] if *n >= 1.0 && *n <= 1000.0 => {
+                    inherited.font_weight = n.round() as u16;
+                }
+                _ => {}
+            }
+        }
+        "font-style" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                match s.to_ascii_lowercase().as_str() {
+                    "normal" => inherited.font_style = FontStyle::Normal,
+                    "italic" => inherited.font_style = FontStyle::Italic,
+                    "oblique" => inherited.font_style = FontStyle::Oblique,
+                    _ => {}
+                }
+            }
+        }
+        "font-size" => {
+            // Handled in pass 1.
+        }
+        "font" => apply_font_shorthand(value, inherited, parent, ctx),
+        "line-height" => {
+            if let Some(lh) = parse_line_height(value, inherited.font_size, ctx) {
+                inherited.line_height = lh;
+            }
+        }
+        "text-align" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                inherited.text_align = match s.to_ascii_lowercase().as_str() {
+                    "left" => TextAlign::Left,
+                    "right" => TextAlign::Right,
+                    "center" => TextAlign::Center,
+                    "justify" => TextAlign::Justify,
+                    "start" => TextAlign::Start,
+                    "end" => TextAlign::End,
+                    _ => return,
+                };
+            }
+        }
+        "white-space" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                inherited.white_space = match s.to_ascii_lowercase().as_str() {
+                    "normal" => WhiteSpace::Normal,
+                    "nowrap" => WhiteSpace::Nowrap,
+                    "pre" => WhiteSpace::Pre,
+                    "pre-wrap" => WhiteSpace::PreWrap,
+                    "pre-line" => WhiteSpace::PreLine,
+                    "break-spaces" => WhiteSpace::BreakSpaces,
+                    _ => return,
+                };
+            }
+        }
+        "letter-spacing" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                if s.eq_ignore_ascii_case("normal") {
+                    inherited.letter_spacing = 0.0;
+                }
+            } else if let Some(px) = parse_px_len(value, ctx) {
+                inherited.letter_spacing = px;
+            }
+        }
+        "word-spacing" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                if s.eq_ignore_ascii_case("normal") {
+                    inherited.word_spacing = 0.0;
+                }
+            } else if let Some(px) = parse_px_len(value, ctx) {
+                inherited.word_spacing = px;
+            }
+        }
+        "text-decoration" => {
+            let mut dec = TextDecoration::NONE;
+            for part in split_whitespace(value) {
+                if let [Token::Ident(s)] = part {
+                    match s.to_ascii_lowercase().as_str() {
+                        "none" => {
+                            dec = TextDecoration::NONE;
+                            break;
+                        }
+                        "underline" => dec.underline = true,
+                        "overline" => dec.overline = true,
+                        "line-through" => dec.line_through = true,
+                        _ => {}
+                    }
+                }
+            }
+            inherited.text_decoration = dec;
+        }
+        "text-transform" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                match s.to_ascii_lowercase().as_str() {
+                    "none" => inherited.text_transform = TextTransform::None,
+                    "uppercase" => inherited.text_transform = TextTransform::Uppercase,
+                    "lowercase" => inherited.text_transform = TextTransform::Lowercase,
+                    "capitalize" => inherited.text_transform = TextTransform::Capitalize,
+                    _ => {}
+                }
+            }
+        }
+        "visibility" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                match s.to_ascii_lowercase().as_str() {
+                    "visible" => inherited.visibility = Visibility::Visible,
+                    "hidden" => inherited.visibility = Visibility::Hidden,
+                    "collapse" => inherited.visibility = Visibility::Collapse,
+                    _ => {}
+                }
+            }
+        }
+        "list-style-type" => {
+            if let Some(v) = parse_list_style_type(value) {
+                inherited.list_style_type = v;
+            }
+        }
+        "list-style" => {
+            for part in split_whitespace(value) {
+                if let Some(v) = parse_list_style_type(part) {
+                    inherited.list_style_type = v;
+                    break;
+                }
+            }
+        }
+        "cursor" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                inherited.cursor = parse_cursor(&s.to_ascii_lowercase());
+            }
+        }
+        // ---- misc box properties ----
+        "vertical-align" => {
+            let t = trim_ws(value);
+            if let [Token::Ident(s)] = t {
+                inherited_vertical(box_m, s);
+            } else if let Some(px) = parse_px_len(t, ctx) {
+                box_m.vertical_align = VerticalAlign::Length(px);
+            }
+        }
+        "pointer-events" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                match s.to_ascii_lowercase().as_str() {
+                    "none" => box_m.pointer_events = PointerEvents::None,
+                    "auto" => box_m.pointer_events = PointerEvents::Auto,
+                    _ => {}
+                }
+            }
+        }
+        "content" => {
+            if let Some(c) = parse_content(value) {
+                box_m.content = c;
+            }
+        }
+        "border-collapse" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                match s.to_ascii_lowercase().as_str() {
+                    "collapse" => box_m.border_collapse = BorderCollapse::Collapse,
+                    "separate" => box_m.border_collapse = BorderCollapse::Separate,
+                    _ => {}
+                }
+            }
+        }
+        "border-spacing" => {
+            let parts = split_whitespace(value);
+            if parts.len() == 1 {
+                if let Some(v) = parse_px_len(parts[0], ctx) {
+                    box_m.border_spacing = (v.max(0.0), v.max(0.0));
+                }
+            } else if parts.len() == 2 {
+                if let (Some(a), Some(b)) =
+                    (parse_px_len(parts[0], ctx), parse_px_len(parts[1], ctx))
+                {
+                    box_m.border_spacing = (a.max(0.0), b.max(0.0));
+                }
+            }
+        }
+        "table-layout" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                match s.to_ascii_lowercase().as_str() {
+                    "fixed" => box_m.table_layout = TableLayout::Fixed,
+                    "auto" => box_m.table_layout = TableLayout::Auto,
+                    _ => {}
+                }
+            }
+        }
+        // ---- flex ----
+        "flex-direction" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                flex.direction = match s.to_ascii_lowercase().as_str() {
+                    "row" => FlexDirection::Row,
+                    "row-reverse" => FlexDirection::RowReverse,
+                    "column" => FlexDirection::Column,
+                    "column-reverse" => FlexDirection::ColumnReverse,
+                    _ => return,
+                };
+            }
+        }
+        "flex-wrap" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                flex.wrap = match s.to_ascii_lowercase().as_str() {
+                    "nowrap" => FlexWrap::Nowrap,
+                    "wrap" => FlexWrap::Wrap,
+                    "wrap-reverse" => FlexWrap::WrapReverse,
+                    _ => return,
+                };
+            }
+        }
+        "justify-content" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                flex.justify_content = match s.to_ascii_lowercase().as_str() {
+                    "flex-start" | "start" | "normal" => JustifyContent::FlexStart,
+                    "flex-end" | "end" => JustifyContent::FlexEnd,
+                    "center" => JustifyContent::Center,
+                    "space-between" => JustifyContent::SpaceBetween,
+                    "space-around" => JustifyContent::SpaceAround,
+                    "space-evenly" => JustifyContent::SpaceEvenly,
+                    "left" => JustifyContent::Left,
+                    "right" => JustifyContent::Right,
+                    _ => return,
+                };
+            }
+        }
+        "align-items" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                flex.align_items = match s.to_ascii_lowercase().as_str() {
+                    "stretch" | "normal" => AlignItems::Stretch,
+                    "flex-start" => AlignItems::FlexStart,
+                    "flex-end" => AlignItems::FlexEnd,
+                    "center" => AlignItems::Center,
+                    "baseline" => AlignItems::Baseline,
+                    "start" => AlignItems::Start,
+                    "end" => AlignItems::End,
+                    "self-start" => AlignItems::SelfStart,
+                    "self-end" => AlignItems::SelfEnd,
+                    _ => return,
+                };
+            }
+        }
+        "align-self" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                flex.align_self = match s.to_ascii_lowercase().as_str() {
+                    "auto" => AlignSelf::Auto,
+                    "stretch" => AlignSelf::Stretch,
+                    "flex-start" => AlignSelf::FlexStart,
+                    "flex-end" => AlignSelf::FlexEnd,
+                    "center" => AlignSelf::Center,
+                    "baseline" => AlignSelf::Baseline,
+                    "start" => AlignSelf::Start,
+                    "end" => AlignSelf::End,
+                    _ => return,
+                };
+            }
+        }
+        "align-content" => {
+            if let [Token::Ident(s)] = trim_ws(value) {
+                flex.align_content = match s.to_ascii_lowercase().as_str() {
+                    "stretch" | "normal" => AlignContent::Stretch,
+                    "flex-start" | "start" => AlignContent::FlexStart,
+                    "flex-end" | "end" => AlignContent::FlexEnd,
+                    "center" => AlignContent::Center,
+                    "space-between" => AlignContent::SpaceBetween,
+                    "space-around" => AlignContent::SpaceAround,
+                    "space-evenly" => AlignContent::SpaceEvenly,
+                    _ => return,
+                };
+            }
+        }
+        "flex-grow" => {
+            if let Some(n) = parse_single_number(value) {
+                flex.grow = n.max(0.0);
+            }
+        }
+        "flex-shrink" => {
+            if let Some(n) = parse_single_number(value) {
+                flex.shrink = n.max(0.0);
+            }
+        }
+        "flex-basis" => {
+            if let Some(v) = parse_len_sizing(value, ctx) {
+                flex.basis = v;
+            } else if let [Token::Ident(s)] = trim_ws(value) {
+                if s.eq_ignore_ascii_case("content") {
+                    flex.basis = LengthValue::Auto;
+                }
+            }
+        }
+        "flex" => apply_flex_shorthand(value, flex, ctx),
+        "order" => {
+            if let Some(n) = parse_single_int(value) {
+                flex.order = n;
+            }
+        }
+        "gap" => {
+            let parts = split_whitespace(value);
+            if parts.len() == 1 {
+                if let Some(v) = parse_len_sizing(parts[0], ctx).filter(|v| v.is_definite()) {
+                    flex.row_gap = v.clone();
+                    flex.column_gap = v;
+                }
+            } else if parts.len() == 2 {
+                if let (Some(r), Some(c)) = (
+                    parse_len_sizing(parts[0], ctx).filter(|v| v.is_definite()),
+                    parse_len_sizing(parts[1], ctx).filter(|v| v.is_definite()),
+                ) {
+                    flex.row_gap = r;
+                    flex.column_gap = c;
+                }
+            }
+        }
+        "row-gap" => {
+            if let Some(v) = parse_len_sizing(value, ctx).filter(|v| v.is_definite()) {
+                flex.row_gap = v;
+            }
+        }
+        "column-gap" => {
+            if let Some(v) = parse_len_sizing(value, ctx).filter(|v| v.is_definite()) {
+                flex.column_gap = v;
+            }
+        }
+        // ---- grid ----
+        "grid-template-columns" => {
+            if let Some(tracks) = parse_grid_tracks(value, ctx) {
+                grid.template_columns = tracks;
+            }
+        }
+        "grid-template-rows" => {
+            if let Some(tracks) = parse_grid_tracks(value, ctx) {
+                grid.template_rows = tracks;
+            }
+        }
+        "grid-column-start" => {
+            if let Some(l) = parse_grid_line(value) {
+                grid.column_start = Some(l);
+            }
+        }
+        "grid-column-end" => {
+            if let Some(l) = parse_grid_line(value) {
+                grid.column_end = Some(l);
+            }
+        }
+        "grid-row-start" => {
+            if let Some(l) = parse_grid_line(value) {
+                grid.row_start = Some(l);
+            }
+        }
+        "grid-row-end" => {
+            if let Some(l) = parse_grid_line(value) {
+                grid.row_end = Some(l);
+            }
+        }
+        "grid-column" | "grid-row" => {
+            let parts = split_on_slash(value);
+            let parse = |p: &[Token]| parse_grid_line(p);
+            let start = parts.first().and_then(|p| parse(p));
+            let end = parts.get(1).and_then(|p| parse(p)).or(Some(GridLine::Auto));
+            if let Some(start) = start {
+                if name == "grid-column" {
+                    grid.column_start = Some(start);
+                    grid.column_end = end;
+                } else {
+                    grid.row_start = Some(start);
+                    grid.row_end = end;
+                }
+            }
+        }
+        "grid-auto-flow" => {
+            let mut column = false;
+            let mut dense = false;
+            for part in split_whitespace(value) {
+                if let [Token::Ident(s)] = part {
+                    match s.to_ascii_lowercase().as_str() {
+                        "row" => column = false,
+                        "column" => column = true,
+                        "dense" => dense = true,
+                        _ => {}
+                    }
+                }
+            }
+            grid.auto_flow = match (column, dense) {
+                (false, false) => GridAutoFlow::Row,
+                (true, false) => GridAutoFlow::Column,
+                (false, true) => GridAutoFlow::RowDense,
+                (true, true) => GridAutoFlow::ColumnDense,
+            };
+        }
+        // Known but unimplemented properties are ignored.
+        _ => {}
+    }
+}
+
+fn inherited_vertical(box_m: &mut BoxModelStyle, s: &str) {
+    box_m.vertical_align = match s.to_ascii_lowercase().as_str() {
+        "baseline" => VerticalAlign::Baseline,
+        "top" => VerticalAlign::Top,
+        "middle" => VerticalAlign::Middle,
+        "bottom" => VerticalAlign::Bottom,
+        "text-top" => VerticalAlign::TextTop,
+        "text-bottom" => VerticalAlign::TextBottom,
+        "sub" => VerticalAlign::Sub,
+        "super" => VerticalAlign::Super,
+        _ => return,
+    };
+}
+
+fn apply_border_side(box_m: &mut BoxModelStyle, name: &str, w: f32, s: BorderStyle, c: Color) {
+    let side = match name {
+        "border-top" => 0,
+        "border-right" => 1,
+        "border-bottom" => 2,
+        _ => 3,
+    };
+    match side {
+        0 => {
+            box_m.border_width.top = w;
+            box_m.border_style.top = s;
+            box_m.border_color.top = c;
+        }
+        1 => {
+            box_m.border_width.right = w;
+            box_m.border_style.right = s;
+            box_m.border_color.right = c;
+        }
+        2 => {
+            box_m.border_width.bottom = w;
+            box_m.border_style.bottom = s;
+            box_m.border_color.bottom = c;
+        }
+        _ => {
+            box_m.border_width.left = w;
+            box_m.border_style.left = s;
+            box_m.border_color.left = c;
+        }
+    }
+}
+
+fn extract_url_or_gradient(toks: &[Token]) -> Option<String> {
+    let t = trim_ws(toks);
+    match t.first()? {
+        Token::Url(u) => Some(format!("url({u})")),
+        Token::Function(name)
+            if name.eq_ignore_ascii_case("url")
+                || name.eq_ignore_ascii_case("linear-gradient")
+                || name.eq_ignore_ascii_case("radial-gradient")
+                || name.eq_ignore_ascii_case("repeating-linear-gradient") =>
+        {
+            let s = tokens_to_string(t);
+            if name.eq_ignore_ascii_case("url") {
+                // tokens_to_string yields url(...) for Function + String + RParen.
+                Some(s)
+            } else {
+                Some(s)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_list_style_type(toks: &[Token]) -> Option<ListStyleType> {
+    let t = trim_ws(toks);
+    let [Token::Ident(s)] = t else {
+        return None;
+    };
+    Some(match s.to_ascii_lowercase().as_str() {
+        "disc" => ListStyleType::Disc,
+        "circle" => ListStyleType::Circle,
+        "square" => ListStyleType::Square,
+        "decimal" => ListStyleType::Decimal,
+        "lower-alpha" | "lower-latin" => ListStyleType::LowerAlpha,
+        "upper-alpha" | "upper-latin" => ListStyleType::UpperAlpha,
+        "lower-roman" => ListStyleType::LowerRoman,
+        "upper-roman" => ListStyleType::UpperRoman,
+        "none" => ListStyleType::None,
+        _ => return None,
+    })
+}
+
+fn parse_cursor(s: &str) -> Cursor {
+    match s {
+        "default" => Cursor::Default,
+        "pointer" => Cursor::Pointer,
+        "text" => Cursor::Text,
+        "move" => Cursor::Move,
+        "wait" => Cursor::Wait,
+        "help" => Cursor::Help,
+        "crosshair" => Cursor::Crosshair,
+        "not-allowed" => Cursor::NotAllowed,
+        "grab" => Cursor::Grab,
+        "grabbing" => Cursor::Grabbing,
+        "progress" => Cursor::Progress,
+        "vertical-text" => Cursor::VerticalText,
+        _ => Cursor::Auto,
+    }
+}
+
+fn split_on_slash(toks: &[Token]) -> Vec<&[Token]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut depth = 0i32;
+    for (i, t) in toks.iter().enumerate() {
+        match t {
+            Token::Function(_) | Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::Delim('/') if depth == 0 => {
+                out.push(trim_ws(&toks[start..i]));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(trim_ws(&toks[start..]));
+    out
+}
+
+fn apply_flex_shorthand(toks: &[Token], flex: &mut FlexStyle, ctx: &ResolveContext) {
+    let t = trim_ws(toks);
+    if let [Token::Ident(s)] = t {
+        match s.to_ascii_lowercase().as_str() {
+            "none" => {
+                flex.grow = 0.0;
+                flex.shrink = 0.0;
+                flex.basis = LengthValue::Auto;
+                return;
+            }
+            "auto" => {
+                flex.grow = 1.0;
+                flex.shrink = 1.0;
+                flex.basis = LengthValue::Auto;
+                return;
+            }
+            "initial" => {
+                flex.grow = 0.0;
+                flex.shrink = 1.0;
+                flex.basis = LengthValue::Auto;
+                return;
+            }
+            _ => {}
+        }
+    }
+    let parts = split_whitespace(t);
+    if parts.is_empty() || parts.len() > 3 {
+        return;
+    }
+    let mut grow = None;
+    let mut shrink = None;
+    let mut basis = None;
+    let mut idx = 0;
+    if let Some(n) = parse_single_number(parts[0]) {
+        grow = Some(n.max(0.0));
+        idx = 1;
+        if parts.len() > idx {
+            if let Some(n2) = parse_single_number(parts[idx]) {
+                shrink = Some(n2.max(0.0));
+                idx += 1;
+            }
+        }
+    }
+    if parts.len() > idx && basis.is_none() {
+        if let Some(v) = parse_len_sizing(parts[idx], ctx) {
+            basis = Some(v);
+        }
+    }
+    if let Some(g) = grow {
+        flex.grow = g;
+    }
+    if let Some(s) = shrink {
+        flex.shrink = s;
+    }
+    let basis_missing = basis.is_none();
+    if let Some(b) = basis {
+        flex.basis = b;
+    }
+    // `flex: <number>` means basis 0%.
+    if grow.is_some() && basis_missing {
+        flex.basis = LengthValue::Percent(0.0);
+    }
+}
+
+pub(crate) fn apply_font_shorthand(
+    toks: &[Token],
+    inherited: &mut InheritedStyle,
+    parent: Option<&ComputedStyle>,
+    ctx: &ResolveContext,
+) {
+    let toks = trim_ws(toks);
+    let mut pos = 0;
+    let mut style = FontStyle::Normal;
+    let mut weight: u16 = 400;
+    let skip_ws = |toks: &[Token], mut p: usize| {
+        while matches!(toks.get(p), Some(Token::Whitespace)) {
+            p += 1;
+        }
+        p
+    };
+    // Optional style/weight prefix.
+    loop {
+        pos = skip_ws(toks, pos);
+        match toks.get(pos) {
+            Some(Token::Ident(s)) => {
+                let lower = s.to_ascii_lowercase();
+                let next = match lower.as_str() {
+                    "italic" => {
+                        style = FontStyle::Italic;
+                        true
+                    }
+                    "oblique" => {
+                        style = FontStyle::Oblique;
+                        true
+                    }
+                    "bold" => {
+                        weight = 700;
+                        true
+                    }
+                    "bolder" => {
+                        let base = parent.map(|p| p.inherited.font_weight).unwrap_or(400);
+                        weight = (base + 300).min(900);
+                        true
+                    }
+                    "lighter" => {
+                        let base = parent.map(|p| p.inherited.font_weight).unwrap_or(400);
+                        weight = base.saturating_sub(300).max(100);
+                        true
+                    }
+                    "normal" => {
+                        let _ = (style, weight);
+                        true
+                    }
+                    _ => false,
+                };
+                if next {
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
+            Some(Token::Number(n)) if *n >= 100.0 && *n <= 900.0 => {
+                weight = n.round() as u16;
+                pos += 1;
+            }
+            _ => break,
+        }
+    }
+    pos = skip_ws(toks, pos);
+    let size_start = pos;
+    let size_end = match toks.get(pos) {
+        Some(Token::Function(_)) => {
+            let mut depth = 0i32;
+            let mut p = pos;
+            loop {
+                match toks.get(p) {
+                    Some(Token::Function(_)) | Some(Token::LParen) => depth += 1,
+                    Some(Token::RParen) => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break p + 1;
+                        }
+                    }
+                    None | Some(Token::Eof) => break toks.len(),
+                    _ => {}
+                }
+                p += 1;
+            }
+        }
+        Some(_) => pos + 1,
+        None => return,
+    };
+    let size_toks = &toks[size_start..size_end];
+    let Some(size) = parse_font_size(
+        size_toks,
+        ctx.font_size,
+        ctx.root_font_size,
+        ctx.viewport_width,
+        ctx.viewport_height,
+    ) else {
+        return;
+    };
+    pos = skip_ws(toks, size_end);
+    let mut line_height = LineHeight::Normal;
+    if matches!(toks.get(pos), Some(Token::Delim('/'))) {
+        pos = skip_ws(toks, pos + 1);
+        // Parse a single line-height token (or calc()).
+        let lh_start = pos;
+        let lh_end = match toks.get(pos) {
+            Some(Token::Function(_)) => {
+                let mut depth = 0i32;
+                let mut p = pos;
+                loop {
+                    match toks.get(p) {
+                        Some(Token::Function(_)) | Some(Token::LParen) => depth += 1,
+                        Some(Token::RParen) => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break p + 1;
+                            }
+                        }
+                        None | Some(Token::Eof) => break toks.len(),
+                        _ => {}
+                    }
+                    p += 1;
+                }
+            }
+            Some(_) => pos + 1,
+            None => pos,
+        };
+        let lh_ctx = ResolveContext {
+            font_size: size,
+            ..*ctx
+        };
+        if let Some(lh) = parse_line_height(&toks[lh_start..lh_end], size, &lh_ctx) {
+            line_height = lh;
+        }
+        pos = skip_ws(toks, lh_end);
+    }
+    let family = match parse_font_family(&toks[pos..]) {
+        Some(f) => f,
+        None => return,
+    };
+    inherited.font_style = style;
+    inherited.font_weight = weight;
+    inherited.font_size = size;
+    inherited.line_height = line_height;
+    inherited.font_family = family;
+}
+
+// ---------------------------------------------------------------------------
+// Presentational HTML attribute hints
+// ---------------------------------------------------------------------------
+
+fn tokenize_value(s: &str) -> Vec<Token> {
+    let mut toks = tokenize(s);
+    if matches!(toks.last(), Some(Token::Eof)) {
+        toks.pop();
+    }
+    toks
+}
+
+fn dimension_attr_value(raw: &str) -> Option<Vec<Token>> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(pct) = s.strip_suffix('%') {
+        let n: f32 = pct.trim().parse().ok()?;
+        return Some(vec![Token::Percentage(n)]);
+    }
+    let cleaned: String = s
+        .strip_suffix("px")
+        .map(|_| s.trim_end_matches(|c: char| c.is_ascii_alphabetic()))
+        .unwrap_or(s)
+        .trim()
+        .to_string();
+    let n: f32 = cleaned.parse().ok()?;
+    Some(vec![Token::Dimension(n, "px".to_string())])
+}
+
+fn color_attr_tokens(raw: &str) -> Option<Vec<Token>> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let s = s.strip_prefix('#').unwrap_or(s);
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit()) {
+        let hex = format!("#{s}");
+        return Some(vec![Token::Hash(hex.trim_start_matches('#').to_string())]);
+    }
+    Some(vec![Token::Ident(s.to_ascii_lowercase())])
+}
+
+/// Low-specificity presentational hints from HTML attributes (`width`, `height`,
+/// `bgcolor`, `align`, `hspace`, `vspace`, `border`).
+pub(crate) fn presentational_hints(dom: &DomTree, node: NodeId) -> Vec<Declaration> {
+    let Some(tag) = dom.tag_name(node) else {
+        return Vec::new();
+    };
+    let tag = tag.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut push = |name: &str, value: Vec<Token>| {
+        if !value.is_empty() {
+            out.push(Declaration {
+                name: name.to_string(),
+                value,
+                important: false,
+            });
+        }
+    };
+
+    if dom.has_attribute(node, "hidden") {
+        push("display", tokenize_value("none"));
+    }
+
+    let sized_tags = matches!(
+        tag.as_str(),
+        "img"
+            | "table"
+            | "td"
+            | "th"
+            | "canvas"
+            | "video"
+            | "iframe"
+            | "input"
+            | "object"
+            | "embed"
+            | "col"
+            | "colgroup"
+            | "hr"
+    );
+    if sized_tags {
+        if let Some(w) = dom.get_attribute(node, "width") {
+            if let Some(toks) = dimension_attr_value(w) {
+                push("width", toks);
+            }
+        }
+        if let Some(h) = dom.get_attribute(node, "height") {
+            if let Some(toks) = dimension_attr_value(h) {
+                push("height", toks);
+            }
+        }
+    }
+
+    let bgcolor_tags = matches!(tag.as_str(), "body" | "table" | "tr" | "td" | "th");
+    if bgcolor_tags {
+        if let Some(bg) = dom.get_attribute(node, "bgcolor") {
+            if let Some(toks) = color_attr_tokens(bg) {
+                push("background-color", toks);
+            }
+        }
+    }
+
+    if let Some(align) = dom.get_attribute(node, "align") {
+        let lower = align.to_ascii_lowercase();
+        if tag == "img" || tag == "object" || tag == "table" {
+            match lower.as_str() {
+                "left" => push("float", tokenize_value("left")),
+                "right" => push("float", tokenize_value("right")),
+                _ => {}
+            }
+        } else if matches!(lower.as_str(), "left" | "right" | "center" | "justify") {
+            push("text-align", vec![Token::Ident(lower)]);
+        }
+    }
+
+    if tag == "img" || tag == "object" {
+        if let Some(h) = dom.get_attribute(node, "hspace") {
+            if let Some(toks) = dimension_attr_value(h) {
+                push("margin-left", toks.clone());
+                push("margin-right", toks);
+            }
+        }
+        if let Some(v) = dom.get_attribute(node, "vspace") {
+            if let Some(toks) = dimension_attr_value(v) {
+                push("margin-top", toks.clone());
+                push("margin-bottom", toks);
+            }
+        }
+    }
+
+    if matches!(tag.as_str(), "table" | "td" | "th") {
+        if let Some(border) = dom.get_attribute(node, "border") {
+            let trimmed = border.trim();
+            if !trimmed.is_empty() && trimmed != "0" {
+                push("border-style", tokenize_value("solid"));
+                let width = dimension_attr_value(trimmed)
+                    .unwrap_or_else(|| vec![Token::Dimension(1.0, "px".to_string())]);
+                push("border-width", width);
+            }
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn toks(s: &str) -> Vec<Token> {
+        trim_ws(&tokenize(s)).to_vec()
+    }
+
+    #[test]
+    fn display_and_lengths() {
+        let ctx = ResolveContext::default();
+        assert_eq!(parse_display(&toks("flex")), Some(Display::Flex));
+        assert_eq!(parse_display(&toks("bogus")), None);
+        assert_eq!(parse_len_auto(&toks("auto"), &ctx), Some(LengthValue::Auto));
+        assert_eq!(
+            parse_len_auto(&toks("10px"), &ctx),
+            Some(LengthValue::Px(10.0))
+        );
+        let e = parse_four(&toks("1px 2px 3px"), |p| parse_length_value(p, &ctx)).unwrap();
+        assert_eq!(e[1], e[3]);
+    }
+
+    #[test]
+    fn border_shorthand_any_order() {
+        let ctx = ResolveContext::default();
+        let (w, s, c) = parse_border_parts(&toks("2px solid red"), &ctx, Color::BLACK).unwrap();
+        assert_eq!(w, Some(2.0));
+        assert_eq!(s, Some(BorderStyle::Solid));
+        assert_eq!(c, Some(Color::rgb(255, 0, 0)));
+        let (w, s, c) = parse_border_parts(&toks("red dashed"), &ctx, Color::BLACK).unwrap();
+        assert_eq!(w, None);
+        assert_eq!(s, Some(BorderStyle::Dashed));
+        assert_eq!(c, Some(Color::rgb(255, 0, 0)));
+    }
+
+    #[test]
+    fn grid_tracks_with_repeat_and_minmax() {
+        let ctx = ResolveContext::default();
+        let tracks = parse_grid_tracks(
+            &toks("1fr minmax(100px, 1fr) repeat(3, 20px 1fr) auto"),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(tracks.len(), 4);
+        assert!(matches!(tracks[0], GridTrack::Fr(_)));
+        assert!(matches!(tracks[1], GridTrack::MinMax(_, _)));
+        match &tracks[2] {
+            GridTrack::Repeat { count, tracks } => {
+                assert_eq!(*count, RepeatCount::Count(3));
+                assert_eq!(tracks.len(), 2);
+            }
+            _ => panic!("expected repeat"),
+        }
+        let tracks =
+            parse_grid_tracks(&toks("repeat(auto-fit, minmax(200px, 1fr))"), &ctx).unwrap();
+        assert!(matches!(
+            tracks[0],
+            GridTrack::Repeat {
+                count: RepeatCount::AutoFit,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn nth_and_named_presentational_helpers() {
+        assert_eq!(
+            dimension_attr_value("100"),
+            Some(vec![Token::Dimension(100.0, "px".into())])
+        );
+        assert_eq!(
+            dimension_attr_value("50%"),
+            Some(vec![Token::Percentage(50.0)])
+        );
+        assert_eq!(dimension_attr_value("bad"), None);
+    }
+}

@@ -1,0 +1,1289 @@
+//! Stylesheet rule-list parser, declaration parser, at-rules, `@supports` and
+//! `@layer` handling.
+//!
+//! Parsing is total: malformed input is recovered at the declaration or rule
+//! boundary and never panics.
+
+use browser_dom::DomTree;
+
+use crate::error::CssError;
+use crate::media::{MediaContext, MediaQuery, parse_media_query_list};
+use crate::selector::parse_selector_list_tokens;
+use crate::tokenizer::{Token, tokenize};
+use crate::values::{
+    ResolveContext, parse_color_tokens, parse_length_value, split_commas, tokens_to_string, trim_ws,
+};
+
+/// Maximum number of style rules kept per stylesheet.
+pub const MAX_RULES: usize = 100_000;
+/// Maximum nested at-rule depth.
+const MAX_AT_DEPTH: usize = 32;
+
+/// Cascade origin of a stylesheet.
+///
+/// Cascade order (low to high): UA normal < User normal < Author normal <
+/// Blocker normal < Author `!important` < Blocker `!important` < User
+/// `!important` < UA `!important`. See [`crate::style`] for details.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Origin {
+    UserAgent,
+    User,
+    #[default]
+    Author,
+    Blocker,
+}
+
+/// A single declaration inside a rule or `style` attribute.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Declaration {
+    /// Property name (ASCII-lowercased unless it is a `--custom` property).
+    pub name: String,
+    /// Raw value tokens (may contain `var()` functions).
+    pub value: Vec<Token>,
+    /// Whether the declaration had `!important`.
+    pub important: bool,
+}
+
+/// A style rule with prelude selectors and declarations.
+#[derive(Clone, Debug)]
+pub struct StyleRule {
+    pub selectors: crate::selector::SelectorList,
+    pub declarations: Vec<Declaration>,
+    pub origin: Origin,
+    /// Monotonic order within the owning stylesheet.
+    pub source_order: u32,
+    /// Cascade layer path (`"base"`, `"base.components"`), or `None` if unlayered.
+    pub layer: Option<String>,
+    /// `@media` condition wrapping this rule, if any.
+    pub media: Option<MediaQuery>,
+}
+
+/// A parsed `@font-face` block (stored but currently unused by layout).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FontFace {
+    pub family: Option<String>,
+    pub src: Option<String>,
+    pub weight: Option<String>,
+    pub style: Option<String>,
+}
+
+/// A parsed stylesheet.
+#[derive(Clone, Debug, Default)]
+pub struct StyleSheet {
+    pub origin: Origin,
+    pub rules: Vec<StyleRule>,
+    /// `(url, media)` pairs from `@import` in source order.
+    pub imports: Vec<(String, Option<MediaQuery>)>,
+    /// Layer paths in declaration order (preorder: outer layer before nested).
+    pub layer_order: Vec<String>,
+    /// Parsed `@font-face` descriptors.
+    pub font_faces: Vec<FontFace>,
+    /// Non-fatal parse errors encountered.
+    pub errors: Vec<CssError>,
+}
+
+impl StyleSheet {
+    /// `@import` entries `(url, optional media query)` in source order.
+    pub fn imports(&self) -> &[(String, Option<MediaQuery>)] {
+        &self.imports
+    }
+
+    /// Number of style rules.
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// Whether the stylesheet has no rules.
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+}
+
+/// Parse a stylesheet. Never panics; malformed constructs are skipped with
+/// error recovery.
+pub fn parse_stylesheet(css: &str, origin: Origin) -> StyleSheet {
+    let toks = tokenize(css);
+    let mut sheet = StyleSheet {
+        origin,
+        ..StyleSheet::default()
+    };
+    let mut parser = RuleListParser {
+        toks: &toks,
+        pos: 0,
+        anon_counter: 0,
+    };
+    parser.parse_rule_list(
+        &mut sheet,
+        origin,
+        None,
+        None,
+        0,
+        &mut |sheet: &mut StyleSheet, name: &str| {
+            if !sheet.layer_order.iter().any(|l| l == name) {
+                sheet.layer_order.push(name.to_string());
+            }
+        },
+    );
+    sheet
+}
+
+/// Parse a declaration list (rule block or inline `style` attribute).
+pub fn parse_declaration_list(toks: &[Token]) -> Vec<Declaration> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < toks.len() {
+        while pos < toks.len()
+            && (toks[pos].is_whitespace() || matches!(toks[pos], Token::Semicolon))
+        {
+            pos += 1;
+        }
+        if pos >= toks.len() || matches!(toks[pos], Token::Eof | Token::RBrace) {
+            break;
+        }
+        // At-rules inside declaration lists (e.g. @media) are skipped.
+        if matches!(toks[pos], Token::AtKeyword(_)) {
+            pos = skip_at_rule_in_block(toks, pos);
+            continue;
+        }
+        // Stray block or delimiter: skip a balanced block.
+        if matches!(toks[pos], Token::LBrace) {
+            pos = skip_balanced(toks, pos, Token::LBrace, Token::RBrace);
+            continue;
+        }
+        if !matches!(toks[pos], Token::Ident(_)) {
+            // Skip to next semicolon.
+            pos = skip_to_semicolon(toks, pos);
+            continue;
+        }
+        let start = pos;
+        pos = skip_to_decl_end(toks, pos);
+        let decl_tokens = trim_ws(&toks[start..pos]);
+        if pos < toks.len() && matches!(toks[pos], Token::Semicolon) {
+            pos += 1;
+        }
+        if let Some(decl) = build_declaration(decl_tokens) {
+            out.push(decl);
+        }
+    }
+    out
+}
+
+fn skip_to_semicolon(toks: &[Token], mut pos: usize) -> usize {
+    let mut depth = 0i32;
+    while pos < toks.len() {
+        match &toks[pos] {
+            Token::LParen | Token::LBracket | Token::LBrace | Token::Function(_) => depth += 1,
+            Token::RParen | Token::RBracket | Token::RBrace => {
+                if matches!(toks[pos], Token::RBrace) && depth == 0 {
+                    return pos;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Token::Semicolon if depth <= 0 => return pos,
+            Token::Eof => return pos,
+            _ => {}
+        }
+        pos += 1;
+    }
+    pos
+}
+
+fn skip_to_decl_end(toks: &[Token], mut pos: usize) -> usize {
+    let mut depth = 0i32;
+    while pos < toks.len() {
+        match &toks[pos] {
+            Token::LParen | Token::LBracket | Token::LBrace | Token::Function(_) => depth += 1,
+            Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+            Token::RBrace => {
+                if depth <= 0 {
+                    return pos;
+                }
+                depth -= 1;
+            }
+            Token::Semicolon if depth <= 0 => return pos,
+            Token::Eof => return pos,
+            _ => {}
+        }
+        pos += 1;
+    }
+    pos
+}
+
+fn skip_balanced(toks: &[Token], start: usize, open: Token, close: Token) -> usize {
+    let mut depth = 0i32;
+    let mut pos = start;
+    while pos < toks.len() {
+        if toks[pos] == open {
+            depth += 1;
+        } else if toks[pos] == close {
+            depth -= 1;
+            if depth == 0 {
+                return pos + 1;
+            }
+        } else if matches!(toks[pos], Token::Eof) {
+            return pos;
+        }
+        pos += 1;
+    }
+    pos
+}
+
+fn skip_at_rule_in_block(toks: &[Token], start: usize) -> usize {
+    let mut pos = start + 1;
+    let mut depth = 0i32;
+    while pos < toks.len() {
+        match &toks[pos] {
+            Token::LParen | Token::LBracket | Token::Function(_) => depth += 1,
+            Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+            Token::LBrace if depth == 0 => {
+                return skip_balanced(toks, pos, Token::LBrace, Token::RBrace);
+            }
+            Token::Semicolon if depth <= 0 => return pos + 1,
+            Token::RBrace | Token::Eof if depth <= 0 => return pos,
+            _ => {}
+        }
+        pos += 1;
+    }
+    pos
+}
+
+fn build_declaration(toks: &[Token]) -> Option<Declaration> {
+    let toks = trim_ws(toks);
+    let Token::Ident(raw_name) = toks.first()? else {
+        return None;
+    };
+    // Must have a colon right after the name.
+    let mut idx = 1;
+    while matches!(toks.get(idx), Some(Token::Whitespace)) {
+        idx += 1;
+    }
+    if !matches!(toks.get(idx), Some(Token::Colon)) {
+        return None;
+    }
+    idx += 1;
+    let name = if raw_name.starts_with("--") {
+        raw_name.clone()
+    } else {
+        raw_name.to_ascii_lowercase()
+    };
+    let mut value = trim_ws(&toks[idx..]).to_vec();
+    // Strip trailing `!important`.
+    let mut important = false;
+    if let Some(bang_idx) = find_trailing_important(&value) {
+        important = true;
+        value = trim_ws(&value[..bang_idx]).to_vec();
+    }
+    if value.is_empty() {
+        return None;
+    }
+    Some(Declaration {
+        name,
+        value,
+        important,
+    })
+}
+
+fn find_trailing_important(value: &[Token]) -> Option<usize> {
+    // Find last non-whitespace token: must be Ident("important").
+    let mut end = value.len();
+    while end > 0 && value[end - 1].is_whitespace() {
+        end -= 1;
+    }
+    if end == 0 {
+        return None;
+    }
+    match &value[end - 1] {
+        Token::Ident(s) if s.eq_ignore_ascii_case("important") => {}
+        _ => return None,
+    }
+    // Preceding non-whitespace token must be Delim('!').
+    let mut bang = end - 1;
+    while bang > 0 && value[bang - 1].is_whitespace() {
+        bang -= 1;
+    }
+    if bang == 0 {
+        return None;
+    }
+    if matches!(value[bang - 1], Token::Delim('!')) {
+        Some(bang - 1)
+    } else {
+        None
+    }
+}
+
+struct RuleListParser<'a> {
+    toks: &'a [Token],
+    pos: usize,
+    anon_counter: u32,
+}
+
+impl<'a> RuleListParser<'a> {
+    fn peek(&self) -> Option<&Token> {
+        self.toks.get(self.pos)
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(t) = self.peek() {
+            if t.is_whitespace() || matches!(t, Token::Cdo | Token::Cdc) {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_rule_list(
+        &mut self,
+        sheet: &mut StyleSheet,
+        origin: Origin,
+        current_layer: Option<String>,
+        current_media: Option<MediaQuery>,
+        depth: usize,
+        register_layer: &mut dyn FnMut(&mut StyleSheet, &str),
+    ) {
+        if depth > MAX_AT_DEPTH {
+            return;
+        }
+        loop {
+            if sheet.rules.len() >= MAX_RULES {
+                return;
+            }
+            self.skip_ws();
+            let Some(tok) = self.peek().cloned() else {
+                return;
+            };
+            match tok {
+                Token::Eof => return,
+                Token::RBrace => {
+                    // Stray closing brace at rule-list level.
+                    self.pos += 1;
+                }
+                Token::Semicolon => {
+                    self.pos += 1;
+                }
+                Token::AtKeyword(name) => {
+                    self.pos += 1;
+                    self.handle_at_rule(
+                        &name,
+                        sheet,
+                        origin,
+                        current_layer.clone(),
+                        current_media.clone(),
+                        depth,
+                        register_layer,
+                    );
+                }
+                _ => {
+                    if let Some((prelude, block)) = self.consume_qualified_rule() {
+                        let selectors = match parse_selector_list_tokens(&prelude) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                if sheet.errors.len() < 32 {
+                                    sheet.errors.push(e);
+                                }
+                                continue;
+                            }
+                        };
+                        let declarations = parse_declaration_list(&block);
+                        let source_order = sheet.rules.len() as u32;
+                        sheet.rules.push(StyleRule {
+                            selectors,
+                            declarations,
+                            origin,
+                            source_order,
+                            layer: current_layer.clone(),
+                            media: current_media.clone(),
+                        });
+                    } else {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Consume a qualified rule's prelude (until `{`) and block.
+    fn consume_qualified_rule(&mut self) -> Option<(Vec<Token>, Vec<Token>)> {
+        let mut prelude = Vec::new();
+        let mut paren_depth = 0i32;
+        loop {
+            let tok = self.peek()?.clone();
+            match &tok {
+                Token::Eof => return None,
+                Token::Semicolon if paren_depth <= 0 => {
+                    // Invalid rule terminated by `;`: discard and recover.
+                    self.pos += 1;
+                    return None;
+                }
+                Token::LBrace if paren_depth <= 0 => {
+                    self.pos += 1;
+                    let block = self.consume_block();
+                    return Some((prelude, block));
+                }
+                Token::LParen | Token::Function(_) => {
+                    paren_depth += 1;
+                    prelude.push(tok);
+                    self.pos += 1;
+                }
+                Token::RParen => {
+                    paren_depth = (paren_depth - 1).max(0);
+                    prelude.push(tok);
+                    self.pos += 1;
+                }
+                Token::RBrace if paren_depth <= 0 => {
+                    // Stray `}` — discard accumulated prelude.
+                    self.pos += 1;
+                    return None;
+                }
+                _ => {
+                    prelude.push(tok);
+                    self.pos += 1;
+                }
+            }
+        }
+    }
+
+    /// Consume tokens after an opening `{` up to its matching `}` (exclusive).
+    fn consume_block(&mut self) -> Vec<Token> {
+        let mut out = Vec::new();
+        let mut depth = 1i32;
+        while let Some(tok) = self.peek().cloned() {
+            self.pos += 1;
+            match &tok {
+                Token::LBrace => {
+                    depth += 1;
+                    out.push(tok);
+                }
+                Token::RBrace => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return out;
+                    }
+                    out.push(tok);
+                }
+                Token::Eof => return out,
+                _ => out.push(tok),
+            }
+        }
+        out
+    }
+
+    /// Consume an at-rule prelude up to `;` (returns `None` block) or `{...}`.
+    fn consume_at_rule_prelude(&mut self) -> (Vec<Token>, Option<Vec<Token>>) {
+        let mut prelude = Vec::new();
+        let mut depth = 0i32;
+        loop {
+            let Some(tok) = self.peek().cloned() else {
+                return (prelude, None);
+            };
+            match &tok {
+                Token::Eof => return (prelude, None),
+                Token::Semicolon if depth <= 0 => {
+                    self.pos += 1;
+                    return (prelude, None);
+                }
+                Token::LBrace if depth <= 0 => {
+                    self.pos += 1;
+                    let block = self.consume_block();
+                    return (prelude, Some(block));
+                }
+                Token::LParen | Token::LBracket | Token::Function(_) => {
+                    depth += 1;
+                    prelude.push(tok);
+                    self.pos += 1;
+                }
+                Token::RParen | Token::RBracket => {
+                    depth = (depth - 1).max(0);
+                    prelude.push(tok);
+                    self.pos += 1;
+                }
+                // Nested braces inside prelude (unusual): consume balanced.
+                Token::LBrace if depth > 0 => {
+                    depth += 1;
+                    prelude.push(tok);
+                    self.pos += 1;
+                }
+                Token::RBrace => {
+                    if depth > 0 {
+                        depth -= 1;
+                        prelude.push(tok);
+                        self.pos += 1;
+                    } else {
+                        // Unexpected `}` terminates prelude; let outer handle it.
+                        return (prelude, None);
+                    }
+                }
+                _ => {
+                    prelude.push(tok);
+                    self.pos += 1;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_at_rule(
+        &mut self,
+        raw_name: &str,
+        sheet: &mut StyleSheet,
+        origin: Origin,
+        current_layer: Option<String>,
+        current_media: Option<MediaQuery>,
+        depth: usize,
+        register_layer: &mut dyn FnMut(&mut StyleSheet, &str),
+    ) {
+        let name = raw_name.to_ascii_lowercase();
+        match name.as_str() {
+            "charset" | "namespace" => {
+                let _ = self.consume_at_rule_prelude();
+            }
+            "import" => {
+                let (prelude, _block) = self.consume_at_rule_prelude();
+                if let Some((url, media)) = parse_import_prelude(&prelude) {
+                    sheet.imports.push((url, media));
+                }
+            }
+            "media" => {
+                let (prelude, block) = self.consume_at_rule_prelude();
+                let Some(block) = block else { return };
+                let mq = parse_media_query_list(&prelude);
+                let combined = combine_media(current_media, mq);
+                self.parse_nested_block(
+                    &block,
+                    sheet,
+                    origin,
+                    current_layer,
+                    combined,
+                    depth + 1,
+                    register_layer,
+                );
+            }
+            "supports" => {
+                let (prelude, block) = self.consume_at_rule_prelude();
+                let Some(block) = block else { return };
+                if eval_supports(&prelude) {
+                    self.parse_nested_block(
+                        &block,
+                        sheet,
+                        origin,
+                        current_layer,
+                        current_media,
+                        depth + 1,
+                        register_layer,
+                    );
+                }
+            }
+            "layer" => {
+                let (prelude, block) = self.consume_at_rule_prelude();
+                let names: Vec<String> = split_commas(&prelude)
+                    .into_iter()
+                    .map(|p| tokens_to_string(trim_ws(p)).trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                match block {
+                    None => {
+                        for n in names {
+                            let full = nest_layer(current_layer.as_deref(), &n);
+                            register_layer(sheet, &full);
+                        }
+                    }
+                    Some(block) => {
+                        let raw = names.into_iter().next().unwrap_or_default();
+                        let layer_name = if raw.is_empty() {
+                            self.anon_counter = self.anon_counter.wrapping_add(1);
+                            format!("__anon_{}", self.anon_counter)
+                        } else {
+                            raw
+                        };
+                        let full = nest_layer(current_layer.as_deref(), &layer_name);
+                        register_layer(sheet, &full);
+                        self.parse_nested_block(
+                            &block,
+                            sheet,
+                            origin,
+                            Some(full),
+                            current_media,
+                            depth + 1,
+                            register_layer,
+                        );
+                    }
+                }
+            }
+            "font-face" => {
+                let (prelude, block) = self.consume_at_rule_prelude();
+                let _ = prelude;
+                if let Some(block) = block {
+                    let decls = parse_declaration_list(&block);
+                    sheet.font_faces.push(font_face_from_decls(&decls));
+                }
+            }
+            "keyframes" | "-webkit-keyframes" | "-moz-keyframes" | "page" | "counter-style"
+            | "property" | "scope" | "container" | "starting-style" => {
+                let _ = self.consume_at_rule_prelude();
+            }
+            _ => {
+                // Unknown at-rule: skip statement or balanced block.
+                let _ = self.consume_at_rule_prelude();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn parse_nested_block(
+        &mut self,
+        block: &[Token],
+        sheet: &mut StyleSheet,
+        origin: Origin,
+        layer: Option<String>,
+        media: Option<MediaQuery>,
+        depth: usize,
+        register_layer: &mut dyn FnMut(&mut StyleSheet, &str),
+    ) {
+        let mut nested = RuleListParser {
+            toks: block,
+            pos: 0,
+            anon_counter: self.anon_counter,
+        };
+        nested.parse_rule_list(sheet, origin, layer, media, depth, register_layer);
+        self.anon_counter = nested.anon_counter;
+    }
+}
+
+fn nest_layer(current: Option<&str>, name: &str) -> String {
+    match current {
+        Some(cur) if !cur.is_empty() => format!("{cur}.{name}"),
+        _ => name.to_string(),
+    }
+}
+
+fn combine_media(outer: Option<MediaQuery>, inner: Option<MediaQuery>) -> Option<MediaQuery> {
+    match (outer, inner) {
+        (None, m) => m,
+        (m, None) => m,
+        (Some(a), Some(b)) => Some(MediaQuery::And(vec![a, b])),
+    }
+}
+
+fn parse_import_prelude(prelude: &[Token]) -> Option<(String, Option<MediaQuery>)> {
+    let prelude = trim_ws(prelude);
+    if prelude.is_empty() {
+        return None;
+    }
+    let (url, rest_start) = match &prelude[0] {
+        Token::String(s) => (s.clone(), 1),
+        Token::Url(u) => (u.clone(), 1),
+        Token::Function(f) if f.eq_ignore_ascii_case("url") => {
+            let mut i = 1;
+            while matches!(prelude.get(i), Some(Token::Whitespace)) {
+                i += 1;
+            }
+            let url = match prelude.get(i)? {
+                Token::String(s) => s.clone(),
+                _ => return None,
+            };
+            i += 1;
+            while matches!(prelude.get(i), Some(Token::Whitespace)) {
+                i += 1;
+            }
+            if matches!(prelude.get(i), Some(Token::RParen)) {
+                i += 1;
+            }
+            (url, i)
+        }
+        _ => return None,
+    };
+    let rest = trim_ws(&prelude[rest_start..]);
+    let media = if rest.is_empty() {
+        None
+    } else {
+        parse_media_query_list(rest)
+    };
+    Some((url, media))
+}
+
+fn font_face_from_decls(decls: &[Declaration]) -> FontFace {
+    let mut ff = FontFace::default();
+    for d in decls {
+        let text = tokens_to_string(&d.value);
+        let text = text.trim().to_string();
+        match d.name.as_str() {
+            "font-family" => ff.family = Some(text.trim_matches('"').to_string()),
+            "src" => ff.src = Some(text),
+            "font-weight" => ff.weight = Some(text),
+            "font-style" => ff.style = Some(text),
+            _ => {}
+        }
+    }
+    ff
+}
+
+/// Evaluate an `@supports` condition.
+pub fn eval_supports(toks: &[Token]) -> bool {
+    let toks = trim_ws(toks);
+    let mut p = SupportsParser { toks, pos: 0 };
+    match p.parse_or() {
+        Some(v) => {
+            p.skip_ws();
+            p.pos == p.toks.len() && v
+        }
+        None => false,
+    }
+}
+
+struct SupportsParser<'a> {
+    toks: &'a [Token],
+    pos: usize,
+}
+
+impl<'a> SupportsParser<'a> {
+    fn skip_ws(&mut self) {
+        while matches!(self.toks.get(self.pos), Some(Token::Whitespace)) {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<&Token> {
+        self.toks.get(self.pos)
+    }
+
+    fn eat_ident(&mut self, name: &str) -> bool {
+        self.skip_ws();
+        if let Some(Token::Ident(s)) = self.peek() {
+            if s.eq_ignore_ascii_case(name) {
+                self.pos += 1;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn parse_or(&mut self) -> Option<bool> {
+        let mut v = self.parse_and()?;
+        while self.eat_ident("or") {
+            let rhs = self.parse_and()?;
+            v = v || rhs;
+        }
+        Some(v)
+    }
+
+    fn parse_and(&mut self) -> Option<bool> {
+        let mut v = self.parse_not()?;
+        while self.eat_ident("and") {
+            let rhs = self.parse_not()?;
+            v = v && rhs;
+        }
+        Some(v)
+    }
+
+    fn parse_not(&mut self) -> Option<bool> {
+        self.skip_ws();
+        if let Some(Token::Ident(s)) = self.peek() {
+            if s.eq_ignore_ascii_case("not") {
+                self.pos += 1;
+                let v = self.parse_not()?;
+                return Some(!v);
+            }
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Option<bool> {
+        self.skip_ws();
+        match self.peek().cloned()? {
+            Token::LParen => {
+                self.pos += 1;
+                let start = self.pos;
+                let mut depth = 1i32;
+                while let Some(t) = self.toks.get(self.pos) {
+                    match t {
+                        Token::LParen => depth += 1,
+                        Token::RParen => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.pos += 1;
+                }
+                if depth != 0 {
+                    return None;
+                }
+                let inner = trim_ws(&self.toks[start..self.pos]);
+                self.pos += 1;
+                // Either a declaration `prop: value` or a nested condition.
+                if let Some(ci) = find_top_level_colon(inner) {
+                    let name_toks = trim_ws(&inner[..ci]);
+                    let value_toks = trim_ws(&inner[ci + 1..]);
+                    let name = match name_toks {
+                        [Token::Ident(s)] => s.to_ascii_lowercase(),
+                        _ => return Some(false),
+                    };
+                    return Some(supports_declaration(&name, value_toks));
+                }
+                let mut p = SupportsParser {
+                    toks: inner,
+                    pos: 0,
+                };
+                let v = p.parse_or()?;
+                p.skip_ws();
+                if p.pos == p.toks.len() { Some(v) } else { None }
+            }
+            Token::Function(f) if f.eq_ignore_ascii_case("selector") => {
+                self.pos += 1;
+                let start = self.pos;
+                let mut depth = 1i32;
+                while let Some(t) = self.toks.get(self.pos) {
+                    match t {
+                        Token::LParen | Token::Function(_) => depth += 1,
+                        Token::RParen => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.pos += 1;
+                }
+                if depth != 0 {
+                    return None;
+                }
+                let inner = &self.toks[start..self.pos];
+                self.pos += 1;
+                parse_selector_list_tokens(inner).ok().map(|_| true)
+            }
+            Token::Ident(s) if s.eq_ignore_ascii_case("selector") => {
+                self.pos += 1;
+                self.skip_ws();
+                if !matches!(self.peek(), Some(Token::LParen)) {
+                    return Some(false);
+                }
+                self.pos += 1;
+                let start = self.pos;
+                let mut depth = 1i32;
+                while let Some(t) = self.toks.get(self.pos) {
+                    match t {
+                        Token::LParen | Token::Function(_) => depth += 1,
+                        Token::RParen => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.pos += 1;
+                }
+                if depth != 0 {
+                    return None;
+                }
+                let inner = &self.toks[start..self.pos];
+                self.pos += 1;
+                parse_selector_list_tokens(inner).ok().map(|_| true)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn find_top_level_colon(toks: &[Token]) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, t) in toks.iter().enumerate() {
+        match t {
+            Token::LParen | Token::LBracket | Token::Function(_) => depth += 1,
+            Token::RParen | Token::RBracket => depth -= 1,
+            Token::Colon if depth == 0 => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn supports_declaration(name: &str, value_toks: &[Token]) -> bool {
+    if !is_supported_property(name) {
+        return false;
+    }
+    let value_toks = trim_ws(value_toks);
+    if value_toks.is_empty() {
+        return false;
+    }
+    if value_toks.iter().any(|t| {
+        matches!(
+            t,
+            Token::Semicolon | Token::LBrace | Token::RBrace | Token::Eof
+        )
+    }) {
+        return false;
+    }
+    // `var()` is always considered supported.
+    if contains_var(value_toks) {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    let rctx = ResolveContext::default();
+    match lower.as_str() {
+        "display" => matches!(
+            tokens_to_string(value_toks)
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "block"
+                | "inline"
+                | "inline-block"
+                | "flex"
+                | "inline-flex"
+                | "grid"
+                | "inline-grid"
+                | "none"
+                | "list-item"
+                | "table"
+                | "inline-table"
+                | "table-row"
+                | "table-row-group"
+                | "table-header-group"
+                | "table-footer-group"
+                | "table-cell"
+                | "table-column"
+                | "table-column-group"
+                | "table-caption"
+                | "flow-root"
+                | "contents"
+        ),
+        "position" => matches!(
+            tokens_to_string(value_toks)
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "static" | "relative" | "absolute" | "fixed" | "sticky"
+        ),
+        "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
+        | "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "padding-top"
+        | "padding-right" | "padding-bottom" | "padding-left" | "top" | "right" | "bottom"
+        | "left" | "font-size" => {
+            let text = tokens_to_string(value_toks);
+            let text = text.trim().to_ascii_lowercase();
+            matches!(
+                text.as_str(),
+                "auto"
+                    | "none"
+                    | "min-content"
+                    | "max-content"
+                    | "fit-content"
+                    | "initial"
+                    | "inherit"
+                    | "unset"
+            ) || parse_length_value(value_toks, &rctx).is_some()
+        }
+        "color" | "background-color" | "border-color" => {
+            let toks: &[Token] = value_toks;
+            parse_color_tokens(toks).is_some()
+                || tokens_to_string(toks)
+                    .trim()
+                    .eq_ignore_ascii_case("currentcolor")
+        }
+        _ => true,
+    }
+}
+
+fn contains_var(toks: &[Token]) -> bool {
+    toks.iter()
+        .any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")))
+}
+
+/// Supported CSS property names (used by `@supports` and validation).
+pub fn is_supported_property(name: &str) -> bool {
+    if name.starts_with("--") {
+        return true;
+    }
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "display"
+            | "position"
+            | "float"
+            | "clear"
+            | "width"
+            | "height"
+            | "min-width"
+            | "max-width"
+            | "min-height"
+            | "max-height"
+            | "margin"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+            | "padding"
+            | "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
+            | "border"
+            | "border-top"
+            | "border-right"
+            | "border-bottom"
+            | "border-left"
+            | "border-width"
+            | "border-style"
+            | "border-color"
+            | "border-top-width"
+            | "border-right-width"
+            | "border-bottom-width"
+            | "border-left-width"
+            | "border-top-style"
+            | "border-right-style"
+            | "border-bottom-style"
+            | "border-left-style"
+            | "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color"
+            | "border-radius"
+            | "border-top-left-radius"
+            | "border-top-right-radius"
+            | "border-bottom-right-radius"
+            | "border-bottom-left-radius"
+            | "box-sizing"
+            | "top"
+            | "right"
+            | "bottom"
+            | "left"
+            | "overflow"
+            | "overflow-x"
+            | "overflow-y"
+            | "z-index"
+            | "opacity"
+            | "background"
+            | "background-color"
+            | "background-image"
+            | "color"
+            | "font"
+            | "font-family"
+            | "font-size"
+            | "font-weight"
+            | "font-style"
+            | "line-height"
+            | "text-align"
+            | "white-space"
+            | "letter-spacing"
+            | "word-spacing"
+            | "text-decoration"
+            | "text-transform"
+            | "visibility"
+            | "list-style"
+            | "list-style-type"
+            | "cursor"
+            | "vertical-align"
+            | "pointer-events"
+            | "content"
+            | "flex"
+            | "flex-direction"
+            | "flex-wrap"
+            | "justify-content"
+            | "align-items"
+            | "align-self"
+            | "align-content"
+            | "flex-grow"
+            | "flex-shrink"
+            | "flex-basis"
+            | "order"
+            | "gap"
+            | "row-gap"
+            | "column-gap"
+            | "grid-template-columns"
+            | "grid-template-rows"
+            | "grid-column"
+            | "grid-row"
+            | "grid-column-start"
+            | "grid-column-end"
+            | "grid-row-start"
+            | "grid-row-end"
+            | "grid-auto-flow"
+            | "border-collapse"
+            | "border-spacing"
+            | "table-layout"
+            | "caption-side"
+            | "text-overflow"
+            | "word-break"
+            | "overflow-wrap"
+            | "transform"
+            | "box-shadow"
+            | "text-shadow"
+            | "outline"
+            | "resize"
+            | "user-select"
+            | "object-fit"
+            | "aspect-ratio"
+    )
+}
+
+/// Collect all stylesheets for a document: cached UA sheet, blocker CSS,
+/// external author CSS (in the order supplied), and `<style>` elements in
+/// document order.
+///
+/// `<style media="...">` elements whose media attribute does not match are
+/// skipped. `<link rel="stylesheet">` fetching is the engine's job; pass the
+/// fetched CSS through `external_css`.
+pub fn build_document_stylesheets(
+    dom: &DomTree,
+    external_css: &[(String, Origin)],
+    blocker_css: &str,
+    media: &MediaContext,
+) -> Vec<StyleSheet> {
+    let mut sheets = Vec::new();
+    // UA sheet (cached).
+    static UA: std::sync::LazyLock<std::sync::Arc<StyleSheet>> = std::sync::LazyLock::new(|| {
+        std::sync::Arc::new(parse_stylesheet(default_ua_css(), Origin::UserAgent))
+    });
+    sheets.push((**UA).clone());
+
+    // Blocker cosmetic sheet.
+    if !blocker_css.trim().is_empty() {
+        sheets.push(parse_stylesheet(blocker_css, Origin::Blocker));
+    }
+
+    // External author CSS.
+    for (css, origin) in external_css {
+        sheets.push(parse_stylesheet(css, *origin));
+    }
+
+    // `<style>` elements in document order.
+    for node in dom.descendants(browser_common::NodeId::ROOT) {
+        if !dom
+            .tag_name(node)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("style"))
+        {
+            continue;
+        }
+        // Check optional media attribute.
+        if let Some(media_attr) = dom.get_attribute(node, "media") {
+            let toks = tokenize(media_attr);
+            if let Some(mq) = parse_media_query_list(&toks) {
+                if !mq.matches(media) {
+                    continue;
+                }
+            }
+        }
+        let css = dom.text_content(node);
+        if !css.trim().is_empty() {
+            sheets.push(parse_stylesheet(&css, Origin::Author));
+        }
+    }
+    sheets
+}
+
+/// Built-in user-agent stylesheet text.
+pub fn default_ua_css() -> &'static str {
+    include_str!("../assets/ua.css")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn basic_rules_and_declarations() {
+        let sheet = parse_stylesheet(
+            "h1, p { color: red; margin: 0 1em !important; } .x { display: none; }",
+            Origin::Author,
+        );
+        assert_eq!(sheet.rules.len(), 2);
+        assert_eq!(sheet.rules[0].declarations.len(), 2);
+        assert!(sheet.rules[0].declarations[1].important);
+        assert_eq!(sheet.rules[0].declarations[0].name, "color");
+        assert_eq!(sheet.rules[1].source_order, 1);
+    }
+
+    #[test]
+    fn unknown_property_is_kept_but_ignored_later() {
+        let sheet = parse_stylesheet("p { -x-foo: 1; color: blue; }", Origin::Author);
+        assert_eq!(sheet.rules[0].declarations.len(), 2);
+    }
+
+    #[test]
+    fn error_recovery_keeps_later_rules() {
+        let css = "p { color: red; bad-decl ; display: block; } @unknown { a { b: c } } .ok { width: 10px } } q { color: green }";
+        let sheet = parse_stylesheet(css, Origin::Author);
+        let names: Vec<String> = sheet
+            .rules
+            .iter()
+            .map(|r| {
+                r.selectors.selectors[0].compounds[0]
+                    .type_selector
+                    .as_ref()
+                    .map(|t| format!("{t:?}"))
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert!(names.iter().any(|n| n.contains("q")));
+        // Declarations after the bad one survive.
+        let p_rule = sheet
+            .rules
+            .iter()
+            .find(|r| matches!(r.selectors.selectors[0].compounds[0].type_selector, Some(crate::selector::TypeSelector::Tag(ref t)) if t == "p"))
+            .unwrap();
+        assert!(p_rule.declarations.iter().any(|d| d.name == "display"));
+    }
+
+    #[test]
+    fn at_media_and_supports_parsed() {
+        let css = "@media screen and (min-width: 600px) { p { color: red } } @media print { p { color: black } } @supports (display: grid) { .g { display: grid } } @supports (display: bogus) { .bad { display: block } }";
+        let sheet = parse_stylesheet(css, Origin::Author);
+        assert_eq!(sheet.rules.len(), 3);
+        let m = crate::media::MediaContext::default();
+        assert!(sheet.rules[0].media.as_ref().unwrap().matches(&m));
+        assert!(!sheet.rules[1].media.as_ref().unwrap().matches(&m));
+        assert!(sheet.rules[2].media.is_none());
+    }
+
+    #[test]
+    fn imports_recorded() {
+        let sheet = parse_stylesheet(
+            "@import url(\"a.css\"); @import 'b.css' screen and (max-width: 500px); p { color: red }",
+            Origin::Author,
+        );
+        assert_eq!(sheet.imports.len(), 2);
+        assert_eq!(sheet.imports[0].0, "a.css");
+        assert!(sheet.imports[0].1.is_none());
+        assert_eq!(sheet.imports[1].0, "b.css");
+        assert!(sheet.imports[1].1.is_some());
+        assert_eq!(sheet.rules.len(), 1);
+    }
+
+    #[test]
+    fn layers_and_nesting() {
+        let css = "@layer base, theme; @layer base { p { color: red } @layer inner { p { color: blue } } } @layer { p { color: green } }";
+        let sheet = parse_stylesheet(css, Origin::Author);
+        assert_eq!(sheet.layer_order[0], "base");
+        assert_eq!(sheet.layer_order[1], "theme");
+        assert!(sheet.layer_order.contains(&"base.inner".to_string()));
+        assert!(sheet.layer_order.iter().any(|l| l.starts_with("__anon_")));
+        assert_eq!(sheet.rules.len(), 3);
+        assert_eq!(sheet.rules[0].layer.as_deref(), Some("base"));
+        assert_eq!(sheet.rules[1].layer.as_deref(), Some("base.inner"));
+    }
+
+    #[test]
+    fn font_face_and_keyframes_skipped() {
+        let sheet = parse_stylesheet(
+            "@font-face { font-family: Foo; src: url(f.woff2); } @keyframes spin { from { opacity: 0 } to { opacity: 1 } } p { color: red }",
+            Origin::Author,
+        );
+        assert_eq!(sheet.rules.len(), 1);
+        assert_eq!(sheet.font_faces.len(), 1);
+        assert_eq!(sheet.font_faces[0].family.as_deref(), Some("Foo"));
+    }
+
+    #[test]
+    fn hostile_nesting_and_truncation_no_panic() {
+        let deep = "@media screen { ".repeat(200) + "p{color:red}" + &"}".repeat(200);
+        let sheet = parse_stylesheet(&deep, Origin::Author);
+        let _ = sheet.rules.len();
+        let unclosed = "p { color: red; .x { y: z";
+        let sheet = parse_stylesheet(unclosed, Origin::Author);
+        assert!(sheet.rules.len() <= 1);
+        assert!(parse_stylesheet("", Origin::Author).is_empty());
+    }
+}

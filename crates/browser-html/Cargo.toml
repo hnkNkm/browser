@@ -7,7 +7,9 @@ license.workspace = true
 description = "Scratch HTML5 tokenizer and tree builder"
 
 [dependencies]
+browser-common.workspace = true
 browser-dom.workspace = true
+encoding_rs.workspace = true
 
 [lints]
 workspace = true

@@ -7,7 +7,9 @@ license.workspace = true
 description = "Scratch CSS3 parser, selector matcher, cascade and computed style"
 
 [dependencies]
+browser-common.workspace = true
 browser-dom.workspace = true
+rustc-hash.workspace = true
 
 [lints]
 workspace = true

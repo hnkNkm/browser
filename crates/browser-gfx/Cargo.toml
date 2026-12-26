@@ -17,6 +17,13 @@ tiny-skia.workspace = true
 cosmic-text.workspace = true
 image.workspace = true
 resvg = { workspace = true, optional = true }
+bitflags = { workspace = true, features = ["serde"] }
+serde.workspace = true
+thiserror.workspace = true
+rustc-hash.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

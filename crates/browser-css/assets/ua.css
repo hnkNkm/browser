@@ -1,0 +1,138 @@
+/* Browser built-in user-agent stylesheet (HTML rendering defaults). */
+
+html, body { display: block; }
+html { margin: 0; }
+body { margin: 8px; }
+
+/* Document metadata / non-rendered elements */
+head, title, meta, link, style, script, noscript, template, base, param, source, track, datalist { display: none; }
+
+/* Sections */
+article, aside, footer, header, hgroup, main, nav, section, search, address, figure, figcaption, details, summary, dialog { display: block; }
+figure { margin: 1em 40px; }
+summary { display: list-item; }
+dialog { position: absolute; left: 0; right: 0; margin: auto; padding: 1em; border: 1px solid #767676; background: white; }
+
+/* Headings */
+h1 { display: block; font-size: 2em; font-weight: bold; margin: 0.67em 0; }
+h2 { display: block; font-size: 1.5em; font-weight: bold; margin: 0.83em 0; }
+h3 { display: block; font-size: 1.17em; font-weight: bold; margin: 1em 0; }
+h4 { display: block; font-size: 1em; font-weight: bold; margin: 1.33em 0; }
+h5 { display: block; font-size: 0.83em; font-weight: bold; margin: 1.67em 0; }
+h6 { display: block; font-size: 0.67em; font-weight: bold; margin: 2.33em 0; }
+
+/* Blocks & paragraphs */
+p { display: block; margin: 1em 0; }
+blockquote { display: block; margin: 1em 40px; }
+pre { display: block; font-family: monospace; white-space: pre; margin: 1em 0; }
+hr { display: block; margin: 0.5em auto; border-style: inset; border-width: 1px; }
+div, center, form, fieldset, legend, dl, dt, dd, menu, dir { display: block; }
+center { text-align: center; }
+fieldset { margin: 0 2px; padding: 0.35em 0.75em 0.625em; border: 2px groove #c0c0c0; }
+legend { padding: 0 2px; }
+
+/* Lists */
+ul, ol { display: block; margin: 1em 0; padding-left: 40px; }
+ul { list-style-type: disc; }
+ol { list-style-type: decimal; }
+li { display: list-item; }
+ul ul, ul ol, ol ul, ol ol { margin-top: 0; margin-bottom: 0; }
+dt { font-weight: bold; }
+dd { margin-left: 40px; }
+
+/* Inline text */
+b, strong { font-weight: bold; }
+i, em, cite, var, dfn, address { font-style: italic; }
+u, ins { text-decoration: underline; }
+s, strike, del { text-decoration: line-through; }
+small { font-size: 0.8em; }
+big { font-size: 1.2em; }
+sub { font-size: 0.83em; vertical-align: sub; }
+sup { font-size: 0.83em; vertical-align: super; }
+mark { background-color: yellow; color: black; }
+code, kbd, samp, tt, pre code { font-family: monospace; }
+abbr[title], acronym[title] { text-decoration: underline; }
+q { quotes: "\201C" "\201D"; }
+q::before { content: "\201C"; }
+q::after { content: "\201D"; }
+
+/* Links */
+a { color: #0000ee; text-decoration: underline; cursor: pointer; }
+a:visited { color: #551a8b; }
+a[href] { cursor: pointer; }
+
+/* Images & replaced elements */
+img { display: inline-block; }
+img, svg, video, canvas, iframe, embed, object { overflow: hidden; }
+iframe { border: 2px inset #767676; }
+
+/* Tables */
+table { display: table; border-collapse: separate; border-spacing: 2px; box-sizing: border-box; }
+caption { display: table-caption; text-align: center; }
+thead { display: table-header-group; }
+tbody { display: table-row-group; }
+tfoot { display: table-footer-group; }
+tr { display: table-row; }
+col { display: table-column; }
+colgroup { display: table-column-group; }
+td, th { display: table-cell; padding: 1px; vertical-align: inherit; }
+th { font-weight: bold; text-align: center; }
+table[border], td[border], th[border] { border-style: solid; border-width: 1px; }
+table[border] { border-collapse: collapse; }
+
+/* Forms */
+form { display: block; margin-top: 0; }
+label { display: inline; cursor: default; }
+input, select, button, textarea {
+  display: inline-block;
+  box-sizing: border-box;
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  font-style: inherit;
+  color: black;
+  background-color: white;
+  background-color: white;
+  border: 1px solid #767676;
+  padding: 2px 4px;
+  margin: 0;
+}
+input { line-height: normal; }
+input[type="hidden"] { display: none; }
+input[type="checkbox"], input[type="radio"] { width: 13px; height: 13px; padding: 0; }
+input[type="submit"], input[type="button"], input[type="reset"], button {
+  background-color: #efefef;
+  padding: 2px 8px;
+  text-align: center;
+  cursor: default;
+}
+input[type="file"] { padding: 0; }
+input[type="image"] { padding: 0; border: 0; }
+button { display: inline-block; }
+textarea { white-space: pre-wrap; font-family: monospace; vertical-align: text-bottom; }
+select { white-space: nowrap; vertical-align: text-bottom; }
+option { display: block; white-space: nowrap; padding: 0; }
+optgroup { display: block; font-weight: bold; }
+optgroup option { font-weight: normal; padding-left: 12px; }
+meter, progress { display: inline-block; vertical-align: baseline; }
+output { display: inline; }
+
+/* Interactive / misc */
+[hidden] { display: none !important; }
+template { display: none; }
+noscript { display: inline; }
+br { display: inline; }
+wbr { display: inline; }
+/* SVG root in HTML is inline by default from CSS, handled by layout */
+svg { display: inline; }
+
+/* Default root typography */
+html {
+  color: black;
+  font-family: "DejaVu Sans", "Noto Sans", "Liberation Sans", "Arial", sans-serif;
+  font-size: 16px;
+  line-height: normal;
+  font-weight: normal;
+  font-style: normal;
+  white-space: normal;
+}

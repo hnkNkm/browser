@@ -1,0 +1,1314 @@
+//! `NetClient`: the full fetch pipeline (blocker -> cache -> cookies ->
+//! HTTPS-First -> hyper/rustls -> decompress -> cache/cookie storage).
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use browser_blocker::{BlockDecision, BlockerEngine, RequestContext};
+use browser_common::url::{is_local_host, is_private_ipv4};
+use browser_common::{ResourceType, SecurityState, Url};
+use browser_storage::{CookieRecord, Storage};
+use bytes::Bytes;
+use http::{HeaderMap, HeaderName, HeaderValue};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use tokio::runtime::{Builder, Runtime};
+use tokio::task::JoinHandle;
+
+use crate::about::{AboutContext, about_page};
+use crate::cache::{
+    CacheEntry, CacheLookup, CacheStats, HttpCache, request_cache_flags, response_cache_policy,
+};
+use crate::config::NetConfig;
+use crate::cookies::{Cookie, CookieJar, SameSite};
+use crate::data_url::load_data_url;
+use crate::decompress::decompress_response;
+use crate::error::NetError;
+use crate::file_loader::load_file;
+use crate::request::{CancellationToken, FetchRequest, HttpMethod, ResourceResponse};
+use crate::transport::{ConnLease, Transport};
+use crate::util::{header_value, now_epoch_secs, parse_http_date, timeout_from_ms};
+
+pub(crate) struct Inner {
+    pub(crate) config: NetConfig,
+    /// `None` only while `Inner` is being dropped.
+    runtime: Option<Runtime>,
+    blocker: Mutex<BlockerEngine>,
+    cache: HttpCache,
+    cookies: Mutex<CookieJar>,
+    storage: Option<Arc<Mutex<Storage>>>,
+    transport: Arc<Transport>,
+    cookie_hosts: Mutex<HashSet<String>>,
+}
+
+/// Response returned by [`NetClient::open_stream`] for streaming consumers
+/// (downloads): raw body, not buffered or decompressed.
+pub(crate) struct StreamingResponse {
+    pub(crate) final_url: Url,
+    pub(crate) response: hyper::Response<Incoming>,
+    pub(crate) lease: ConnLease,
+    pub(crate) https_fallback: bool,
+    pub(crate) redirected: bool,
+}
+
+/// Thread-safe, cheaply cloneable network client.
+///
+/// Cloning shares the same runtime, cache, cookie jar and blocker. Call
+/// [`NetClient::fetch`] from async code or [`NetClient::fetch_blocking`] from
+/// OS worker threads. `fetch_blocking` safely offloads to a short-lived OS
+/// thread when the calling thread is already inside a Tokio runtime.
+#[derive(Clone)]
+pub struct NetClient {
+    inner: Arc<Inner>,
+}
+
+impl NetClient {
+    /// Create a client with the built-in blocker rules and no persistent
+    /// storage.
+    pub fn new(config: NetConfig) -> Result<Self, NetError> {
+        let blocker = load_or_build_blocker(&config);
+        Self::with_blocker(config, blocker, None)
+    }
+
+    /// Create a client with the built-in blocker and persistent cookie storage.
+    pub fn with_storage(config: NetConfig, storage: Storage) -> Result<Self, NetError> {
+        let blocker = load_or_build_blocker(&config);
+        Self::with_blocker(config, blocker, Some(storage))
+    }
+
+    /// Create a client with an explicit blocker engine and optional storage.
+    pub fn with_blocker(
+        config: NetConfig,
+        blocker: BlockerEngine,
+        storage: Option<Storage>,
+    ) -> Result<Self, NetError> {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("browser-net")
+            .enable_all()
+            .build()
+            .map_err(|error| {
+                NetError::Other(format!("failed to start network runtime: {error}"))
+            })?;
+        let transport = Arc::new(Transport::new()?);
+        let cache = HttpCache::new(
+            config.memory_cache_bytes,
+            config.disk_cache_bytes,
+            config.cache_dir.clone(),
+        );
+        let mut jar = CookieJar::new();
+        jar.block_third_party_cookies = config.block_third_party_cookies;
+        let inner = Inner {
+            config,
+            runtime: Some(runtime),
+            blocker: Mutex::new(blocker),
+            cache,
+            cookies: Mutex::new(jar),
+            storage: storage.map(|storage| Arc::new(Mutex::new(storage))),
+            transport,
+            cookie_hosts: Mutex::new(HashSet::new()),
+        };
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Borrow the configuration this client was created with.
+    pub fn config(&self) -> &NetConfig {
+        &self.inner.config
+    }
+
+    /// Fetch a resource asynchronously.
+    pub async fn fetch(&self, req: FetchRequest) -> Result<ResourceResponse, NetError> {
+        if req
+            .cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(NetError::Cancelled);
+        }
+        match req.url.scheme() {
+            "about" => {
+                let context = AboutContext {
+                    config: None,
+                    stats: None,
+                    rss_bytes: browser_platform::rss_bytes(),
+                    cache_stats: Some(self.cache_stats()),
+                    suffix: None,
+                };
+                about_page(&req.url, &context).ok_or_else(|| {
+                    NetError::InvalidUrl(format!("unsupported about page: {}", req.url))
+                })
+            }
+            "file" => load_file(&req.url, req.source_url.as_ref()),
+            "data" => load_data_url(&req.url, self.inner.config.max_response_bytes),
+            "http" | "https" => self.fetch_network(req).await,
+            other => Err(NetError::UnsupportedScheme(other.to_string())),
+        }
+    }
+
+    /// Blocking fetch for OS worker threads.
+    ///
+    /// When called from a thread that is already inside a Tokio runtime, the
+    /// work is offloaded to a short-lived OS thread so a nested `block_on`
+    /// never panics.
+    pub fn fetch_blocking(&self, req: FetchRequest) -> Result<ResourceResponse, NetError> {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let client = self.clone();
+            let joined = std::thread::scope(|scope| {
+                let spawned = std::thread::Builder::new()
+                    .name("browser-net-blocking".to_string())
+                    .spawn_scoped(scope, move || {
+                        let Some(runtime) = client.inner.runtime.as_ref() else {
+                            return Err(NetError::Other("network client is shut down".to_string()));
+                        };
+                        runtime.block_on(client.fetch(req))
+                    });
+                match spawned {
+                    Ok(handle) => handle
+                        .join()
+                        .map_err(|_| NetError::Other("network fetch thread panicked".to_string())),
+                    Err(error) => Err(NetError::Other(format!(
+                        "failed to spawn fetch thread: {error}"
+                    ))),
+                }
+            });
+            joined?
+        } else {
+            let Some(runtime) = self.inner.runtime.as_ref() else {
+                return Err(NetError::Other("network client is shut down".to_string()));
+            };
+            runtime.block_on(self.fetch(req))
+        }
+    }
+
+    /// Spawn a task on the client's runtime (used by the download manager).
+    pub(crate) fn spawn<F>(&self, future: F) -> Option<JoinHandle<F::Output>>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.inner
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.spawn(future))
+    }
+
+    /// Allowlist or un-allowlist a host in the blocker.
+    pub fn set_host_allowlisted(&self, host: &str, allow: bool) {
+        let mut blocker = self
+            .inner
+            .blocker
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        blocker.set_host_allowlisted(host, allow);
+    }
+
+    /// Whether `host` (or a parent domain) is allowlisted.
+    pub fn is_host_allowlisted(&self, host: &str) -> bool {
+        let blocker = self
+            .inner
+            .blocker
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        blocker.is_allowlisted(host)
+    }
+
+    /// Clone a snapshot of the blocker engine (for cosmetic CSS).
+    pub fn blocker(&self) -> BlockerEngine {
+        let blocker = self
+            .inner
+            .blocker
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        blocker.clone()
+    }
+
+    /// Cosmetic hiding CSS for `host`.
+    pub fn cosmetic_css_for(&self, host: &str) -> String {
+        let blocker = self
+            .inner
+            .blocker
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        blocker.cosmetic_css_for(host)
+    }
+
+    /// Number of compiled blocker rules.
+    pub fn blocker_rule_count(&self) -> usize {
+        let blocker = self
+            .inner
+            .blocker
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        blocker.rule_count()
+    }
+
+    /// Current HTTP cache usage.
+    pub fn cache_stats(&self) -> CacheStats {
+        self.inner.cache.stats()
+    }
+
+    /// Clear both cache tiers and delete disk cache files.
+    pub fn clear_http_cache(&self) {
+        self.inner.cache.clear();
+    }
+
+    /// Evict L1 memory cache entries beyond the configured budget.
+    pub fn trim_memory(&self) {
+        self.inner.cache.trim_memory();
+    }
+
+    /// Change the third-party cookie blocking policy at runtime.
+    pub fn set_block_third_party_cookies(&self, block: bool) {
+        let mut jar = self
+            .inner
+            .cookies
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        jar.block_third_party_cookies = block;
+    }
+
+    pub(crate) fn check_blocked(
+        &self,
+        url: &Url,
+        source_url: &Url,
+        resource_type: ResourceType,
+    ) -> Result<(), NetError> {
+        let blocker = self
+            .inner
+            .blocker
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match blocker.check_request(&RequestContext {
+            url,
+            source_url,
+            resource_type,
+        }) {
+            BlockDecision::Allow => Ok(()),
+            BlockDecision::Block { rule_id } => Err(NetError::Blocked {
+                rule_id: Some(rule_id.0),
+            }),
+        }
+    }
+
+    pub(crate) fn request_timeout(&self) -> Option<Duration> {
+        timeout_from_ms(self.inner.config.request_timeout_ms)
+    }
+
+    async fn fetch_network(&self, req: FetchRequest) -> Result<ResourceResponse, NetError> {
+        let timeout = self.request_timeout();
+        let cancel = req.cancellation.clone();
+        let future = self.fetch_network_inner(req);
+        let run = async {
+            match timeout {
+                Some(duration) => tokio::time::timeout(duration, future)
+                    .await
+                    .map_err(|_| NetError::Timeout)?,
+                None => future.await,
+            }
+        };
+        match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.wait() => Err(NetError::Cancelled),
+                result = run => result,
+            },
+            None => run.await,
+        }
+    }
+
+    async fn fetch_network_inner(&self, req: FetchRequest) -> Result<ResourceResponse, NetError> {
+        let now = now_epoch_secs();
+        let document_source = req.source_url.clone();
+        let blocker_source = req.source_url.clone().unwrap_or_else(|| req.url.clone());
+
+        // Blocker runs before cache lookup and before any socket is opened.
+        self.check_blocked(&req.url, &blocker_source, req.resource_type)?;
+
+        let (mut bypass_cache, allow_store) = request_cache_flags(&req.headers);
+        if req.bypass_cache {
+            bypass_cache = true;
+        }
+
+        let cache_key = req.url.as_str().to_string();
+        let mut stale_entry: Option<Arc<CacheEntry>> = None;
+        if req.method == HttpMethod::Get && !bypass_cache {
+            match self.inner.cache.get(&cache_key, now) {
+                CacheLookup::Fresh(entry) => {
+                    return Ok(self.response_from_cache(&req, &entry, document_source.as_ref()));
+                }
+                CacheLookup::Stale(entry) => {
+                    if entry.can_revalidate() {
+                        stale_entry = Some(entry);
+                    }
+                }
+                CacheLookup::Miss => {}
+            }
+        }
+
+        let conditional: Vec<(String, String)> = stale_entry
+            .as_ref()
+            .map(|entry| {
+                let mut headers = Vec::new();
+                if let Some(etag) = &entry.etag {
+                    headers.push(("if-none-match".to_string(), etag.clone()));
+                }
+                if let Some(last_modified) = &entry.last_modified {
+                    headers.push(("if-modified-since".to_string(), last_modified.clone()));
+                }
+                headers
+            })
+            .unwrap_or_default();
+
+        self.execute_chain(
+            &cache_key,
+            &req,
+            document_source.as_ref(),
+            &blocker_source,
+            &conditional,
+            stale_entry.as_ref(),
+            now,
+            allow_store,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_chain(
+        &self,
+        key: &str,
+        req: &FetchRequest,
+        document_source: Option<&Url>,
+        blocker_source: &Url,
+        conditional: &[(String, String)],
+        stale_entry: Option<&Arc<CacheEntry>>,
+        now: u64,
+        allow_store: bool,
+    ) -> Result<ResourceResponse, NetError> {
+        let config = &self.inner.config;
+        let stream = self
+            .open_stream(req, conditional, document_source, blocker_source)
+            .await?;
+        let StreamingResponse {
+            final_url,
+            response,
+            lease,
+            https_fallback,
+            redirected,
+        } = stream;
+        let status = response.status().as_u16();
+        let headers = collect_headers(response.headers());
+        let keep_alive = !connection_close(&headers);
+        let body_stream = response.into_body();
+
+        // 304 Not Modified revalidation of a stale cache entry.
+        if status == 304 && !redirected && !conditional.is_empty() {
+            if let Some(entry) = stale_entry {
+                let _ = read_raw_body(body_stream, config.max_response_bytes, None).await?;
+                lease.finish(keep_alive);
+                let merged = merge_304_headers(&entry.headers, &headers);
+                let etag = header_value(&merged, "etag")
+                    .map(str::to_string)
+                    .or_else(|| entry.etag.clone());
+                let last_modified = header_value(&merged, "last-modified")
+                    .map(str::to_string)
+                    .or_else(|| entry.last_modified.clone());
+                if allow_store {
+                    let policy = response_cache_policy(
+                        &merged,
+                        last_modified.as_deref().and_then(parse_http_date),
+                        now,
+                    );
+                    if policy.store {
+                        let refreshed = CacheEntry {
+                            url: key.to_string(),
+                            final_url: final_url.as_str().to_string(),
+                            status: 200,
+                            headers: merged.clone(),
+                            body: entry.body.clone(),
+                            stored_at: now,
+                            expires_at: now.saturating_add(policy.lifetime_secs),
+                            etag: etag.clone(),
+                            last_modified: last_modified.clone(),
+                        };
+                        self.inner.cache.put(key, refreshed);
+                    }
+                }
+                let security = security_for_url(&final_url);
+                let is_third_party = is_third_party_url(&final_url, document_source);
+                let mut response = ResourceResponse {
+                    url: final_url,
+                    status: 200,
+                    headers: merged,
+                    content_type: None,
+                    charset: None,
+                    body: entry.body.clone(),
+                    from_cache: true,
+                    security,
+                    is_third_party,
+                    https_fallback,
+                };
+                response.apply_content_type();
+                return Ok(response);
+            }
+        }
+
+        if let Some(length) = header_value(&headers, "content-length")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+        {
+            if length > config.max_response_bytes as u64 {
+                return Err(NetError::TooLarge);
+            }
+        }
+        let hint = header_value(&headers, "content-length")
+            .and_then(|value| value.trim().parse::<usize>().ok());
+        let raw = read_raw_body(body_stream, config.max_response_bytes, hint).await?;
+        lease.finish(keep_alive);
+
+        let (headers, body) = decompress_response(headers, raw, config.max_decompressed_bytes)?;
+        let security = security_for_url(&final_url);
+        let is_third_party = is_third_party_url(&final_url, document_source);
+        let mut response = ResourceResponse {
+            url: final_url.clone(),
+            status,
+            headers,
+            content_type: None,
+            charset: None,
+            body,
+            from_cache: false,
+            security,
+            is_third_party,
+            https_fallback,
+        };
+        response.apply_content_type();
+
+        if req.method == HttpMethod::Get && allow_store && status == 200 {
+            let cache_headers: Vec<(String, String)> = response
+                .headers
+                .iter()
+                .filter(|(name, _)| !name.eq_ignore_ascii_case("set-cookie"))
+                .cloned()
+                .collect();
+            let policy = response_cache_policy(&cache_headers, None, now);
+            if policy.store {
+                let etag = header_value(&cache_headers, "etag").map(str::to_string);
+                let last_modified =
+                    header_value(&cache_headers, "last-modified").map(str::to_string);
+                let entry = CacheEntry {
+                    url: key.to_string(),
+                    final_url: final_url.as_str().to_string(),
+                    status: 200,
+                    headers: cache_headers,
+                    body: response.body.clone(),
+                    stored_at: now,
+                    expires_at: now.saturating_add(policy.lifetime_secs),
+                    etag,
+                    last_modified,
+                };
+                self.inner.cache.put(key, entry);
+            }
+        }
+
+        Ok(response)
+    }
+
+    /// Open a streaming response: runs blocker, cookies, HTTPS-First and
+    /// redirect handling, but does not buffer or decompress the body.
+    pub(crate) async fn open_stream(
+        &self,
+        req: &FetchRequest,
+        conditional: &[(String, String)],
+        document_source: Option<&Url>,
+        blocker_source: &Url,
+    ) -> Result<StreamingResponse, NetError> {
+        let config = &self.inner.config;
+        let now = now_epoch_secs();
+        let mut current_url = req.url.clone();
+        let mut method = req.method;
+        let mut body: Option<Vec<u8>> = req.body.clone();
+        let mut custom_headers = req.headers.clone();
+        let mut redirects: u8 = 0;
+        let mut visited: HashSet<String> = HashSet::new();
+        visited.insert(current_url.as_str().to_string());
+        let mut https_fallback = false;
+
+        self.check_blocked(&current_url, blocker_source, req.resource_type)?;
+
+        loop {
+            let upgraded = if req.upgrade_https
+                && config.https_first
+                && current_url.scheme() == "http"
+                && !https_first_exempt(&current_url, config.https_first_exempt_local)
+            {
+                upgrade_https_url(&current_url)
+            } else {
+                None
+            };
+            if let Some(upgraded_url) = &upgraded {
+                self.check_blocked(upgraded_url, blocker_source, req.resource_type)?;
+            }
+
+            let hop_conditional: &[(String, String)] =
+                if redirects == 0 && method == HttpMethod::Get {
+                    conditional
+                } else {
+                    &[]
+                };
+            let primary_url = upgraded.as_ref().unwrap_or(&current_url);
+            let opened = self
+                .open_hop(
+                    primary_url,
+                    req,
+                    method,
+                    &custom_headers,
+                    hop_conditional,
+                    document_source,
+                    body.as_deref(),
+                )
+                .await;
+            let (used_url, response, lease, hop_fallback) = match opened {
+                Ok((response, lease)) => (primary_url.clone(), response, lease, false),
+                Err(error) if upgraded.is_some() && is_upgrade_fallback_error(&error) => {
+                    tracing::warn!(
+                        %error,
+                        url = %primary_url,
+                        "HTTPS-First upgrade failed; falling back to http://"
+                    );
+                    let (response, lease) = self
+                        .open_hop(
+                            &current_url,
+                            req,
+                            method,
+                            &custom_headers,
+                            hop_conditional,
+                            document_source,
+                            body.as_deref(),
+                        )
+                        .await?;
+                    (current_url.clone(), response, lease, true)
+                }
+                Err(error) => return Err(error),
+            };
+            if hop_fallback {
+                https_fallback = true;
+            }
+
+            let status = response.status().as_u16();
+            let headers = collect_headers(response.headers());
+            for (name, value) in &headers {
+                if name.eq_ignore_ascii_case("set-cookie") {
+                    self.handle_set_cookie(value, &used_url, now);
+                }
+            }
+
+            if is_redirect_status(status) {
+                if let Some(location) = header_value(&headers, "location").map(str::to_string) {
+                    drop(response);
+                    drop(lease);
+                    if redirects >= config.max_redirects {
+                        return Err(NetError::Network(format!(
+                            "too many redirects (max {})",
+                            config.max_redirects
+                        )));
+                    }
+                    let next = used_url.join(location.trim()).map_err(|error| {
+                        NetError::InvalidUrl(format!(
+                            "invalid redirect location {location:?}: {error}"
+                        ))
+                    })?;
+                    if !matches!(next.scheme(), "http" | "https") {
+                        return Err(NetError::Security(format!(
+                            "redirect to forbidden scheme: {}",
+                            next.scheme()
+                        )));
+                    }
+                    if !visited.insert(next.as_str().to_string()) {
+                        return Err(NetError::Network("redirect loop detected".to_string()));
+                    }
+                    match status {
+                        303 => {
+                            method = HttpMethod::Get;
+                            body = None;
+                            strip_body_headers(&mut custom_headers);
+                        }
+                        301 | 302 if method == HttpMethod::Post => {
+                            method = HttpMethod::Get;
+                            body = None;
+                            strip_body_headers(&mut custom_headers);
+                        }
+                        _ => {}
+                    }
+                    // Custom cookies must not leak across hops; jar cookies
+                    // are recomputed for each target URL.
+                    custom_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("cookie"));
+                    redirects += 1;
+                    current_url = next;
+                    continue;
+                }
+            }
+
+            return Ok(StreamingResponse {
+                final_url: used_url,
+                response,
+                lease,
+                https_fallback,
+                redirected: redirects > 0,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_hop(
+        &self,
+        url: &Url,
+        req: &FetchRequest,
+        method: HttpMethod,
+        custom_headers: &[(String, String)],
+        conditional: &[(String, String)],
+        document_source: Option<&Url>,
+        body: Option<&[u8]>,
+    ) -> Result<(hyper::Response<Incoming>, ConnLease), NetError> {
+        let headers = self.build_request_headers(
+            url,
+            req,
+            method,
+            custom_headers,
+            conditional,
+            document_source,
+        );
+        let header_map = build_header_map(&headers);
+        let bytes = if method == HttpMethod::Post {
+            body.map(Bytes::copy_from_slice)
+        } else {
+            None
+        };
+        self.inner
+            .transport
+            .request(
+                url,
+                method,
+                &header_map,
+                bytes,
+                timeout_from_ms(self.inner.config.connect_timeout_ms),
+            )
+            .await
+    }
+
+    fn build_request_headers(
+        &self,
+        attempt_url: &Url,
+        req: &FetchRequest,
+        method: HttpMethod,
+        custom_headers: &[(String, String)],
+        conditional: &[(String, String)],
+        document_source: Option<&Url>,
+    ) -> Vec<(String, String)> {
+        let config = &self.inner.config;
+        let mut headers: Vec<(String, String)> = Vec::new();
+        set_header(&mut headers, "user-agent", &config.user_agent);
+        let accept = if req.resource_type == ResourceType::Document {
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        } else {
+            "*/*"
+        };
+        set_header(&mut headers, "accept", accept);
+        set_header(&mut headers, "accept-encoding", "gzip, deflate, br");
+        if config.send_dnt {
+            set_header(&mut headers, "dnt", "1");
+        }
+        let referer = req
+            .referrer
+            .as_ref()
+            .or_else(|| document_source.filter(|url| matches!(url.scheme(), "http" | "https")));
+        if let Some(referer) = referer {
+            let mut referer = referer.clone();
+            referer.set_fragment(None);
+            set_header(&mut headers, "referer", referer.as_str());
+        }
+        for (name, value) in custom_headers {
+            if let Some((name, value)) = sanitize_header(name, value) {
+                set_header(&mut headers, &name, &value);
+            }
+        }
+        if method == HttpMethod::Get {
+            for (name, value) in conditional {
+                set_header(&mut headers, name, value);
+            }
+        }
+        if req.use_credentials
+            && !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+        {
+            self.hydrate_cookies(attempt_url);
+            let is_third_party = is_third_party_url(attempt_url, document_source);
+            let cookie = {
+                let jar = self
+                    .inner
+                    .cookies
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                jar.cookie_header(attempt_url, is_third_party, now_epoch_secs())
+            };
+            if let Some(cookie) = cookie {
+                set_header(&mut headers, "cookie", &cookie);
+            }
+        }
+        headers
+    }
+
+    fn hydrate_cookies(&self, url: &Url) {
+        let Some(storage) = &self.inner.storage else {
+            return;
+        };
+        let Some(host) = url_host_for_cookies(url) else {
+            return;
+        };
+        let should_load = {
+            let mut loaded = self
+                .inner
+                .cookie_hosts
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            loaded.insert(host.clone())
+        };
+        if !should_load {
+            return;
+        }
+        let records = {
+            let storage = storage.lock().unwrap_or_else(|poison| poison.into_inner());
+            storage.cookies_for_host(&host)
+        };
+        match records {
+            Ok(records) => {
+                let now = now_epoch_secs();
+                let mut jar = self
+                    .inner
+                    .cookies
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                for record in records {
+                    if let Some(cookie) = cookie_from_record(record) {
+                        jar.store(cookie, now);
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, %host, "failed to load cookies from storage");
+            }
+        }
+    }
+
+    fn handle_set_cookie(&self, header: &str, request_url: &Url, now: u64) {
+        let Some(cookie) = CookieJar::parse_set_cookie_at(header, request_url, now) else {
+            return;
+        };
+        let expired = cookie.expires.is_some_and(|expires| expires <= now);
+        {
+            let mut jar = self
+                .inner
+                .cookies
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            jar.store(cookie.clone(), now);
+        }
+        let Some(storage) = &self.inner.storage else {
+            return;
+        };
+        // Session cookies stay in memory only.
+        let Some(expires) = cookie.expires else {
+            return;
+        };
+        let bare_host = cookie.domain.clone();
+        let dotted_host = format!(".{}", cookie.domain);
+        let canonical_host = if cookie.host_only {
+            bare_host.clone()
+        } else {
+            dotted_host.clone()
+        };
+        let alternate_host = if cookie.host_only {
+            dotted_host
+        } else {
+            bare_host
+        };
+        let record = CookieRecord {
+            host: canonical_host.clone(),
+            path: cookie.path.clone(),
+            name: cookie.name.clone(),
+            value: cookie.value.clone(),
+            expires_at: Some(i64::try_from(expires).unwrap_or(i64::MAX)),
+            secure: cookie.secure,
+            http_only: cookie.http_only,
+            same_site: cookie.same_site.as_str().to_string(),
+        };
+        let result = {
+            let storage = storage.lock().unwrap_or_else(|poison| poison.into_inner());
+            if expired {
+                let first = storage.delete_cookie(&canonical_host, &cookie.path, &cookie.name);
+                let second = storage.delete_cookie(&alternate_host, &cookie.path, &cookie.name);
+                first.and(second.map(|_| ()))
+            } else {
+                match storage.upsert_cookie(&record) {
+                    Ok(()) => storage
+                        .delete_cookie(&alternate_host, &cookie.path, &cookie.name)
+                        .map(|_| ()),
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        if let Err(error) = result {
+            tracing::warn!(%error, "failed to persist cookie to storage");
+        }
+    }
+
+    fn response_from_cache(
+        &self,
+        req: &FetchRequest,
+        entry: &CacheEntry,
+        document_source: Option<&Url>,
+    ) -> ResourceResponse {
+        let final_url = Url::parse(&entry.final_url).unwrap_or_else(|_| req.url.clone());
+        let security = security_for_url(&final_url);
+        let is_third_party = is_third_party_url(&final_url, document_source);
+        let mut response = ResourceResponse {
+            url: final_url,
+            status: entry.status,
+            headers: entry.headers.clone(),
+            content_type: None,
+            charset: None,
+            body: entry.body.clone(),
+            from_cache: true,
+            security,
+            is_third_party,
+            https_fallback: false,
+        };
+        response.apply_content_type();
+        response
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let Some(runtime) = self.runtime.take() else {
+            return;
+        };
+        // Dropping a Tokio runtime inside an async context panics. When the
+        // last client handle is dropped on a runtime thread, hand the runtime
+        // to a short-lived OS thread so shutdown is always safe.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let _ = std::thread::Builder::new()
+                .name("browser-net-shutdown".to_string())
+                .spawn(move || drop(runtime));
+        } else {
+            drop(runtime);
+        }
+    }
+}
+
+impl std::fmt::Debug for NetClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetClient")
+            .field("config", &self.inner.config)
+            .finish()
+    }
+}
+
+fn load_or_build_blocker(config: &NetConfig) -> BlockerEngine {
+    let Some(path) = blocker_index_path(config) else {
+        return BlockerEngine::with_builtin_rules();
+    };
+    match BlockerEngine::load_index(&path) {
+        Ok(engine) => engine,
+        Err(error) => {
+            tracing::debug!(%error, path = %path.display(), "compiling built-in blocker rules");
+            let engine = BlockerEngine::with_builtin_rules();
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            if let Err(save_error) = engine.save_index(&path) {
+                tracing::debug!(%save_error, "failed to save blocker index cache");
+            }
+            engine
+        }
+    }
+}
+
+fn blocker_index_path(config: &NetConfig) -> Option<std::path::PathBuf> {
+    let dir = config.cache_dir.as_ref()?;
+    if dir.file_name().and_then(|name| name.to_str()) == Some("http") {
+        if let Some(parent) = dir.parent() {
+            if !parent.as_os_str().is_empty() {
+                return Some(parent.join("blocker-index.bin"));
+            }
+        }
+    }
+    Some(dir.join("blocker-index.bin"))
+}
+
+fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
+    headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+    headers.push((name.to_ascii_lowercase(), value.to_string()));
+}
+
+fn sanitize_header(name: &str, value: &str) -> Option<(String, String)> {
+    let name = HeaderName::from_bytes(name.trim().as_bytes()).ok()?;
+    let value = HeaderValue::from_str(value).ok()?;
+    let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+    Some((name.as_str().to_string(), value))
+}
+
+fn build_header_map(headers: &[(String, String)]) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for (name, value) in headers {
+        let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else {
+            continue;
+        };
+        let Ok(value) = HeaderValue::from_str(value) else {
+            continue;
+        };
+        map.insert(name, value);
+    }
+    map
+}
+
+pub(crate) fn collect_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn connection_close(headers: &[(String, String)]) -> bool {
+    header_value(headers, "connection")
+        .map(|value| {
+            value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("close"))
+        })
+        .unwrap_or(false)
+}
+
+fn strip_body_headers(custom_headers: &mut Vec<(String, String)>) {
+    custom_headers.retain(|(name, _)| {
+        !name.eq_ignore_ascii_case("content-type")
+            && !name.eq_ignore_ascii_case("content-length")
+            && !name.eq_ignore_ascii_case("content-encoding")
+    });
+}
+
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn is_upgrade_fallback_error(error: &NetError) -> bool {
+    matches!(error, NetError::Network(_) | NetError::Timeout)
+}
+
+fn https_first_exempt(url: &Url, exempt_local: bool) -> bool {
+    if !exempt_local {
+        return false;
+    }
+    url.host_str()
+        .is_some_and(|host| is_local_host(host) || is_private_ipv4(host))
+}
+
+fn upgrade_https_url(url: &Url) -> Option<Url> {
+    if url.scheme() != "http" {
+        return None;
+    }
+    let mut upgraded = url.clone();
+    upgraded.set_scheme("https").ok()?;
+    if upgraded.port() == Some(80) {
+        upgraded.set_port(None).ok()?;
+    }
+    Some(upgraded)
+}
+
+fn security_for_url(url: &Url) -> SecurityState {
+    match url.scheme() {
+        "https" => {
+            if url
+                .host_str()
+                .is_some_and(|host| is_local_host(host) || is_private_ipv4(host))
+            {
+                SecurityState::Local
+            } else {
+                SecurityState::Secure
+            }
+        }
+        "http" => {
+            if url
+                .host_str()
+                .is_some_and(|host| is_local_host(host) || is_private_ipv4(host))
+            {
+                SecurityState::Local
+            } else {
+                SecurityState::Insecure
+            }
+        }
+        "file" => SecurityState::Local,
+        "about" | "data" => SecurityState::Internal,
+        _ => SecurityState::Insecure,
+    }
+}
+
+pub(crate) fn is_third_party_url(target: &Url, document_source: Option<&Url>) -> bool {
+    let Some(source) = document_source else {
+        return false;
+    };
+    let target_host = target.host_str().map(browser_blocker::normalize_host);
+    let source_host = source.host_str().map(browser_blocker::normalize_host);
+    match (target_host, source_host) {
+        (Some(target), Some(source)) if !target.is_empty() && !source.is_empty() => {
+            browser_blocker::registrable_domain(&target)
+                != browser_blocker::registrable_domain(&source)
+        }
+        _ => false,
+    }
+}
+
+fn url_host_for_cookies(url: &Url) -> Option<String> {
+    let host = url.host_str()?.trim().to_ascii_lowercase();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(&host)
+        .trim_end_matches('.')
+        .to_string();
+    if host.is_empty() { None } else { Some(host) }
+}
+
+fn cookie_from_record(record: CookieRecord) -> Option<Cookie> {
+    let host_only = !record.host.starts_with('.');
+    let domain = record
+        .host
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if domain.is_empty() || record.name.is_empty() {
+        return None;
+    }
+    Some(Cookie {
+        name: record.name,
+        value: record.value,
+        domain,
+        path: record.path,
+        expires: record
+            .expires_at
+            .and_then(|expires| u64::try_from(expires).ok()),
+        secure: record.secure,
+        http_only: record.http_only,
+        same_site: SameSite::parse(&record.same_site),
+        host_only,
+    })
+}
+
+fn merge_304_headers(
+    cached: &[(String, String)],
+    update: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut merged = cached.to_vec();
+    for (name, value) in update {
+        if name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("transfer-encoding")
+            || name.eq_ignore_ascii_case("content-encoding")
+            || name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case("keep-alive")
+            || name.eq_ignore_ascii_case("set-cookie")
+        {
+            continue;
+        }
+        merged.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+        merged.push((name.clone(), value.clone()));
+    }
+    merged
+}
+
+pub(crate) async fn read_raw_body(
+    mut body: Incoming,
+    max_bytes: usize,
+    size_hint: Option<usize>,
+) -> Result<Vec<u8>, NetError> {
+    // Do not trust a server-provided Content-Length for large reservations.
+    let reserve = size_hint.unwrap_or(0).min(max_bytes).min(1024 * 1024);
+    let mut out = Vec::with_capacity(reserve);
+    while let Some(frame) = body.frame().await {
+        let frame =
+            frame.map_err(|error| NetError::Network(format!("response body error: {error}")))?;
+        if let Ok(data) = frame.into_data() {
+            if data.is_empty() {
+                continue;
+            }
+            let new_len = out
+                .len()
+                .checked_add(data.len())
+                .ok_or(NetError::TooLarge)?;
+            if new_len > max_bytes {
+                return Err(NetError::TooLarge);
+            }
+            out.extend_from_slice(&data);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn url(value: &str) -> Url {
+        Url::parse(value).unwrap()
+    }
+
+    #[test]
+    fn https_upgrade_and_exemption_rules() {
+        let http = url("http://example.com/a?b=1");
+        assert_eq!(
+            upgrade_https_url(&http).unwrap().as_str(),
+            "https://example.com/a?b=1"
+        );
+        assert!(upgrade_https_url(&url("https://example.com/")).is_none());
+        assert!(upgrade_https_url(&url("about:blank")).is_none());
+
+        assert!(https_first_exempt(&url("http://localhost:3000/"), true));
+        assert!(https_first_exempt(&url("http://127.0.0.1/"), true));
+        assert!(https_first_exempt(&url("http://192.168.1.4/"), true));
+        assert!(!https_first_exempt(&url("http://example.com/"), true));
+        assert!(!https_first_exempt(&url("http://localhost:3000/"), false));
+    }
+
+    #[test]
+    fn third_party_and_security_classification() {
+        let source = url("https://www.example.com/page");
+        assert!(!is_third_party_url(
+            &url("https://cdn.example.com/x.js"),
+            Some(&source)
+        ));
+        assert!(is_third_party_url(
+            &url("https://tracker.other.com/x.js"),
+            Some(&source)
+        ));
+        assert!(!is_third_party_url(
+            &url("https://tracker.other.com/"),
+            None
+        ));
+
+        assert_eq!(
+            security_for_url(&url("https://example.com/")),
+            SecurityState::Secure
+        );
+        assert_eq!(
+            security_for_url(&url("http://example.com/")),
+            SecurityState::Insecure
+        );
+        assert_eq!(
+            security_for_url(&url("http://localhost/")),
+            SecurityState::Local
+        );
+        assert_eq!(
+            security_for_url(&url("https://127.0.0.1/")),
+            SecurityState::Local
+        );
+        assert_eq!(
+            security_for_url(&url("file:///tmp/a")),
+            SecurityState::Local
+        );
+        assert_eq!(
+            security_for_url(&url("about:blank")),
+            SecurityState::Internal
+        );
+        assert_eq!(
+            security_for_url(&url("data:text/plain,hi")),
+            SecurityState::Internal
+        );
+    }
+
+    #[test]
+    fn upgrade_fallback_error_classification() {
+        assert!(is_upgrade_fallback_error(&NetError::Network(
+            "refused".into()
+        )));
+        assert!(is_upgrade_fallback_error(&NetError::Timeout));
+        assert!(!is_upgrade_fallback_error(&NetError::Security(
+            "cert".into()
+        )));
+        assert!(!is_upgrade_fallback_error(&NetError::Cancelled));
+        assert!(!is_upgrade_fallback_error(&NetError::Blocked {
+            rule_id: None
+        }));
+    }
+
+    #[test]
+    fn header_helpers() {
+        let headers = vec![
+            ("Content-Type".to_string(), "text/plain".to_string()),
+            ("Connection".to_string(), "keep-alive, close".to_string()),
+        ];
+        assert!(connection_close(&headers));
+        assert_eq!(header_value(&headers, "content-type"), Some("text/plain"));
+
+        let mut custom = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("X-Keep".to_string(), "1".to_string()),
+        ];
+        strip_body_headers(&mut custom);
+        assert_eq!(custom, vec![("X-Keep".to_string(), "1".to_string())]);
+
+        let mut list = Vec::new();
+        set_header(&mut list, "Accept", "a");
+        set_header(&mut list, "accept", "b");
+        assert_eq!(list, vec![("accept".to_string(), "b".to_string())]);
+        assert!(sanitize_header("bad header", "x").is_none());
+        assert!(sanitize_header("x-test", "bad\nvalue").is_none());
+        let map = build_header_map(&list);
+        assert_eq!(map.get("accept").and_then(|v| v.to_str().ok()), Some("b"));
+    }
+
+    #[test]
+    fn merge_304_headers_preserves_body_headers() {
+        let cached = vec![
+            ("content-type".to_string(), "text/plain".to_string()),
+            ("content-length".to_string(), "5".to_string()),
+            ("x-old".to_string(), "1".to_string()),
+        ];
+        let update = vec![
+            ("content-type".to_string(), "text/html".to_string()),
+            ("content-length".to_string(), "0".to_string()),
+            ("x-new".to_string(), "2".to_string()),
+            ("etag".to_string(), "\"v2\"".to_string()),
+        ];
+        let merged = merge_304_headers(&cached, &update);
+        assert_eq!(header_value(&merged, "content-type"), Some("text/html"));
+        assert_eq!(header_value(&merged, "content-length"), Some("5"));
+        assert_eq!(header_value(&merged, "x-old"), Some("1"));
+        assert_eq!(header_value(&merged, "x-new"), Some("2"));
+        assert_eq!(header_value(&merged, "etag"), Some("\"v2\""));
+    }
+
+    #[test]
+    fn blocker_index_path_is_sibling_of_http_dir() {
+        let config = NetConfig {
+            cache_dir: Some(std::path::PathBuf::from("/tmp/cache/http")),
+            ..NetConfig::default()
+        };
+        assert_eq!(
+            blocker_index_path(&config),
+            Some(std::path::PathBuf::from("/tmp/cache/blocker-index.bin"))
+        );
+        let config = NetConfig {
+            cache_dir: None,
+            ..NetConfig::default()
+        };
+        assert_eq!(blocker_index_path(&config), None);
+    }
+}

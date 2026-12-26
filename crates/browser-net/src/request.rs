@@ -1,0 +1,370 @@
+//! Fetch request/response types and cooperative cancellation.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use browser_common::{ResourceType, SecurityState, Url};
+use tokio::sync::watch;
+
+use crate::util::{parse_content_disposition_filename, parse_content_type};
+
+/// HTTP method supported by the fetcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HttpMethod {
+    /// GET request.
+    Get,
+    /// POST request.
+    Post,
+}
+
+impl HttpMethod {
+    /// Method name as sent on the wire.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+        }
+    }
+}
+
+/// Cooperative cancellation token shared by a tab and its in-flight requests.
+#[derive(Clone)]
+pub struct CancellationToken {
+    inner: Arc<TokenInner>,
+}
+
+struct TokenInner {
+    cancelled: AtomicBool,
+    sender: watch::Sender<bool>,
+}
+
+impl CancellationToken {
+    /// Create a fresh, uncancelled token.
+    pub fn new() -> Self {
+        let (sender, _receiver) = watch::channel(false);
+        Self {
+            inner: Arc::new(TokenInner {
+                cancelled: AtomicBool::new(false),
+                sender,
+            }),
+        }
+    }
+
+    /// Cancel the token and wake every waiter. Idempotent.
+    pub fn cancel(&self) {
+        if !self.inner.cancelled.swap(true, Ordering::SeqCst) {
+            self.inner.sender.send_replace(true);
+        }
+    }
+
+    /// Whether [`Self::cancel`] has been called.
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Resolve as soon as the token is cancelled (immediately if already
+    /// cancelled).
+    pub async fn wait(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let mut receiver = self.inner.sender.subscribe();
+        if self.is_cancelled() {
+            return;
+        }
+        let _ = receiver.changed().await;
+    }
+}
+
+impl Default for CancellationToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for CancellationToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancellationToken")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+/// A resource request passed to [`crate::NetClient::fetch`].
+#[derive(Debug, Clone)]
+pub struct FetchRequest {
+    /// Target URL.
+    pub url: Url,
+    /// Request method.
+    pub method: HttpMethod,
+    /// Extra request headers (override defaults).
+    pub headers: Vec<(String, String)>,
+    /// Request body for POST requests.
+    pub body: Option<Vec<u8>>,
+    /// Resource classification for the blocker and CSP.
+    pub resource_type: ResourceType,
+    /// URL of the document that initiated the request.
+    pub source_url: Option<Url>,
+    /// Explicit HTTP Referer value. Falls back to `source_url` for http(s).
+    pub referrer: Option<Url>,
+    /// Skip serving from cache (still refreshes the cache from the network).
+    pub bypass_cache: bool,
+    /// Allow HTTPS-First upgrade attempts.
+    pub upgrade_https: bool,
+    /// Attach cookies from the cookie jar and store `Set-Cookie`.
+    pub use_credentials: bool,
+    /// Optional cancellation token.
+    pub cancellation: Option<CancellationToken>,
+}
+
+impl FetchRequest {
+    /// A GET request for a document.
+    pub fn get(url: Url) -> Self {
+        Self::with_method(url, HttpMethod::Get)
+    }
+
+    /// A document navigation request.
+    pub fn document(url: Url) -> Self {
+        Self::get(url).with_resource_type(ResourceType::Document)
+    }
+
+    /// A POST request with a body and content type.
+    pub fn post(url: Url, body: Vec<u8>, content_type: &str) -> Self {
+        let mut request = Self::with_method(url, HttpMethod::Post);
+        request.body = Some(body);
+        request = request.with_header("content-type", content_type);
+        request
+    }
+
+    fn with_method(url: Url, method: HttpMethod) -> Self {
+        Self {
+            url,
+            method,
+            headers: Vec::new(),
+            body: None,
+            resource_type: ResourceType::Document,
+            source_url: None,
+            referrer: None,
+            bypass_cache: false,
+            upgrade_https: true,
+            use_credentials: true,
+            cancellation: None,
+        }
+    }
+
+    /// Set the resource type.
+    pub fn with_resource_type(mut self, resource_type: ResourceType) -> Self {
+        self.resource_type = resource_type;
+        self
+    }
+
+    /// Set the source document URL.
+    pub fn with_source_url(mut self, source_url: Url) -> Self {
+        self.source_url = Some(source_url);
+        self
+    }
+
+    /// Set an explicit Referer.
+    pub fn with_referrer(mut self, referrer: Url) -> Self {
+        self.referrer = Some(referrer);
+        self
+    }
+
+    /// Set or replace the request body (POST).
+    pub fn with_body(mut self, body: Vec<u8>) -> Self {
+        self.body = Some(body);
+        self
+    }
+
+    /// Append a request header.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Bypass the cache lookup.
+    pub fn with_bypass_cache(mut self, bypass: bool) -> Self {
+        self.bypass_cache = bypass;
+        self
+    }
+
+    /// Enable or disable HTTPS-First upgrading for this request.
+    pub fn with_upgrade_https(mut self, upgrade: bool) -> Self {
+        self.upgrade_https = upgrade;
+        self
+    }
+
+    /// Enable or disable credentials (cookies) for this request.
+    pub fn with_credentials(mut self, use_credentials: bool) -> Self {
+        self.use_credentials = use_credentials;
+        self
+    }
+
+    /// Attach a cancellation token.
+    pub fn with_cancellation(mut self, token: CancellationToken) -> Self {
+        self.cancellation = Some(token);
+        self
+    }
+}
+
+/// Buffered response returned by [`crate::NetClient::fetch`].
+#[derive(Debug, Clone)]
+pub struct ResourceResponse {
+    /// Final URL after redirects and HTTPS-First upgrades.
+    pub url: Url,
+    /// HTTP status code (200 for internal/file/about/data responses).
+    pub status: u16,
+    /// Response headers in wire order (decompression-only headers removed).
+    pub headers: Vec<(String, String)>,
+    /// Lowercased MIME type from `Content-Type`, when present.
+    pub content_type: Option<String>,
+    /// Charset parameter from `Content-Type`, when present.
+    pub charset: Option<String>,
+    /// Decoded body bytes.
+    pub body: Vec<u8>,
+    /// Whether the response was served from the HTTP cache.
+    pub from_cache: bool,
+    /// Transport security classification of [`Self::url`].
+    pub security: SecurityState,
+    /// Whether the response came from a different site than `source_url`.
+    pub is_third_party: bool,
+    /// True when HTTPS-First was attempted and the connection fell back to
+    /// plain HTTP with an insecure warning.
+    pub https_fallback: bool,
+}
+
+impl ResourceResponse {
+    /// Case-insensitive header lookup returning the first matching value.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// MIME type, falling back to `application/octet-stream`.
+    pub fn mime(&self) -> &str {
+        self.content_type
+            .as_deref()
+            .unwrap_or("application/octet-stream")
+    }
+
+    /// Filename suggested by the `Content-Disposition` header, if any.
+    pub fn content_disposition_filename(&self) -> Option<String> {
+        self.header("content-disposition")
+            .and_then(parse_content_disposition_filename)
+    }
+
+    /// Parse `content_type` / `charset` helpers from headers.
+    pub(crate) fn apply_content_type(&mut self) {
+        let (mime, charset) = self
+            .header("content-type")
+            .map(parse_content_type)
+            .unwrap_or((None, None));
+        self.content_type = mime;
+        self.charset = charset;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn builders_set_fields() {
+        let get = FetchRequest::get(url("https://example.com/"));
+        assert_eq!(get.method, HttpMethod::Get);
+        assert_eq!(get.resource_type, ResourceType::Document);
+        assert!(get.upgrade_https);
+        assert!(get.use_credentials);
+        assert!(!get.bypass_cache);
+
+        let post = FetchRequest::post(
+            url("https://example.com/form"),
+            b"a=1".to_vec(),
+            "application/x-www-form-urlencoded",
+        );
+        assert_eq!(post.method, HttpMethod::Post);
+        assert_eq!(post.body.as_deref(), Some(&b"a=1"[..]));
+        assert_eq!(post.headers[0].0, "content-type");
+
+        let req = FetchRequest::document(url("https://example.com/"))
+            .with_resource_type(ResourceType::Image)
+            .with_source_url(url("https://example.com/page"))
+            .with_referrer(url("https://example.com/ref"))
+            .with_header("x-test", "1")
+            .with_bypass_cache(true)
+            .with_upgrade_https(false)
+            .with_credentials(false)
+            .with_cancellation(CancellationToken::new());
+        assert_eq!(req.resource_type, ResourceType::Image);
+        assert_eq!(req.headers.len(), 1);
+        assert!(req.bypass_cache);
+        assert!(!req.upgrade_https);
+        assert!(!req.use_credentials);
+        assert!(req.cancellation.is_some());
+    }
+
+    #[test]
+    fn response_helpers() {
+        let mut response = ResourceResponse {
+            url: url("https://example.com/file.bin"),
+            status: 200,
+            headers: vec![
+                ("Content-Type".into(), "text/html; charset=UTF-8".into()),
+                (
+                    "Content-Disposition".into(),
+                    "attachment; filename=\"report.pdf\"".into(),
+                ),
+            ],
+            content_type: None,
+            charset: None,
+            body: vec![],
+            from_cache: false,
+            security: SecurityState::Secure,
+            is_third_party: false,
+            https_fallback: false,
+        };
+        response.apply_content_type();
+        assert_eq!(
+            response.header("content-type"),
+            Some("text/html; charset=UTF-8")
+        );
+        assert_eq!(response.mime(), "text/html");
+        assert_eq!(response.charset.as_deref(), Some("UTF-8"));
+        assert_eq!(
+            response.content_disposition_filename().as_deref(),
+            Some("report.pdf")
+        );
+
+        let empty = ResourceResponse {
+            content_type: None,
+            ..response
+        };
+        assert_eq!(empty.mime(), "application/octet-stream");
+    }
+
+    #[test]
+    fn cancelled_token_wakes_waiters() {
+        let token = CancellationToken::new();
+        assert!(!token.is_cancelled());
+        token.cancel();
+        assert!(token.is_cancelled());
+        // Idempotent.
+        token.cancel();
+        let clone = token.clone();
+        let waited = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            rt.block_on(clone.wait());
+            clone.is_cancelled()
+        });
+        assert!(waited.join().unwrap());
+    }
+}

@@ -1,0 +1,70 @@
+! Minimal self-written built-in ruleset (MIT OR Apache-2.0).
+! Not derived from EasyList or any other external filter list.
+[Adblock Plus 2.0]
+
+! --- Third-party ad and tracking networks (host-anchored) ---
+||doubleclick.net^
+||googlesyndication.com^
+||google-analytics.com^
+||googletagmanager.com^
+||googleadservices.com^
+||adservice.google.com^
+||connect.facebook.net^
+||facebook.net^
+||scorecardresearch.com^
+||amazon-adsystem.com^
+||criteo.com^
+||taboola.com^
+||outbrain.com^
+||hotjar.com^
+||mixpanel.com^
+||segment.io^
+||quantserve.com^
+||adsrvr.org^
+||rubiconproject.com^
+||pubmatic.com^
+||openx.net^
+||adnxs.com^
+||moatads.com^
+||adform.net^
+||casalemedia.com^
+||serving-sys.com^
+||bidswitch.net^
+||crwdcntrl.net^
+||demdex.net^
+||everesttech.net^
+||exelator.com^
+||krxd.net^
+||mathtag.com^
+||omtrdc.net^
+||teads.tv^
+||yieldmo.com^
+
+! --- Generic ad script and pixel paths ---
+*/adsbygoogle.js$script
+*/pagead/js/adsbygoogle.js$script
+/adserver/*$script
+/banner_ad_*.js$image,script
+/tracking/pixel$image
+
+! --- Exception for a trusted inline analytics host ---
+@@||googletagmanager.com/gtm.js$domain=trusted.example
+
+! --- Cosmetic filters (generic) ---
+##.ad-banner
+##.advertisement
+##.ad-slot
+##.sponsored-box
+##[id^="google_ads"]
+##div[id^="ad_"]
+##iframe[src*="doubleclick.net"]
+##.adsbygoogle
+
+! --- Cosmetic filters (domain-scoped) ---
+example.com##.promo
+example.com,~safe.example.com##.sponsored-box
+news.example##.ad-inline
+
+! --- Cosmetic exceptions ---
+example.com#@#.ad-banner
+safe.example#@#.ad-banner

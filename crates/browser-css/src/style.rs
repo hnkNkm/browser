@@ -1,0 +1,1709 @@
+//! Cascade resolution, computed styles and the per-document [`StyleTree`].
+//!
+//! # `ComputedStyle` layout
+//!
+//! A [`ComputedStyle`] is four `Arc`s (inherited group + box model + flex +
+//! grid), so cloning or storing a style per node is cheap and identical groups
+//! (including defaults and unchanged inherited values) share allocations.
+//!
+//! - [`InheritedStyle`]: `color`, `font_family`, `font_size`, `font_weight`,
+//!   `font_style`, `line_height`, `text_align`, `white_space`, `letter_spacing`,
+//!   `word_spacing`, `text_decoration`, `text_transform`, `visibility`,
+//!   `list_style_type`, `cursor`, and `custom_props` (`--*` declarations).
+//! - [`BoxModelStyle`]: `display`, `position`, `float`, `clear`, sizing,
+//!   margins/paddings/borders/radius, insets, `box_sizing`, `overflow_x/y`,
+//!   `z_index`, `opacity`, `background_color`, `background_image`,
+//!   `vertical_align`, `pointer_events`, `content`, table properties.
+//! - [`FlexStyle`]: flex direction/wrap/alignment, grow/shrink/basis, order, gaps.
+//! - [`GridStyle`]: parsed template tracks, line placement, auto-flow.
+//!
+//! Both grouped public fields and convenience accessors are available.
+//!
+//! # Cascade order
+//!
+//! Declarations are ordered by `(tier, inline, layer, specificity, source_order)`:
+//!
+//! 1. UA normal
+//! 2. User normal
+//! 3. Author normal
+//! 4. Blocker normal (cosmetic filter rules)
+//! 5. Author `!important` (inline `!important` beats stylesheet `!important`)
+//! 6. Blocker `!important`
+//! 7. User `!important`
+//! 8. UA `!important`
+//!
+//! Within a tier: inline `style=""` beats stylesheet rules; unlayered normal
+//! rules beat layered normal rules (layers ordered by declaration order, nested
+//! layers after their parent in this implementation); important layer order is
+//! reversed and layered `!important` beats unlayered `!important`; then
+//! specificity, then source order (declaration index inside the rule).
+//! Presentational HTML attribute hints sit below every author rule (including
+//! layered ones) and above UA rules.
+//!
+//! A Blocker rule written `display: none !important` therefore beats both
+//! normal and `!important` author `display` declarations.
+
+use std::sync::{Arc, LazyLock};
+
+use browser_common::{BorderRadii, Color, EdgeSizes, MemoryUsage, NodeId};
+use browser_dom::DomTree;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::media::MediaContext;
+use crate::parser::{Declaration, MAX_RULES, Origin, StyleRule, StyleSheet};
+use crate::selector::{
+    ComplexSelector, SelectorKey, Specificity, matches_complex,
+    matches_complex_ignoring_pseudo_element,
+};
+use crate::tokenizer::Token;
+use crate::values::{LengthValue, ResolveContext, trim_ws};
+
+/// Pseudo-element kind for generated boxes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PseudoElement {
+    Before,
+    After,
+}
+
+/// `display` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Display {
+    Block,
+    Inline,
+    InlineBlock,
+    Flex,
+    InlineFlex,
+    Grid,
+    InlineGrid,
+    None,
+    ListItem,
+    Table,
+    InlineTable,
+    TableRow,
+    TableRowGroup,
+    TableHeaderGroup,
+    TableFooterGroup,
+    TableCell,
+    TableColumn,
+    TableColumnGroup,
+    TableCaption,
+    FlowRoot,
+    Contents,
+}
+
+/// `position` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Position {
+    Static,
+    Relative,
+    Absolute,
+    Fixed,
+    Sticky,
+}
+
+/// `float` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Float {
+    None,
+    Left,
+    Right,
+}
+
+/// `clear` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Clear {
+    None,
+    Left,
+    Right,
+    Both,
+}
+
+/// `box-sizing` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BoxSizing {
+    ContentBox,
+    BorderBox,
+}
+
+/// Overflow modes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Overflow {
+    Visible,
+    Hidden,
+    Scroll,
+    Clip,
+    Auto,
+}
+
+/// Border line styles.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BorderStyle {
+    None,
+    Hidden,
+    Solid,
+    Dashed,
+    Dotted,
+    Double,
+    Groove,
+    Ridge,
+    Inset,
+    Outset,
+}
+
+/// Text decoration lines.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextDecoration {
+    pub underline: bool,
+    pub overline: bool,
+    pub line_through: bool,
+}
+
+impl TextDecoration {
+    pub const NONE: Self = Self {
+        underline: false,
+        overline: false,
+        line_through: false,
+    };
+
+    pub fn is_none(self) -> bool {
+        !self.underline && !self.overline && !self.line_through
+    }
+}
+
+/// `text-transform` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TextTransform {
+    None,
+    Uppercase,
+    Lowercase,
+    Capitalize,
+}
+
+/// `visibility` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Visibility {
+    Visible,
+    Hidden,
+    Collapse,
+}
+
+/// `list-style-type` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ListStyleType {
+    Disc,
+    Circle,
+    Square,
+    Decimal,
+    LowerAlpha,
+    UpperAlpha,
+    LowerRoman,
+    UpperRoman,
+    None,
+}
+
+/// `cursor` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Cursor {
+    Auto,
+    Default,
+    Pointer,
+    Text,
+    Move,
+    Wait,
+    Help,
+    Crosshair,
+    NotAllowed,
+    Grab,
+    Grabbing,
+    Progress,
+    VerticalText,
+}
+
+/// `vertical-align` values.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum VerticalAlign {
+    Baseline,
+    Top,
+    Middle,
+    Bottom,
+    TextTop,
+    TextBottom,
+    Sub,
+    Super,
+    Length(f32),
+}
+
+/// `pointer-events` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PointerEvents {
+    Auto,
+    None,
+}
+
+/// `border-collapse` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BorderCollapse {
+    Separate,
+    Collapse,
+}
+
+/// `table-layout` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TableLayout {
+    Auto,
+    Fixed,
+}
+
+/// `font-style` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FontStyle {
+    Normal,
+    Italic,
+    Oblique,
+}
+
+/// Computed `line-height`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum LineHeight {
+    Normal,
+    Number(f32),
+    Px(f32),
+}
+
+/// `text-align` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TextAlign {
+    Start,
+    End,
+    Left,
+    Right,
+    Center,
+    Justify,
+}
+
+/// `white-space` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum WhiteSpace {
+    Normal,
+    Nowrap,
+    Pre,
+    PreWrap,
+    PreLine,
+    BreakSpaces,
+}
+
+/// `flex-direction` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FlexDirection {
+    Row,
+    RowReverse,
+    Column,
+    ColumnReverse,
+}
+
+/// `flex-wrap` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FlexWrap {
+    Nowrap,
+    Wrap,
+    WrapReverse,
+}
+
+/// `justify-content` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum JustifyContent {
+    FlexStart,
+    FlexEnd,
+    Center,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+    Start,
+    End,
+    Left,
+    Right,
+}
+
+/// `align-items` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AlignItems {
+    Stretch,
+    FlexStart,
+    FlexEnd,
+    Center,
+    Baseline,
+    Start,
+    End,
+    SelfStart,
+    SelfEnd,
+}
+
+/// `align-self` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AlignSelf {
+    Auto,
+    Stretch,
+    FlexStart,
+    FlexEnd,
+    Center,
+    Baseline,
+    Start,
+    End,
+}
+
+/// `align-content` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AlignContent {
+    Stretch,
+    FlexStart,
+    FlexEnd,
+    Center,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+    Start,
+    End,
+}
+
+/// `grid-auto-flow` values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum GridAutoFlow {
+    #[default]
+    Row,
+    Column,
+    RowDense,
+    ColumnDense,
+}
+
+/// A grid line placement (`auto`, `N`, or `span N`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GridLine {
+    Auto,
+    Line(i32),
+    Span(i32),
+}
+
+/// One grid track definition.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GridTrack {
+    Px(f32),
+    Percent(f32),
+    Fr(f32),
+    Auto,
+    MinContent,
+    MaxContent,
+    MinMax(Box<GridTrack>, Box<GridTrack>),
+    Repeat {
+        count: RepeatCount,
+        tracks: Vec<GridTrack>,
+    },
+}
+
+/// Count for `repeat()`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RepeatCount {
+    Count(u32),
+    AutoFill,
+    AutoFit,
+}
+
+/// Computed `content` for pseudo-elements.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Content {
+    #[default]
+    Normal,
+    None,
+    Text(String),
+}
+
+/// Per-edge length values (margins, paddings, insets).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgeLengths {
+    pub top: LengthValue,
+    pub right: LengthValue,
+    pub bottom: LengthValue,
+    pub left: LengthValue,
+}
+
+impl EdgeLengths {
+    pub fn zero() -> Self {
+        Self {
+            top: LengthValue::Px(0.0),
+            right: LengthValue::Px(0.0),
+            bottom: LengthValue::Px(0.0),
+            left: LengthValue::Px(0.0),
+        }
+    }
+
+    pub fn auto() -> Self {
+        Self {
+            top: LengthValue::Auto,
+            right: LengthValue::Auto,
+            bottom: LengthValue::Auto,
+            left: LengthValue::Auto,
+        }
+    }
+}
+
+impl Default for EdgeLengths {
+    fn default() -> Self {
+        Self::zero()
+    }
+}
+
+/// Per-edge border colors.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct EdgeColors {
+    pub top: Color,
+    pub right: Color,
+    pub bottom: Color,
+    pub left: Color,
+}
+
+impl EdgeColors {
+    pub const fn uniform(c: Color) -> Self {
+        Self {
+            top: c,
+            right: c,
+            bottom: c,
+            left: c,
+        }
+    }
+}
+
+/// Per-edge border styles.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EdgeStyles {
+    pub top: BorderStyle,
+    pub right: BorderStyle,
+    pub bottom: BorderStyle,
+    pub left: BorderStyle,
+}
+
+impl EdgeStyles {
+    pub const NONE: Self = Self {
+        top: BorderStyle::None,
+        right: BorderStyle::None,
+        bottom: BorderStyle::None,
+        left: BorderStyle::None,
+    };
+}
+
+impl Default for EdgeStyles {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+/// Inherited style group (shared via `Arc` whenever unchanged from parent).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InheritedStyle {
+    pub color: Color,
+    pub font_family: Vec<String>,
+    pub font_size: f32,
+    pub font_weight: u16,
+    pub font_style: FontStyle,
+    pub line_height: LineHeight,
+    pub text_align: TextAlign,
+    pub white_space: WhiteSpace,
+    pub letter_spacing: f32,
+    pub word_spacing: f32,
+    pub text_decoration: TextDecoration,
+    pub text_transform: TextTransform,
+    pub visibility: Visibility,
+    pub list_style_type: ListStyleType,
+    pub cursor: Cursor,
+    /// Raw (unexpanded) custom property values, inherited down the tree.
+    pub custom_props: FxHashMap<String, Vec<Token>>,
+}
+
+impl Default for InheritedStyle {
+    fn default() -> Self {
+        Self {
+            color: Color::BLACK,
+            font_family: vec![
+                "DejaVu Sans".to_string(),
+                "Noto Sans".to_string(),
+                "Liberation Sans".to_string(),
+                "Arial".to_string(),
+                "sans-serif".to_string(),
+            ],
+            font_size: 16.0,
+            font_weight: 400,
+            font_style: FontStyle::Normal,
+            line_height: LineHeight::Normal,
+            text_align: TextAlign::Start,
+            white_space: WhiteSpace::Normal,
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+            text_decoration: TextDecoration::NONE,
+            text_transform: TextTransform::None,
+            visibility: Visibility::Visible,
+            list_style_type: ListStyleType::Disc,
+            cursor: Cursor::Auto,
+            custom_props: FxHashMap::default(),
+        }
+    }
+}
+
+/// Box model / reset style group.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoxModelStyle {
+    pub display: Display,
+    pub position: Position,
+    pub float: Float,
+    pub clear: Clear,
+    pub width: LengthValue,
+    pub height: LengthValue,
+    pub min_width: LengthValue,
+    pub min_height: LengthValue,
+    pub max_width: LengthValue,
+    pub max_height: LengthValue,
+    pub margin: EdgeLengths,
+    pub padding: EdgeLengths,
+    /// Used border widths in px (already zeroed where the style is `none`/`hidden`).
+    pub border_width: EdgeSizes,
+    pub border_style: EdgeStyles,
+    pub border_color: EdgeColors,
+    pub border_radius: BorderRadii,
+    pub box_sizing: BoxSizing,
+    pub top: LengthValue,
+    pub right: LengthValue,
+    pub bottom: LengthValue,
+    pub left: LengthValue,
+    pub overflow_x: Overflow,
+    pub overflow_y: Overflow,
+    /// `None` means `auto`.
+    pub z_index: Option<i32>,
+    pub opacity: f32,
+    pub background_color: Color,
+    pub background_image: Option<String>,
+    pub vertical_align: VerticalAlign,
+    pub pointer_events: PointerEvents,
+    pub content: Content,
+    pub border_collapse: BorderCollapse,
+    pub border_spacing: (f32, f32),
+    pub table_layout: TableLayout,
+}
+
+impl Default for BoxModelStyle {
+    fn default() -> Self {
+        Self {
+            display: Display::Inline,
+            position: Position::Static,
+            float: Float::None,
+            clear: Clear::None,
+            width: LengthValue::Auto,
+            height: LengthValue::Auto,
+            min_width: LengthValue::Auto,
+            min_height: LengthValue::Auto,
+            max_width: LengthValue::Auto,
+            max_height: LengthValue::Auto,
+            margin: EdgeLengths::zero(),
+            padding: EdgeLengths::zero(),
+            border_width: EdgeSizes::new(3.0, 3.0, 3.0, 3.0),
+            border_style: EdgeStyles::NONE,
+            border_color: EdgeColors::uniform(Color::BLACK),
+            border_radius: BorderRadii::ZERO,
+            box_sizing: BoxSizing::ContentBox,
+            top: LengthValue::Auto,
+            right: LengthValue::Auto,
+            bottom: LengthValue::Auto,
+            left: LengthValue::Auto,
+            overflow_x: Overflow::Visible,
+            overflow_y: Overflow::Visible,
+            z_index: None,
+            opacity: 1.0,
+            background_color: Color::TRANSPARENT,
+            background_image: None,
+            vertical_align: VerticalAlign::Baseline,
+            pointer_events: PointerEvents::Auto,
+            content: Content::Normal,
+            border_collapse: BorderCollapse::Separate,
+            border_spacing: (0.0, 0.0),
+            table_layout: TableLayout::Auto,
+        }
+    }
+}
+
+/// Flexbox style group.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlexStyle {
+    pub direction: FlexDirection,
+    pub wrap: FlexWrap,
+    pub justify_content: JustifyContent,
+    pub align_items: AlignItems,
+    pub align_self: AlignSelf,
+    pub align_content: AlignContent,
+    pub grow: f32,
+    pub shrink: f32,
+    pub basis: LengthValue,
+    pub order: i32,
+    pub row_gap: LengthValue,
+    pub column_gap: LengthValue,
+}
+
+impl Default for FlexStyle {
+    fn default() -> Self {
+        Self {
+            direction: FlexDirection::Row,
+            wrap: FlexWrap::Nowrap,
+            justify_content: JustifyContent::FlexStart,
+            align_items: AlignItems::Stretch,
+            align_self: AlignSelf::Auto,
+            align_content: AlignContent::Stretch,
+            grow: 0.0,
+            shrink: 1.0,
+            basis: LengthValue::Auto,
+            order: 0,
+            row_gap: LengthValue::Px(0.0),
+            column_gap: LengthValue::Px(0.0),
+        }
+    }
+}
+
+/// CSS Grid style group.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridStyle {
+    pub template_columns: Vec<GridTrack>,
+    pub template_rows: Vec<GridTrack>,
+    pub column_start: Option<GridLine>,
+    pub column_end: Option<GridLine>,
+    pub row_start: Option<GridLine>,
+    pub row_end: Option<GridLine>,
+    pub auto_flow: GridAutoFlow,
+}
+
+static DEFAULT_INHERITED: LazyLock<Arc<InheritedStyle>> =
+    LazyLock::new(|| Arc::new(InheritedStyle::default()));
+static DEFAULT_BOX: LazyLock<Arc<BoxModelStyle>> = LazyLock::new(|| {
+    // Finalized default: no border style means zero used border widths and
+    // default (black) border colors, matching a computed default element.
+    Arc::new(BoxModelStyle {
+        border_width: EdgeSizes::ZERO,
+        border_color: EdgeColors::uniform(Color::BLACK),
+        ..BoxModelStyle::default()
+    })
+});
+static DEFAULT_FLEX: LazyLock<Arc<FlexStyle>> = LazyLock::new(|| Arc::new(FlexStyle::default()));
+static DEFAULT_GRID: LazyLock<Arc<GridStyle>> = LazyLock::new(|| Arc::new(GridStyle::default()));
+
+/// Fully computed style for a node (or generated pseudo-element).
+#[derive(Clone, Debug)]
+pub struct ComputedStyle {
+    pub inherited: Arc<InheritedStyle>,
+    pub box_model: Arc<BoxModelStyle>,
+    pub flex: Arc<FlexStyle>,
+    pub grid: Arc<GridStyle>,
+    /// Set when this style belongs to a `::before` / `::after` box.
+    pub pseudo: Option<PseudoElement>,
+}
+
+impl Default for ComputedStyle {
+    fn default() -> Self {
+        Self::initial()
+    }
+}
+
+impl ComputedStyle {
+    /// Initial computed style (no parent).
+    pub fn initial() -> Self {
+        Self {
+            inherited: Arc::clone(&DEFAULT_INHERITED),
+            box_model: Arc::clone(&DEFAULT_BOX),
+            flex: Arc::clone(&DEFAULT_FLEX),
+            grid: Arc::clone(&DEFAULT_GRID),
+            pseudo: None,
+        }
+    }
+
+    /// Default inherited group.
+    pub fn default_inherited() -> Arc<InheritedStyle> {
+        Arc::clone(&DEFAULT_INHERITED)
+    }
+
+    /// Default box model group.
+    pub fn default_box() -> Arc<BoxModelStyle> {
+        Arc::clone(&DEFAULT_BOX)
+    }
+
+    /// Default flex group.
+    pub fn default_flex() -> Arc<FlexStyle> {
+        Arc::clone(&DEFAULT_FLEX)
+    }
+
+    /// Default grid group.
+    pub fn default_grid() -> Arc<GridStyle> {
+        Arc::clone(&DEFAULT_GRID)
+    }
+
+    // ---- Convenience accessors ----
+    pub fn display(&self) -> Display {
+        self.box_model.display
+    }
+    pub fn position(&self) -> Position {
+        self.box_model.position
+    }
+    pub fn float(&self) -> Float {
+        self.box_model.float
+    }
+    pub fn clear(&self) -> Clear {
+        self.box_model.clear
+    }
+    pub fn width(&self) -> &LengthValue {
+        &self.box_model.width
+    }
+    pub fn height(&self) -> &LengthValue {
+        &self.box_model.height
+    }
+    pub fn margin(&self) -> &EdgeLengths {
+        &self.box_model.margin
+    }
+    pub fn padding(&self) -> &EdgeLengths {
+        &self.box_model.padding
+    }
+    pub fn border_width(&self) -> EdgeSizes {
+        self.box_model.border_width
+    }
+    pub fn border_style(&self) -> EdgeStyles {
+        self.box_model.border_style
+    }
+    pub fn border_color(&self) -> EdgeColors {
+        self.box_model.border_color
+    }
+    pub fn border_radius(&self) -> BorderRadii {
+        self.box_model.border_radius
+    }
+    pub fn box_sizing(&self) -> BoxSizing {
+        self.box_model.box_sizing
+    }
+    pub fn color(&self) -> Color {
+        self.inherited.color
+    }
+    pub fn font_family(&self) -> &[String] {
+        &self.inherited.font_family
+    }
+    pub fn font_size(&self) -> f32 {
+        self.inherited.font_size
+    }
+    pub fn font_weight(&self) -> u16 {
+        self.inherited.font_weight
+    }
+    pub fn font_style(&self) -> FontStyle {
+        self.inherited.font_style
+    }
+    pub fn line_height(&self) -> LineHeight {
+        self.inherited.line_height
+    }
+    pub fn text_align(&self) -> TextAlign {
+        self.inherited.text_align
+    }
+    pub fn white_space(&self) -> WhiteSpace {
+        self.inherited.white_space
+    }
+    pub fn text_decoration(&self) -> TextDecoration {
+        self.inherited.text_decoration
+    }
+    pub fn visibility(&self) -> Visibility {
+        self.inherited.visibility
+    }
+    pub fn background_color(&self) -> Color {
+        self.box_model.background_color
+    }
+    pub fn overflow_x(&self) -> Overflow {
+        self.box_model.overflow_x
+    }
+    pub fn overflow_y(&self) -> Overflow {
+        self.box_model.overflow_y
+    }
+    pub fn z_index(&self) -> Option<i32> {
+        self.box_model.z_index
+    }
+    pub fn opacity(&self) -> f32 {
+        self.box_model.opacity
+    }
+    pub fn content(&self) -> &Content {
+        &self.box_model.content
+    }
+    pub fn pointer_events(&self) -> PointerEvents {
+        self.box_model.pointer_events
+    }
+    pub fn cursor(&self) -> Cursor {
+        self.inherited.cursor
+    }
+
+    /// Resolve a custom property to its substituted token text.
+    pub fn custom_property(&self, name: &str) -> Option<String> {
+        let raw = self.inherited.custom_props.get(name)?;
+        let expanded = expand_vars(raw, &self.inherited.custom_props, &mut Vec::new(), 0)?;
+        Some(crate::values::tokens_to_string(trim_ws(&expanded)))
+    }
+}
+
+impl MemoryUsage for ComputedStyle {
+    fn estimated_bytes(&self) -> usize {
+        let mut n = std::mem::size_of::<Self>();
+        n += std::mem::size_of::<InheritedStyle>()
+            + std::mem::size_of::<BoxModelStyle>()
+            + std::mem::size_of::<FlexStyle>()
+            + std::mem::size_of::<GridStyle>();
+        if !self.inherited.custom_props.is_empty() {
+            n += self
+                .inherited
+                .custom_props
+                .iter()
+                .map(|(k, v)| k.len() + v.len() * std::mem::size_of::<Token>())
+                .sum::<usize>();
+        }
+        n
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Custom property (var()) expansion
+// ---------------------------------------------------------------------------
+
+/// Maximum nesting depth for `var()` expansion.
+pub const MAX_VAR_DEPTH: u32 = 32;
+
+/// Expand all `var(--name[, fallback])` references in a value token list.
+///
+/// Returns `None` when a reference is invalid (missing without fallback, cycle
+/// without fallback, malformed name, or depth cap exceeded) — i.e. the
+/// declaration is invalid at computed-value time.
+pub fn expand_vars(
+    toks: &[Token],
+    custom: &FxHashMap<String, Vec<Token>>,
+    stack: &mut Vec<String>,
+    depth: u32,
+) -> Option<Vec<Token>> {
+    if depth > MAX_VAR_DEPTH {
+        return None;
+    }
+    let mut out = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        match &toks[i] {
+            Token::Function(name) if name.eq_ignore_ascii_case("var") => {
+                let end = find_matching_rparen(toks, i + 1)?;
+                let inner = &toks[i + 1..end];
+                i = end + 1;
+                let (name_toks, fallback) = split_first_comma(inner);
+                let name_toks = trim_ws(name_toks);
+                let var_name = match name_toks {
+                    [Token::Ident(s)] if s.starts_with("--") => s.clone(),
+                    _ => return None,
+                };
+                if stack.iter().any(|s| s == &var_name) {
+                    // Cycle: fall back if provided, else invalid.
+                    if !expand_fallback(fallback, custom, stack, depth, &mut out) {
+                        return None;
+                    }
+                } else if let Some(val) = custom.get(&var_name) {
+                    stack.push(var_name.clone());
+                    let res = expand_vars(val, custom, stack, depth + 1);
+                    stack.pop();
+                    match res {
+                        Some(ex) => out.extend(ex),
+                        None => {
+                            if !expand_fallback(fallback, custom, stack, depth, &mut out) {
+                                return None;
+                            }
+                        }
+                    }
+                } else if !expand_fallback(fallback, custom, stack, depth, &mut out) {
+                    return None;
+                }
+            }
+            Token::Function(_) => {
+                // Recursively expand inside other functions (e.g. calc(var(--x))).
+                let end = find_matching_rparen(toks, i + 1)?;
+                out.push(toks[i].clone());
+                let inner = expand_vars(&toks[i + 1..end], custom, stack, depth + 1)?;
+                out.extend(inner);
+                out.push(Token::RParen);
+                i = end + 1;
+            }
+            t => {
+                out.push(t.clone());
+                i += 1;
+            }
+        }
+    }
+    Some(out)
+}
+
+fn expand_fallback(
+    fallback: Option<&[Token]>,
+    custom: &FxHashMap<String, Vec<Token>>,
+    stack: &mut Vec<String>,
+    depth: u32,
+    out: &mut Vec<Token>,
+) -> bool {
+    let Some(fb) = fallback else {
+        return false;
+    };
+    match expand_vars(trim_ws(fb), custom, stack, depth + 1) {
+        Some(ex) => {
+            out.extend(ex);
+            true
+        }
+        None => false,
+    }
+}
+
+fn find_matching_rparen(toks: &[Token], start: usize) -> Option<usize> {
+    let mut depth = 1i32;
+    let mut i = start;
+    while i < toks.len() {
+        match &toks[i] {
+            Token::Function(_) | Token::LParen => depth += 1,
+            Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            Token::Eof => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_first_comma(toks: &[Token]) -> (&[Token], Option<&[Token]>) {
+    let mut depth = 0i32;
+    for (i, t) in toks.iter().enumerate() {
+        match t {
+            Token::Function(_) | Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+            Token::RParen | Token::RBracket | Token::RBrace => depth -= 1,
+            Token::Comma if depth <= 0 => return (&toks[..i], Some(&toks[i + 1..])),
+            _ => {}
+        }
+    }
+    (toks, None)
+}
+
+// ---------------------------------------------------------------------------
+// Cascade priorities and rule index
+// ---------------------------------------------------------------------------
+
+const TIER_UA_NORMAL: u8 = 0;
+const TIER_USER_NORMAL: u8 = 1;
+const TIER_AUTHOR_NORMAL: u8 = 2;
+const TIER_BLOCKER_NORMAL: u8 = 3;
+const TIER_AUTHOR_IMPORTANT: u8 = 4;
+const TIER_BLOCKER_IMPORTANT: u8 = 5;
+const TIER_USER_IMPORTANT: u8 = 6;
+const TIER_UA_IMPORTANT: u8 = 7;
+
+/// Cascade priority: lower tuple loses, higher wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Priority {
+    tier: u8,
+    inline: u8,
+    layer: i32,
+    specificity: Specificity,
+    source_order: u64,
+}
+
+fn tier_for(origin: Origin, important: bool) -> u8 {
+    match (origin, important) {
+        (Origin::UserAgent, false) => TIER_UA_NORMAL,
+        (Origin::User, false) => TIER_USER_NORMAL,
+        (Origin::Author, false) => TIER_AUTHOR_NORMAL,
+        (Origin::Blocker, false) => TIER_BLOCKER_NORMAL,
+        (Origin::Author, true) => TIER_AUTHOR_IMPORTANT,
+        (Origin::Blocker, true) => TIER_BLOCKER_IMPORTANT,
+        (Origin::User, true) => TIER_USER_IMPORTANT,
+        (Origin::UserAgent, true) => TIER_UA_IMPORTANT,
+    }
+}
+
+type PropMap = FxHashMap<String, (Priority, Vec<Token>)>;
+
+#[derive(Clone, Copy, Debug)]
+struct Candidate {
+    sheet: usize,
+    rule: usize,
+    selector: usize,
+    pseudo: Option<PseudoElement>,
+}
+
+/// Rules bucketed by their rightmost key for fast candidate lookup.
+struct RuleIndex {
+    id_map: FxHashMap<String, Vec<Candidate>>,
+    class_map: FxHashMap<String, Vec<Candidate>>,
+    tag_map: FxHashMap<String, Vec<Candidate>>,
+    universal: Vec<Candidate>,
+    layer_ranks: FxHashMap<String, usize>,
+}
+
+impl RuleIndex {
+    fn new(sheets: &[StyleSheet]) -> Self {
+        let mut layer_ranks = FxHashMap::default();
+        for sheet in sheets {
+            for layer in &sheet.layer_order {
+                if !layer_ranks.contains_key(layer) {
+                    let rank = layer_ranks.len();
+                    layer_ranks.insert(layer.clone(), rank);
+                }
+            }
+        }
+        let mut idx = Self {
+            id_map: FxHashMap::default(),
+            class_map: FxHashMap::default(),
+            tag_map: FxHashMap::default(),
+            universal: Vec::new(),
+            layer_ranks,
+        };
+        for (sheet_idx, sheet) in sheets.iter().enumerate() {
+            for (rule_idx, rule) in sheet.rules.iter().enumerate() {
+                for (sel_idx, sel) in rule.selectors.selectors.iter().enumerate() {
+                    let cand = Candidate {
+                        sheet: sheet_idx,
+                        rule: rule_idx,
+                        selector: sel_idx,
+                        pseudo: sel.pseudo_element,
+                    };
+                    match sel.rightmost_key() {
+                        SelectorKey::Id(id) => idx.id_map.entry(id).or_default().push(cand),
+                        SelectorKey::Class(c) => idx.class_map.entry(c).or_default().push(cand),
+                        SelectorKey::Tag(t) => idx.tag_map.entry(t).or_default().push(cand),
+                        SelectorKey::Universal => idx.universal.push(cand),
+                    }
+                }
+            }
+        }
+        idx
+    }
+
+    fn layer_priority(&self, layer: Option<&str>, important: bool) -> i32 {
+        let n = self.layer_ranks.len() as i32;
+        match layer {
+            None => {
+                if important {
+                    0
+                } else {
+                    n.max(0) + 1
+                }
+            }
+            Some(name) => {
+                let rank = self.layer_ranks.get(name).copied().unwrap_or(n as usize) as i32;
+                if important { n - rank } else { rank }
+            }
+        }
+    }
+}
+
+fn insert_decl(map: &mut PropMap, name: &str, priority: Priority, value: Vec<Token>) {
+    match map.get_mut(name) {
+        Some(existing) => {
+            if priority >= existing.0 {
+                *existing = (priority, value);
+            }
+        }
+        None => {
+            map.insert(name.to_string(), (priority, value));
+        }
+    }
+}
+
+fn cascade_element(
+    dom: &DomTree,
+    node: NodeId,
+    sheets: &[StyleSheet],
+    index: &RuleIndex,
+    media: &MediaContext,
+) -> (PropMap, FxHashMap<PseudoElement, PropMap>) {
+    let mut prop_map: PropMap = FxHashMap::default();
+    let mut pseudo_maps: FxHashMap<PseudoElement, PropMap> = FxHashMap::default();
+
+    let Some(elem) = dom.element_data(node) else {
+        return (prop_map, pseudo_maps);
+    };
+
+    // Collect candidate references from buckets.
+    let mut candidates: Vec<&Candidate> = Vec::new();
+    if let Some(id_atom) = elem.id {
+        let id = dom.resolve(id_atom);
+        if let Some(list) = index.id_map.get(id) {
+            candidates.extend(list.iter());
+        }
+    } else if let Some(id) = dom.get_attribute(node, "id") {
+        if let Some(list) = index.id_map.get(id) {
+            candidates.extend(list.iter());
+        }
+    }
+    for cls_atom in &elem.classes {
+        let cls = dom.resolve(*cls_atom);
+        if let Some(list) = index.class_map.get(cls) {
+            candidates.extend(list.iter());
+        }
+    }
+    if let Some(tag) = dom.tag_name(node) {
+        if let Some(list) = index.tag_map.get(&tag.to_ascii_lowercase()) {
+            candidates.extend(list.iter());
+        }
+    }
+    candidates.extend(index.universal.iter());
+
+    for cand in candidates {
+        let sheet = &sheets[cand.sheet];
+        let rule: &StyleRule = &sheet.rules[cand.rule];
+        if let Some(m) = &rule.media {
+            if !m.matches(media) {
+                continue;
+            }
+        }
+        let Some(sel): Option<&ComplexSelector> = rule.selectors.selectors.get(cand.selector)
+        else {
+            continue;
+        };
+        let matched = match cand.pseudo {
+            Some(_) => matches_complex_ignoring_pseudo_element(dom, node, sel),
+            None => matches_complex(dom, node, sel),
+        };
+        if !matched {
+            continue;
+        }
+        let base_order = cand.sheet as u64 * (MAX_RULES as u64 + 1) + rule.source_order as u64;
+        for (decl_idx, decl) in rule.declarations.iter().enumerate() {
+            let tier = tier_for(rule.origin, decl.important);
+            let layer = index.layer_priority(rule.layer.as_deref(), decl.important);
+            let priority = Priority {
+                tier,
+                inline: 0,
+                layer,
+                specificity: sel.specificity,
+                source_order: (base_order << 16) | (decl_idx as u64 & 0xFFFF),
+            };
+            match cand.pseudo {
+                None => insert_decl(&mut prop_map, &decl.name, priority, decl.value.clone()),
+                Some(pe) => insert_decl(
+                    pseudo_maps.entry(pe).or_default(),
+                    &decl.name,
+                    priority,
+                    decl.value.clone(),
+                ),
+            }
+        }
+    }
+
+    // Presentational HTML attributes: author normal, specificity 0, below all
+    // author rules (layered or not).
+    let hints = crate::properties::presentational_hints(dom, node);
+    for (i, decl) in hints.iter().enumerate() {
+        let priority = Priority {
+            tier: TIER_AUTHOR_NORMAL,
+            inline: 0,
+            layer: -1,
+            specificity: Specificity::ZERO,
+            source_order: i as u64 & 0xFFFF,
+        };
+        insert_decl(&mut prop_map, &decl.name, priority, decl.value.clone());
+    }
+
+    // Inline `style=""` attribute: author origin, beats all stylesheet normal
+    // and important rules of the same origin via the `inline` flag.
+    if let Some(style) = elem.inline_style() {
+        let toks = crate::tokenizer::tokenize(style);
+        let decls = crate::parser::parse_declaration_list(&toks);
+        let base = sheets.len() as u64 * (MAX_RULES as u64 + 1) + 1_000_000;
+        for (i, decl) in decls.iter().enumerate() {
+            let tier = tier_for(Origin::Author, decl.important);
+            let priority = Priority {
+                tier,
+                inline: 1,
+                layer: 0,
+                specificity: Specificity::ZERO,
+                source_order: (base << 16) | (i as u64 & 0xFFFF),
+            };
+            insert_decl(&mut prop_map, &decl.name, priority, decl.value.clone());
+        }
+    }
+
+    (prop_map, pseudo_maps)
+}
+
+// ---------------------------------------------------------------------------
+// Computed style construction
+// ---------------------------------------------------------------------------
+
+struct ComputeEnv<'a> {
+    parent: Option<&'a ComputedStyle>,
+    root_font_size: f32,
+    is_root: bool,
+    viewport_width: f32,
+    viewport_height: f32,
+}
+
+fn compute_style_from_decls(
+    prop_map: &PropMap,
+    env: &ComputeEnv<'_>,
+    pseudo: Option<PseudoElement>,
+) -> ComputedStyle {
+    let mut inherited: InheritedStyle = match env.parent {
+        Some(p) => (*p.inherited).clone(),
+        None => InheritedStyle::default(),
+    };
+    let mut box_model = BoxModelStyle::default();
+    let mut flex = FlexStyle::default();
+    let mut grid = GridStyle::default();
+
+    // --- Custom properties ---
+    for (name, (_prio, raw)) in prop_map {
+        if !name.starts_with("--") {
+            continue;
+        }
+        let raw = trim_ws(raw);
+        let wide = match raw {
+            [Token::Ident(s)] if s.eq_ignore_ascii_case("initial") => Some(0u8),
+            [Token::Ident(s)]
+                if s.eq_ignore_ascii_case("inherit") || s.eq_ignore_ascii_case("unset") =>
+            {
+                Some(1u8)
+            }
+            _ => None,
+        };
+        match wide {
+            Some(0) => {
+                inherited.custom_props.remove(name);
+            }
+            Some(1) => {} // inherit/unset: keep inherited value
+            _ => {
+                inherited.custom_props.insert(name.clone(), raw.to_vec());
+            }
+        }
+    }
+    let custom = inherited.custom_props.clone();
+
+    // Expand var() for every non-custom declaration; invalid values are dropped.
+    // Keep priorities so shorthands/longhands apply in cascade order.
+    let mut resolved: Vec<(Priority, &str, Vec<Token>)> = Vec::new();
+    for (name, (priority, raw)) in prop_map {
+        if name.starts_with("--") {
+            continue;
+        }
+        let raw = trim_ws(raw);
+        // CSS-wide keywords must be preserved for property handling.
+        if matches!(raw, [Token::Ident(s)] if matches!(s.to_ascii_lowercase().as_str(), "inherit" | "initial" | "unset" | "revert"))
+        {
+            resolved.push((*priority, name.as_str(), raw.to_vec()));
+            continue;
+        }
+        match expand_vars(raw, &custom, &mut Vec::new(), 0) {
+            Some(v) => {
+                let v = trim_ws(&v).to_vec();
+                if !v.is_empty() {
+                    resolved.push((*priority, name.as_str(), v));
+                }
+            }
+            None => {
+                // Invalid at computed-value time: declaration ignored.
+            }
+        }
+    }
+    resolved.sort_by_key(|a| a.0);
+
+    let parent_font_size = env.parent.map(|p| p.inherited.font_size).unwrap_or(16.0);
+    let parent_color = env
+        .parent
+        .map(|p| p.inherited.color)
+        .unwrap_or(Color::BLACK);
+    let rem_base = if env.is_root {
+        16.0
+    } else {
+        env.root_font_size
+    };
+
+    // --- Pass 1: color, font-size and the `font` shorthand ---
+    let font_ctx = ResolveContext {
+        font_size: parent_font_size,
+        root_font_size: rem_base,
+        viewport_width: env.viewport_width,
+        viewport_height: env.viewport_height,
+    };
+    for (_prio, name, value) in &resolved {
+        match *name {
+            "color" => {
+                let wide = crate::properties::wide_keyword(value);
+                match wide {
+                    Some(crate::properties::Wide::Initial) => inherited.color = Color::BLACK,
+                    Some(crate::properties::Wide::Inherit)
+                    | Some(crate::properties::Wide::Unset) => inherited.color = parent_color,
+                    None => {
+                        if let Some(c) = crate::properties::parse_color_value(value, parent_color) {
+                            inherited.color = c;
+                        }
+                    }
+                }
+            }
+            "font-size" => {
+                let wide = crate::properties::wide_keyword(value);
+                match wide {
+                    Some(crate::properties::Wide::Initial) => inherited.font_size = 16.0,
+                    Some(crate::properties::Wide::Inherit)
+                    | Some(crate::properties::Wide::Unset) => {
+                        inherited.font_size = parent_font_size;
+                    }
+                    None => {
+                        if let Some(sz) = crate::properties::parse_font_size(
+                            value,
+                            parent_font_size,
+                            rem_base,
+                            env.viewport_width,
+                            env.viewport_height,
+                        ) {
+                            inherited.font_size = sz;
+                        }
+                    }
+                }
+            }
+            "font" => {
+                let wide = crate::properties::wide_keyword(value);
+                match wide {
+                    Some(crate::properties::Wide::Initial) => {
+                        crate::properties::reset_inherited(&mut inherited, "font");
+                    }
+                    Some(crate::properties::Wide::Inherit)
+                    | Some(crate::properties::Wide::Unset) => {
+                        crate::properties::inherit_inherited(&mut inherited, "font", env.parent);
+                    }
+                    None => {
+                        crate::properties::apply_font_shorthand(
+                            value,
+                            &mut inherited,
+                            env.parent,
+                            &font_ctx,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let ctx = ResolveContext {
+        font_size: inherited.font_size,
+        root_font_size: if env.is_root {
+            inherited.font_size
+        } else {
+            env.root_font_size
+        },
+        viewport_width: env.viewport_width,
+        viewport_height: env.viewport_height,
+    };
+    let current_color = inherited.color;
+    // Initial border-color is currentColor.
+    box_model.border_color = EdgeColors::uniform(current_color);
+
+    // --- Pass 2: all remaining properties ---
+    for (_prio, name, value) in &resolved {
+        if *name == "color" || *name == "font-size" || *name == "font" || name.starts_with("--") {
+            continue;
+        }
+        let wide = crate::properties::wide_keyword(value);
+        crate::properties::apply_property(
+            name,
+            value,
+            wide,
+            &mut inherited,
+            &mut box_model,
+            &mut flex,
+            &mut grid,
+            env.parent,
+            &ctx,
+            current_color,
+        );
+    }
+
+    // Finalize borders: styles none/hidden yield zero used width; normalize
+    // unused edge colors to black so default boxes share a single Arc.
+    let mut bw = box_model.border_width;
+    let mut bc = box_model.border_color;
+    if matches!(
+        box_model.border_style.top,
+        BorderStyle::None | BorderStyle::Hidden
+    ) {
+        bw.top = 0.0;
+        bc.top = Color::BLACK;
+    }
+    if matches!(
+        box_model.border_style.right,
+        BorderStyle::None | BorderStyle::Hidden
+    ) {
+        bw.right = 0.0;
+        bc.right = Color::BLACK;
+    }
+    if matches!(
+        box_model.border_style.bottom,
+        BorderStyle::None | BorderStyle::Hidden
+    ) {
+        bw.bottom = 0.0;
+        bc.bottom = Color::BLACK;
+    }
+    if matches!(
+        box_model.border_style.left,
+        BorderStyle::None | BorderStyle::Hidden
+    ) {
+        bw.left = 0.0;
+        bc.left = Color::BLACK;
+    }
+    box_model.border_width = bw;
+    box_model.border_color = bc;
+
+    // Share arcs when equal to defaults or parent.
+    let inherited_arc = if let Some(p) = env.parent {
+        if inherited == *p.inherited {
+            Arc::clone(&p.inherited)
+        } else if inherited == **DEFAULT_INHERITED {
+            Arc::clone(&DEFAULT_INHERITED)
+        } else {
+            Arc::new(inherited)
+        }
+    } else if inherited == **DEFAULT_INHERITED {
+        Arc::clone(&DEFAULT_INHERITED)
+    } else {
+        Arc::new(inherited)
+    };
+    let box_arc = if box_model == **DEFAULT_BOX {
+        Arc::clone(&DEFAULT_BOX)
+    } else {
+        Arc::new(box_model)
+    };
+    let flex_arc = if flex == **DEFAULT_FLEX {
+        Arc::clone(&DEFAULT_FLEX)
+    } else {
+        Arc::new(flex)
+    };
+    let grid_arc = if grid == **DEFAULT_GRID {
+        Arc::clone(&DEFAULT_GRID)
+    } else {
+        Arc::new(grid)
+    };
+    ComputedStyle {
+        inherited: inherited_arc,
+        box_model: box_arc,
+        flex: flex_arc,
+        grid: grid_arc,
+        pseudo,
+    }
+}
+
+/// Computed style table for a document.
+#[derive(Clone, Debug, Default)]
+pub struct StyleTree {
+    styles: Vec<Option<Arc<ComputedStyle>>>,
+    pseudo_styles: FxHashMap<(NodeId, PseudoElement), Arc<ComputedStyle>>,
+}
+
+impl StyleTree {
+    /// Create an empty style tree sized for `node_count` nodes.
+    pub fn with_capacity(node_count: usize) -> Self {
+        Self {
+            styles: vec![None; node_count],
+            pseudo_styles: FxHashMap::default(),
+        }
+    }
+
+    /// Style for `node`, if computed.
+    pub fn get(&self, node: NodeId) -> Option<&Arc<ComputedStyle>> {
+        self.styles.get(node.index()).and_then(|s| s.as_ref())
+    }
+
+    /// Style for a generated pseudo-element box of `node`.
+    pub fn get_pseudo(&self, node: NodeId, pe: PseudoElement) -> Option<&Arc<ComputedStyle>> {
+        self.pseudo_styles.get(&(node, pe))
+    }
+
+    /// Style for `node` or the shared initial style as a fallback.
+    pub fn style_for(&self, node: NodeId) -> Arc<ComputedStyle> {
+        static INITIAL_STYLE: LazyLock<Arc<ComputedStyle>> =
+            LazyLock::new(|| Arc::new(ComputedStyle::initial()));
+        match self.get(node) {
+            Some(s) => Arc::clone(s),
+            None => Arc::clone(&INITIAL_STYLE),
+        }
+    }
+
+    /// Number of element styles stored.
+    pub fn len(&self) -> usize {
+        self.styles.iter().filter(|s| s.is_some()).count()
+    }
+
+    /// Whether no styles are stored.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Number of pseudo-element styles stored.
+    pub fn pseudo_len(&self) -> usize {
+        self.pseudo_styles.len()
+    }
+
+    /// Iterate `(NodeId, style)` for all computed element styles.
+    pub fn iter(&self) -> impl Iterator<Item = (NodeId, &Arc<ComputedStyle>)> {
+        self.styles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.as_ref().map(|s| (NodeId(i as u32), s)))
+    }
+
+    /// Iterate all pseudo-element styles.
+    pub fn iter_pseudo(
+        &self,
+    ) -> impl Iterator<Item = ((NodeId, PseudoElement), &Arc<ComputedStyle>)> {
+        self.pseudo_styles.iter().map(|(k, v)| (*k, v))
+    }
+
+    fn set(&mut self, node: NodeId, style: Arc<ComputedStyle>) {
+        let idx = node.index();
+        if idx >= self.styles.len() {
+            self.styles.resize(idx + 1, None);
+        }
+        self.styles[idx] = Some(style);
+    }
+
+    fn set_pseudo(&mut self, node: NodeId, pe: PseudoElement, style: Arc<ComputedStyle>) {
+        self.pseudo_styles.insert((node, pe), style);
+    }
+
+    /// Estimated retained bytes across the tree.
+    pub fn estimated_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            + self.styles.capacity() * std::mem::size_of::<Option<Arc<ComputedStyle>>>()
+            + self.pseudo_styles.capacity()
+                * (std::mem::size_of::<(NodeId, PseudoElement)>()
+                    + std::mem::size_of::<Arc<ComputedStyle>>());
+        // Count each unique group allocation once via pointer identity.
+        let mut seen_inh: FxHashSet<usize> = FxHashSet::default();
+        let mut seen_box: FxHashSet<usize> = FxHashSet::default();
+        let mut seen_flex: FxHashSet<usize> = FxHashSet::default();
+        let mut seen_grid: FxHashSet<usize> = FxHashSet::default();
+        let visit = |style: &Arc<ComputedStyle>,
+                     bytes: &mut usize,
+                     si: &mut FxHashSet<usize>,
+                     sb: &mut FxHashSet<usize>,
+                     sf: &mut FxHashSet<usize>,
+                     sg: &mut FxHashSet<usize>| {
+            let mut n = std::mem::size_of::<ComputedStyle>();
+            if si.insert(Arc::as_ptr(&style.inherited) as usize) {
+                n += std::mem::size_of::<InheritedStyle>();
+                n += style
+                    .inherited
+                    .font_family
+                    .iter()
+                    .map(|s| s.len() + std::mem::size_of::<String>())
+                    .sum::<usize>();
+                n += style
+                    .inherited
+                    .custom_props
+                    .iter()
+                    .map(|(k, v)| k.len() + v.len() * std::mem::size_of::<Token>())
+                    .sum::<usize>();
+            }
+            if sb.insert(Arc::as_ptr(&style.box_model) as usize) {
+                n += std::mem::size_of::<BoxModelStyle>();
+            }
+            if sf.insert(Arc::as_ptr(&style.flex) as usize) {
+                n += std::mem::size_of::<FlexStyle>();
+            }
+            if sg.insert(Arc::as_ptr(&style.grid) as usize) {
+                n += std::mem::size_of::<GridStyle>();
+            }
+            *bytes += n;
+        };
+        for s in self.styles.iter().flatten() {
+            visit(
+                s,
+                &mut bytes,
+                &mut seen_inh,
+                &mut seen_box,
+                &mut seen_flex,
+                &mut seen_grid,
+            );
+        }
+        for s in self.pseudo_styles.values() {
+            visit(
+                s,
+                &mut bytes,
+                &mut seen_inh,
+                &mut seen_box,
+                &mut seen_flex,
+                &mut seen_grid,
+            );
+        }
+        bytes
+    }
+}
+
+impl MemoryUsage for StyleTree {
+    fn estimated_bytes(&self) -> usize {
+        StyleTree::estimated_bytes(self)
+    }
+}
+
+/// Compute computed styles for every element in the document.
+pub fn compute_styles(dom: &DomTree, sheets: &[StyleSheet], media: &MediaContext) -> StyleTree {
+    let index = RuleIndex::new(sheets);
+    let mut tree = StyleTree::with_capacity(dom.nodes().len());
+    let mut root_font_size = 16.0f32;
+
+    for node in dom.descendants(NodeId::ROOT) {
+        if !dom.is_element(node) {
+            continue;
+        }
+        let parent_node = nearest_element_ancestor(dom, node);
+        let parent_style = parent_node.and_then(|p| tree.get(p).map(Arc::clone));
+        let is_root = parent_style.is_none();
+        let env = ComputeEnv {
+            parent: parent_style.as_deref(),
+            root_font_size,
+            is_root,
+            viewport_width: media.viewport_width,
+            viewport_height: media.viewport_height,
+        };
+        let (prop_map, pseudo_maps) = cascade_element(dom, node, sheets, &index, media);
+        let style = Arc::new(compute_style_from_decls(&prop_map, &env, None));
+        if is_root {
+            root_font_size = style.inherited.font_size;
+        }
+        // Pseudo-elements inherit from the element.
+        let elem_style_ref = Some(&*style);
+        let env_pseudo = ComputeEnv {
+            parent: elem_style_ref,
+            root_font_size,
+            is_root: false,
+            viewport_width: media.viewport_width,
+            viewport_height: media.viewport_height,
+        };
+        for (pe, pmap) in &pseudo_maps {
+            if pmap.is_empty() {
+                continue;
+            }
+            let pstyle = Arc::new(compute_style_from_decls(pmap, &env_pseudo, Some(*pe)));
+            tree.set_pseudo(node, *pe, pstyle);
+        }
+        tree.set(node, style);
+    }
+    tree
+}
+
+fn nearest_element_ancestor(dom: &DomTree, node: NodeId) -> Option<NodeId> {
+    let mut cur = dom.parent(node);
+    while let Some(p) = cur {
+        if dom.is_element(p) {
+            return Some(p);
+        }
+        cur = dom.parent(p);
+    }
+    None
+}
+
+/// Parse declarations from source text (used for inline style and tests).
+pub fn parse_inline_declarations(style: &str) -> Vec<Declaration> {
+    let toks = crate::tokenizer::tokenize(style);
+    crate::parser::parse_declaration_list(&toks)
+}
