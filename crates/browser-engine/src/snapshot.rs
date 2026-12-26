@@ -105,6 +105,8 @@ impl PageEngine {
         self.blocker_css.clear();
         self.csp = None;
         self.images.clear();
+        self.url_images.clear();
+        self.failed_background_urls.clear();
         self.next_image_id = 1;
         self.favicon_png = None;
         self.display_list = browser_gfx::DisplayList::new();

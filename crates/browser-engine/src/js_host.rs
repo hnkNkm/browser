@@ -225,7 +225,7 @@ impl JsHost<'_> {
             guard += 1;
             if self.tag_is(node, "script") {
                 scripts.push(node);
-            } else if self.tag_is(node, "img") {
+            } else if self.tag_is(node, "img") || self.tag_is(node, "svg") {
                 images.push(node);
             }
             for child in self.dom.child_ids(node) {
@@ -248,7 +248,7 @@ impl JsHost<'_> {
                 break;
             }
             guard += 1;
-            if self.tag_is(node, "img") {
+            if self.tag_is(node, "img") || self.tag_is(node, "svg") {
                 images.push(node);
             }
             for child in self.dom.child_ids(node) {

@@ -489,6 +489,56 @@ impl TextEngine {
         actual_family
     }
 
+    /// Resolve a CSS `local(...)` source name against installed fonts and
+    /// alias `family` to the matched installed family.
+    ///
+    /// Initializes the font database lazily if needed. Matching is
+    /// case-insensitive and checks every localized family name from the
+    /// font's `name` table plus its PostScript name (name ID 6). Full font
+    /// names (name ID 4) are not matched, and `@font-face` weight/style
+    /// descriptors are not applied. Returns the canonical installed family
+    /// name on success and clears measurement/shaping caches when the alias
+    /// changes.
+    pub fn register_local_font(&mut self, family: &str, local_name: &str) -> Option<String> {
+        let alias = family_key(family);
+        let want = family_key(local_name);
+        if alias.is_empty() || want.is_empty() {
+            return None;
+        }
+        let (actual, changed) = {
+            let state = self.ensure_initialized()?;
+            let mut matched: Option<String> = None;
+            for face in state.font_system.db().faces() {
+                let family_match = face
+                    .families
+                    .iter()
+                    .any(|(name, _)| family_key(name) == want);
+                let postscript_match = family_key(&face.post_script_name) == want;
+                if !family_match && !postscript_match {
+                    continue;
+                }
+                if let Some((name, _)) = face.families.first() {
+                    matched = Some(name.clone());
+                } else if !face.post_script_name.trim().is_empty() {
+                    matched = Some(face.post_script_name.trim().to_string());
+                }
+                if matched.is_some() {
+                    break;
+                }
+            }
+            let actual = matched?;
+            let actual_key = family_key(&actual);
+            let changed = state.available_families.get(&alias) != Some(&actual);
+            state.available_families.insert(actual_key, actual.clone());
+            state.available_families.insert(alias, actual.clone());
+            (actual, changed)
+        };
+        if changed {
+            self.clear_caches();
+        }
+        Some(actual)
+    }
+
     /// Map a CSS family name (for example an `@font-face` alias) to an
     /// already-registered font family. Clears shaping caches on change.
     pub fn register_font_family_alias(&mut self, family: &str, actual_family: &str) -> bool {
@@ -1522,6 +1572,69 @@ mod tests {
                 .is_none()
         );
         assert!(engine.register_web_font("Empty", Vec::new()).is_none());
+    }
+
+    #[test]
+    fn register_local_font_matches_family_and_postscript_names() {
+        let mut engine = TextEngine::new();
+        let Some(state) = engine.ensure_initialized() else {
+            return;
+        };
+        let faces: Vec<(String, String)> = state
+            .font_system
+            .db()
+            .faces()
+            .filter_map(|face| {
+                let family = face.families.first().map(|(name, _)| name.clone())?;
+                Some((family, face.post_script_name.clone()))
+            })
+            .collect();
+        if faces.is_empty() {
+            // No system fonts installed (headless CI image): nothing to alias.
+            return;
+        }
+        let (family_name, postscript_name) = &faces[0];
+
+        // Warm the measurement cache so alias registration can be checked to
+        // invalidate it.
+        let _ = engine.measure("local alias cache", &TextStyle::default());
+        assert!(!engine.measure_cache.is_empty());
+
+        let alias = "Local Alias Test";
+        let actual = engine
+            .register_local_font(alias, &family_name.to_ascii_uppercase())
+            .expect("installed family name should match case-insensitively");
+        assert_eq!(family_key(&actual), family_key(family_name));
+        assert!(engine.has_font_family(alias));
+        assert!(engine.has_font_family(&actual));
+        assert!(engine.measure_cache.is_empty());
+        assert!(engine.shape_cache.is_empty());
+
+        if !postscript_name.trim().is_empty() {
+            let ps_alias = "Local PostScript Alias";
+            let actual_ps = engine
+                .register_local_font(ps_alias, &postscript_name.to_ascii_lowercase())
+                .expect("installed PostScript name should match");
+            assert_eq!(family_key(&actual_ps), family_key(family_name));
+            assert!(engine.has_font_family(ps_alias));
+        }
+
+        assert!(engine.register_local_font("", "anything").is_none());
+        assert!(engine.register_local_font("anything", "").is_none());
+        assert!(
+            engine
+                .register_local_font("Missing Alias", "Definitely Not Installed Font XYZ")
+                .is_none()
+        );
+        assert!(!engine.has_font_family("Missing Alias"));
+
+        // Text styled with the alias resolves through the installed family.
+        let style = TextStyle {
+            font_family: vec![alias.into()],
+            ..TextStyle::default()
+        };
+        let metrics = engine.measure("Local alias text", &style);
+        assert!(metrics.width > 0.0);
     }
 
     #[test]

@@ -108,6 +108,8 @@ pub(crate) struct LayoutBox {
     pub text: Option<String>,
     pub form: Option<FormInfo>,
     pub image: Option<ImageInfo>,
+    /// Resolved background URL images parallel to `style.background_layers`.
+    pub background_images: Vec<Option<ImageInfo>>,
     pub disabled: bool,
     /// Inline fragments (border boxes) for inline-level boxes.
     pub inline_fragments: Vec<browser_common::Rect>,
@@ -154,6 +156,7 @@ impl LayoutBox {
             text: None,
             form: None,
             image: None,
+            background_images: Vec::new(),
             disabled: false,
             inline_fragments: Vec::new(),
             baseline: 0.0,
@@ -350,6 +353,11 @@ impl<'a> BoxTreeBuilder<'a> {
                 b.bfc_root = true;
                 b.clips = false;
             }
+        }
+        // Inline `<svg>` is rendered as a replaced leaf from a decoded image;
+        // its SVG children must not leak into the HTML layout tree.
+        if tag == "svg" {
+            return vec![id];
         }
 
         let is_form_leaf = matches!(tag.as_str(), "input" | "select" | "textarea");

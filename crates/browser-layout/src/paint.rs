@@ -1,10 +1,15 @@
 //! Display list construction in CSS 2.1 stacking order.
 
-use browser_common::{Affine2D, BorderRadii, Color, EdgeSizes, Point, Rect};
-use browser_css::{BorderStyle, Display, Overflow, Position, Visibility};
+use browser_common::{Affine2D, BorderRadii, Color, EdgeSizes, Point, Rect, Size};
+use browser_css::{
+    BackgroundImage, BackgroundPosition, BackgroundRepeat, BackgroundSize, BorderStyle, Display,
+    GradientKind as CssGradientKind, GradientSpec as CssGradientSpec, LengthValue, Overflow,
+    Position, RadialShape, RadialSize, Visibility,
+};
 use browser_dom::DomTree;
 use browser_gfx::{
-    BorderColors, BorderLineStyle, BorderStyles, DisplayItem, DisplayList, ImageSampling, TextStyle,
+    BorderColors, BorderLineStyle, BorderStyles, DisplayItem, DisplayList, GradientKind,
+    GradientSpec, GradientStop as DisplayGradientStop, ImageSampling, TextStyle,
 };
 
 use crate::boxtree::{BoxId, BoxKind, FormWidget, LayoutBox};
@@ -306,6 +311,7 @@ impl<'a> Painter<'a> {
                     border_radius: r,
                 });
             }
+            paint_background_layers(&mut self.list, b, *rect, r);
             if has_border {
                 let widths = if multi {
                     let mut w = b.border;
@@ -522,6 +528,416 @@ impl<'a> Painter<'a> {
                         border_radius: BorderRadii::uniform(r),
                     });
                 }
+            }
+        }
+    }
+}
+
+const MAX_BACKGROUND_TILES: usize = 512;
+
+fn raw_gradient_stops(stops: &[browser_css::GradientStop], base: f32) -> Vec<(f32, Color)> {
+    if stops.is_empty() {
+        return Vec::new();
+    }
+    if stops.len() == 1 {
+        return vec![(0.0, stops[0].color), (1.0, stops[0].color)];
+    }
+    let mut raw: Vec<(f32, Color)> = stops
+        .iter()
+        .map(|stop| {
+            let pos = match &stop.position {
+                Some(lv) => {
+                    let px = crate::util::resolve_len(lv, base).unwrap_or(0.0);
+                    if base.abs() > 1e-6 { px / base } else { 0.0 }
+                }
+                None => f32::NAN,
+            };
+            (pos, stop.color)
+        })
+        .collect();
+    let n = raw.len();
+    if raw[0].0.is_nan() {
+        raw[0].0 = 0.0;
+    }
+    if raw[n - 1].0.is_nan() {
+        raw[n - 1].0 = 1.0;
+    }
+    let mut i = 0usize;
+    while i < n {
+        if raw[i].0.is_nan() {
+            let prev = i - 1;
+            let mut j = i;
+            while j < n && raw[j].0.is_nan() {
+                j += 1;
+            }
+            let next = j.min(n - 1);
+            let start = raw[prev].0;
+            let end = raw[next].0.max(start);
+            let count = (next - prev).max(1) as f32;
+            for (offset, item) in raw[i..j].iter_mut().enumerate() {
+                let t = (i + offset - prev) as f32 / count;
+                item.0 = start + (end - start) * t;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    let mut prev = f32::NEG_INFINITY;
+    for item in &mut raw {
+        let mut p = if item.0.is_finite() { item.0 } else { 0.0 };
+        if p < prev {
+            p = prev;
+        }
+        prev = p;
+        item.0 = p;
+    }
+    raw
+}
+
+fn resolve_gradient_stops(
+    stops: &[browser_css::GradientStop],
+    base: f32,
+) -> Vec<DisplayGradientStop> {
+    let raw = raw_gradient_stops(stops, base);
+    let mut prev = 0.0f32;
+    let mut out = Vec::with_capacity(raw.len());
+    for (pos, color) in raw {
+        let mut p = if pos.is_finite() { pos } else { 0.0 };
+        if p < prev {
+            p = prev;
+        }
+        if p > 1.0 {
+            p = 1.0;
+        }
+        prev = p;
+        out.push(DisplayGradientStop { color, position: p });
+    }
+    if out.len() == 1 {
+        out.push(out[0]);
+    }
+    out
+}
+
+fn repeating_gradient_stops(raw: &[(f32, Color)]) -> Option<(f32, f32, Vec<DisplayGradientStop>)> {
+    if raw.len() < 2 {
+        return None;
+    }
+    let first = raw[0].0;
+    let last = raw[raw.len() - 1].0;
+    let period = last - first;
+    if !period.is_finite() || period <= 1e-6 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut prev = 0.0f32;
+    for &(pos, color) in raw {
+        let mut p = (pos - first) / period;
+        if !p.is_finite() {
+            p = 0.0;
+        }
+        if p < prev {
+            p = prev;
+        }
+        if p > 1.0 {
+            p = 1.0;
+        }
+        prev = p;
+        out.push(DisplayGradientStop { color, position: p });
+    }
+    Some((first, period, out))
+}
+
+fn css_gradient_to_display(gradient: &CssGradientSpec, rect: Rect) -> Option<GradientSpec> {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return None;
+    }
+    match &gradient.kind {
+        CssGradientKind::Linear { angle_deg } => {
+            let angle = if angle_deg.is_finite() {
+                angle_deg.to_radians()
+            } else {
+                std::f32::consts::PI
+            };
+            let (sx, sy) = (angle.sin(), -angle.cos());
+            let len = (rect.width * sx.abs() + rect.height * sy.abs()).max(0.001);
+            let cx = rect.x + rect.width * 0.5;
+            let cy = rect.y + rect.height * 0.5;
+            let origin = Point::new(cx - sx * len * 0.5, cy - sy * len * 0.5);
+            if gradient.repeating {
+                let raw = raw_gradient_stops(&gradient.stops, len);
+                if let Some((first, period, stops)) = repeating_gradient_stops(&raw) {
+                    let start =
+                        Point::new(origin.x + sx * len * first, origin.y + sy * len * first);
+                    let end = Point::new(start.x + sx * len * period, start.y + sy * len * period);
+                    return Some(GradientSpec {
+                        kind: GradientKind::Linear { start, end },
+                        stops,
+                        repeating: true,
+                    });
+                }
+            }
+            let start = origin;
+            let end = Point::new(cx + sx * len * 0.5, cy + sy * len * 0.5);
+            let stops = resolve_gradient_stops(&gradient.stops, len);
+            if stops.len() < 2 {
+                return None;
+            }
+            Some(GradientSpec {
+                kind: GradientKind::Linear { start, end },
+                stops,
+                repeating: gradient.repeating,
+            })
+        }
+        CssGradientKind::Radial {
+            shape,
+            size,
+            center_x,
+            center_y,
+        } => {
+            let cx =
+                rect.x + crate::util::resolve_len(center_x, rect.width).unwrap_or(rect.width * 0.5);
+            let cy = rect.y
+                + crate::util::resolve_len(center_y, rect.height).unwrap_or(rect.height * 0.5);
+            let left = (cx - rect.x).max(0.0);
+            let right = (rect.right() - cx).max(0.0);
+            let top = (cy - rect.y).max(0.0);
+            let bottom = (rect.bottom() - cy).max(0.0);
+            let (mut rx, mut ry) = match size {
+                RadialSize::Explicit(w, h) => {
+                    let x = crate::util::resolve_len(w, rect.width)
+                        .filter(|v| v.is_finite() && *v > 0.0);
+                    let y = h
+                        .as_ref()
+                        .and_then(|v| crate::util::resolve_len(v, rect.height))
+                        .filter(|v| v.is_finite() && *v > 0.0);
+                    match shape {
+                        RadialShape::Circle => {
+                            let r = x.or(y).unwrap_or(0.0);
+                            (r, r)
+                        }
+                        RadialShape::Ellipse => (x.unwrap_or(0.0), y.unwrap_or(x.unwrap_or(0.0))),
+                    }
+                }
+                RadialSize::ClosestSide => match shape {
+                    RadialShape::Circle => {
+                        let r = left.min(right).min(top).min(bottom);
+                        (r, r)
+                    }
+                    RadialShape::Ellipse => (left.min(right), top.min(bottom)),
+                },
+                RadialSize::FarthestSide => match shape {
+                    RadialShape::Circle => {
+                        let r = left.max(right).max(top).max(bottom);
+                        (r, r)
+                    }
+                    RadialShape::Ellipse => (left.max(right), top.max(bottom)),
+                },
+                RadialSize::ClosestCorner => match shape {
+                    RadialShape::Circle => {
+                        let dx = left.min(right);
+                        let dy = top.min(bottom);
+                        let r = (dx * dx + dy * dy).sqrt();
+                        (r, r)
+                    }
+                    RadialShape::Ellipse => {
+                        let s = std::f32::consts::SQRT_2;
+                        (left.min(right) * s, top.min(bottom) * s)
+                    }
+                },
+                RadialSize::FarthestCorner => match shape {
+                    RadialShape::Circle => {
+                        let dx = left.max(right);
+                        let dy = top.max(bottom);
+                        let r = (dx * dx + dy * dy).sqrt();
+                        (r, r)
+                    }
+                    RadialShape::Ellipse => {
+                        let s = std::f32::consts::SQRT_2;
+                        (left.max(right) * s, top.max(bottom) * s)
+                    }
+                },
+            };
+            if !rx.is_finite() || !ry.is_finite() || rx <= 0.0 || ry <= 0.0 {
+                return None;
+            }
+            if matches!(shape, RadialShape::Circle) {
+                rx = rx.max(ry);
+                ry = rx;
+            }
+            let base = rx.max(ry).max(0.001);
+            if gradient.repeating {
+                let raw = raw_gradient_stops(&gradient.stops, base);
+                if let Some((_, period, stops)) = repeating_gradient_stops(&raw) {
+                    rx *= period;
+                    ry *= period;
+                    return Some(GradientSpec {
+                        kind: GradientKind::Radial {
+                            center: Point::new(cx, cy),
+                            radius_x: rx,
+                            radius_y: ry,
+                        },
+                        stops,
+                        repeating: true,
+                    });
+                }
+            }
+            let stops = resolve_gradient_stops(&gradient.stops, base);
+            if stops.len() < 2 {
+                return None;
+            }
+            Some(GradientSpec {
+                kind: GradientKind::Radial {
+                    center: Point::new(cx, cy),
+                    radius_x: rx,
+                    radius_y: ry,
+                },
+                stops,
+                repeating: gradient.repeating,
+            })
+        }
+    }
+}
+
+fn resolve_bg_size(size: &BackgroundSize, intrinsic: Size, rect: Rect) -> Option<(f32, f32)> {
+    let iw = intrinsic.width;
+    let ih = intrinsic.height;
+    if !iw.is_finite() || !ih.is_finite() || iw <= 0.0 || ih <= 0.0 {
+        return None;
+    }
+    match size {
+        BackgroundSize::Auto => Some((iw, ih)),
+        BackgroundSize::Cover => {
+            let s = (rect.width / iw).max(rect.height / ih);
+            Some((iw * s, ih * s))
+        }
+        BackgroundSize::Contain => {
+            let s = (rect.width / iw).min(rect.height / ih);
+            Some((iw * s, ih * s))
+        }
+        BackgroundSize::Explicit(w, h) => {
+            let rw = if matches!(w, LengthValue::Auto) {
+                None
+            } else {
+                crate::util::resolve_len(w, rect.width).filter(|v| v.is_finite() && *v > 0.0)
+            };
+            let rh = if matches!(h, LengthValue::Auto) {
+                None
+            } else {
+                crate::util::resolve_len(h, rect.height).filter(|v| v.is_finite() && *v > 0.0)
+            };
+            match (rw, rh) {
+                (Some(w), Some(h)) => Some((w, h)),
+                (Some(w), None) => Some((w, w * ih / iw)),
+                (None, Some(h)) => Some((h * iw / ih, h)),
+                (None, None) => Some((iw, ih)),
+            }
+        }
+    }
+}
+
+fn resolve_bg_position(pos: &BackgroundPosition, rect: Rect, tile: (f32, f32)) -> (f32, f32) {
+    let free_x = rect.width - tile.0;
+    let free_y = rect.height - tile.1;
+    let x = crate::util::resolve_len(&pos.x, free_x).unwrap_or(0.0);
+    let y = crate::util::resolve_len(&pos.y, free_y).unwrap_or(0.0);
+    (
+        if x.is_finite() { x } else { 0.0 },
+        if y.is_finite() { y } else { 0.0 },
+    )
+}
+
+fn tile_positions(start: f32, length: f32, tile: f32, offset: f32, repeat: bool) -> Vec<f32> {
+    if !repeat {
+        return vec![start + offset];
+    }
+    let mut out = Vec::new();
+    let base = start + offset.rem_euclid(tile);
+    let mut x = base;
+    if x > start + 0.01 {
+        x -= tile;
+    }
+    let end = start + length;
+    while x < end - 0.01 && out.len() < MAX_BACKGROUND_TILES {
+        out.push(x);
+        x += tile;
+        if !x.is_finite() {
+            break;
+        }
+    }
+    if out.is_empty() {
+        out.push(start + offset);
+    }
+    out
+}
+
+fn paint_background_layers(list: &mut DisplayList, b: &LayoutBox, rect: Rect, radius: BorderRadii) {
+    let style = &b.style;
+    if style.box_model.background_layers.is_empty() {
+        return;
+    }
+    for (idx, layer) in style.box_model.background_layers.iter().enumerate().rev() {
+        match layer {
+            BackgroundImage::Gradient(gradient) => {
+                if let Some(spec) = css_gradient_to_display(gradient, rect) {
+                    list.push(DisplayItem::FillGradient {
+                        rect,
+                        border_radius: radius,
+                        gradient: spec,
+                    });
+                }
+            }
+            BackgroundImage::Url { .. } => {
+                let Some(img) = b.background_images.get(idx).and_then(|v| *v) else {
+                    continue;
+                };
+                let Some((tile_w, tile_h)) =
+                    resolve_bg_size(&style.box_model.background_size, img.size, rect)
+                else {
+                    continue;
+                };
+                if !tile_w.is_finite() || !tile_h.is_finite() || tile_w <= 0.0 || tile_h <= 0.0 {
+                    continue;
+                }
+                let (offset_x, offset_y) = resolve_bg_position(
+                    &style.box_model.background_position,
+                    rect,
+                    (tile_w, tile_h),
+                );
+                let repeat = style.box_model.background_repeat;
+                let repeat_x =
+                    matches!(repeat, BackgroundRepeat::Repeat | BackgroundRepeat::RepeatX);
+                let repeat_y =
+                    matches!(repeat, BackgroundRepeat::Repeat | BackgroundRepeat::RepeatY);
+                let xs = tile_positions(rect.x, rect.width, tile_w, offset_x, repeat_x);
+                let ys = tile_positions(rect.y, rect.height, tile_h, offset_y, repeat_y);
+                let mut tiles = Vec::new();
+                for &y in &ys {
+                    for &x in &xs {
+                        if tiles.len() >= MAX_BACKGROUND_TILES {
+                            break;
+                        }
+                        tiles.push(Rect::new(x, y, tile_w, tile_h));
+                    }
+                    if tiles.len() >= MAX_BACKGROUND_TILES {
+                        break;
+                    }
+                }
+                if tiles.is_empty() {
+                    continue;
+                }
+                list.push(DisplayItem::PushClip {
+                    rect,
+                    border_radius: radius,
+                });
+                for dest in tiles {
+                    list.push(DisplayItem::DrawImage {
+                        dest,
+                        image_id: img.id,
+                        sampling: ImageSampling::Linear,
+                    });
+                }
+                list.push(DisplayItem::PopClip);
             }
         }
     }

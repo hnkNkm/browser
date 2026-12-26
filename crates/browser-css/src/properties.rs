@@ -234,9 +234,19 @@ fn copy_from_parent(
         "background" => {
             box_m.background_color = pb.background_color;
             box_m.background_image = pb.background_image.clone();
+            box_m.background_layers = pb.background_layers.clone();
+            box_m.background_repeat = pb.background_repeat;
+            box_m.background_size = pb.background_size.clone();
+            box_m.background_position = pb.background_position.clone();
         }
         "background-color" => box_m.background_color = pb.background_color,
-        "background-image" => box_m.background_image = pb.background_image.clone(),
+        "background-image" => {
+            box_m.background_image = pb.background_image.clone();
+            box_m.background_layers = pb.background_layers.clone();
+        }
+        "background-repeat" => box_m.background_repeat = pb.background_repeat,
+        "background-size" => box_m.background_size = pb.background_size.clone(),
+        "background-position" => box_m.background_position = pb.background_position.clone(),
         "vertical-align" => box_m.vertical_align = pb.vertical_align,
         "pointer-events" => box_m.pointer_events = pb.pointer_events,
         "content" => box_m.content = pb.content.clone(),
@@ -935,6 +945,7 @@ pub(crate) fn apply_property(
     parent: Option<&ComputedStyle>,
     ctx: &ResolveContext,
     current_color: Color,
+    source_base: Option<&str>,
 ) {
     // Logical longhands for the default `horizontal-tb` LTR writing mode.
     let name = match name {
@@ -1368,28 +1379,42 @@ pub(crate) fn apply_property(
             }
         }
         "background-image" => {
-            let t = trim_ws(value);
-            if let [Token::Ident(s)] = t {
-                if s.eq_ignore_ascii_case("none") {
-                    box_m.background_image = None;
-                }
-            } else if let Some(img) = extract_url_or_gradient(t) {
-                box_m.background_image = Some(img);
+            if let Some(layers) =
+                parse_background_image_list(value, ctx, current_color, source_base)
+            {
+                box_m.background_image = layers.first().map(|layer| match layer {
+                    BackgroundImage::Url { url, .. } => format!("url({url})"),
+                    BackgroundImage::Gradient(_) => {
+                        tokens_to_string(trim_ws(value)).trim().to_string()
+                    }
+                });
+                box_m.background_layers = layers;
+            }
+        }
+        "background-repeat" => {
+            if let Some(r) = parse_background_repeat(value) {
+                box_m.background_repeat = r;
+            }
+        }
+        "background-size" => {
+            if let Some(s) = parse_background_size(value, ctx) {
+                box_m.background_size = s;
+            }
+        }
+        "background-position" => {
+            if let Some(p) = parse_background_position(value, ctx) {
+                box_m.background_position = p;
             }
         }
         "background" => {
-            box_m.background_color = Color::TRANSPARENT;
-            box_m.background_image = None;
-            for part in split_whitespace(value) {
-                if let Some(c) = parse_color_value(part, current_color) {
-                    box_m.background_color = c;
-                } else if let Some(img) = extract_url_or_gradient(part) {
-                    box_m.background_image = Some(img);
-                } else if let [Token::Ident(s)] = part {
-                    if s.eq_ignore_ascii_case("none") {
-                        box_m.background_image = None;
-                    }
-                }
+            if let Some(parsed) = parse_background_shorthand(value, ctx, current_color, source_base)
+            {
+                box_m.background_color = parsed.color;
+                box_m.background_image = parsed.legacy_image;
+                box_m.background_layers = parsed.layers;
+                box_m.background_repeat = parsed.repeat;
+                box_m.background_size = parsed.size;
+                box_m.background_position = parsed.position;
             }
         }
         // ---- color / typography ----
@@ -1891,25 +1916,672 @@ fn apply_border_side(box_m: &mut BoxModelStyle, name: &str, w: f32, s: BorderSty
     }
 }
 
-fn extract_url_or_gradient(toks: &[Token]) -> Option<String> {
+struct ParsedBackgroundShorthand {
+    color: Color,
+    legacy_image: Option<String>,
+    layers: Vec<BackgroundImage>,
+    repeat: BackgroundRepeat,
+    size: BackgroundSize,
+    position: BackgroundPosition,
+}
+
+fn parse_background_image_list(
+    toks: &[Token],
+    ctx: &ResolveContext,
+    current_color: Color,
+    base: Option<&str>,
+) -> Option<Vec<BackgroundImage>> {
+    let t = trim_ws(toks);
+    if t.is_empty() {
+        return None;
+    }
+    if let [Token::Ident(s)] = t {
+        if s.eq_ignore_ascii_case("none") {
+            return Some(Vec::new());
+        }
+    }
+    let parts = split_commas(t);
+    let mut out = Vec::new();
+    let mut saw_none = false;
+    for part in parts {
+        let part = trim_ws(part);
+        if part.is_empty() {
+            return None;
+        }
+        if let [Token::Ident(s)] = part {
+            if s.eq_ignore_ascii_case("none") {
+                saw_none = true;
+                continue;
+            }
+        }
+        out.push(parse_background_image(part, ctx, current_color, base)?);
+    }
+    if out.is_empty() && !saw_none {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn parse_background_image(
+    toks: &[Token],
+    ctx: &ResolveContext,
+    current_color: Color,
+    base: Option<&str>,
+) -> Option<BackgroundImage> {
     let t = trim_ws(toks);
     match t.first()? {
-        Token::Url(u) => Some(format!("url({u})")),
-        Token::Function(name)
-            if name.eq_ignore_ascii_case("url")
-                || name.eq_ignore_ascii_case("linear-gradient")
-                || name.eq_ignore_ascii_case("radial-gradient")
-                || name.eq_ignore_ascii_case("repeating-linear-gradient") =>
-        {
-            let s = tokens_to_string(t);
-            if name.eq_ignore_ascii_case("url") {
-                // tokens_to_string yields url(...) for Function + String + RParen.
-                Some(s)
+        Token::Url(u) => {
+            let url = u.trim();
+            if url.is_empty() {
+                None
             } else {
-                Some(s)
+                Some(BackgroundImage::Url {
+                    url: url.to_string(),
+                    base: base.map(str::to_string),
+                })
+            }
+        }
+        Token::Function(name) => {
+            if !matches!(t.last(), Some(Token::RParen)) {
+                return None;
+            }
+            let end = find_rparen(t, 1)?;
+            if end != t.len() - 1 {
+                return None;
+            }
+            let inner = &t[1..end];
+            let lname = name.to_ascii_lowercase();
+            if lname == "url" {
+                let arg = trim_ws(inner);
+                let url = match arg {
+                    [Token::String(s)] => s.trim().to_string(),
+                    [Token::Url(u)] => u.trim().to_string(),
+                    _ => tokens_to_string(arg)
+                        .trim()
+                        .trim_matches(['"', '\''])
+                        .to_string(),
+                };
+                if url.is_empty() {
+                    return None;
+                }
+                return Some(BackgroundImage::Url {
+                    url,
+                    base: base.map(str::to_string),
+                });
+            }
+            parse_gradient(&lname, inner, ctx, current_color).map(BackgroundImage::Gradient)
+        }
+        _ => None,
+    }
+}
+
+fn parse_gradient(
+    name: &str,
+    inner: &[Token],
+    ctx: &ResolveContext,
+    current_color: Color,
+) -> Option<GradientSpec> {
+    let repeating = name.starts_with("repeating-");
+    let args = split_commas(inner);
+    if args.is_empty() || args.iter().any(|a| trim_ws(a).is_empty()) {
+        return None;
+    }
+    if name.contains("linear") {
+        let mut angle = 180.0f32;
+        let mut start = 0usize;
+        if let Some(a) = parse_linear_direction(args[0]) {
+            angle = a;
+            start = 1;
+        }
+        let mut stops = Vec::new();
+        for arg in &args[start..] {
+            if let Some(stop) = parse_gradient_stop(arg, ctx, current_color) {
+                stops.push(stop);
+            }
+        }
+        if stops.len() < 2 {
+            return None;
+        }
+        Some(GradientSpec {
+            kind: GradientKind::Linear { angle_deg: angle },
+            repeating,
+            stops,
+        })
+    } else {
+        let mut shape = RadialShape::Ellipse;
+        let mut size = RadialSize::FarthestCorner;
+        let mut center_x = LengthValue::Percent(50.0);
+        let mut center_y = LengthValue::Percent(50.0);
+        let mut stops = Vec::new();
+        let mut idx = 0usize;
+        while idx < args.len() {
+            let arg = trim_ws(args[idx]);
+            if arg.is_empty() {
+                return None;
+            }
+            if let Some(stop) = parse_gradient_stop(arg, ctx, current_color) {
+                stops.push(stop);
+                idx += 1;
+                while idx < args.len() {
+                    let s = trim_ws(args[idx]);
+                    if s.is_empty() {
+                        return None;
+                    }
+                    stops.push(parse_gradient_stop(s, ctx, current_color)?);
+                    idx += 1;
+                }
+                break;
+            }
+            parse_radial_preamble(
+                arg,
+                ctx,
+                &mut shape,
+                &mut size,
+                &mut center_x,
+                &mut center_y,
+            )?;
+            idx += 1;
+        }
+        if stops.len() < 2 {
+            return None;
+        }
+        Some(GradientSpec {
+            kind: GradientKind::Radial {
+                shape,
+                size,
+                center_x,
+                center_y,
+            },
+            repeating,
+            stops,
+        })
+    }
+}
+
+fn parse_linear_direction(toks: &[Token]) -> Option<f32> {
+    let t = trim_ws(toks);
+    if let [Token::Dimension(n, unit)] = t {
+        return match unit.to_ascii_lowercase().as_str() {
+            "deg" => Some(*n),
+            "rad" => Some(n.to_degrees()),
+            "grad" => Some(*n * 0.9),
+            "turn" => Some(*n * 360.0),
+            _ => None,
+        };
+    }
+    if let [Token::Number(n)] = t {
+        return if *n == 0.0 { Some(0.0) } else { None };
+    }
+    let [Token::Ident(first), rest @ ..] = t else {
+        return None;
+    };
+    if !first.eq_ignore_ascii_case("to") || rest.is_empty() {
+        return None;
+    }
+    let mut dirs = Vec::new();
+    for tok in rest {
+        match tok {
+            Token::Whitespace => {}
+            Token::Ident(s) => dirs.push(s.to_ascii_lowercase()),
+            _ => return None,
+        }
+    }
+    match dirs
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["top"] => Some(0.0),
+        ["right"] => Some(90.0),
+        ["bottom"] => Some(180.0),
+        ["left"] => Some(270.0),
+        ["top", "right"] | ["right", "top"] => Some(45.0),
+        ["bottom", "right"] | ["right", "bottom"] => Some(135.0),
+        ["bottom", "left"] | ["left", "bottom"] => Some(225.0),
+        ["top", "left"] | ["left", "top"] => Some(315.0),
+        _ => None,
+    }
+}
+
+fn parse_gradient_stop(
+    toks: &[Token],
+    ctx: &ResolveContext,
+    current_color: Color,
+) -> Option<GradientStop> {
+    let parts = split_whitespace(trim_ws(toks));
+    if parts.is_empty() {
+        return None;
+    }
+    let mut color = None;
+    let mut position = None;
+    for part in parts {
+        let part = trim_ws(part);
+        if part.is_empty() {
+            continue;
+        }
+        if color.is_none() {
+            if let Some(c) = parse_color_value(part, current_color) {
+                color = Some(c);
+                continue;
+            }
+        }
+        if position.is_none() {
+            if let Some(lv) = parse_length_value(part, ctx).filter(|v| v.is_definite()) {
+                position = Some(lv);
+                continue;
+            }
+        }
+        if color.is_none() {
+            if let Some(c) = parse_color_value(part, current_color) {
+                color = Some(c);
+                continue;
+            }
+        }
+        if parse_length_value(part, ctx).is_some() {
+            continue;
+        }
+        return None;
+    }
+    Some(GradientStop {
+        color: color?,
+        position,
+    })
+}
+
+fn parse_radial_preamble(
+    toks: &[Token],
+    ctx: &ResolveContext,
+    shape: &mut RadialShape,
+    size: &mut RadialSize,
+    center_x: &mut LengthValue,
+    center_y: &mut LengthValue,
+) -> Option<()> {
+    let parts = split_whitespace(trim_ws(toks));
+    if parts.is_empty() {
+        return None;
+    }
+    let mut explicit: Vec<LengthValue> = Vec::new();
+    let mut idx = 0usize;
+    while idx < parts.len() {
+        let part = trim_ws(parts[idx]);
+        if let [Token::Ident(s)] = part {
+            match s.to_ascii_lowercase().as_str() {
+                "circle" => {
+                    *shape = RadialShape::Circle;
+                    idx += 1;
+                    continue;
+                }
+                "ellipse" => {
+                    *shape = RadialShape::Ellipse;
+                    idx += 1;
+                    continue;
+                }
+                "closest-side" => {
+                    *size = RadialSize::ClosestSide;
+                    idx += 1;
+                    continue;
+                }
+                "farthest-side" => {
+                    *size = RadialSize::FarthestSide;
+                    idx += 1;
+                    continue;
+                }
+                "closest-corner" => {
+                    *size = RadialSize::ClosestCorner;
+                    idx += 1;
+                    continue;
+                }
+                "farthest-corner" => {
+                    *size = RadialSize::FarthestCorner;
+                    idx += 1;
+                    continue;
+                }
+                "at" => {
+                    let (x, y) = parse_bg_position_parts(&parts[idx + 1..], ctx)?;
+                    *center_x = x;
+                    *center_y = y;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(lv) = parse_length_value(part, ctx).filter(|v| v.is_definite()) {
+            explicit.push(lv);
+            idx += 1;
+            continue;
+        }
+        return None;
+    }
+    if !explicit.is_empty() {
+        *size = RadialSize::Explicit(explicit[0].clone(), explicit.get(1).cloned());
+    }
+    Some(())
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum PosAxis {
+    X,
+    Y,
+    Any,
+}
+
+fn parse_pos_term(toks: &[Token], ctx: &ResolveContext) -> Option<(LengthValue, PosAxis)> {
+    let t = trim_ws(toks);
+    if let [Token::Ident(s)] = t {
+        match s.to_ascii_lowercase().as_str() {
+            "left" => return Some((LengthValue::Percent(0.0), PosAxis::X)),
+            "right" => return Some((LengthValue::Percent(100.0), PosAxis::X)),
+            "top" => return Some((LengthValue::Percent(0.0), PosAxis::Y)),
+            "bottom" => return Some((LengthValue::Percent(100.0), PosAxis::Y)),
+            "center" => return Some((LengthValue::Percent(50.0), PosAxis::Any)),
+            _ => return None,
+        }
+    }
+    let lv = parse_length_value(t, ctx).filter(|v| v.is_definite())?;
+    Some((lv, PosAxis::Any))
+}
+
+fn parse_bg_position_parts(
+    parts: &[&[Token]],
+    ctx: &ResolveContext,
+) -> Option<(LengthValue, LengthValue)> {
+    let mut terms = Vec::new();
+    for part in parts {
+        terms.push(parse_pos_term(part, ctx)?);
+    }
+    match terms.as_slice() {
+        [one] => {
+            let (v, axis) = one;
+            if *axis == PosAxis::Y {
+                Some((LengthValue::Percent(50.0), v.clone()))
+            } else {
+                Some((v.clone(), LengthValue::Percent(50.0)))
+            }
+        }
+        [a, b] => {
+            let (v1, a1) = a;
+            let (v2, _a2) = b;
+            if *a1 == PosAxis::Y {
+                Some((v2.clone(), v1.clone()))
+            } else {
+                Some((v1.clone(), v2.clone()))
             }
         }
         _ => None,
+    }
+}
+
+fn parse_background_position(toks: &[Token], ctx: &ResolveContext) -> Option<BackgroundPosition> {
+    let parts = split_whitespace(trim_ws(toks));
+    if parts.is_empty() {
+        return None;
+    }
+    let (x, y) = parse_bg_position_parts(&parts, ctx)?;
+    Some(BackgroundPosition { x, y })
+}
+
+fn parse_bg_size_value(toks: &[Token], ctx: &ResolveContext) -> Option<LengthValue> {
+    let t = trim_ws(toks);
+    if let [Token::Ident(s)] = t {
+        if s.eq_ignore_ascii_case("auto") {
+            return Some(LengthValue::Auto);
+        }
+        return None;
+    }
+    parse_length_value(t, ctx).filter(|v| v.is_definite())
+}
+
+fn parse_background_size(toks: &[Token], ctx: &ResolveContext) -> Option<BackgroundSize> {
+    let t = trim_ws(toks);
+    if let [Token::Ident(s)] = t {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => return Some(BackgroundSize::Auto),
+            "cover" => return Some(BackgroundSize::Cover),
+            "contain" => return Some(BackgroundSize::Contain),
+            _ => {}
+        }
+    }
+    let parts = split_whitespace(t);
+    match parts.as_slice() {
+        [one] => {
+            let w = parse_bg_size_value(one, ctx)?;
+            if matches!(w, LengthValue::Auto) {
+                Some(BackgroundSize::Auto)
+            } else {
+                Some(BackgroundSize::Explicit(w, LengthValue::Auto))
+            }
+        }
+        [w, h] => {
+            let w = parse_bg_size_value(w, ctx)?;
+            let h = parse_bg_size_value(h, ctx)?;
+            if matches!(w, LengthValue::Auto) && matches!(h, LengthValue::Auto) {
+                Some(BackgroundSize::Auto)
+            } else {
+                Some(BackgroundSize::Explicit(w, h))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_repeat_token(toks: &[Token]) -> Option<BackgroundRepeat> {
+    let [Token::Ident(s)] = trim_ws(toks) else {
+        return None;
+    };
+    Some(match s.to_ascii_lowercase().as_str() {
+        "repeat" => BackgroundRepeat::Repeat,
+        "repeat-x" => BackgroundRepeat::RepeatX,
+        "repeat-y" => BackgroundRepeat::RepeatY,
+        "no-repeat" => BackgroundRepeat::NoRepeat,
+        _ => return None,
+    })
+}
+
+fn parse_background_repeat(toks: &[Token]) -> Option<BackgroundRepeat> {
+    let parts = split_commas(toks);
+    let first = parts.first()?;
+    parse_repeat_token(first)
+}
+
+fn split_background_components(toks: &[Token]) -> (Vec<Vec<Token>>, Option<usize>) {
+    let mut comps: Vec<Vec<Token>> = Vec::new();
+    let mut cur: Vec<Token> = Vec::new();
+    let mut depth = 0i32;
+    let mut slash_idx = None;
+    for t in toks {
+        match t {
+            Token::Function(_) | Token::LParen | Token::LBracket => {
+                depth += 1;
+                cur.push(t.clone());
+            }
+            Token::RParen | Token::RBracket => {
+                depth = (depth - 1).max(0);
+                cur.push(t.clone());
+            }
+            Token::Whitespace if depth <= 0 => {
+                if !cur.is_empty() {
+                    comps.push(std::mem::take(&mut cur));
+                }
+            }
+            Token::Delim('/') if depth <= 0 => {
+                if !cur.is_empty() {
+                    comps.push(std::mem::take(&mut cur));
+                }
+                slash_idx = Some(comps.len());
+            }
+            _ => cur.push(t.clone()),
+        }
+    }
+    if !cur.is_empty() {
+        comps.push(cur);
+    }
+    (comps, slash_idx)
+}
+
+fn parse_background_shorthand(
+    toks: &[Token],
+    ctx: &ResolveContext,
+    current_color: Color,
+    base: Option<&str>,
+) -> Option<ParsedBackgroundShorthand> {
+    let mut parsed = ParsedBackgroundShorthand {
+        color: Color::TRANSPARENT,
+        legacy_image: None,
+        layers: Vec::new(),
+        repeat: BackgroundRepeat::Repeat,
+        size: BackgroundSize::Auto,
+        position: BackgroundPosition::default(),
+    };
+    let layers = split_commas(toks);
+    if layers.is_empty() || layers.iter().any(|l| trim_ws(l).is_empty()) {
+        return None;
+    }
+    for layer in layers {
+        let (comps, slash) = split_background_components(trim_ws(layer));
+        if comps.is_empty() {
+            return None;
+        }
+        let before_end = slash.unwrap_or(comps.len());
+        let mut mut_pos: Vec<&[Token]> = Vec::new();
+        let mut layer_image = None;
+        for comp in &comps[..before_end] {
+            let part = &comp[..];
+            if let Some(r) = parse_repeat_token(part) {
+                parsed.repeat = r;
+                continue;
+            }
+            if let Some(c) = parse_color_value(part, current_color) {
+                parsed.color = c;
+                continue;
+            }
+            if let Some(img) = parse_background_image(part, ctx, current_color, base) {
+                parsed.legacy_image = Some(legacy_image_string(part, &img));
+                layer_image = Some(img);
+                continue;
+            }
+            if let [Token::Ident(s)] = trim_ws(part) {
+                if s.eq_ignore_ascii_case("none") {
+                    continue;
+                }
+            }
+            if parse_pos_term(part, ctx).is_some() {
+                mut_pos.push(part);
+                continue;
+            }
+        }
+        if !mut_pos.is_empty() {
+            if let Some((x, y)) = parse_bg_position_parts(&mut_pos, ctx) {
+                parsed.position = BackgroundPosition { x, y };
+            }
+        }
+        if let Some(slash_idx) = slash {
+            let after = &comps[slash_idx..];
+            if !after.is_empty() {
+                let first = &after[0][..];
+                if parse_bg_size_value(first, ctx).is_some() {
+                    let is_keyword = matches!(
+                        trim_ws(first),
+                        [Token::Ident(s)]
+                            if s.eq_ignore_ascii_case("cover") || s.eq_ignore_ascii_case("contain")
+                    );
+                    if is_keyword {
+                        parsed.size = parse_background_size(first, ctx)?;
+                    } else if after.len() >= 2 && parse_bg_size_value(&after[1][..], ctx).is_some()
+                    {
+                        let w = parse_bg_size_value(first, ctx)?;
+                        let h = parse_bg_size_value(&after[1][..], ctx)?;
+                        parsed.size = BackgroundSize::Explicit(w, h);
+                        for comp in &after[2..] {
+                            parse_bg_shorthand_component(
+                                &comp[..],
+                                ctx,
+                                current_color,
+                                base,
+                                &mut parsed,
+                                &mut layer_image,
+                            );
+                        }
+                        if let Some(img) = layer_image.take() {
+                            parsed.layers.push(img);
+                        }
+                        continue;
+                    } else {
+                        let w = parse_bg_size_value(first, ctx)?;
+                        parsed.size = if matches!(w, LengthValue::Auto) {
+                            BackgroundSize::Auto
+                        } else {
+                            BackgroundSize::Explicit(w, LengthValue::Auto)
+                        };
+                    }
+                    for comp in &after[1..] {
+                        parse_bg_shorthand_component(
+                            &comp[..],
+                            ctx,
+                            current_color,
+                            base,
+                            &mut parsed,
+                            &mut layer_image,
+                        );
+                    }
+                } else if let Some(sz) = parse_background_size(first, ctx) {
+                    parsed.size = sz;
+                    for comp in &after[1..] {
+                        parse_bg_shorthand_component(
+                            &comp[..],
+                            ctx,
+                            current_color,
+                            base,
+                            &mut parsed,
+                            &mut layer_image,
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(img) = layer_image {
+            parsed.layers.push(img);
+        }
+    }
+    Some(parsed)
+}
+
+fn parse_bg_shorthand_component(
+    part: &[Token],
+    ctx: &ResolveContext,
+    current_color: Color,
+    base: Option<&str>,
+    parsed: &mut ParsedBackgroundShorthand,
+    layer_image: &mut Option<BackgroundImage>,
+) {
+    if let Some(r) = parse_repeat_token(part) {
+        parsed.repeat = r;
+        return;
+    }
+    if let Some(c) = parse_color_value(part, current_color) {
+        parsed.color = c;
+        return;
+    }
+    if let Some(img) = parse_background_image(part, ctx, current_color, base) {
+        parsed.legacy_image = Some(legacy_image_string(part, &img));
+        *layer_image = Some(img);
+        return;
+    }
+    if let [Token::Ident(s)] = trim_ws(part) {
+        if s.eq_ignore_ascii_case("none") {
+            return;
+        }
+    }
+    if let Some((v, _)) = parse_pos_term(part, ctx) {
+        let _ = v;
+    }
+}
+
+fn legacy_image_string(toks: &[Token], image: &BackgroundImage) -> String {
+    match image {
+        BackgroundImage::Url { url, .. } => format!("url({url})"),
+        BackgroundImage::Gradient(_) => tokens_to_string(trim_ws(toks)).trim().to_string(),
     }
 }
 

@@ -9,8 +9,8 @@ use browser_gfx::StickyInsets;
 use crate::boxtree::{BoxId, BoxKind, StickyInfo};
 use crate::state::{BlockCb, FloatCtx, FloatSide, LayoutState, PendingAbs, WidthResult};
 use crate::util::{
-    collapse_margins, edges_px, is_block_level_display, is_out_of_flow, line_height_px,
-    resolve_len, resolve_or_zero, used_border,
+    collapse_margins, edges_px, is_block_level_display, is_image_tag, is_out_of_flow,
+    line_height_px, resolve_len, resolve_or_zero, used_border,
 };
 
 impl<'a> LayoutState<'a> {
@@ -163,7 +163,7 @@ impl<'a> LayoutState<'a> {
             let is_img = self
                 .dom
                 .tag_name(self.boxes[id as usize].node)
-                .is_some_and(|t| t.eq_ignore_ascii_case("img"));
+                .is_some_and(is_image_tag);
             if spec_h.is_none() && content_h.is_none() {
                 let h = if is_img && style.width().is_definite() && iw > 0.0 && ih > 0.0 {
                     content_w * ih / iw

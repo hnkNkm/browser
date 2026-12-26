@@ -1,11 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use browser_common::{NodeId, Point, Rect, Size};
-use browser_css::{Origin, StyleTree, build_document_stylesheets, compute_styles};
+use browser_common::{ImageId, NodeId, Point, Rect, Size};
+use browser_css::{
+    Origin, StyleTree, build_document_stylesheets, build_document_stylesheets_with_bases,
+    compute_styles,
+};
 use browser_dom::DomTree;
-use browser_gfx::{DisplayItem, TextEngine};
+use browser_gfx::{DisplayItem, GradientKind, TextEngine};
 use browser_html::parse_document;
-use browser_layout::{FindHighlight, LayoutContext, LayoutTree, NoImages};
+use browser_layout::{FindHighlight, ImageResolver, LayoutContext, LayoutTree, NoImages};
 
 struct Fx {
     dom: DomTree,
@@ -1311,6 +1314,192 @@ fn grid_template_areas_span_columns_and_rows() {
     ap(b.x, 0.0);
     ap(c.x, 60.0);
     ap(g.height, 70.0);
+}
+
+#[test]
+fn gradient_backgrounds_paint_fill_gradient_items() {
+    let f = doc(
+        r#"<div id="l"></div><div id="r"></div><div id="e"></div>"#,
+        r#"
+        html, body { margin: 0; padding: 0; }
+        #l {
+            width: 200px; height: 100px;
+            background-image: linear-gradient(to right, rgb(255, 0, 0), rgb(0, 0, 255));
+        }
+        #r {
+            width: 120px; height: 80px;
+            background-image: radial-gradient(circle at center, rgb(1, 2, 3), rgb(4, 5, 6));
+        }
+        #e {
+            width: 120px; height: 80px;
+            background-image: radial-gradient(ellipse 40px 10px at center, rgb(1, 2, 3), rgb(4, 5, 6));
+        }
+        "#,
+        400.0,
+        300.0,
+    );
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let gradients: Vec<_> = dl
+        .items()
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::FillGradient { rect, gradient, .. } => Some((*rect, gradient.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(gradients.len(), 3);
+    let (lrect, lgrad) = &gradients[0];
+    ap(lrect.width, 200.0);
+    ap(lrect.height, 100.0);
+    match &lgrad.kind {
+        GradientKind::Linear { start, end } => {
+            assert!(end.x > start.x + 190.0);
+            ap(start.y, end.y);
+        }
+        other => panic!("expected linear gradient, got {other:?}"),
+    }
+    assert_eq!(lgrad.stops.len(), 2);
+    assert_eq!(lgrad.stops[0].color, browser_common::Color::rgb(255, 0, 0));
+    assert_eq!(lgrad.stops[1].color, browser_common::Color::rgb(0, 0, 255));
+    let (_, rgrad) = &gradients[1];
+    match &rgrad.kind {
+        GradientKind::Radial {
+            radius_x, radius_y, ..
+        } => {
+            assert!(*radius_x > 0.0);
+            assert!(*radius_y > 0.0);
+        }
+        other => panic!("expected radial gradient, got {other:?}"),
+    }
+    let (_, egrad) = &gradients[2];
+    match &egrad.kind {
+        GradientKind::Radial {
+            radius_x, radius_y, ..
+        } => {
+            ap(*radius_x, 40.0);
+            ap(*radius_y, 10.0);
+        }
+        other => panic!("expected explicit elliptical gradient, got {other:?}"),
+    }
+}
+
+struct BackgroundResolver;
+
+impl ImageResolver for BackgroundResolver {
+    fn image(&self, _node: NodeId) -> Option<(ImageId, Size)> {
+        None
+    }
+
+    fn background_image(
+        &self,
+        _node: NodeId,
+        url: &str,
+        base: Option<&str>,
+    ) -> Option<(ImageId, Size)> {
+        if url == "tile.png" && base == Some("https://example.com/css/app.css") {
+            Some((ImageId(7), Size::new(10.0, 20.0)))
+        } else {
+            None
+        }
+    }
+}
+
+fn layout_with_background_resolver(html: &str, css: &str) -> (DomTree, StyleTree, LayoutTree) {
+    let dom = parse_document(html);
+    let media = browser_css::MediaContext {
+        viewport_width: 400.0,
+        viewport_height: 300.0,
+        prefers_dark: false,
+        prefers_reduced_motion: false,
+    };
+    let sheets = build_document_stylesheets_with_bases(
+        &dom,
+        &[(
+            css.to_string(),
+            Origin::Author,
+            Some("https://example.com/css/app.css".to_string()),
+        )],
+        "",
+        &media,
+        None,
+    );
+    let styles = compute_styles(&dom, &sheets, &media);
+    let mut text = TextEngine::new();
+    let ctx = LayoutContext {
+        viewport: Size::new(400.0, 300.0),
+        zoom: 1.0,
+        media,
+    };
+    let layout = LayoutTree::layout(&dom, &styles, &ctx, &mut text, &BackgroundResolver);
+    (dom, styles, layout)
+}
+
+#[test]
+fn url_background_resolves_and_paints_with_size_position_and_tiling() {
+    let html =
+        "<!DOCTYPE html><html><body><div id=\"one\"></div><div id=\"tile\"></div></body></html>";
+    let css = r#"
+        html, body { margin: 0; padding: 0; }
+        #one {
+            width: 100px; height: 100px;
+            background-image: url(tile.png);
+            background-repeat: no-repeat;
+            background-position: 10px 20px;
+            background-size: 30px 40px;
+        }
+        #tile {
+            width: 100px; height: 100px;
+            background-image: url(tile.png);
+            background-repeat: repeat;
+            background-position: 0 0;
+            background-size: 40px 40px;
+        }
+    "#;
+    let (dom, styles, layout) = layout_with_background_resolver(html, css);
+    let dl = layout.build_display_list(&dom, &styles, None);
+    let draws: Vec<Rect> = dl
+        .items()
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::DrawImage { dest, image_id, .. } if *image_id == ImageId(7) => Some(*dest),
+            _ => None,
+        })
+        .collect();
+    let positioned = draws
+        .iter()
+        .find(|d| (d.x - 10.0).abs() < 0.5 && (d.y - 20.0).abs() < 0.5)
+        .expect("positioned non-repeating background tile must be drawn");
+    ap(positioned.width, 30.0);
+    ap(positioned.height, 40.0);
+    let tiled = draws.iter().filter(|d| d.y >= 100.0 && d.x < 100.0).count();
+    assert_eq!(
+        tiled, 9,
+        "100x100 box with 40x40 repeating tile draws 3x3 tiles"
+    );
+    assert!(
+        dl.items()
+            .iter()
+            .any(|it| matches!(it, DisplayItem::PushClip { .. }))
+    );
+}
+
+#[test]
+fn inline_svg_is_replaced_leaf_and_does_not_layout_children() {
+    let f = doc(
+        r#"<svg id="icon" viewBox="0 0 24 24" width="24" height="24" style="width: 48px; height: 48px"><g id="group"><rect width="24" height="24"/></g></svg>"#,
+        "html, body { margin: 0; padding: 0; }",
+        400.0,
+        300.0,
+    );
+    let svg_node = f.dom.get_element_by_id("icon").unwrap();
+    let r = f.layout.node_rect(svg_node).unwrap();
+    ap(r.width, 48.0);
+    ap(r.height, 48.0);
+    let group = f.dom.get_element_by_id("group").unwrap();
+    assert!(
+        f.layout.node_rect(group).is_none(),
+        "inline SVG children must not create layout boxes"
+    );
 }
 
 #[test]

@@ -487,6 +487,95 @@ impl Default for EdgeLengths {
     }
 }
 
+/// A CSS background image layer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BackgroundImage {
+    /// `url(...)`: raw URL plus the base URL of the stylesheet/rule that
+    /// declared it (resolved by the engine/layout image resolver).
+    Url { url: String, base: Option<String> },
+    /// Linear or radial gradient.
+    Gradient(GradientSpec),
+}
+
+/// One color stop in a gradient.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GradientStop {
+    pub color: Color,
+    /// Optional stop position (percentage or length).
+    pub position: Option<LengthValue>,
+}
+
+/// Gradient kind and geometry parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GradientKind {
+    /// Linear gradient angle in degrees (0deg = to top, clockwise).
+    Linear { angle_deg: f32 },
+    /// Radial gradient shape, extent and center position.
+    Radial {
+        shape: RadialShape,
+        size: RadialSize,
+        center_x: LengthValue,
+        center_y: LengthValue,
+    },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RadialShape {
+    Circle,
+    Ellipse,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RadialSize {
+    FarthestCorner,
+    ClosestSide,
+    FarthestSide,
+    ClosestCorner,
+    Explicit(LengthValue, Option<LengthValue>),
+}
+
+/// Parsed CSS gradient.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GradientSpec {
+    pub kind: GradientKind,
+    pub repeating: bool,
+    pub stops: Vec<GradientStop>,
+}
+
+/// CSS `background-repeat` (single shared value for all layers).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BackgroundRepeat {
+    Repeat,
+    RepeatX,
+    RepeatY,
+    NoRepeat,
+}
+
+/// CSS `background-size` (single shared value for all layers).
+#[derive(Clone, Debug, PartialEq)]
+pub enum BackgroundSize {
+    Auto,
+    Cover,
+    Contain,
+    Explicit(LengthValue, LengthValue),
+}
+
+/// CSS `background-position` (single shared value for all layers).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BackgroundPosition {
+    pub x: LengthValue,
+    pub y: LengthValue,
+}
+
+impl Default for BackgroundPosition {
+    fn default() -> Self {
+        Self {
+            x: LengthValue::Percent(0.0),
+            y: LengthValue::Percent(0.0),
+        }
+    }
+}
+
 /// Per-edge border colors.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct EdgeColors {
@@ -647,7 +736,13 @@ pub struct BoxModelStyle {
     pub z_index: Option<i32>,
     pub opacity: f32,
     pub background_color: Color,
+    /// Legacy raw first background-image string (`url(...)` or gradient text).
     pub background_image: Option<String>,
+    /// Structured background image layers (bottom-to-top).
+    pub background_layers: Vec<BackgroundImage>,
+    pub background_repeat: BackgroundRepeat,
+    pub background_size: BackgroundSize,
+    pub background_position: BackgroundPosition,
     pub vertical_align: VerticalAlign,
     pub pointer_events: PointerEvents,
     pub content: Content,
@@ -691,6 +786,10 @@ impl Default for BoxModelStyle {
             opacity: 1.0,
             background_color: Color::TRANSPARENT,
             background_image: None,
+            background_layers: Vec::new(),
+            background_repeat: BackgroundRepeat::Repeat,
+            background_size: BackgroundSize::Auto,
+            background_position: BackgroundPosition::default(),
             vertical_align: VerticalAlign::Baseline,
             pointer_events: PointerEvents::Auto,
             content: Content::Normal,
@@ -1113,7 +1212,7 @@ fn tier_for(origin: Origin, important: bool) -> u8 {
     }
 }
 
-type PropMap = FxHashMap<String, (Priority, Vec<Token>)>;
+type PropMap = FxHashMap<String, (Priority, Vec<Token>, Option<String>)>;
 
 #[derive(Clone, Copy, Debug)]
 struct Candidate {
@@ -1189,15 +1288,24 @@ impl RuleIndex {
     }
 }
 
-fn insert_decl(map: &mut PropMap, name: &str, priority: Priority, value: Vec<Token>) {
+fn insert_decl(
+    map: &mut PropMap,
+    name: &str,
+    priority: Priority,
+    value: Vec<Token>,
+    source_base: Option<&str>,
+) {
     match map.get_mut(name) {
         Some(existing) => {
             if priority >= existing.0 {
-                *existing = (priority, value);
+                *existing = (priority, value, source_base.map(str::to_string));
             }
         }
         None => {
-            map.insert(name.to_string(), (priority, value));
+            map.insert(
+                name.to_string(),
+                (priority, value, source_base.map(str::to_string)),
+            );
         }
     }
 }
@@ -1271,13 +1379,21 @@ fn cascade_element(
                 specificity: sel.specificity,
                 source_order: (base_order << 16) | (decl_idx as u64 & 0xFFFF),
             };
+            let source_base = sheet.base_url.as_deref();
             match cand.pseudo {
-                None => insert_decl(&mut prop_map, &decl.name, priority, decl.value.clone()),
+                None => insert_decl(
+                    &mut prop_map,
+                    &decl.name,
+                    priority,
+                    decl.value.clone(),
+                    source_base,
+                ),
                 Some(pe) => insert_decl(
                     pseudo_maps.entry(pe).or_default(),
                     &decl.name,
                     priority,
                     decl.value.clone(),
+                    source_base,
                 ),
             }
         }
@@ -1294,7 +1410,13 @@ fn cascade_element(
             specificity: Specificity::ZERO,
             source_order: i as u64 & 0xFFFF,
         };
-        insert_decl(&mut prop_map, &decl.name, priority, decl.value.clone());
+        insert_decl(
+            &mut prop_map,
+            &decl.name,
+            priority,
+            decl.value.clone(),
+            None,
+        );
     }
 
     // Inline `style=""` attribute: author origin, beats all stylesheet normal
@@ -1312,7 +1434,13 @@ fn cascade_element(
                 specificity: Specificity::ZERO,
                 source_order: (base << 16) | (i as u64 & 0xFFFF),
             };
-            insert_decl(&mut prop_map, &decl.name, priority, decl.value.clone());
+            insert_decl(
+                &mut prop_map,
+                &decl.name,
+                priority,
+                decl.value.clone(),
+                None,
+            );
         }
     }
 
@@ -1345,12 +1473,13 @@ fn compute_style_from_decls(
     let mut grid = GridStyle::default();
 
     // --- Custom properties (copy-on-write) ---
-    let custom_decls: Vec<(&String, &(Priority, Vec<Token>))> = prop_map
+    let custom_decls: Vec<(&str, &[Token])> = prop_map
         .iter()
         .filter(|(name, _)| name.starts_with("--"))
+        .map(|(name, (_, raw, _))| (name.as_str(), raw.as_slice()))
         .collect();
     if !custom_decls.is_empty() {
-        let needs_mutation = custom_decls.iter().any(|(name, (_, raw))| {
+        let needs_mutation = custom_decls.iter().any(|(name, raw)| {
             let raw = trim_ws(raw);
             match raw {
                 [Token::Ident(s)] if s.eq_ignore_ascii_case("initial") => {
@@ -1366,7 +1495,7 @@ fn compute_style_from_decls(
         });
         if needs_mutation {
             let map = Arc::make_mut(&mut inherited.custom_props);
-            for (name, (_, raw)) in custom_decls {
+            for (name, raw) in custom_decls {
                 let raw = trim_ws(raw);
                 let wide = match raw {
                     [Token::Ident(s)] if s.eq_ignore_ascii_case("initial") => Some(0u8),
@@ -1383,7 +1512,7 @@ fn compute_style_from_decls(
                     }
                     Some(1) => {} // inherit/unset: keep inherited value
                     _ => {
-                        map.insert((*name).clone(), raw.to_vec());
+                        map.insert(name.to_string(), raw.to_vec());
                     }
                 }
             }
@@ -1393,8 +1522,8 @@ fn compute_style_from_decls(
     // Expand var() for every non-custom declaration; invalid values are dropped.
     // Keep priorities so shorthands/longhands apply in cascade order. Borrow the
     // shared custom property map directly (no second clone).
-    let mut resolved: Vec<(Priority, &str, Vec<Token>)> = Vec::new();
-    for (name, (priority, raw)) in prop_map {
+    let mut resolved: Vec<(Priority, &str, Vec<Token>, Option<&str>)> = Vec::new();
+    for (name, (priority, raw, base)) in prop_map {
         if name.starts_with("--") {
             continue;
         }
@@ -1402,14 +1531,14 @@ fn compute_style_from_decls(
         // CSS-wide keywords must be preserved for property handling.
         if matches!(raw, [Token::Ident(s)] if matches!(s.to_ascii_lowercase().as_str(), "inherit" | "initial" | "unset" | "revert"))
         {
-            resolved.push((*priority, name.as_str(), raw.to_vec()));
+            resolved.push((*priority, name.as_str(), raw.to_vec(), base.as_deref()));
             continue;
         }
         match expand_vars(raw, inherited.custom_props.as_ref(), &mut Vec::new(), 0) {
             Some(v) => {
                 let v = trim_ws(&v).to_vec();
                 if !v.is_empty() {
-                    resolved.push((*priority, name.as_str(), v));
+                    resolved.push((*priority, name.as_str(), v, base.as_deref()));
                 }
             }
             None => {
@@ -1442,7 +1571,7 @@ fn compute_style_from_decls(
         viewport_height: env.viewport_height,
         line_height: parent_line_height,
     };
-    for (_prio, name, value) in &resolved {
+    for (_prio, name, value, _base) in &resolved {
         match *name {
             "color" => {
                 let wide = crate::properties::wide_keyword(value);
@@ -1512,7 +1641,7 @@ fn compute_style_from_decls(
     box_model.border_color = EdgeColors::uniform(current_color);
 
     // --- Pass 2: all remaining properties ---
-    for (_prio, name, value) in &resolved {
+    for (_prio, name, value, base) in &resolved {
         if *name == "color" || *name == "font-size" || *name == "font" || name.starts_with("--") {
             continue;
         }
@@ -1528,6 +1657,7 @@ fn compute_style_from_decls(
             env.parent,
             &ctx,
             current_color,
+            base.as_deref(),
         );
     }
 

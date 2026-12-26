@@ -107,10 +107,21 @@ impl LayoutContext {
     }
 }
 
-/// Resolves decoded image data for replaced elements.
+/// Resolves decoded image data for replaced elements and CSS backgrounds.
 pub trait ImageResolver {
     /// Return the decoded image id and intrinsic CSS-pixel size for a node.
     fn image(&self, node: NodeId) -> Option<(ImageId, Size)>;
+
+    /// Return the decoded image for a CSS `url(...)` background declared on
+    /// `node`, given the raw URL and its stylesheet base URL (if any).
+    fn background_image(
+        &self,
+        _node: NodeId,
+        _url: &str,
+        _base: Option<&str>,
+    ) -> Option<(ImageId, Size)> {
+        None
+    }
 }
 
 /// Image resolver that never resolves images.
@@ -223,6 +234,24 @@ impl LayoutTree {
         let mut builder = boxtree::BoxTreeBuilder::new(dom, styles);
         let root = builder.build_document();
         let capped = builder.capped;
+        // Resolve CSS background URL layers once per box before painting.
+        for b in &mut builder.boxes {
+            if b.style.box_model.background_layers.is_empty() {
+                continue;
+            }
+            b.background_images = b
+                .style
+                .box_model
+                .background_layers
+                .iter()
+                .map(|layer| match layer {
+                    browser_css::BackgroundImage::Url { url, base } => images
+                        .background_image(b.node, url, base.as_deref())
+                        .map(|(id, size)| boxtree::ImageInfo { id, size }),
+                    browser_css::BackgroundImage::Gradient(_) => None,
+                })
+                .collect();
+        }
         let mut state = LayoutState {
             dom,
             text,

@@ -29,12 +29,13 @@ use browser_common::{
 use cosmic_text::{CacheKey, SwashCache};
 use rustc_hash::FxHashMap;
 use tiny_skia::{
-    FillRule, IntSize, Mask, Paint, Path, PathBuilder, Pixmap, Rect as SkiaRect, Transform,
+    FillRule, GradientStop as SkiaGradientStop, IntSize, LinearGradient, Mask, Paint, Path,
+    PathBuilder, Pixmap, RadialGradient, Rect as SkiaRect, Shader, SpreadMode, Transform,
 };
 
 use crate::display_list::{
-    BorderColors, BorderLineStyle, BorderStyles, DisplayItem, DisplayList, ImageSampling,
-    compute_sticky_offset,
+    BorderColors, BorderLineStyle, BorderStyles, DisplayItem, DisplayList, GradientKind,
+    GradientSpec, ImageSampling, compute_sticky_offset,
 };
 use crate::error::GfxError;
 use crate::image::{DEFAULT_IMAGE_CACHE_BYTES, ImageCache, ImageData};
@@ -813,6 +814,7 @@ impl Rasterizer {
                                 ))
                             }
                         }
+                        DisplayItem::FillGradient { rect, .. } => Some(*rect),
                         DisplayItem::DrawImage { dest, .. } => Some(*dest),
                         _ => None,
                     };
@@ -1437,6 +1439,25 @@ impl Rasterizer {
                             *rect,
                             *border_radius,
                             *color,
+                            current_transform,
+                            current_opacity,
+                            &current_clip,
+                        );
+                    }
+                    stats.items_drawn = stats.items_drawn.saturating_add(1);
+                }
+                DisplayItem::FillGradient {
+                    rect,
+                    border_radius,
+                    gradient,
+                } => {
+                    if bounds_intersect_viewport(*rect, current_transform, width, height, 2.0) {
+                        fill_logical_gradient(
+                            pixmap,
+                            &mut scratch,
+                            *rect,
+                            *border_radius,
+                            gradient,
                             current_transform,
                             current_opacity,
                             &current_clip,
@@ -2780,6 +2801,11 @@ fn overlay_cache_supported(list: &DisplayList) -> bool {
             }
             _ if depth > 0 => match item {
                 DisplayItem::FillRect { color, .. } if color.a != 255 => return false,
+                DisplayItem::FillGradient { gradient, .. }
+                    if gradient.stops.iter().any(|stop| stop.color.a != 255) =>
+                {
+                    return false;
+                }
                 DisplayItem::StrokeBorder { colors, .. } => {
                     let colors = [colors.top, colors.right, colors.bottom, colors.left];
                     if colors.iter().any(|color| color.a != 255) {
@@ -3488,6 +3514,168 @@ fn fill_logical_rect(
         return;
     }
 
+    let viewport = PixelRect::from_viewport(pixmap.width(), pixmap.height());
+    let bbox = shape_rect
+        .pixel_bounds(pixmap.width(), pixmap.height())
+        .intersect(viewport)
+        .intersect(clip.bounds);
+    if bbox.is_empty() {
+        return;
+    }
+    let (origin_x, origin_y, bbox_w, bbox_h) = (
+        i64::from(bbox.x0),
+        i64::from(bbox.y0),
+        bbox.width(),
+        bbox.height(),
+    );
+    let shifted = Affine2D::translate(-(origin_x as f32), -(origin_y as f32)) * transform;
+    if scratch
+        .render(bbox_w, bbox_h, |scratch_pixmap| {
+            draw_shape_direct(scratch_pixmap, clamped, radii, &paint, shifted);
+        })
+        .is_none()
+    {
+        return;
+    }
+    scratch.composite_onto(pixmap, origin_x, origin_y, bbox_w, bbox_h, clip);
+}
+
+fn build_gradient_shader(gradient: &GradientSpec, opacity: f32) -> Option<Shader<'static>> {
+    if gradient.stops.is_empty() {
+        return None;
+    }
+    let mut stops: Vec<SkiaGradientStop> = gradient
+        .stops
+        .iter()
+        .map(|stop| {
+            let pos = if stop.position.is_finite() {
+                stop.position.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            SkiaGradientStop::new(pos, to_skia_color(stop.color, opacity))
+        })
+        .collect();
+    if stops.len() == 1 {
+        let only = stops[0];
+        stops.push(only);
+    }
+    let mode = if gradient.repeating {
+        SpreadMode::Repeat
+    } else {
+        SpreadMode::Pad
+    };
+    match &gradient.kind {
+        GradientKind::Linear { start, end } => {
+            if !start.x.is_finite()
+                || !start.y.is_finite()
+                || !end.x.is_finite()
+                || !end.y.is_finite()
+            {
+                return None;
+            }
+            LinearGradient::new(
+                tiny_skia::Point::from_xy(start.x, start.y),
+                tiny_skia::Point::from_xy(end.x, end.y),
+                stops,
+                mode,
+                Transform::identity(),
+            )
+        }
+        GradientKind::Radial {
+            center,
+            radius_x,
+            radius_y,
+        } => {
+            let rx = *radius_x;
+            let ry = *radius_y;
+            if !center.x.is_finite()
+                || !center.y.is_finite()
+                || !rx.is_finite()
+                || !ry.is_finite()
+                || rx <= 0.0
+                || ry <= 0.0
+            {
+                return None;
+            }
+            if (rx - ry).abs() <= 0.01 * rx.max(ry) {
+                let c = tiny_skia::Point::from_xy(center.x, center.y);
+                RadialGradient::new(c, 0.0, c, rx.max(ry), stops, mode, Transform::identity())
+            } else {
+                // Unit-circle radial shader scaled into an ellipse by its
+                // local transform; fill_path also applies the canvas transform.
+                let transform = Transform::from_row(rx, 0.0, 0.0, ry, center.x, center.y);
+                RadialGradient::new(
+                    tiny_skia::Point::from_xy(0.0, 0.0),
+                    0.0,
+                    tiny_skia::Point::from_xy(0.0, 0.0),
+                    1.0,
+                    stops,
+                    mode,
+                    transform,
+                )
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_logical_gradient(
+    pixmap: &mut Pixmap,
+    scratch: &mut Scratch,
+    rect: Rect,
+    radii: BorderRadii,
+    gradient: &GradientSpec,
+    transform: Affine2D,
+    opacity: f32,
+    clip: &ClipState,
+) {
+    let opacity = if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if opacity <= 0.0 || !transform_is_finite(transform) || clip.is_empty() {
+        return;
+    }
+    let Some(clamped) = clamp_rect(rect) else {
+        return;
+    };
+    let Some(shader) = build_gradient_shader(gradient, opacity) else {
+        return;
+    };
+    let paint = Paint {
+        shader,
+        anti_alias: true,
+        ..Default::default()
+    };
+
+    let shape_physical = transform.transform_rect(clamped);
+    if !shape_physical.x.is_finite()
+        || !shape_physical.y.is_finite()
+        || !shape_physical.right().is_finite()
+        || !shape_physical.bottom().is_finite()
+    {
+        return;
+    }
+    let shape_rect = PhysicalRect::new(
+        shape_physical.x,
+        shape_physical.y,
+        shape_physical.right(),
+        shape_physical.bottom(),
+    );
+    let pixmap_w = pixmap.width() as f32;
+    let pixmap_h = pixmap.height() as f32;
+    let shape_in_pixmap = shape_rect.x0 >= 0.0
+        && shape_rect.y0 >= 0.0
+        && shape_rect.x1 <= pixmap_w
+        && shape_rect.y1 <= pixmap_h;
+    if shape_in_pixmap
+        && (clip.full || (clip.mask.is_none() && clip.contains_physical_rect(shape_rect)))
+    {
+        draw_shape_direct(pixmap, clamped, radii, &paint, transform);
+        return;
+    }
     let viewport = PixelRect::from_viewport(pixmap.width(), pixmap.height());
     let bbox = shape_rect
         .pixel_bounds(pixmap.width(), pixmap.height())

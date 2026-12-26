@@ -1,0 +1,194 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use browser_gfx::DisplayItem;
+use browser_storage::Config;
+use support::{TestResponse, TestServer, last_frame, make_engine, pixel};
+
+#[test]
+fn inline_svg_background_svg_and_gradient_render() {
+    let server = TestServer::start(|request| {
+        match request.path() {
+        "/page" => TestResponse::html(
+            r#"<!doctype html><style>
+                html, body { margin: 0; padding: 0; background: #fff; }
+                #svg { display: block; width: 40px; height: 40px; color: #ff0000; }
+                #bg {
+                    display: block; width: 60px; height: 60px;
+                    background-image: url(bg.svg);
+                    background-repeat: no-repeat;
+                    background-position: 10px 10px;
+                    background-size: 20px 20px;
+                }
+                #grad {
+                    display: block; width: 100px; height: 20px;
+                    background-image: linear-gradient(to right, #00ff00, #0000ff);
+                }
+                #rad {
+                    display: block; width: 60px; height: 60px;
+                    background-image: radial-gradient(circle, #ff0000, #0000ff);
+                }
+                #radell {
+                    display: block; width: 60px; height: 60px;
+                    background-image: radial-gradient(ellipse 40px 10px at center, #ff0000, #0000ff);
+                }
+                #svg2 { display: block; width: 40px; height: auto; color: #00ff00; }
+                #rep {
+                    display: block; width: 80px; height: 10px;
+                    background-image: repeating-linear-gradient(to right, #ff0000 0px, #0000ff 20px);
+                }
+                #rrep {
+                    display: block; width: 80px; height: 80px;
+                    background-image: repeating-radial-gradient(circle, #ff0000 0px, #0000ff 10px);
+                }
+            </style>
+            <svg id="svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="currentColor"/></svg>
+            <div id="bg"></div><div id="grad"></div><div id="rad"></div><div id="radell"></div>
+            <svg id="svg2" width="10" height="20"><rect width="10" height="20" fill="currentColor"/></svg>
+            <div id="rep"></div><div id="rrep"></div>"#,
+        ),
+        "/bg.svg" => TestResponse::bytes(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##.to_vec(),
+            "image/svg+xml",
+        ),
+        _ => TestResponse::not_found(),
+    }
+    });
+    let mut engine = make_engine(Config::default());
+    let events = engine.navigate(server.url("/page"), None);
+    let frame = last_frame(&events).expect("load frame");
+
+    assert_eq!(
+        pixel(&frame, 20, 20),
+        [255, 0, 0, 255],
+        "inline SVG root currentColor must resolve to the computed color"
+    );
+    assert_eq!(
+        pixel(&frame, 15, 55),
+        [255, 0, 0, 255],
+        "CSS url() background SVG must be fetched and painted"
+    );
+    assert!(
+        !server.requests_for("/bg.svg").is_empty(),
+        "background image URL must be requested"
+    );
+    let left = pixel(&frame, 10, 105);
+    let right = pixel(&frame, 90, 105);
+    assert!(
+        left[1] > left[2],
+        "left side of gradient should be green-dominant: {left:?}"
+    );
+    assert!(
+        right[2] > right[1],
+        "right side of gradient should be blue-dominant: {right:?}"
+    );
+    let center = pixel(&frame, 30, 150);
+    let corner = pixel(&frame, 2, 122);
+    assert!(
+        center[0] > center[2],
+        "radial gradient center should be red-dominant: {center:?}"
+    );
+    assert!(
+        corner[2] > corner[0],
+        "radial gradient corner should be blue-dominant: {corner:?}"
+    );
+    let ellipse_vertical = pixel(&frame, 30, 218);
+    assert!(
+        ellipse_vertical[2] > ellipse_vertical[0],
+        "elliptical radial gradient must use the smaller vertical radius: {ellipse_vertical:?}"
+    );
+    assert!(
+        engine
+            .display_list()
+            .items()
+            .iter()
+            .any(|item| matches!(item, DisplayItem::FillGradient { .. })),
+        "gradient must produce a FillGradient display item"
+    );
+    let svg2 = engine
+        .dom()
+        .get_element_by_id("svg2")
+        .expect("svg2 element");
+    let rect = engine.layout().node_rect(svg2).expect("svg2 rect");
+    assert!((rect.width - 40.0).abs() < 0.5, "svg2 width: {rect:?}");
+    assert!(
+        (rect.height - 80.0).abs() < 0.5,
+        "svg2 auto height should preserve intrinsic 1:2 ratio: {rect:?}"
+    );
+    let rep_start = pixel(&frame, 2, 325);
+    let rep_end = pixel(&frame, 18, 325);
+    let rep_next = pixel(&frame, 22, 325);
+    assert!(
+        rep_start[0] > rep_start[2],
+        "repeating gradient period should start red: {rep_start:?}"
+    );
+    assert!(
+        rep_end[2] > rep_end[0],
+        "repeating gradient period should end blue: {rep_end:?}"
+    );
+    assert!(
+        rep_next[0] > rep_next[2],
+        "repeating gradient should restart red after 20px: {rep_next:?}"
+    );
+    let rrep_start = pixel(&frame, 42, 370);
+    let rrep_end = pixel(&frame, 48, 370);
+    let rrep_next = pixel(&frame, 52, 370);
+    assert!(
+        rrep_start[0] > rrep_start[2],
+        "repeating radial gradient should start red: {rrep_start:?}"
+    );
+    assert!(
+        rrep_end[2] > rrep_end[0],
+        "repeating radial gradient should end blue: {rrep_end:?}"
+    );
+    assert!(
+        rrep_next[0] > rrep_next[2],
+        "repeating radial gradient should restart red after 10px: {rrep_next:?}"
+    );
+}
+
+#[test]
+fn imported_stylesheet_background_resolves_relative_to_import_url() {
+    let server = TestServer::start(|request| {
+        match request.path() {
+        "/page" => TestResponse::html(
+            r#"<!doctype html><link rel="stylesheet" href="/style.css">
+            <style>
+                html, body { margin: 0; padding: 0; background: #fff; }
+                #bg {
+                    display: block; width: 40px; height: 40px;
+                    background-repeat: no-repeat;
+                    background-size: 20px 20px;
+                }
+            </style>
+            <div id="bg"></div>"#,
+        ),
+        "/style.css" => TestResponse::bytes(
+            b"@import url(\"/css/imported.css\");\n".to_vec(),
+            "text/css",
+        ),
+        "/css/imported.css" => TestResponse::bytes(
+            b"#bg { background-image: url(bg.svg); }\n".to_vec(),
+            "text/css",
+        ),
+        "/css/bg.svg" => TestResponse::bytes(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##.to_vec(),
+            "image/svg+xml",
+        ),
+        _ => TestResponse::not_found(),
+    }
+    });
+    let mut engine = make_engine(Config::default());
+    let events = engine.navigate(server.url("/page"), None);
+    let frame = last_frame(&events).expect("load frame");
+    assert_eq!(
+        pixel(&frame, 15, 15),
+        [255, 0, 0, 255],
+        "background URL must resolve against the imported stylesheet base"
+    );
+    assert!(
+        !server.requests_for("/css/bg.svg").is_empty(),
+        "imported stylesheet relative background must be requested at /css/bg.svg"
+    );
+}

@@ -28,8 +28,9 @@ pub use error::CssError;
 pub use media::{MediaContext, MediaQuery, parse_media_query_list};
 pub use parser::{
     Declaration, FontFace, FontFaceSource, MAX_RULES, Origin, StyleRule, StyleSheet,
-    build_document_stylesheets, default_ua_css, eval_supports, is_supported_property,
-    parse_declaration_list, parse_stylesheet,
+    build_document_stylesheets, build_document_stylesheets_with_bases, default_ua_css,
+    eval_supports, is_supported_property, parse_declaration_list, parse_stylesheet,
+    parse_stylesheet_with_base,
 };
 pub use selector::{
     AttrOp, AttrSelector, Combinator, ComplexSelector, CompoundSelector, Nth, PseudoClass,
@@ -38,13 +39,14 @@ pub use selector::{
     query_selector_all,
 };
 pub use style::{
-    AlignContent, AlignItems, AlignSelf, BorderCollapse, BorderStyle, BoxModelStyle, BoxSizing,
-    Clear, ComputedStyle, Content, ContentItem, Cursor, Display, EdgeColors, EdgeLengths,
-    EdgeStyles, FlexDirection, FlexStyle, FlexWrap, Float, FontStyle, GridAutoFlow, GridLine,
-    GridStyle, GridTrack, InheritedStyle, JustifyContent, LineHeight, ListStyleType, Overflow,
-    PointerEvents, Position, PseudoElement, RepeatCount, StyleTree, TableLayout, TextAlign,
-    TextDecoration, TextTransform, TransformFunction, TransformOrigin, VerticalAlign, Visibility,
-    WhiteSpace, compute_styles,
+    AlignContent, AlignItems, AlignSelf, BackgroundImage, BackgroundPosition, BackgroundRepeat,
+    BackgroundSize, BorderCollapse, BorderStyle, BoxModelStyle, BoxSizing, Clear, ComputedStyle,
+    Content, ContentItem, Cursor, Display, EdgeColors, EdgeLengths, EdgeStyles, FlexDirection,
+    FlexStyle, FlexWrap, Float, FontStyle, GradientKind, GradientSpec, GradientStop, GridAutoFlow,
+    GridLine, GridStyle, GridTrack, InheritedStyle, JustifyContent, LineHeight, ListStyleType,
+    Overflow, PointerEvents, Position, PseudoElement, RadialShape, RadialSize, RepeatCount,
+    StyleTree, TableLayout, TextAlign, TextDecoration, TextTransform, TransformFunction,
+    TransformOrigin, VerticalAlign, Visibility, WhiteSpace, compute_styles,
 };
 pub use tokenizer::{MAX_INPUT_BYTES, Token, tokenize};
 pub use values::{

@@ -92,6 +92,8 @@ pub struct StyleSheet {
     pub layer_order: Vec<String>,
     /// Parsed `@font-face` descriptors.
     pub font_faces: Vec<FontFace>,
+    /// Base URL of the source stylesheet (used to resolve relative `url()`s).
+    pub base_url: Option<String>,
     /// Non-fatal parse errors encountered.
     pub errors: Vec<CssError>,
 }
@@ -115,6 +117,12 @@ impl StyleSheet {
 
 /// Parse a stylesheet. Never panics; malformed constructs are skipped with
 /// error recovery.
+pub fn parse_stylesheet_with_base(css: &str, origin: Origin, base_url: Option<&str>) -> StyleSheet {
+    let mut sheet = parse_stylesheet(css, origin);
+    sheet.base_url = base_url.map(str::to_string);
+    sheet
+}
+
 pub fn parse_stylesheet(css: &str, origin: Origin) -> StyleSheet {
     let toks = tokenize(css);
     let mut sheet = StyleSheet {
@@ -1242,6 +1250,9 @@ pub fn is_supported_property(name: &str) -> bool {
             | "background"
             | "background-color"
             | "background-image"
+            | "background-repeat"
+            | "background-size"
+            | "background-position"
             | "color"
             | "font"
             | "font-family"
@@ -1320,6 +1331,22 @@ pub fn build_document_stylesheets(
     blocker_css: &str,
     media: &MediaContext,
 ) -> Vec<StyleSheet> {
+    let entries: Vec<(String, Origin, Option<String>)> = external_css
+        .iter()
+        .map(|(css, origin)| (css.clone(), *origin, None))
+        .collect();
+    build_document_stylesheets_with_bases(dom, &entries, blocker_css, media, None)
+}
+
+/// Like [`build_document_stylesheets`], carrying each external stylesheet's
+/// base URL and an optional base URL for inline `<style>` elements.
+pub fn build_document_stylesheets_with_bases(
+    dom: &DomTree,
+    external_css: &[(String, Origin, Option<String>)],
+    blocker_css: &str,
+    media: &MediaContext,
+    inline_base: Option<&str>,
+) -> Vec<StyleSheet> {
     let mut sheets = Vec::new();
     // UA sheet (cached).
     static UA: std::sync::LazyLock<std::sync::Arc<StyleSheet>> = std::sync::LazyLock::new(|| {
@@ -1333,8 +1360,8 @@ pub fn build_document_stylesheets(
     }
 
     // External author CSS.
-    for (css, origin) in external_css {
-        sheets.push(parse_stylesheet(css, *origin));
+    for (css, origin, base) in external_css {
+        sheets.push(parse_stylesheet_with_base(css, *origin, base.as_deref()));
     }
 
     // `<style>` elements in document order.
@@ -1356,7 +1383,11 @@ pub fn build_document_stylesheets(
         }
         let css = dom.text_content(node);
         if !css.trim().is_empty() {
-            sheets.push(parse_stylesheet(&css, Origin::Author));
+            sheets.push(parse_stylesheet_with_base(
+                &css,
+                Origin::Author,
+                inline_base,
+            ));
         }
     }
     sheets

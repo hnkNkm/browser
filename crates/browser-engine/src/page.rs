@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use browser_common::{
-    Color, CursorIcon, MemoryUsage, NodeId, Point, RenderedFrame, SecurityState, Size, TabId,
-    TabMemoryStats, Url,
+    Color, CursorIcon, ImageId, MemoryUsage, NodeId, Point, RenderedFrame, SecurityState, Size,
+    TabId, TabMemoryStats, Url,
 };
 use browser_css::{ComputedStyle, FontFace, MediaContext, Origin, StyleSheet, StyleTree};
 use browser_dom::{DomTree, NodeFlags};
@@ -33,6 +33,31 @@ use crate::util::{about_blank_url, unix_now_ms};
 /// Height of one row in the native `<select>` dropdown overlay (unzoomed CSS
 /// pixels). Option rows start at the select's bottom edge.
 pub const SELECT_OPTION_HEIGHT: f32 = 24.0;
+
+struct PageImageResolver<'a> {
+    node_images: &'a FxHashMap<NodeId, (ImageId, Size)>,
+    url_images: &'a FxHashMap<String, (ImageId, Size)>,
+    base_url: &'a Url,
+}
+
+impl browser_layout::ImageResolver for PageImageResolver<'_> {
+    fn image(&self, node: NodeId) -> Option<(ImageId, Size)> {
+        self.node_images.get(&node).copied()
+    }
+
+    fn background_image(
+        &self,
+        _node: NodeId,
+        url: &str,
+        base: Option<&str>,
+    ) -> Option<(ImageId, Size)> {
+        let base = base
+            .and_then(|b| Url::parse(b).ok())
+            .unwrap_or_else(|| self.base_url.clone());
+        let abs = crate::load::resolve_url(&base, url)?;
+        self.url_images.get(abs.as_str()).copied()
+    }
+}
 
 /// Internal mode of a document load.
 #[derive(Debug, Clone)]
@@ -434,9 +459,13 @@ pub struct PageEngine {
     overlay_layer: Option<OverlayLayer>,
     overlay_layer_key: Option<OverlayLayerKey>,
     pub(crate) images: FxHashMap<NodeId, (browser_common::ImageId, Size)>,
+    /// Decoded CSS background images keyed by absolute URL.
+    pub(crate) url_images: FxHashMap<String, (ImageId, Size)>,
+    /// Background URLs that already failed to fetch/decode for this document.
+    pub(crate) failed_background_urls: FxHashSet<String>,
     pub(crate) next_image_id: u64,
     pub(crate) csp: Option<CspPolicy>,
-    pub(crate) external_css: Vec<(String, Origin)>,
+    pub(crate) external_css: Vec<(String, Origin, Option<String>)>,
     /// `@font-face` rules for the current document paired with the base URL of
     /// the stylesheet that declared them (document base URL for `<style>`).
     pub(crate) document_font_faces: Vec<(FontFace, Url)>,
@@ -581,6 +610,8 @@ impl PageEngine {
             overlay_layer: None,
             overlay_layer_key: None,
             images: FxHashMap::default(),
+            url_images: FxHashMap::default(),
+            failed_background_urls: FxHashSet::default(),
             next_image_id: 1,
             csp: None,
             external_css: Vec::new(),
@@ -850,9 +881,14 @@ impl PageEngine {
         let css_bytes: usize = self
             .external_css
             .iter()
-            .map(|(css, _)| css.len())
+            .map(|(css, _, _)| css.len())
             .sum::<usize>()
             .saturating_add(self.blocker_css.len());
+        let background_url_bytes: usize = self
+            .url_images
+            .keys()
+            .map(|url| url.len().saturating_add(64))
+            .sum();
         let local_storage_bytes: usize = self
             .local_storage
             .values()
@@ -869,6 +905,7 @@ impl PageEngine {
             .saturating_add(css_bytes)
             .saturating_add(local_storage_bytes)
             .saturating_add(self.web_font_bytes)
+            .saturating_add(background_url_bytes)
             .saturating_add(self.rasterizer.stats().glyph_cache_bytes);
         TabMemoryStats {
             dom_bytes,
@@ -974,11 +1011,12 @@ impl PageEngine {
 
     pub(crate) fn rebuild_styles(&mut self) {
         let media = self.media_context();
-        let sheets = browser_css::build_document_stylesheets(
+        let sheets = browser_css::build_document_stylesheets_with_bases(
             &self.dom,
             &self.external_css,
             &self.blocker_css,
             &media,
+            Some(self.base_url.as_str()),
         );
         self.styles = browser_css::compute_styles(&self.dom, &sheets, &media);
         self.cached_sheets = Some(sheets);
@@ -1014,13 +1052,17 @@ impl PageEngine {
             media: self.media_context(),
         };
         let layout = {
-            let images = &self.images;
+            let resolver = PageImageResolver {
+                node_images: &self.images,
+                url_images: &self.url_images,
+                base_url: &self.base_url,
+            };
             LayoutTree::layout(
                 &self.dom,
                 &self.styles,
                 &ctx,
                 self.rasterizer.text_engine_mut(),
-                &|node| images.get(&node).copied(),
+                &resolver,
             )
         };
         self.layout = layout;

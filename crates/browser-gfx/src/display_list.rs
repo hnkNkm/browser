@@ -101,6 +101,35 @@ pub enum ImageSampling {
     Linear,
 }
 
+/// One resolved color stop of a display-list gradient (position 0..=1).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GradientStop {
+    pub color: Color,
+    pub position: f32,
+}
+
+/// Resolved gradient geometry in current local logical coordinates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum GradientKind {
+    Linear {
+        start: Point,
+        end: Point,
+    },
+    Radial {
+        center: Point,
+        radius_x: f32,
+        radius_y: f32,
+    },
+}
+
+/// Resolved gradient paint for [`DisplayItem::FillGradient`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GradientSpec {
+    pub kind: GradientKind,
+    pub stops: Vec<GradientStop>,
+    pub repeating: bool,
+}
+
 /// Resolved CSS inset values for a sticky-positioned box.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StickyInsets {
@@ -234,6 +263,15 @@ pub enum DisplayItem {
         /// Corner radii.
         border_radius: BorderRadii,
     },
+    /// Fill a (possibly rounded) rectangle with a linear/radial gradient.
+    FillGradient {
+        /// Rectangle in current local coordinates.
+        rect: Rect,
+        /// Corner radii.
+        border_radius: BorderRadii,
+        /// Resolved gradient paint.
+        gradient: GradientSpec,
+    },
     /// Stroke a rectangular CSS border with per-edge widths, colors and styles.
     StrokeBorder {
         /// Outer border box.
@@ -353,6 +391,13 @@ impl DisplayList {
                 }
                 bytes = bytes
                     .saturating_add(style.font_family.capacity() * std::mem::size_of::<String>());
+            } else if let DisplayItem::FillGradient { gradient, .. } = item {
+                bytes = bytes.saturating_add(
+                    gradient
+                        .stops
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<GradientStop>()),
+                );
             }
         }
         bytes

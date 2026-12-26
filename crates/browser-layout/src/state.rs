@@ -10,8 +10,8 @@ use browser_gfx::{TextEngine, TextMetrics};
 
 use crate::boxtree::{BoxId, BoxKind, FormWidget, ImageInfo, LayoutBox, MAX_BOXES};
 use crate::util::{
-    edge_px, edges_px, gfx_text_style, is_block_level_display, is_out_of_flow, line_height_px,
-    non_negative, resolve_len, used_border,
+    edge_px, edges_px, gfx_text_style, is_block_level_display, is_image_tag, is_out_of_flow,
+    line_height_px, non_negative, resolve_len, used_border,
 };
 use crate::{ImageResolver, LayoutTree, TextFragment};
 
@@ -186,9 +186,7 @@ impl<'a> LayoutState<'a> {
         if b.form.is_some() {
             return !b.has_button_children();
         }
-        self.dom
-            .tag_name(b.node)
-            .is_some_and(|t| t.eq_ignore_ascii_case("img"))
+        self.dom.tag_name(b.node).is_some_and(is_image_tag)
     }
 
     /// Resolve the intrinsic content size of a replaced element/form widget.
@@ -203,10 +201,7 @@ impl<'a> LayoutState<'a> {
         }
         let node = self.boxes[id as usize].node;
         let style = Arc::clone(&self.boxes[id as usize].style);
-        let is_img = self
-            .dom
-            .tag_name(node)
-            .is_some_and(|t| t.eq_ignore_ascii_case("img"));
+        let is_img = self.dom.tag_name(node).is_some_and(is_image_tag);
         if is_img {
             if self.boxes[id as usize].image.is_none() {
                 if let Some((image_id, size)) = self.images.image(node) {
@@ -312,10 +307,7 @@ impl<'a> LayoutState<'a> {
             return Some((iw, ih));
         }
         let node = self.boxes[id as usize].node;
-        let is_img = self
-            .dom
-            .tag_name(node)
-            .is_some_and(|t| t.eq_ignore_ascii_case("img"));
+        let is_img = self.dom.tag_name(node).is_some_and(is_image_tag);
         if is_img {
             if let Some(h) = height_spec {
                 let w = if let Some(r) = ratio {
@@ -532,10 +524,7 @@ impl<'a> LayoutState<'a> {
             } else {
                 let (iw, ih) = self.leaf_content_size(id).unwrap_or((0.0, 0.0));
                 let node = self.boxes[id as usize].node;
-                let is_img = self
-                    .dom
-                    .tag_name(node)
-                    .is_some_and(|t| t.eq_ignore_ascii_case("img"));
+                let is_img = self.dom.tag_name(node).is_some_and(is_image_tag);
                 if is_img && iw > 0.0 && ih > 0.0 {
                     if let Some(h) = height_spec {
                         let w = (h * iw / ih).max(0.0);
