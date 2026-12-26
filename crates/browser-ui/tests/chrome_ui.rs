@@ -1348,6 +1348,227 @@ fn clicking_tabs_selects_closes_and_opens_new_tab() {
     );
 }
 
+fn tab_point(layout: &browser_ui::ChromeLayout, index: usize) -> Point {
+    let rect = layout.tabs[index].rect;
+    Point::new(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5)
+}
+
+#[test]
+fn tab_click_and_small_movement_select_without_move() {
+    let mut state = sample_state();
+    let mut engine = TextEngine::new();
+    let mut ui = BrowserUi::new(Theme::Light);
+    let _ = build(&mut ui, &state, &mut engine);
+    let layout = ui.layout().clone();
+    let rect = layout.tabs[0].rect;
+    let body = Point::new(rect.x + 20.0, rect.y + rect.height * 0.5);
+
+    // Plain click: selection on press, no reorder on release.
+    let actions = ui.handle_pointer_down(body, MouseButton::Left, Modifiers::NONE, &mut state);
+    assert_eq!(actions, vec![UiAction::SelectTab(TabId(1))]);
+    let actions = ui.handle_pointer_up(body, MouseButton::Left, Modifiers::NONE, &mut state);
+    assert!(actions.is_empty());
+
+    // Movement below the drag threshold still behaves as a click.
+    let actions = ui.handle_pointer_down(body, MouseButton::Left, Modifiers::NONE, &mut state);
+    assert_eq!(actions, vec![UiAction::SelectTab(TabId(1))]);
+    let tiny = Point::new(body.x + 3.0, body.y + 2.0);
+    assert!(ui.handle_pointer_move(tiny, &mut state).is_empty());
+    let actions = ui.handle_pointer_up(tiny, MouseButton::Left, Modifiers::NONE, &mut state);
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn tab_drag_past_threshold_emits_move_tab_to_target_slot() {
+    let mut state = sample_state();
+    let mut engine = TextEngine::new();
+    let mut ui = BrowserUi::new(Theme::Light);
+    let _ = build(&mut ui, &state, &mut engine);
+    let layout = ui.layout().clone();
+    let body0 = tab_point(&layout, 0);
+    let body2 = tab_point(&layout, 2);
+    let accent = Palette::for_theme(Theme::Light).accent;
+
+    let actions = ui.handle_pointer_down(body0, MouseButton::Left, Modifiers::NONE, &mut state);
+    assert_eq!(actions, vec![UiAction::SelectTab(TabId(1))]);
+    // Moving into another tab slot engages drag mode and renders an indicator.
+    assert!(ui.handle_pointer_move(body2, &mut state).is_empty());
+    let list = build(&mut ui, &state, &mut engine);
+    assert!(
+        fill_rects(&list)
+            .iter()
+            .any(|(_, color)| *color == accent.with_alpha(48))
+    );
+    assert!(
+        fill_rects(&list)
+            .iter()
+            .any(|(rect, color)| *color == accent && rect.width == 2.0 && rect.height > 2.0)
+    );
+    let actions = ui.handle_pointer_up(body2, MouseButton::Left, Modifiers::NONE, &mut state);
+    assert_eq!(actions, vec![UiAction::MoveTabTo(2)]);
+    // Release consumes the drag; a repeated release does nothing.
+    let actions = ui.handle_pointer_up(body2, MouseButton::Left, Modifiers::NONE, &mut state);
+    assert!(actions.is_empty());
+    // Drag highlight is gone after release.
+    let list = build(&mut ui, &state, &mut engine);
+    assert!(
+        !fill_rects(&list)
+            .iter()
+            .any(|(_, color)| *color == accent.with_alpha(48))
+    );
+
+    // Dragging backwards maps to the earlier slot index.
+    let layout = ui.layout().clone();
+    let body0 = tab_point(&layout, 0);
+    let body2 = tab_point(&layout, 2);
+    let actions = ui.handle_pointer_down(body2, MouseButton::Left, Modifiers::NONE, &mut state);
+    assert_eq!(actions, vec![UiAction::SelectTab(TabId(3))]);
+    assert!(ui.handle_pointer_move(body0, &mut state).is_empty());
+    let actions = ui.handle_pointer_up(body0, MouseButton::Left, Modifiers::NONE, &mut state);
+    assert_eq!(actions, vec![UiAction::MoveTabTo(0)]);
+}
+
+#[test]
+fn tab_drag_cancel_and_window_leave_clear_state() {
+    let mut state = sample_state();
+    let mut engine = TextEngine::new();
+    let mut ui = BrowserUi::new(Theme::Light);
+    let _ = build(&mut ui, &state, &mut engine);
+    let layout = ui.layout().clone();
+    let body0 = tab_point(&layout, 0);
+    let body2 = tab_point(&layout, 2);
+    let accent = Palette::for_theme(Theme::Light).accent;
+
+    // Explicit cancel clears drag without emitting MoveTabTo.
+    let _ = ui.handle_pointer_down(body0, MouseButton::Left, Modifiers::NONE, &mut state);
+    let _ = ui.handle_pointer_move(body2, &mut state);
+    let list = build(&mut ui, &state, &mut engine);
+    assert!(
+        fill_rects(&list)
+            .iter()
+            .any(|(_, color)| *color == accent.with_alpha(48))
+    );
+    ui.handle_pointer_cancel();
+    let list = build(&mut ui, &state, &mut engine);
+    assert!(
+        !fill_rects(&list)
+            .iter()
+            .any(|(_, color)| *color == accent.with_alpha(48))
+    );
+    let actions = ui.handle_pointer_up(body2, MouseButton::Left, Modifiers::NONE, &mut state);
+    assert!(actions.is_empty());
+
+    // Pointer leaving the window cancels the drag.
+    let _ = ui.handle_pointer_down(body0, MouseButton::Left, Modifiers::NONE, &mut state);
+    let _ = ui.handle_pointer_move(body2, &mut state);
+    let _ = ui.handle_pointer_move(Point::new(-1.0, -1.0), &mut state);
+    let actions = ui.handle_pointer_up(body2, MouseButton::Left, Modifiers::NONE, &mut state);
+    assert!(actions.is_empty());
+
+    // Releasing outside the viewport is ignored as well.
+    let _ = ui.handle_pointer_down(body0, MouseButton::Left, Modifiers::NONE, &mut state);
+    let _ = ui.handle_pointer_move(body2, &mut state);
+    let actions = ui.handle_pointer_up(
+        Point::new(-1.0, -1.0),
+        MouseButton::Left,
+        Modifiers::NONE,
+        &mut state,
+    );
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn tab_drag_clears_when_tab_list_changes() {
+    let mut state = sample_state();
+    let mut engine = TextEngine::new();
+    let mut ui = BrowserUi::new(Theme::Light);
+    let _ = build(&mut ui, &state, &mut engine);
+    let layout = ui.layout().clone();
+    let body0 = tab_point(&layout, 0);
+    let body2 = tab_point(&layout, 2);
+
+    // Source tab removed while dragging -> render clears drag; release does nothing.
+    let _ = ui.handle_pointer_down(body0, MouseButton::Left, Modifiers::NONE, &mut state);
+    let _ = ui.handle_pointer_move(body2, &mut state);
+    state.tabs.remove(0);
+    let _ = build(&mut ui, &state, &mut engine);
+    let actions = ui.handle_pointer_up(body2, MouseButton::Left, Modifiers::NONE, &mut state);
+    assert!(actions.is_empty());
+
+    // Target tab removed before release -> drag cleared, no stale index.
+    let mut state = sample_state();
+    let _ = build(&mut ui, &state, &mut engine);
+    let layout = ui.layout().clone();
+    let body0 = tab_point(&layout, 0);
+    let body2 = tab_point(&layout, 2);
+    let _ = ui.handle_pointer_down(body0, MouseButton::Left, Modifiers::NONE, &mut state);
+    let _ = ui.handle_pointer_move(body2, &mut state);
+    state.tabs.remove(2);
+    let _ = build(&mut ui, &state, &mut engine);
+    let actions = ui.handle_pointer_up(body2, MouseButton::Left, Modifiers::NONE, &mut state);
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn tab_close_and_context_menu_do_not_start_drag() {
+    let mut state = sample_state();
+    let mut engine = TextEngine::new();
+    let mut ui = BrowserUi::new(Theme::Light);
+    let _ = build(&mut ui, &state, &mut engine);
+    let layout = ui.layout().clone();
+    let active = layout
+        .tabs
+        .iter()
+        .find(|tab| tab.active)
+        .expect("active tab");
+    let close = active.close_rect.expect("active tab close button");
+    let close_point = Point::new(close.x + close.width * 0.5, close.y + close.height * 0.5);
+    let other = tab_point(&layout, 0);
+
+    let actions =
+        ui.handle_pointer_down(close_point, MouseButton::Left, Modifiers::NONE, &mut state);
+    assert_eq!(actions, vec![UiAction::CloseTab(TabId(2))]);
+    let _ = ui.handle_pointer_move(other, &mut state);
+    let actions = ui.handle_pointer_up(other, MouseButton::Left, Modifiers::NONE, &mut state);
+    assert!(actions.is_empty());
+
+    let body = tab_point(&layout, 0);
+    let actions = ui.handle_pointer_down(body, MouseButton::Right, Modifiers::NONE, &mut state);
+    assert_eq!(actions, vec![UiAction::TabContextMenu(TabId(1), body)]);
+    let _ = ui.handle_pointer_move(other, &mut state);
+    let actions = ui.handle_pointer_up(other, MouseButton::Left, Modifiers::NONE, &mut state);
+    assert!(actions.is_empty());
+
+    let actions = ui.handle_pointer_down(body, MouseButton::Middle, Modifiers::NONE, &mut state);
+    assert_eq!(actions, vec![UiAction::CloseTab(TabId(1))]);
+    let actions = ui.handle_pointer_up(other, MouseButton::Left, Modifiers::NONE, &mut state);
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn pinned_tab_drag_emits_move_index_within_slot_order() {
+    let mut state = UiState::new();
+    let mut pinned = TabInfo::new(TabId(1), "Pinned", "https://pinned.example/");
+    pinned.pinned = true;
+    let normal = TabInfo::new(TabId(2), "Normal", "https://normal.example/");
+    state.tabs = vec![pinned, normal];
+    state.active_tab = Some(TabId(2));
+    let mut engine = TextEngine::new();
+    let mut ui = BrowserUi::new(Theme::Light);
+    let _ = build(&mut ui, &state, &mut engine);
+    let layout = ui.layout().clone();
+    let pinned_point = tab_point(&layout, 0);
+    let normal_point = tab_point(&layout, 1);
+
+    let actions =
+        ui.handle_pointer_down(pinned_point, MouseButton::Left, Modifiers::NONE, &mut state);
+    assert_eq!(actions, vec![UiAction::SelectTab(TabId(1))]);
+    assert!(ui.handle_pointer_move(normal_point, &mut state).is_empty());
+    let actions =
+        ui.handle_pointer_up(normal_point, MouseButton::Left, Modifiers::NONE, &mut state);
+    assert_eq!(actions, vec![UiAction::MoveTabTo(1)]);
+}
+
 #[test]
 fn pinned_tab_is_compact_and_has_no_close_button() {
     let mut state = UiState::new();

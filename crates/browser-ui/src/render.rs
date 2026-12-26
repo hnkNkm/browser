@@ -123,6 +123,16 @@ impl BrowserUi {
         if tab_bar_h <= 0.0 {
             return;
         }
+        // Drop drag state if the tab list changed underneath the gesture.
+        let drag_stale = self.tab_drag.as_ref().is_some_and(|drag| {
+            !state.tabs.iter().any(|tab| tab.id == drag.tab_id)
+                || drag
+                    .target_id
+                    .is_some_and(|target| !state.tabs.iter().any(|tab| tab.id == target))
+        });
+        if drag_stale {
+            self.tab_drag = None;
+        }
         let available = (width - NEW_TAB_WIDTH).max(0.0);
         let n_pinned = state.tabs.iter().filter(|tab| tab.pinned).count();
         let n_normal = state.tabs.len() - n_pinned;
@@ -180,6 +190,15 @@ impl BrowserUi {
         let tab_y = 1.0;
         let tab_h = (tab_bar_h - 1.0).clamp(0.0, TAB_HEIGHT);
         let active_id = state.active_tab;
+        let (drag_source_id, drag_source_idx, drag_target_idx) = match self.tab_drag.as_ref() {
+            Some(drag) if drag.dragging => (
+                Some(drag.tab_id),
+                state.tabs.iter().position(|tab| tab.id == drag.tab_id),
+                drag.target_id
+                    .and_then(|target| state.tabs.iter().position(|tab| tab.id == target)),
+            ),
+            _ => (None, None, None),
+        };
         for (idx, tab) in state.tabs.iter().enumerate() {
             let rect = Rect::new(xs[idx] - offset, tab_y, widths[idx], tab_h);
             let Some(visible_rect) = rect.intersect(tab_area) else {
@@ -191,7 +210,10 @@ impl BrowserUi {
             let active = active_id == Some(tab.id);
             let hovered_tab =
                 matches!(self.hover, Hover::Tab(id) | Hover::TabClose(id) if id == tab.id);
-            let bg = if active {
+            let dragged = drag_source_id == Some(tab.id);
+            let bg = if dragged {
+                palette.accent.with_alpha(48)
+            } else if active {
                 palette.tab_active_bg
             } else if hovered_tab {
                 palette.tab_hover_bg
@@ -218,6 +240,20 @@ impl BrowserUi {
                     ),
                     palette.accent,
                 );
+            }
+            if let (Some(source_idx), Some(target_idx)) = (drag_source_idx, drag_target_idx) {
+                if target_idx != source_idx && target_idx == idx {
+                    let marker_x = if target_idx < source_idx {
+                        rect.x
+                    } else {
+                        rect.right() - 2.0
+                    };
+                    fill(
+                        list,
+                        Rect::new(marker_x, rect.y + 2.0, 2.0, (rect.height - 4.0).max(0.0)),
+                        palette.accent,
+                    );
+                }
             }
 
             let content_opacity = if tab.suspended { 0.55 } else { 1.0 };

@@ -59,6 +59,22 @@ pub(crate) enum Hover {
 /// Pixels scrolled per unit of `delta_y` in [`BrowserUi::handle_scroll`].
 const SCROLL_STEP: f32 = 40.0;
 
+/// Minimum pointer travel in logical pixels before a tab press becomes a drag.
+const TAB_DRAG_THRESHOLD: f32 = 5.0;
+
+/// In-progress press/drag on a tab.
+#[derive(Clone, Debug)]
+pub(crate) struct TabDrag {
+    /// Tab that was pressed.
+    pub(crate) tab_id: TabId,
+    /// Pointer position where the press occurred.
+    pub(crate) start: Point,
+    /// Whether pointer travel exceeded [`TAB_DRAG_THRESHOLD`].
+    pub(crate) dragging: bool,
+    /// Tab slot under the pointer while dragging.
+    pub(crate) target_id: Option<TabId>,
+}
+
 /// Stateful Chrome UI: theme, last computed layout, hover and scroll offsets.
 #[derive(Clone, Debug)]
 pub struct BrowserUi {
@@ -68,6 +84,7 @@ pub struct BrowserUi {
     pub(crate) pointer: Point,
     pub(crate) panel_scroll: f32,
     pub(crate) scroll_panel: Panel,
+    pub(crate) tab_drag: Option<TabDrag>,
 }
 
 impl BrowserUi {
@@ -80,6 +97,7 @@ impl BrowserUi {
             pointer: Point::ZERO,
             panel_scroll: 0.0,
             scroll_panel: Panel::None,
+            tab_drag: None,
         }
     }
 
@@ -463,10 +481,38 @@ impl BrowserUi {
 
     /// Update hover state from pointer position. Link hover is handled by the
     /// engine; this only returns chrome actions (currently none).
+    ///
+    /// While a tab press is in progress this also tracks the drag threshold and
+    /// the target tab slot, and cancels the drag if the pointer leaves the
+    /// window or the source tab disappears.
     pub fn handle_pointer_move(&mut self, point: Point, state: &mut UiState) -> Vec<UiAction> {
         self.pointer = point;
-        let hover = self.hover_at(point, state);
-        self.hover = hover;
+        if !self.point_in_viewport(point) {
+            // Pointer left the window: abandon any in-progress drag.
+            self.tab_drag = None;
+        } else {
+            let source_missing = self
+                .tab_drag
+                .as_ref()
+                .is_some_and(|drag| !state.tabs.iter().any(|tab| tab.id == drag.tab_id));
+            if source_missing {
+                self.tab_drag = None;
+            }
+            let target_id = tab_slot_at_x(&self.layout, point.x)
+                .and_then(|idx| self.layout.tabs.get(idx))
+                .map(|tab| tab.id);
+            if let Some(drag) = self.tab_drag.as_mut() {
+                if !drag.dragging && drag_distance_exceeded(drag.start, point) {
+                    drag.dragging = true;
+                }
+                drag.target_id = if drag.dragging { target_id } else { None };
+            }
+        }
+        self.hover = if self.tab_drag.as_ref().is_some_and(|drag| drag.dragging) {
+            Hover::None
+        } else {
+            self.hover_at(point, state)
+        };
         Vec::new()
     }
 
@@ -479,6 +525,7 @@ impl BrowserUi {
         state: &mut UiState,
     ) -> Vec<UiAction> {
         self.pointer = point;
+        self.tab_drag = None;
         if button == MouseButton::Back {
             return vec![UiAction::Back];
         }
@@ -623,6 +670,14 @@ impl BrowserUi {
                             return actions;
                         }
                     }
+                    // Selection still happens on press; moving past the drag
+                    // threshold may additionally reorder the tab on release.
+                    self.tab_drag = Some(TabDrag {
+                        tab_id: id,
+                        start: point,
+                        dragging: false,
+                        target_id: None,
+                    });
                     actions.push(UiAction::SelectTab(id));
                     return actions;
                 }
@@ -722,6 +777,68 @@ impl BrowserUi {
         }
         Self::blur_find_quiet(state);
         actions
+    }
+
+    /// Handle a pointer release. Completes a tab drag started by
+    /// [`BrowserUi::handle_pointer_down`] and emits [`UiAction::MoveTabTo`] when
+    /// the pointer ended over a different tab slot.
+    pub fn handle_pointer_up(
+        &mut self,
+        point: Point,
+        button: MouseButton,
+        _modifiers: Modifiers,
+        state: &mut UiState,
+    ) -> Vec<UiAction> {
+        self.pointer = point;
+        if button != MouseButton::Left {
+            return Vec::new();
+        }
+        let Some(drag) = self.tab_drag.take() else {
+            return Vec::new();
+        };
+        if !self.point_in_viewport(point) {
+            self.hover = Hover::None;
+            return Vec::new();
+        }
+        self.hover = self.hover_at(point, state);
+        if !drag.dragging && !drag_distance_exceeded(drag.start, point) {
+            return Vec::new();
+        }
+        let Some(source_idx) = state.tabs.iter().position(|tab| tab.id == drag.tab_id) else {
+            return Vec::new();
+        };
+        let Some(target_id) = tab_slot_at_x(&self.layout, point.x)
+            .and_then(|idx| self.layout.tabs.get(idx))
+            .map(|tab| tab.id)
+        else {
+            return Vec::new();
+        };
+        let Some(target_idx) = state.tabs.iter().position(|tab| tab.id == target_id) else {
+            return Vec::new();
+        };
+        if target_idx == source_idx {
+            return Vec::new();
+        }
+        vec![UiAction::MoveTabTo(target_idx)]
+    }
+
+    /// Cancel any in-progress pointer gesture (pointer left the window, window
+    /// focus lost, Escape, ...), clearing tab-drag state.
+    pub fn handle_pointer_cancel(&mut self) {
+        self.tab_drag = None;
+        self.hover = Hover::None;
+    }
+
+    fn point_in_viewport(&self, point: Point) -> bool {
+        let viewport = self.layout.viewport;
+        viewport.width > 0.0
+            && viewport.height > 0.0
+            && point.x.is_finite()
+            && point.y.is_finite()
+            && point.x >= 0.0
+            && point.y >= 0.0
+            && point.x <= viewport.width
+            && point.y <= viewport.height
     }
 
     /// Scroll the open panel list. Returns `true` when the event was consumed
@@ -853,6 +970,27 @@ impl BrowserUi {
         let _ = state;
         Hover::None
     }
+}
+
+fn drag_distance_exceeded(start: Point, current: Point) -> bool {
+    let dx = current.x - start.x;
+    let dy = current.y - start.y;
+    dx * dx + dy * dy > TAB_DRAG_THRESHOLD * TAB_DRAG_THRESHOLD
+}
+
+/// Index into `layout.tabs` for the tab slot at pointer `x`, clamping to the
+/// first/last tab when the pointer is outside the laid-out strip.
+fn tab_slot_at_x(layout: &ChromeLayout, x: f32) -> Option<usize> {
+    let first = layout.tabs.first()?;
+    if x < first.rect.x {
+        return Some(0);
+    }
+    for (idx, tab) in layout.tabs.iter().enumerate() {
+        if x < tab.rect.right() {
+            return Some(idx);
+        }
+    }
+    Some(layout.tabs.len() - 1)
 }
 
 /// Normalize a key event to a lower-case identifier.
