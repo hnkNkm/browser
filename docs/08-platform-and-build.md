@@ -1,0 +1,153 @@
+# 08. プラットフォーム対応・ビルド・開発環境設計
+
+## 1. プラットフォーム抽象化層（`browser-platform`）
+
+Linux・macOS（および将来の Windows）間の OS 差異をすべて `browser-platform` クレートに閉じ込め、他クレートに `#[cfg(target_os = "...")]` が散らばらないようにする。
+
+### 1.1 `Platform` 抽象の責務一覧
+
+| 機能領域 | Linux (Tier 1) | macOS (Tier 1) | Windows (将来 Tier 2) |
+| --- | --- | --- | --- |
+| **ウィンドウ & 入力** | `winit` (Wayland 優先 + X11 フォールバック) | `winit` (AppKit / Cocoa) | `winit` (Win32) |
+| **フレーム転送** | `softbuffer` (Wayland shm / X11 MIT-SHM) | `softbuffer` (CoreGraphics / CALayer) | `softbuffer` (GDI / Win32) |
+| **HiDPI スケーリング** | Wayland fractional scale / X11 DPI | Retina `scale_factor` (2.0 等) | Per-Monitor DPI v2 |
+| **フォント探索** | `fontdb` + `fontconfig` | `fontdb` + CoreText / システムフォント | `fontdb` + DirectWrite |
+| **標準ディレクトリ** | XDG (`~/.config`, `~/.local/share`, `~/.cache`) | `~/Library/Application Support`, `~/Library/Caches` | `%APPDATA%`, `%LOCALAPPDATA%` |
+| **主修飾キー (`Mod`)** | `Ctrl` | `Cmd` (`Super`) | `Ctrl` |
+| **クリップボード** | `arboard` (Wayland / X11) | `arboard` (NSPasteboard) | `arboard` (Win32 Clipboard) |
+| **ファイルダイアログ** | `rfd` (xdg-desktop-portal / GTK) | `rfd` (NSOpenPanel / NSSavePanel) | `rfd` (IFileDialog) |
+| **OS テーマ検知** | `dark-light` / XDG Portal (`prefers-color-scheme`) | NSAppearance (`Dark` / `Light`) | Registry AppsUseLightTheme |
+| **ディレクトリを開く** | `xdg-open` | `open` | `explorer` |
+| **プロセス RSS 計測** | `/proc/self/statm` | `mach_task_info` (`TASK_VM_INFO`) | `GetProcessMemoryInfo` |
+
+### 1.2 macOS 固有の設計注意点
+- **メインスレッド制約**: macOS の AppKit はウィンドウイベントループを必ずプロセスのメインスレッド上で実行する必要がある。`browser-app` の `main()` がそのまま `winit` イベントループを所有し、Tokio ランタイムや Engine ワーカーはバックグラウンドスレッドで起動する。
+- **Retina スケーリング**: 論理ピクセル（CSS `px`）と物理ピクセル（FrameBuffer）を厳格に分離し、`browser-layout` は常に論理ピクセル、`browser-gfx` ラスタライズ時のみ `scale_factor` を乗算して鮮明な文字・罫線を描画する。
+- **慣性スクロール**: macOS トラックパッドの `MouseScrollDelta::PixelDelta` と Linux マウスホイールの `LineDelta` の両方を滑らかに処理する。
+
+### 1.3 Linux 固有の設計注意点
+- **Wayland / X11 両対応**: 開発環境・デスクトップ環境の多様性に対応するため、両バックエンドを有効化し、Wayland のクライアントサイドウィンドウ装飾（または `winit` 標準装飾）が破綻しないことを確認する。
+- **日本語 IME**: `winit` の `WindowEvent::Ime(Preedit / Commit)` を通じて fcitx5 / ibus（Linux）および macOS 日本語 IM の変換中文字列（Preedit）をアドレスバーおよび `<input>` / `<textarea>` で正しく表示・確定できるようにする。
+
+---
+
+## 2. 開発環境設計（Nix `flake.nix`）
+
+現在のリポジトリには `flakelight` + `rust-overlay` を用いた `flake.nix`（`x86_64-linux` 向け・`rust-bin.stable.latest.default`）が用意されている。Milestone 0 の実装時に、この構成を拡張して Linux (Wayland/X11/fontconfig) および macOS クロスプラットフォームビルドに対応させる。
+
+### 推奨 `flake.nix` 拡張方針
+
+- **対象システム (`systems`)**: `[ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ]` へ拡張
+- **Rust ツールチェーン (`rust-overlay`)**:
+  - `pkgs.rust-bin.stable.latest.default.override { extensions = [ "rust-src" "clippy" "rustfmt" ]; }`
+- **共通パッケージ**:
+  - `pkg-config`, `cargo-nextest`（高速テスト実行）, `sqlite`（デバッグ確認用）
+- **Linux 追加パッケージ（`pkgs.lib.optionals pkgs.stdenv.isLinux [...]`）**:
+  - `wayland`, `libxkbcommon`, `xorg.libX11`, `xorg.libXcursor`, `xorg.libXi`, `xorg.libXrandr`
+  - `fontconfig`, `freetype`（システムフォント検索用）
+  - `devShell.shellHook` または `env` で `LD_LIBRARY_PATH` に Wayland / XKB / X11 ライブラリパスを設定（動的ロードする `winit` のため）
+- **macOS 追加パッケージ**:
+  - nixpkgs の標準 Darwin ツールチェーン（AppKit, CoreGraphics, CoreText, Security 等の Apple SDK フレームワーク）を利用
+
+---
+
+## 3. Cargo Workspace ＆ リリース最適化プロファイル
+
+### 3.1 ルート `Cargo.toml` 方針
+
+```toml
+[workspace]
+resolver = "2"
+members = [
+    "crates/browser-common",
+    "crates/browser-platform",
+    "crates/browser-dom",
+    "crates/browser-html",
+    "crates/browser-css",
+    "crates/browser-layout",
+    "crates/browser-gfx",
+    "crates/browser-blocker",
+    "crates/browser-net",
+    "crates/browser-js",
+    "crates/browser-storage",
+    "crates/browser-engine",
+    "crates/browser-ui",
+    "crates/browser-app",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+```
+
+### 3.1.1 アプリ識別子の一元管理（`browser_common::app_info`）
+将来的なリネームコストをゼロにするため、以下の識別子は `browser_common::app_info` に集約し他クレートでハードコードしない：
+- `BINARY_NAME = "browser"`
+- `APP_NAME = "Browser"`
+- `APP_ID = "dev.local.browser"`（macOS Bundle ID / Wayland `app_id`）
+- `DIR_NAME = "browser"`（XDG / macOS 設定・データ・キャッシュディレクトリ名）
+- `USER_AGENT = "Mozilla/5.0 (compatible; Browser/0.1)"`
+
+### 3.1.2 グローバルアロケータ・ロギング・エラー規約
+- **グローバルアロケータ（`mimalloc`）**: Linux の標準 `glibc malloc` はタブ解放後にアリーナメモリを OS へ返しにくく RSS が高止まりする問題がある。`browser-app` のバイナリで `mimalloc` を `#[global_allocator]` に設定し、タブサスペンド時に OS への物理メモリ返却を確実に行う。
+- **ロギング**: 全クレート統一で `tracing` を使用（`browser-app` で `tracing-subscriber` 初期化、Release デフォルト `warn` レベルでホットパス負荷を排除）。
+- **エラー型**: ライブラリクレートは `thiserror` による構造化エラーを返す（`browser-app` のトップレベルのみ `anyhow` 可）。
+
+### 3.2 Feature Flags（軽量性維持）
+- `js-engine`（デフォルト: M0〜M4 は `false`、M5 で `true`）: JS ランタイムをコンパイル時に完全除外した「超軽量 Static ビルド」も常に作成可能に保つ。
+- `svg`（デフォルト: `true`）: 簡易 SVG レンダリングの有効/無効。
+
+### 3.3 バイナリサイズ＆速度最適化プロファイル
+
+```toml
+[profile.release]
+opt-level = 3          # レンダリング・パース性能優先（バイナリサイズ超過時は "s" も比較計測）
+lto = "thin"           # ビルド時間と実行速度/サイズ削減の好バランス
+codegen-units = 1      # 最適化最大化
+strip = "symbols"      # デバッグシンボル除去
+panic = "unwind"       # タブ境界の catch_unwind によるクラッシュ隔離を維持するため abort にしない
+```
+
+> [!IMPORTANT]
+> `panic = "unwind"` を明示的に維持すること。`panic = "abort"` にすると、1 つのタブ内での予期せぬパニックを `catch_unwind` で捕捉できずブラウザ全体が終了してしまう。
+
+---
+
+## 4. 依存クレート選定基準＆禁止クレート（軽量性ガードレール）
+
+### 4.1 禁止クレート（Anti-Dependencies）
+実装エージェントが省力化のために既存エンジン系クレートへ流れて中間表現の二重確保・メモリ肥大を招くのを防ぐため、以下を **明確に禁止** する：
+- **HTML / CSS / レイアウト系の既成エンジン禁止**: `html5ever`, `markup5ever`, `kuchiki`, `cssparser`, `selectors`, `lightningcss`, `taffy`, `stylo`, `servo`, `wry`, `webkit2gtk`（すべて独自 Arena DOM + `Atom(u32)` へゼロコピー直結させるためフルスクラッチ実装する）。
+- **重量級 JS / C++ / GUI 依存禁止**: `v8`, `rusty_v8`, `mozjs`, `openssl-sys`, `gtk4`, `qt`, `skia-safe` (C++ Skia), `cef`。
+
+### 4.2 許容される低レイヤ基盤クレート
+実装エージェントが新規クレートを追加する際は、以下のルールに従うこと：
+1. **不要な default-features を必ず切る**（例: `image` の `default-features = false` で `png`, `jpeg`, `webp`, `gif` のみ有効化、`tokio` は必要な機能のみ）。
+2. **Pure Rust・小規模依存を優先する**（例外は極小 C 実装の `rquickjs` / `mimalloc` / `rusqlite` のみ）：
+   - アロケータ: `mimalloc`
+   - ウィンドウ: `winit`
+   - 2D 描画/提示: `softbuffer`, `tiny-skia`
+   - テキスト: `cosmic-text`（または `fontdb` + `rustybuzz` + `swash`）
+   - ネットワーク: `tokio`, `hyper`, `hyper-util`, `http-body-util`, `rustls`, `tokio-rustls`, `rustls-native-certs`, `webpki-roots`, `url`, `encoding_rs`, `flate2`, `brotli`
+   - ストレージ/設定: `rusqlite` (`bundled`), `toml`, `serde`, `serde_json`
+   - JS（M5・`browser-js` 隔離）: `rquickjs`（QuickJS-ng、feature `js-engine` でコンパイル時除外可）
+   - 画像: `image` (最小フィーチャ)
+   - ロギング/エラー: `tracing`, `tracing-subscriber`, `thiserror`
+   - OS 補助: `arboard`, `rfd`, `directories`, `smallvec`, `rustc-hash`
+
+---
+
+## 5. CI（継続的インテグレーション）構成方針
+
+- **ターゲットランナー**: `ubuntu-latest`（Linux）および `macos-latest`（macOS Apple Silicon）の両方で自動検証する。
+- **検証ジョブ**:
+  1. `cargo fmt --all -- --check`
+  2. `cargo clippy --workspace --all-targets -- -D warnings`
+  3. `cargo test --workspace`（単体テスト + `tests/fixtures/` を使ったヘッドレス Reftest）
+  4. リリースビルド確認（バイナリサイズ上限チェック + ヘッドレス RSS ベンチマーク回帰計測）
