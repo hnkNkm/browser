@@ -275,16 +275,12 @@ pub(crate) fn apply_form_drafts(dom: &mut DomTree, drafts: &[FormDraftEntry]) {
     }
 }
 
-/// Reset every control inside `form` to its initial HTML state.
+/// Reset every control associated with `form` to its initial HTML state.
 pub(crate) fn reset_form(dom: &mut DomTree, form: NodeId) {
-    let mut controls = Vec::new();
-    for desc in dom.descendants(form) {
-        if let Some(tag) = dom.tag_name(desc).map(|t| t.to_ascii_lowercase()) {
-            if matches!(tag.as_str(), "input" | "textarea" | "select") {
-                controls.push((desc, tag));
-            }
-        }
-    }
+    let controls: Vec<(NodeId, String)> = form_associated_elements(dom, form)
+        .into_iter()
+        .filter(|(_, tag)| matches!(tag.as_str(), "input" | "textarea" | "select"))
+        .collect();
     for (node, tag) in controls {
         if let Some(state) = initial_state_for(dom, node, &tag) {
             dom.set_form_state(node, state);
@@ -305,36 +301,35 @@ pub(crate) fn toggle_checkbox(dom: &mut DomTree, node: NodeId) -> bool {
     next
 }
 
-/// Select a radio button, unchecking other radios with the same `name` inside
-/// the same form (or document, when the radio has no form owner).
+/// Select a radio button, unchecking other radios in the same group: same
+/// non-empty `name` and same form owner (or document scope when both have no
+/// form owner). Unnamed radios are independent.
 pub(crate) fn select_radio(dom: &mut DomTree, node: NodeId) {
     let name = dom.get_attribute(node, "name").unwrap_or("").to_string();
-    let scope = owning_form(dom, node).unwrap_or(NodeId::ROOT);
-    let scope_nodes = if scope == NodeId::ROOT {
-        dom.descendants(NodeId::ROOT)
-    } else {
-        dom.descendants(scope)
-    };
-    for other in scope_nodes {
-        if other == node || !dom.is_element(other) {
-            continue;
-        }
-        let is_radio = dom
-            .tag_name(other)
-            .is_some_and(|t| t.eq_ignore_ascii_case("input"))
-            && dom
-                .get_attribute(other, "type")
-                .is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"));
-        if !is_radio {
-            continue;
-        }
-        let other_name = dom.get_attribute(other, "name").unwrap_or("");
-        if other_name == name {
+    if !name.is_empty() {
+        let owner = owning_form(dom, node);
+        for other in form_controls_in_order(dom) {
+            if other == node {
+                continue;
+            }
+            let is_radio = dom
+                .tag_name(other)
+                .is_some_and(|t| t.eq_ignore_ascii_case("input"))
+                && input_type(dom, other) == "radio";
+            if !is_radio {
+                continue;
+            }
+            if dom.get_attribute(other, "name").unwrap_or("") != name.as_str() {
+                continue;
+            }
+            if owning_form(dom, other) != owner {
+                continue;
+            }
             dom.set_form_state(
                 other,
                 FormControlState::Radio {
                     checked: false,
-                    name: other_name.to_string(),
+                    name: name.clone(),
                 },
             );
         }
@@ -371,12 +366,52 @@ pub(crate) fn nearest_ancestor(
     None
 }
 
-/// Nearest enclosing `<form>` (or `node` itself when it is a form).
+fn is_form_associated(tag: &str) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "input" | "button" | "select" | "textarea" | "fieldset" | "object" | "output"
+    )
+}
+
+/// Form owner of a form-associated element: a `form="id"` attribute pointing
+/// at a `<form>` element overrides the nearest ancestor form; otherwise the
+/// nearest ancestor `<form>` applies. Returns `node` itself when it is a form.
 pub(crate) fn owning_form(dom: &DomTree, node: NodeId) -> Option<NodeId> {
+    if let Some(tag) = dom.tag_name(node) {
+        if tag.eq_ignore_ascii_case("form") {
+            return Some(node);
+        }
+        if is_form_associated(tag) {
+            if let Some(form_id) = dom.get_attribute(node, "form") {
+                return dom.get_element_by_id(form_id).filter(|target| {
+                    dom.tag_name(*target)
+                        .is_some_and(|tag| tag.eq_ignore_ascii_case("form"))
+                });
+            }
+        }
+    }
     nearest_ancestor(dom, node, |dom, id| {
         dom.tag_name(id)
             .is_some_and(|tag| tag.eq_ignore_ascii_case("form"))
     })
+}
+
+/// Form controls (`input`, `textarea`, `select`, `button`) whose form owner is
+/// `form`, in document order, with lowercased tag names.
+fn form_associated_elements(dom: &DomTree, form: NodeId) -> Vec<(NodeId, String)> {
+    dom.descendants(NodeId::ROOT)
+        .into_iter()
+        .filter_map(|node| {
+            if !dom.is_element(node) {
+                return None;
+            }
+            let tag = dom.tag_name(node)?.to_ascii_lowercase();
+            if !matches!(tag.as_str(), "input" | "textarea" | "select" | "button") {
+                return None;
+            }
+            (owning_form(dom, node) == Some(form)).then_some((node, tag))
+        })
+        .collect()
 }
 
 fn input_type(dom: &DomTree, node: NodeId) -> String {
@@ -396,18 +431,39 @@ pub(crate) fn is_focusable(dom: &DomTree, node: NodeId) -> bool {
     }
     let tag = tag.to_ascii_lowercase();
     match tag.as_str() {
-        "a" | "area" => dom.has_attribute(node, "href"),
+        "a" | "area" => dom.has_attribute(node, "href") || dom.has_attribute(node, "tabindex"),
         "button" | "select" | "textarea" => true,
         "input" => input_type(dom, node) != "hidden",
         _ => dom.has_attribute(node, "tabindex"),
     }
 }
 
-/// Focusable elements in document (tab) order.
+fn tabindex_value(dom: &DomTree, node: NodeId) -> Option<i32> {
+    dom.get_attribute(node, "tabindex")
+        .and_then(|value| value.trim().parse::<i32>().ok())
+}
+
+/// Focusable elements in sequential (tab) order: positive `tabindex` values
+/// ascending with document order for ties, then `tabindex=0` and natural tab
+/// order in document order. Negative `tabindex` elements are excluded.
 pub(crate) fn focusable_elements(dom: &DomTree) -> Vec<NodeId> {
-    dom.descendants(NodeId::ROOT)
+    let mut positive: Vec<(i32, NodeId)> = Vec::new();
+    let mut natural: Vec<NodeId> = Vec::new();
+    for node in dom.descendants(NodeId::ROOT) {
+        if !is_focusable(dom, node) {
+            continue;
+        }
+        match tabindex_value(dom, node) {
+            Some(value) if value > 0 => positive.push((value, node)),
+            Some(value) if value < 0 => {}
+            _ => natural.push(node),
+        }
+    }
+    positive.sort_by_key(|(value, _)| *value);
+    positive
         .into_iter()
-        .filter(|node| is_focusable(dom, *node))
+        .map(|(_, node)| node)
+        .chain(natural)
         .collect()
 }
 
@@ -435,13 +491,10 @@ fn submission_control_pairs(
     submitter: Option<NodeId>,
 ) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
-    for node in dom.descendants(form) {
-        if !dom.is_element(node) || dom.has_attribute(node, "disabled") {
+    for (node, tag) in form_associated_elements(dom, form) {
+        if dom.has_attribute(node, "disabled") {
             continue;
         }
-        let Some(tag) = dom.tag_name(node).map(|t| t.to_ascii_lowercase()) else {
-            continue;
-        };
         let name = dom.get_attribute(node, "name").unwrap_or("");
         let is_submitter = submitter == Some(node);
         match tag.as_str() {
@@ -671,4 +724,266 @@ pub(crate) fn prepare_form_submission(
 
 fn unix_millis() -> u64 {
     crate::util::unix_now_ms()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use browser_html::parse_document;
+
+    fn id(dom: &DomTree, id: &str) -> NodeId {
+        dom.get_element_by_id(id).unwrap()
+    }
+
+    fn radio_checked(dom: &DomTree, node: NodeId) -> bool {
+        match dom.form_state(node).unwrap() {
+            FormControlState::Radio { checked, .. } => *checked,
+            other => panic!("expected radio state, got {other:?}"),
+        }
+    }
+
+    fn text_value(dom: &DomTree, node: NodeId) -> String {
+        match dom.form_state(node).unwrap() {
+            FormControlState::Text { value, .. } | FormControlState::TextArea { value, .. } => {
+                value.clone()
+            }
+            other => panic!("expected text state, got {other:?}"),
+        }
+    }
+
+    fn set_text_value(dom: &mut DomTree, node: NodeId, value: &str) {
+        let updated = match dom.form_state(node).cloned() {
+            Some(FormControlState::Text {
+                placeholder,
+                input_type,
+                ..
+            }) => FormControlState::Text {
+                value: value.to_string(),
+                cursor: value.chars().count(),
+                selection: None,
+                placeholder,
+                input_type,
+            },
+            Some(FormControlState::TextArea { scroll_y, .. }) => FormControlState::TextArea {
+                value: value.to_string(),
+                cursor: value.chars().count(),
+                selection: None,
+                scroll_y,
+            },
+            other => panic!("expected text state, got {other:?}"),
+        };
+        dom.set_form_state(node, updated);
+    }
+
+    #[test]
+    fn radio_groups_require_non_empty_name_and_same_form_owner() {
+        let mut dom = parse_document(
+            r#"<form id="f1">
+                <input id="f1_a" type="radio" name="g" checked>
+                <input id="f1_b" type="radio" name="g">
+                <input id="f1_un1" type="radio" checked>
+                <input id="f1_un2" type="radio" checked>
+                <input id="f1_empty1" type="radio" name="" checked>
+                <input id="f1_empty2" type="radio" name="" checked>
+            </form>
+            <form id="f2">
+                <input id="f2_a" type="radio" name="g" checked>
+                <input id="f2_b" type="radio" name="g">
+            </form>
+            <input id="loose_a" type="radio" name="g" checked>
+            <input id="loose_b" type="radio" name="g">
+            <input id="ext_f1" type="radio" name="g" form="f1" checked>
+            <input id="ext_f2" type="radio" name="g" form="f2" checked>"#,
+        );
+        ensure_form_states(&mut dom);
+
+        // Selecting in f1 unchecks all same-name radios owned by f1, including
+        // external `form="f1"` radios, but not f2 or ownerless radios.
+        let f1_b = id(&dom, "f1_b");
+        select_radio(&mut dom, f1_b);
+        assert!(!radio_checked(&dom, id(&dom, "f1_a")));
+        assert!(radio_checked(&dom, id(&dom, "f1_b")));
+        assert!(!radio_checked(&dom, id(&dom, "ext_f1")));
+        assert!(radio_checked(&dom, id(&dom, "f2_a")));
+        assert!(radio_checked(&dom, id(&dom, "loose_a")));
+        assert!(radio_checked(&dom, id(&dom, "ext_f2")));
+
+        // Selecting an external radio owned by f2 only affects f2's group.
+        let ext_f2 = id(&dom, "ext_f2");
+        select_radio(&mut dom, ext_f2);
+        assert!(!radio_checked(&dom, id(&dom, "f2_a")));
+        assert!(radio_checked(&dom, id(&dom, "ext_f2")));
+        assert!(radio_checked(&dom, id(&dom, "f1_b")));
+
+        // Ownerless radios group with each other in document scope.
+        let loose_b = id(&dom, "loose_b");
+        select_radio(&mut dom, loose_b);
+        assert!(!radio_checked(&dom, id(&dom, "loose_a")));
+        assert!(radio_checked(&dom, id(&dom, "loose_b")));
+        assert!(radio_checked(&dom, id(&dom, "f1_b")));
+
+        // Missing and empty names are independent radios.
+        let f1_un2 = id(&dom, "f1_un2");
+        select_radio(&mut dom, f1_un2);
+        assert!(radio_checked(&dom, id(&dom, "f1_un1")));
+        assert!(radio_checked(&dom, id(&dom, "f1_un2")));
+        let f1_empty2 = id(&dom, "f1_empty2");
+        select_radio(&mut dom, f1_empty2);
+        assert!(radio_checked(&dom, id(&dom, "f1_empty1")));
+        assert!(radio_checked(&dom, id(&dom, "f1_empty2")));
+    }
+
+    #[test]
+    fn form_attribute_overrides_ancestor_form() {
+        let dom = parse_document(
+            r#"<form id="outer">
+                <input id="inside" name="x">
+                <input id="redirected" name="x" form="other">
+                <input id="dangling" name="x" form="missing">
+                <input id="empty_form" name="x" form="">
+                <input id="non_form_target" name="x" form="not_a_form">
+                <button id="redirected_button" form="other"></button>
+                <textarea id="redirected_textarea" form="other"></textarea>
+                <select id="redirected_select" form="other"></select>
+                <div id="plain"></div>
+            </form>
+            <form id="other"></form>
+            <div id="not_a_form"></div>
+            <input id="external" name="x" form="other">
+            <textarea id="external_textarea" form="outer"></textarea>
+            <button id="external_button" form="outer"></button>
+            <select id="external_select" form="outer"></select>"#,
+        );
+        let outer = id(&dom, "outer");
+        let other = id(&dom, "other");
+
+        assert_eq!(owning_form(&dom, id(&dom, "inside")), Some(outer));
+        assert_eq!(owning_form(&dom, id(&dom, "redirected")), Some(other));
+        assert_eq!(owning_form(&dom, id(&dom, "dangling")), None);
+        assert_eq!(owning_form(&dom, id(&dom, "empty_form")), None);
+        assert_eq!(owning_form(&dom, id(&dom, "non_form_target")), None);
+        assert_eq!(
+            owning_form(&dom, id(&dom, "redirected_button")),
+            Some(other)
+        );
+        assert_eq!(
+            owning_form(&dom, id(&dom, "redirected_textarea")),
+            Some(other)
+        );
+        assert_eq!(
+            owning_form(&dom, id(&dom, "redirected_select")),
+            Some(other)
+        );
+        assert_eq!(owning_form(&dom, id(&dom, "external")), Some(other));
+        assert_eq!(
+            owning_form(&dom, id(&dom, "external_textarea")),
+            Some(outer)
+        );
+        assert_eq!(owning_form(&dom, id(&dom, "external_button")), Some(outer));
+        assert_eq!(owning_form(&dom, id(&dom, "external_select")), Some(outer));
+        assert_eq!(owning_form(&dom, outer), Some(outer));
+        assert_eq!(owning_form(&dom, other), Some(other));
+        assert_eq!(owning_form(&dom, id(&dom, "plain")), Some(outer));
+    }
+
+    #[test]
+    fn reset_form_resets_only_controls_owned_by_that_form() {
+        let mut dom = parse_document(
+            r#"<form id="f1">
+                <input id="a" value="init-a">
+                <textarea id="ta">init-ta</textarea>
+                <input id="redirected" value="init-redir" form="f2">
+            </form>
+            <form id="f2">
+                <input id="b" value="init-b">
+            </form>
+            <input id="external" value="init-ext" form="f1">"#,
+        );
+        ensure_form_states(&mut dom);
+        for (node_id, value) in [
+            ("a", "changed-a"),
+            ("ta", "changed-ta"),
+            ("redirected", "changed-redir"),
+            ("b", "changed-b"),
+            ("external", "changed-ext"),
+        ] {
+            let node = id(&dom, node_id);
+            set_text_value(&mut dom, node, value);
+        }
+
+        let f1 = id(&dom, "f1");
+        reset_form(&mut dom, f1);
+        assert_eq!(text_value(&dom, id(&dom, "a")), "init-a");
+        assert_eq!(text_value(&dom, id(&dom, "ta")), "init-ta");
+        assert_eq!(text_value(&dom, id(&dom, "external")), "init-ext");
+        assert_eq!(text_value(&dom, id(&dom, "redirected")), "changed-redir");
+        assert_eq!(text_value(&dom, id(&dom, "b")), "changed-b");
+
+        let f2 = id(&dom, "f2");
+        reset_form(&mut dom, f2);
+        assert_eq!(text_value(&dom, id(&dom, "redirected")), "init-redir");
+        assert_eq!(text_value(&dom, id(&dom, "b")), "init-b");
+        assert_eq!(text_value(&dom, id(&dom, "external")), "init-ext");
+    }
+
+    #[test]
+    fn form_submission_includes_associated_external_controls() {
+        let dom = parse_document(
+            r#"<form id="f" action="/submit" method="get">
+                <input name="inside" value="1">
+                <input name="redirected" value="2" form="other">
+                <input name="disabled" value="3" disabled>
+            </form>
+            <form id="other"></form>
+            <input name="external" value="4" form="f">
+            <button id="submitter" name="extbtn" value="go" form="f" type="submit"></button>"#,
+        );
+        let form = id(&dom, "f");
+        let submitter = id(&dom, "submitter");
+        let base = Url::parse("https://example.com/page").unwrap();
+        let submission =
+            prepare_form_submission(&dom, form, Some(submitter), &base, &base).unwrap();
+        assert_eq!(
+            submission.url.as_str(),
+            "https://example.com/submit?inside=1&external=4&extbtn=go"
+        );
+    }
+
+    #[test]
+    fn tab_focus_order_uses_positive_tabindex_then_natural_order() {
+        let dom = parse_document(
+            r##"<a id="link" href="#"></a>
+            <button id="pos2a" tabindex="2"></button>
+            <div id="pos1" tabindex="1"></div>
+            <input id="input">
+            <button id="pos2b" tabindex="2"></button>
+            <a id="anchor_no_href" tabindex="3"></a>
+            <a id="explicit_zero" href="#" tabindex="0"></a>
+            <div id="negative" tabindex="-1"></div>
+            <button id="negative_button" tabindex="-2"></button>
+            <input id="disabled" tabindex="1" disabled>
+            <textarea id="textarea"></textarea>
+            <div id="no_tabindex"></div>
+            <button id="invalid" tabindex="nope"></button>"##,
+        );
+        let ids: Vec<&str> = focusable_elements(&dom)
+            .into_iter()
+            .map(|node| dom.get_attribute(node, "id").unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "pos1",
+                "pos2a",
+                "pos2b",
+                "anchor_no_href",
+                "link",
+                "input",
+                "explicit_zero",
+                "textarea",
+                "invalid",
+            ]
+        );
+    }
 }

@@ -43,7 +43,8 @@ impl Default for HeadlessOptions {
 
 /// Resolve CLI input into a URL: existing file paths become `file://` URLs,
 /// supported scheme URLs parse as-is, and everything else goes through the
-/// omnibox rules (`normalize_user_input`).
+/// omnibox rules (`normalize_user_input`). Path-like inputs that do not name
+/// an existing file return an error instead of falling back to a web search.
 pub fn resolve_input(input: &str) -> Result<Url, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -63,10 +64,41 @@ pub fn resolve_input(input: &str) -> Result<Url, String> {
             return Ok(url);
         }
     }
+    if looks_like_local_path(trimmed) {
+        if path.exists() {
+            return Err(format!("local path is not a file: {trimmed}"));
+        }
+        return Err(format!("local file not found: {trimmed}"));
+    }
     Ok(normalize_user_input(
         trimmed,
         &Config::default().general.search_engine_url,
     ))
+}
+
+/// Whether `input` is explicitly path-like (absolute Unix paths, `./`, `../`,
+/// `~/`, Windows drive-prefixed or UNC/backslash paths) rather than free-form
+/// text or a host name.
+fn looks_like_local_path(input: &str) -> bool {
+    if input == "."
+        || input == ".."
+        || input == "~"
+        || input.starts_with('/')
+        || input.starts_with("./")
+        || input.starts_with("../")
+        || input.starts_with("~/")
+        || input.starts_with("~\\")
+        || input.starts_with(".\\")
+        || input.starts_with("..\\")
+        || input.starts_with('\\')
+    {
+        return true;
+    }
+    let bytes = input.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || !bytes[2].is_ascii_whitespace())
 }
 
 /// Build a headless engine and synchronously load `input`.
