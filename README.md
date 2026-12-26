@@ -11,7 +11,7 @@ Rust でフルスクラッチ実装する軽量・省メモリなデスクトッ
 - **通信前ブロッカー**: 広告・トラッカーブロッカーをリクエスト送信前（DNS / TLS 確立前）に評価し、不要な通信とパース・描画を遮断します。組み込みルールに加え、ホスト単位の許可リストとコスメティックルールに対応します。
 - **No-JS ファースト + 任意の QuickJS**: JavaScript なしでも静的 HTML / CSS とフォームを閲覧できることを基本とし、`JsEngine` トレイト越しに QuickJS-ng（`rquickjs`）をオプションで組み込みます。`browser-app` のデフォルト機能 `js-engine` は有効ですが、実行ポリシーのデフォルトはサイト単位の許可制（`allowlist`）です。
 - **安全性と予測可能な劣化**: コアクレートは `#![forbid(unsafe_code)]` を原則とし、壊れた HTML / CSS や未対応機能でもパニックせずフォールバック表示を維持します。タブワーカー境界の `catch_unwind` により、特定タブのクラッシュをタブ単位のエラー画面に隔離します。
-- **CPU レンダリング**: `winit` でウィンドウと入力、`softbuffer` でフレーム提示、`tiny-skia` と `cosmic-text` でラスタライズとテキスト描画を行います。
+- **CPU レンダリング**: `winit` でウィンドウと入力、`softbuffer` でフレーム提示、`tiny-skia` と `cosmic-text` でラスタライズとテキスト描画を行います。スクロールはコンテンツ固定のタイルキャッシュで差分描画し、Chrome はキャッシュした領域から `softbuffer` の `u32` バッファへ直接合成します。
 
 ## 現在の実装範囲
 
@@ -21,16 +21,24 @@ Rust でフルスクラッチ実装する軽量・省メモリなデスクトッ
 
 | 領域 | 実装済みの内容 |
 | --- | --- |
-| アプリ / GUI | 単一ウィンドウ・複数タブ（新規 / 閉じる / 閉じたタブの Undo / ピン留め / 並べ替え / 切替）、タブのサスペンドと復元、セッションの遅延復元、オムニボックス（URL・ローカルファイル・検索クエリ、ブックマーク / 履歴候補）、ページ内検索、ズーム（0.25x–5.0x）、戻る / 進む / 再読み込み / 停止、テーマ切替（system / light / dark）、IME 入力を含むテキスト入力 |
-| ブラウザ機能 | ブックマーク、閲覧履歴、ダウンロード管理（進捗表示・キャンセル・ファイルを開く / フォルダ表示）、サイト単位のブロッカー許可リストと JS トグル、内部ページ（`about:blank` / `about:newtab` / `about:settings` / `about:memory`） |
-| レンダリング | HTML パース（エラー回復・`<noscript>` 対応）、Arena DOM、CSS パース / セレクタ / カスケード（`@media`・`@supports`・`@layer`・`@import`・`var()`・`calc()`）、Block / Inline / Inline-Block / Float / 位置指定 / Flexbox / Table / 基本 Grid レイアウト、CJK 改行、DisplayList 生成とタイルラスタライズ、PNG / JPEG / WebP / GIF 画像と SVG（`browser-gfx` の `svg` 機能はデフォルト有効） |
-| フォーム / 操作 | リンク遷移と新規タブオープン、スクロール、ヒットテスト、`<input>` 各種・`<textarea>`・`<select>`・`<button>`、GET / POST（`application/x-www-form-urlencoded` / `multipart/form-data`）、サスペンド時のフォーム入力ドラフト保存 |
+| アプリ / GUI | 単一ウィンドウ・複数タブ（新規 / 閉じる / 閉じたタブの Undo / ピン留め（左端のピン領域へ移動）/ ドラッグ並べ替え（ピン留め / 通常の領域内）/ 切替）、タブのサスペンドと復元、セッションの遅延復元（スクロール位置・履歴・フォーム下書き・ズームを含むライブスナップショット）、オムニボックス（URL・ローカルファイル・検索クエリ、ブックマーク / 履歴候補）、ページ内検索（ナビゲーション後に状態を再計算）、ズーム（0.25x–5.0x）、戻る / 進む / 再読み込み / 停止（進行中の取得を即時キャンセルし直前のページを維持）、ステータス表示（ホバー URL を離脱時にクリア）、テーマ切替（system / light / dark）、IME 入力を含むテキスト入力（オムニボックス / 検索欄への Ctrl+V ペースト対応） |
+| ブラウザ機能 | ブックマーク、閲覧履歴（`file:` の閲覧も記録）、ダウンロード管理（進捗表示・キャンセル・ファイルを開く / フォルダ表示、`Content-Disposition: attachment` によるナビゲーション時の自動ダウンロード）、サイト単位のブロッカー許可リストと JS トグル（`file:` ページの JS トグルに対応）、内部ページ（`about:blank` / `about:newtab` / `about:settings` / `about:memory`）。失敗したナビゲーションはエラーページをセッション履歴に追加し、履歴 / インデックスとセキュリティバッジを更新します |
+| レンダリング | HTML パース（エラー回復・`<noscript>` 対応）、Arena DOM、CSS パース / セレクタ / カスケード（`@media`・`@supports`・`@layer`・`@import`・`var()`・`calc()`）、Block / Inline / Inline-Block / Float / 位置指定 / Flexbox / Table / 基本 Grid レイアウト、CJK 改行、DisplayList 生成とタイルラスタライズ、スクロール用のコンテンツ固定タイルキャッシュ（256×128 物理ピクセル、32 MiB LRU 上限）と Chrome オーバーレイ領域キャッシュ、softbuffer の `u32` バッファへの直接合成、矩形クリップのシザー / 有界マスク、有界のテキストシェーピング / スケール画像キャッシュ、PNG / JPEG / WebP / GIF 画像と SVG（`browser-gfx` の `svg` 機能はデフォルト有効） |
+| フォーム / 操作 | リンク遷移と新規タブオープン（Ctrl / 中クリック、`file:` / `about:` への制限付き）、同一ドキュメント内のフラグメントリンクスクロール、スクロール、ヒットテスト、`<input>` 各種（`type="file"` のネイティブファイルピッカーと multipart ファイルパート送信を含む）・`<textarea>`・`<select>`・`<button>`、GET / POST（`application/x-www-form-urlencoded` / `multipart/form-data`）、サスペンド時のフォーム入力ドラフト保存、空白クリックによる入力フォーカス解除 |
 | ネットワーク | `http` / `https` / `file` / `about` / `data` の読み込み、`hyper` + `rustls`（HTTP/1.1・HTTP/2、gzip / brotli 展開、リダイレクト制限）、HTTPS-First、メモリ / ディスク HTTP キャッシュ、Cookie ストア、CSP のパースと適用、ストリーミングダウンロード |
 | ストレージ | SQLite（ブックマーク、FTS5 履歴、ダウンロード、Cookie、サイト設定、セッションタブ）と `config.toml` の読み書き・検証 |
-| JavaScript（任意） | `JsEngine` 抽象と `NoopJsEngine`、`js-engine` 機能で QuickJS-ng バックエンド。DOM 参照 / 操作、イベント、タイマー、`fetch`、`localStorage` / `sessionStorage`、`location` / `history`、`console` を提供 |
-| ヘッドレス CLI | `--dump-dom`、`--dump-layout`（JSON）、`--headless-render <OUT.png>`、`--window-size`、`--zoom`、`--version`、`--help`。ウィンドウやディスプレイなしで動作 |
+| JavaScript（任意） | `JsEngine` 抽象と `NoopJsEngine`、`js-engine` 機能で QuickJS-ng バックエンド。DOM 参照 / 操作、イベント、タイマー、`fetch`、`localStorage` / `sessionStorage`、`location` / `history`、`console` を提供。web ページから `file:` / `about:` への JS ナビゲーションは拒否し、`history.pushState` / `replaceState` は同一オリジンのみ許可します |
+| ヘッドレス CLI | `--dump-dom`、`--dump-layout`（JSON）、`--headless-render <OUT.png>`、`--window-size`、`--zoom`、`--version`、`--help`。ウィンドウやディスプレイなしで動作。存在しないパス風の入力は Web 検索にフォールバックせず明示エラーを返します |
 
 未対応・スコープ外の代表例: 複数ウィンドウ、WebGL / WebGPU、音声・動画のフルメディアパイプライン、ブラウザ拡張 API、Service Worker / WebAssembly / IndexedDB、開発者ツール、ページ本文のテキスト選択・コピー、Web フォント（`@font-face` はパースのみ）、Windows ネイティブ対応。詳細は [docs/01-requirements.md](docs/01-requirements.md) を参照してください。
+
+## 既知の制約
+
+- **WSLg の Wayland バックエンド**: WSLg の RAIL シェルは、Windows ホスト側のウィンドウリサイズや `MoveWindow` に応じた Wayland `configure` イベントを配送しません。この制約は WSLg 側の外部要因です。ブラウザは合成器が返す 0x0 の最大化 `configure` をモニタサイズから補正しますが、ホスト側リサイズの不具合は修正できません。WSLg の Wayland でリサイズ / 最大化が正しく動作しない場合は、X11 で実行してください:
+
+  ```bash
+  env -u WAYLAND_DISPLAY DISPLAY=:0 ./target/release/browser https://example.com
+  ```
 
 ## クイックスタート
 
@@ -68,7 +76,7 @@ cargo run -p browser-app -- --headless-render out.png --window-size 1024x768 fil
 cargo run -p browser-app -- --headless-render out.png --zoom 1.5 https://example.com
 ```
 
-ヘッドレスモードはウィンドウを初期化せず、ディスク HTTP キャッシュを無効にして実行します。
+ヘッドレスモードはウィンドウを初期化せず、ディスク HTTP キャッシュを無効にして実行します。存在しないパス風の入力（絶対パス、`./`、`../`、`~/`、ドライブレター付きパスなど）は Web 検索へフォールバックせずエラーを返し、自由文の入力は従来どおり検索クエリとして扱います。
 
 ### JavaScript なしのビルド
 
@@ -85,7 +93,7 @@ cargo run -p browser-app --no-default-features -- https://example.com
 
 - **厳格なクレート DAG**: `browser-common` を最下層とし、純粋クレート（`browser-dom`、`browser-html`、`browser-css`、`browser-layout`、`browser-blocker`）は OS・ネットワーク・ウィンドウに依存しません。その上に `browser-platform` / `browser-storage`、`browser-net` / `browser-gfx` / `browser-js`、`browser-engine` / `browser-ui`、`browser-app` が続きます。依存方向は逆流させません。
 - **タブごとのワーカー**: UI スレッド（`winit` + Chrome UI）は `UiToEngine` / `EngineToUi` の mpsc チャネルで、タブごとの `PageEngine` を所有する OS スレッド（`tab-engine-{id}`）と通信します。`PageEngine` は `!Send`（QuickJS を保持）です。
-- **描画パイプライン**: フェッチ（ブロッカー → キャッシュ / Cookie → HTTPS-First → `hyper` / `rustls` → 展開）→ HTML パース → CSS カスケード → レイアウト → DisplayList → ラスタライズ → `EngineToUi::FrameReady` → UI スレッドでページと Chrome を合成し `softbuffer` で提示します。ヘッドレス CLI はウィンドウ処理をバイパスします。
+- **描画パイプライン**: フェッチ（ブロッカー → キャッシュ / Cookie → HTTPS-First → `hyper` / `rustls` → 展開）→ HTML パース → CSS カスケード → レイアウト → DisplayList → ラスタライズ → `EngineToUi::FrameReady` → UI スレッドでページとキャッシュ済み Chrome 領域を `softbuffer` の `u32` バッファへ直接合成して提示します。スクロール時はコンテンツ固定タイルキャッシュから差分を組み立てます。ヘッドレス CLI はウィンドウ処理をバイパスします。
 - **タブライフサイクル**: `Active` → `BackgroundWarm`（10 秒）→ `Suspended`（300 秒、または 256MB ソフトリミットの LRU）。サスペンド時はページをスナップショットしてエンジンを破棄し、再選択時に復元します。起動時に即ロードするのはアクティブタブのみです。
 
 ```mermaid
@@ -94,7 +102,7 @@ flowchart LR
     Engine --> Net["browser-net<br/>blocker → cache/cookies → hyper + rustls"]
     Engine --> Pipeline["HTML → CSS cascade → Layout<br/>→ DisplayList → Rasterize"]
     Pipeline -->|"FrameReady"| UI
-    UI -->|"compose_frame + softbuffer"| Screen["画面表示"]
+    UI -->|"compose_into_u32 + softbuffer"| Screen["画面表示"]
 ```
 
 ## ディレクトリ構成
