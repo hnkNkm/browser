@@ -1128,10 +1128,11 @@ impl Rasterizer {
                             dst_px.copy_from_slice(src_px);
                         }
                         _ => {
-                            let inv = 255 - alpha;
+                            let inv = 1.0 - alpha as f32 / 255.0;
                             let blend = |src: u8, dst: u8| -> u8 {
-                                let value = u32::from(src) + ((u32::from(dst) * inv + 255) >> 8);
-                                value.min(255) as u8
+                                (f32::from(src) + f32::from(dst) * inv)
+                                    .round()
+                                    .clamp(0.0, 255.0) as u8
                             };
                             dst_px[0] = blend(src_px[0], dst_px[0]);
                             dst_px[1] = blend(src_px[1], dst_px[1]);
