@@ -1536,3 +1536,178 @@ fn html_root_contains_body_margin() {
     ap(dr.y, 8.0);
     assert!(f.layout.content_size().height >= 35.0);
 }
+
+#[test]
+fn numeric_grid_area_overlays_items_and_spans_tracks() {
+    let f = doc(
+        r#"<div id="g"><div id="a"></div><div id="b"></div><div id="c"></div></div>
+           <div id="h"><div id="d"></div><div id="e"></div><div id="f"></div></div>"#,
+        r#"
+        #g { display: grid; width: 240px; grid-template-columns: minmax(0, 1fr); }
+        #a { grid-area: 1/1; height: 20px; }
+        #b { grid-area: 1/1; height: 50px; }
+        #c { grid-area: 1/1/2/-1; height: 10px; }
+        #h { display: grid; width: 150px; grid-template-columns: 50px 50px 50px; grid-template-rows: 30px 30px; }
+        #d { grid-area: 1/1/2/-1; height: 10px; }
+        #e { grid-row: 1/2; grid-column: 2/3; height: 10px; }
+        #f { grid-area: 2/1; height: 10px; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let g = r(&f, "g");
+    let a = r(&f, "a");
+    let b = r(&f, "b");
+    let c = r(&f, "c");
+    ap(a.y, 0.0);
+    ap(b.y, 0.0);
+    ap(c.y, 0.0);
+    ap(a.width, 240.0);
+    ap(b.width, 240.0);
+    ap(c.width, 240.0);
+    ap(g.height, 50.0);
+
+    let h = r(&f, "h");
+    let d = r(&f, "d");
+    let e = r(&f, "e");
+    let item_f = r(&f, "f");
+    ap(d.x, 0.0);
+    ap(d.y, h.y);
+    ap(d.width, 150.0);
+    ap(e.x, 50.0);
+    ap(e.y, h.y);
+    ap(item_f.x, 0.0);
+    ap(item_f.y, h.y + 30.0);
+}
+
+#[test]
+fn positioned_inline_pseudo_absolute_uses_inline_fragment_rect() {
+    let f = doc(
+        r##"<div id="host"><a id="stamp" href="#">BLOOD</a><span id="after"> after</span></div>"##,
+        r#"
+        #host { width: 500px; font-size: 24px; line-height: 30px; }
+        #stamp { position: relative; text-decoration: none; color: rgb(10, 10, 10); }
+        #stamp::before {
+            content: "";
+            position: absolute;
+            z-index: -1;
+            inset: -1px 0;
+            background: rgb(255, 0, 0);
+        }
+        "#,
+        800.0,
+        300.0,
+    );
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let highlight = dl
+        .items()
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::FillRect { rect, color, .. }
+                if *color == browser_common::Color::rgb(255, 0, 0) =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .expect("positioned inline pseudo highlight must paint");
+    assert!(
+        highlight.width > 20.0 && highlight.width < 300.0,
+        "highlight should hug the inline word, not the 500px block: {highlight:?}"
+    );
+    ap(highlight.height, 32.0);
+    ap(highlight.x, 0.0);
+    ap(highlight.y, -1.0);
+
+    let stamp_node = f.dom.get_element_by_id("stamp").unwrap();
+    let stamp = r(&f, "stamp");
+    assert!(stamp.width > 20.0 && stamp.width < 300.0);
+    let hit = f
+        .layout
+        .hit_test(Point::new(stamp.x + 5.0, stamp.y + 10.0), Point::ZERO);
+    assert_eq!(hit, Some(stamp_node));
+}
+
+#[test]
+fn content_size_respects_overflow_clips_and_ignores_fixed() {
+    let hidden = doc(
+        r#"<div id="hidden" style="width:100px;height:40px;overflow:hidden"><div id="track" style="width:7413px;height:20px"></div></div>
+           <div id="fixed" style="position:fixed;left:5000px;top:0;width:100px;height:20px"></div>"#,
+        "",
+        1280.0,
+        400.0,
+    );
+    let cs = hidden.layout.content_size();
+    assert!(
+        cs.width <= 1280.5,
+        "overflow:hidden descendant and fixed box must not expand root scroll width: {cs:?}"
+    );
+
+    let auto = doc(
+        r#"<div style="width:100px;height:40px;overflow:auto"><div style="width:7413px;height:20px"></div></div>"#,
+        "",
+        1280.0,
+        400.0,
+    );
+    assert!(
+        auto.layout.content_size().width <= 1280.5,
+        "overflow:auto container contributes its own box, not its unbounded child"
+    );
+
+    let visible = doc(
+        r#"<div style="width:100px;height:40px;overflow:visible"><div style="width:7413px;height:20px"></div></div>"#,
+        "",
+        1280.0,
+        400.0,
+    );
+    assert!(
+        visible.layout.content_size().width >= 7413.0,
+        "overflow:visible child must still expand root scroll width"
+    );
+}
+
+#[test]
+fn blood_hero_math_and_minified_padding_layout() {
+    let css = r#"
+        .bs-full {
+            --bs-gutter: clamp(16px, 4vw, 48px);
+            --bs-page: calc(1200px + 2*var(--bs-gutter));
+            --bs-offset: max(0px, (100vw - var(--bs-page))/2);
+        }
+        .bs-wide-main {
+            box-sizing: border-box;
+            width: 100%;
+            max-width: var(--bs-page);
+            padding: 22px max(var(--bs-gutter), env(safe-area-inset-right, 0px))0 max(var(--bs-gutter), env(safe-area-inset-left, 0px));
+            margin: 0 auto;
+        }
+        .hero { position: relative; }
+        .ink-field {
+            position: absolute;
+            top: -160px;
+            bottom: 0;
+            left: calc(-1*(var(--bs-offset) + var(--bs-gutter)));
+            width: 100vw;
+        }
+    "#;
+    let body = r#"<div class="bs-full"><main id="main" class="bs-wide-main"><div class="hero"><div id="ink" class="ink-field"></div></div></main></div>"#;
+    for (viewport_w, expected_left) in [(1280.0f32, -48.0f32), (1920.0, -360.0)] {
+        let f = doc(body, css, viewport_w, 800.0);
+        let main_node = f.dom.get_element_by_id("main").unwrap();
+        let main_style = f.styles.get(main_node).unwrap();
+        ap(main_style.padding().top.resolve_px(0.0).unwrap(), 22.0);
+        ap(main_style.padding().right.resolve_px(0.0).unwrap(), 48.0);
+        ap(main_style.padding().bottom.resolve_px(0.0).unwrap(), 0.0);
+        ap(main_style.padding().left.resolve_px(0.0).unwrap(), 48.0);
+
+        let ink_node = f.dom.get_element_by_id("ink").unwrap();
+        let ink_style = f.styles.get(ink_node).unwrap();
+        assert_eq!(
+            ink_style.box_model.left,
+            browser_css::LengthValue::Px(expected_left)
+        );
+        let ink = r(&f, "ink");
+        ap(ink.x, 0.0);
+        ap(ink.width, viewport_w);
+    }
+}

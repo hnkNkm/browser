@@ -8,7 +8,9 @@ use browser_css::{BoxSizing, ComputedStyle, Display, LengthValue, Position, Whit
 use browser_dom::DomTree;
 use browser_gfx::{TextEngine, TextMetrics};
 
-use crate::boxtree::{BoxId, BoxKind, FormWidget, ImageInfo, LayoutBox, MAX_BOXES};
+use crate::boxtree::{
+    BoxId, BoxKind, FormWidget, ImageInfo, LayoutBox, MAX_BOXES, box_escapes_clip,
+};
 use crate::util::{
     edge_px, edges_px, gfx_text_style, is_block_level_display, is_image_tag, is_out_of_flow,
     line_height_px, non_negative, resolve_len, used_border,
@@ -798,28 +800,7 @@ impl<'a> LayoutState<'a> {
         let has_overlay = self.boxes.iter().any(|b| {
             b.laid_out && (b.sticky.is_some() || matches!(b.style.position(), Position::Fixed))
         });
-        let mut max_x = 0.0f32;
-        let mut max_y = 0.0f32;
-        for b in &self.boxes {
-            if b.rect.width <= 0.0 && b.rect.height <= 0.0 {
-                continue;
-            }
-            if !b.rect.x.is_finite() || !b.rect.y.is_finite() {
-                continue;
-            }
-            let mr = if b.margin.right.is_finite() && b.margin.right > 0.0 {
-                b.margin.right
-            } else {
-                0.0
-            };
-            let mb = if b.margin.bottom.is_finite() && b.margin.bottom > 0.0 {
-                b.margin.bottom
-            } else {
-                0.0
-            };
-            max_x = max_x.max(b.rect.right() + mr);
-            max_y = max_y.max(b.rect.bottom() + mb);
-        }
+        let (max_x, max_y) = scrollable_bounds(&self.boxes, root);
         LayoutTree {
             boxes: self.boxes,
             fragments: self.fragments,
@@ -832,6 +813,103 @@ impl<'a> LayoutState<'a> {
             has_overlay,
         }
     }
+}
+
+/// Compute the root scrollable overflow bounds while respecting overflow
+/// clips. Descendants of an overflow hidden/clip/auto/scroll box are clipped
+/// to its padding box (so the box contributes its own size rather than
+/// unbounded content); absolutely positioned boxes whose containing block
+/// lies outside a clip escape it, matching paint/hit-test behavior. Fixed
+/// boxes are excluded because they do not contribute to root scrolling.
+fn scrollable_bounds(boxes: &[LayoutBox], root: BoxId) -> (f32, f32) {
+    fn visit(
+        boxes: &[LayoutBox],
+        id: BoxId,
+        clips: &mut Vec<(BoxId, Rect)>,
+        max_x: &mut f32,
+        max_y: &mut f32,
+        depth: u32,
+    ) {
+        if depth > 2048 {
+            return;
+        }
+        let Some(b) = boxes.get(id as usize) else {
+            return;
+        };
+        if !b.laid_out || matches!(b.style.position(), Position::Fixed) {
+            return;
+        }
+        let mut popped: Vec<(BoxId, Rect)> = Vec::new();
+        if matches!(b.style.position(), Position::Absolute) {
+            while let Some(&(owner, rect)) = clips.last() {
+                if box_escapes_clip(boxes, owner, id) {
+                    clips.pop();
+                    popped.push((owner, rect));
+                } else {
+                    break;
+                }
+            }
+        }
+        let active_clip = clips.iter().fold(None::<Rect>, |acc, (_, rect)| {
+            Some(match acc {
+                Some(prev) => prev.intersect(*rect).unwrap_or(Rect::ZERO),
+                None => *rect,
+            })
+        });
+        if (b.rect.width > 0.0 || b.rect.height > 0.0)
+            && b.rect.x.is_finite()
+            && b.rect.y.is_finite()
+        {
+            let mr = if b.margin.right.is_finite() && b.margin.right > 0.0 {
+                b.margin.right
+            } else {
+                0.0
+            };
+            let mb = if b.margin.bottom.is_finite() && b.margin.bottom > 0.0 {
+                b.margin.bottom
+            } else {
+                0.0
+            };
+            let mut contribute = true;
+            let mut right = b.rect.right() + mr;
+            let mut bottom = b.rect.bottom() + mb;
+            if let Some(clip) = active_clip {
+                let rect = Rect::new(
+                    b.rect.x,
+                    b.rect.y,
+                    b.rect.width.max(0.0),
+                    b.rect.height.max(0.0),
+                );
+                if rect.intersect(clip).is_none() {
+                    contribute = false;
+                }
+                right = right.min(clip.right());
+                bottom = bottom.min(clip.bottom());
+            }
+            if contribute {
+                *max_x = max_x.max(right);
+                *max_y = max_y.max(bottom);
+            }
+        }
+        if b.clips {
+            clips.push((id, b.padding_rect()));
+        }
+        for &child in &b.children {
+            visit(boxes, child, clips, max_x, max_y, depth + 1);
+        }
+        if b.clips {
+            clips.pop();
+        }
+        for frame in popped.into_iter().rev() {
+            clips.push(frame);
+        }
+    }
+
+    let mut max_x = 0.0f32;
+    let mut max_y = 0.0f32;
+    let mut clips: Vec<(BoxId, Rect)> = Vec::new();
+    visit(boxes, root, &mut clips, &mut max_x, &mut max_y, 0);
+    (max_x, max_y)
 }
 
 /// Clamp content width using computed min/max-width.

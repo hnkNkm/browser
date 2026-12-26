@@ -349,12 +349,70 @@ pub fn split_commas(toks: &[Token]) -> Vec<&[Token]> {
     out
 }
 
-/// Split a token slice on top-level whitespace (outside parentheses).
+/// Whether `next` starts a new CSS component value after `prev`.
+///
+/// CSS tokenization already splits most adjacent values (e.g. a dimension and
+/// an identifier become one dimension token), but a closing `)` or a
+/// self-contained `url()`/string/hash can be immediately followed by another
+/// component value without whitespace. Minified shorthands such as
+/// `padding: 22px max(...)0 max(...)` rely on this boundary.
+pub(crate) fn component_boundary(prev: &Token, next: &Token) -> bool {
+    let next_starts_value = matches!(
+        next,
+        Token::Number(_)
+            | Token::Percentage(_)
+            | Token::Dimension(_, _)
+            | Token::Ident(_)
+            | Token::Function(_)
+            | Token::Url(_)
+            | Token::Hash(_)
+            | Token::String(_)
+            | Token::LParen
+            | Token::Delim('+')
+            | Token::Delim('-')
+    );
+    if !next_starts_value {
+        return false;
+    }
+    matches!(
+        prev,
+        Token::RParen
+            | Token::RBracket
+            | Token::RBrace
+            | Token::Url(_)
+            | Token::String(_)
+            | Token::Hash(_)
+            | Token::Percentage(_)
+            | Token::Dimension(_, _)
+            | Token::Number(_)
+            | Token::Ident(_)
+    )
+}
+
+/// Split a token slice on top-level whitespace and CSS component-value
+/// boundaries (outside functions/parentheses).
 pub fn split_whitespace(toks: &[Token]) -> Vec<&[Token]> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut start: Option<usize> = None;
+    let mut prev: Option<&Token> = None;
     for (i, t) in toks.iter().enumerate() {
+        if matches!(t, Token::Whitespace) && depth <= 0 {
+            if let Some(s) = start.take() {
+                out.push(trim_ws(&toks[s..i]));
+            }
+            prev = None;
+            continue;
+        }
+        if depth <= 0 {
+            if let (Some(s), Some(p)) = (start, prev) {
+                if component_boundary(p, t) {
+                    out.push(trim_ws(&toks[s..i]));
+                    start = None;
+                    prev = None;
+                }
+            }
+        }
         match t {
             Token::LParen | Token::LBracket | Token::LBrace | Token::Function(_) => {
                 depth += 1;
@@ -364,14 +422,19 @@ pub fn split_whitespace(toks: &[Token]) -> Vec<&[Token]> {
                 depth = depth.saturating_sub(1);
                 start.get_or_insert(i);
             }
-            Token::Whitespace if depth <= 0 => {
+            Token::Eof => {
                 if let Some(s) = start.take() {
                     out.push(trim_ws(&toks[s..i]));
                 }
+                prev = None;
+                continue;
             }
             _ => {
                 start.get_or_insert(i);
             }
+        }
+        if !matches!(t, Token::Whitespace) {
+            prev = Some(t);
         }
     }
     if let Some(s) = start {
@@ -509,29 +572,18 @@ fn parse_length_expr(toks: &[Token], ctx: &ResolveContext) -> Option<MathExpr> {
     if toks.is_empty() {
         return None;
     }
-    if toks.len() == 1 {
-        if let Token::Number(n) = &toks[0] {
-            return if *n == 0.0 {
-                Some(MathExpr::Linear(CalcValue::ZERO))
-            } else {
-                None
-            };
-        }
-        let l = parse_length_token(&toks[0])?;
-        return length_token_expr(l, ctx);
+    // Keep the historical rejection of a bare non-zero unitless number while
+    // allowing the full calc/math grammar (parentheses, nested functions,
+    // multiplication/division and env() fallbacks) everywhere a length is
+    // parsed, including min()/max()/clamp() arguments.
+    if let [Token::Number(n)] = toks {
+        return if *n == 0.0 {
+            Some(MathExpr::Linear(CalcValue::ZERO))
+        } else {
+            None
+        };
     }
-    if let Token::Function(name) = &toks[0] {
-        if !matches!(toks.last(), Some(Token::RParen)) {
-            return None;
-        }
-        let end = find_matching_rparen(toks, 1)?;
-        if end != toks.len() - 1 {
-            return None;
-        }
-        let inner = &toks[1..end];
-        return parse_math_function(name, inner, ctx);
-    }
-    None
+    parse_math_tokens(toks, ctx)
 }
 
 fn length_token_expr(l: CssLength, ctx: &ResolveContext) -> Option<MathExpr> {
@@ -649,6 +701,17 @@ fn fold_clamp(lo: MathExpr, val: MathExpr, hi: MathExpr) -> MathExpr {
         });
     }
     MathExpr::Clamp(Box::new(lo), Box::new(val), Box::new(hi))
+}
+
+fn negate_expr(expr: MathExpr) -> MathExpr {
+    match expr {
+        MathExpr::Linear(c) => MathExpr::Linear(CalcValue {
+            px: -c.px,
+            percent: -c.percent,
+        }),
+        MathExpr::Scale(inner, factor) => MathExpr::Scale(inner, -factor),
+        other => MathExpr::Scale(Box::new(other), -1.0),
+    }
 }
 
 fn add_expr(a: MathExpr, b: MathExpr, subtract: bool) -> MathExpr {
@@ -832,6 +895,15 @@ impl MathParser<'_> {
                     px: n,
                     percent: 0.0,
                 }))
+            }
+            Token::Delim('-') => {
+                self.pos += 1;
+                let value = self.parse_factor()?;
+                Some(negate_expr(value))
+            }
+            Token::Delim('+') => {
+                self.pos += 1;
+                self.parse_factor()
             }
             other => {
                 let l = parse_length_token(&other)?;
@@ -1683,5 +1755,70 @@ mod tests {
                 other => panic!("{input}: unexpected {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn full_calc_grammar_inside_math_functions_and_env() {
+        let ctx = ResolveContext {
+            viewport_width: 1280.0,
+            ..ResolveContext::default()
+        };
+        assert_eq!(
+            parse_length_value(&toks("max(0px,(100vw - 1200px)/2)"), &ctx),
+            Some(LengthValue::Px(40.0))
+        );
+        let wide = ResolveContext {
+            viewport_width: 1920.0,
+            ..ctx
+        };
+        assert_eq!(
+            parse_length_value(&toks("max(0px,(100vw - 1200px)/2)"), &wide),
+            Some(LengthValue::Px(360.0))
+        );
+        assert_eq!(
+            parse_length_value(&toks("max(0px,(100vw - 2000px)/2)"), &ctx),
+            Some(LengthValue::Px(0.0))
+        );
+        assert_eq!(
+            parse_length_value(&toks("calc(-1*(10px + 2*clamp(4px, 20px, 8px)))"), &ctx),
+            Some(LengthValue::Px(-26.0))
+        );
+        assert_eq!(
+            parse_length_value(&toks("min((100% - 20px)/2, 30px)"), &ctx)
+                .and_then(|v| v.resolve_px(100.0)),
+            Some(30.0)
+        );
+        assert_eq!(
+            parse_length_value(&toks("env(unknown, (20px - 4px)/2)"), &ctx),
+            Some(LengthValue::Px(8.0))
+        );
+        assert_eq!(
+            parse_length_value(&toks("clamp(0px, (100vw - 1200px)/2, 100px)"), &ctx),
+            Some(LengthValue::Px(40.0))
+        );
+        // Unary operators and nested parentheses in calc().
+        assert_eq!(
+            parse_length_value(&toks("calc(10px + -(2px * 3))"), &ctx),
+            Some(LengthValue::Px(4.0))
+        );
+    }
+
+    #[test]
+    fn split_whitespace_handles_component_boundaries() {
+        let t = toks("22px max(var(--g),env(safe-area-inset-right,0px))0 max(var(--g),env(x,0px))");
+        let parts = split_whitespace(&t);
+        assert_eq!(parts.len(), 4, "parts: {parts:?}");
+        assert_eq!(tokens_to_string(parts[0]), "22px");
+        assert_eq!(
+            tokens_to_string(parts[1]),
+            "max(var(--g),env(safe-area-inset-right,0px))"
+        );
+        assert_eq!(tokens_to_string(parts[2]), "0");
+        assert_eq!(tokens_to_string(parts[3]), "max(var(--g),env(x,0px))");
+        let url = toks("url(a.png)no-repeat red");
+        let parts = split_whitespace(&url);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(tokens_to_string(parts[0]), "url(a.png)");
+        assert_eq!(tokens_to_string(parts[1]), "no-repeat");
     }
 }

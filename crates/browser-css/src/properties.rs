@@ -7,8 +7,8 @@ use crate::parser::Declaration;
 use crate::style::*;
 use crate::tokenizer::{Token, tokenize};
 use crate::values::{
-    LengthValue, ResolveContext, parse_color_tokens_with_current, parse_length_value, split_commas,
-    split_whitespace, tokens_to_string, trim_ws,
+    LengthValue, ResolveContext, component_boundary, parse_color_tokens_with_current,
+    parse_length_value, split_commas, split_whitespace, tokens_to_string, trim_ws,
 };
 
 /// CSS-wide keyword.
@@ -1531,21 +1531,34 @@ pub(crate) fn apply_property(
         }
         "text-decoration" => {
             let mut dec = TextDecoration::NONE;
+            let mut recognized = false;
             for part in split_whitespace(value) {
                 if let [Token::Ident(s)] = part {
                     match s.to_ascii_lowercase().as_str() {
                         "none" => {
                             dec = TextDecoration::NONE;
+                            recognized = true;
                             break;
                         }
-                        "underline" => dec.underline = true,
-                        "overline" => dec.overline = true,
-                        "line-through" => dec.line_through = true,
+                        "underline" => {
+                            dec.underline = true;
+                            recognized = true;
+                        }
+                        "overline" => {
+                            dec.overline = true;
+                            recognized = true;
+                        }
+                        "line-through" => {
+                            dec.line_through = true;
+                            recognized = true;
+                        }
                         _ => {}
                     }
                 }
             }
-            inherited.text_decoration = dec;
+            if recognized {
+                inherited.text_decoration = dec;
+            }
         }
         "text-transform" => {
             if let [Token::Ident(s)] = trim_ws(value) {
@@ -1583,7 +1596,9 @@ pub(crate) fn apply_property(
         }
         "cursor" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                inherited.cursor = parse_cursor(&s.to_ascii_lowercase());
+                if let Some(cursor) = parse_cursor(&s.to_ascii_lowercase()) {
+                    inherited.cursor = cursor;
+                }
             }
         }
         // ---- misc box properties ----
@@ -1925,18 +1940,67 @@ pub(crate) fn apply_property(
         }
         "grid-area" => {
             let t = trim_ws(value);
-            if let [Token::Ident(s)] = t {
-                if s.eq_ignore_ascii_case("auto") {
-                    grid.area = None;
-                } else {
-                    grid.area = Some(s.clone());
-                }
-            } else if let Some(first) = split_on_slash(value).first() {
-                if let [Token::Ident(s)] = trim_ws(first) {
-                    if !s.eq_ignore_ascii_case("auto") {
+            if t.is_empty() {
+                return;
+            }
+            let parts = split_on_slash(t);
+            if parts.len() > 4 {
+                return;
+            }
+            if parts.len() == 1 {
+                let part = trim_ws(parts[0]);
+                if let [Token::Ident(s)] = part {
+                    if s.eq_ignore_ascii_case("auto") {
+                        grid.area = None;
+                        grid.row_start = Some(GridLine::Auto);
+                        grid.column_start = Some(GridLine::Auto);
+                        grid.row_end = Some(GridLine::Auto);
+                        grid.column_end = Some(GridLine::Auto);
+                    } else if s.eq_ignore_ascii_case("span") {
+                        // Invalid `span` without a count: ignore declaration.
+                    } else if let Some(line) = parse_grid_line(part) {
+                        // A bare identifier names a grid area; numeric/span
+                        // values are line placements.
+                        if matches!(line, GridLine::Line(_) | GridLine::Span(_)) {
+                            grid.area = None;
+                            grid.row_start = Some(line);
+                            grid.column_start = Some(GridLine::Auto);
+                            grid.row_end = Some(GridLine::Auto);
+                            grid.column_end = Some(GridLine::Auto);
+                        } else {
+                            grid.area = Some(s.clone());
+                            grid.row_start = None;
+                            grid.column_start = None;
+                            grid.row_end = None;
+                            grid.column_end = None;
+                        }
+                    } else {
                         grid.area = Some(s.clone());
+                        grid.row_start = None;
+                        grid.column_start = None;
+                        grid.row_end = None;
+                        grid.column_end = None;
+                    }
+                } else if let Some(line) = parse_grid_line(part) {
+                    grid.area = None;
+                    grid.row_start = Some(line);
+                    grid.column_start = Some(GridLine::Auto);
+                    grid.row_end = Some(GridLine::Auto);
+                    grid.column_end = Some(GridLine::Auto);
+                }
+            } else {
+                let mut parsed: [GridLine; 4] = [GridLine::Auto; 4];
+                for (idx, part) in parts.iter().enumerate() {
+                    match parse_grid_line(part) {
+                        Some(line) => parsed[idx] = line,
+                        None => return,
                     }
                 }
+                grid.area = None;
+                grid.row_start = Some(parsed[0]);
+                grid.column_start = Some(parsed[1]);
+                grid.row_end = Some(parsed[2]);
+                grid.column_end = Some(parsed[3]);
             }
         }
         "grid-column-start" => {
@@ -1961,38 +2025,61 @@ pub(crate) fn apply_property(
         }
         "grid-column" | "grid-row" => {
             let parts = split_on_slash(value);
-            let parse = |p: &[Token]| parse_grid_line(p);
-            let start = parts.first().and_then(|p| parse(p));
-            let end = parts.get(1).and_then(|p| parse(p)).or(Some(GridLine::Auto));
-            if let Some(start) = start {
-                if name == "grid-column" {
-                    grid.column_start = Some(start);
-                    grid.column_end = end;
-                } else {
-                    grid.row_start = Some(start);
-                    grid.row_end = end;
-                }
+            if parts.is_empty() || parts.len() > 2 {
+                return;
+            }
+            let Some(start) = parts.first().and_then(|p| parse_grid_line(p)) else {
+                return;
+            };
+            let end = match parts.get(1) {
+                Some(part) => match parse_grid_line(part) {
+                    Some(line) => line,
+                    None => return,
+                },
+                None => GridLine::Auto,
+            };
+            if name == "grid-column" {
+                grid.column_start = Some(start);
+                grid.column_end = Some(end);
+            } else {
+                grid.row_start = Some(start);
+                grid.row_end = Some(end);
             }
         }
         "grid-auto-flow" => {
             let mut column = false;
             let mut dense = false;
+            let mut valid = true;
+            let mut any = false;
             for part in split_whitespace(value) {
                 if let [Token::Ident(s)] = part {
                     match s.to_ascii_lowercase().as_str() {
-                        "row" => column = false,
-                        "column" => column = true,
-                        "dense" => dense = true,
-                        _ => {}
+                        "row" => {
+                            column = false;
+                            any = true;
+                        }
+                        "column" => {
+                            column = true;
+                            any = true;
+                        }
+                        "dense" => {
+                            dense = true;
+                            any = true;
+                        }
+                        _ => valid = false,
                     }
+                } else {
+                    valid = false;
                 }
             }
-            grid.auto_flow = match (column, dense) {
-                (false, false) => GridAutoFlow::Row,
-                (true, false) => GridAutoFlow::Column,
-                (false, true) => GridAutoFlow::RowDense,
-                (true, true) => GridAutoFlow::ColumnDense,
-            };
+            if valid && any {
+                grid.auto_flow = match (column, dense) {
+                    (false, false) => GridAutoFlow::Row,
+                    (true, false) => GridAutoFlow::Column,
+                    (false, true) => GridAutoFlow::RowDense,
+                    (true, true) => GridAutoFlow::ColumnDense,
+                };
+            }
         }
         // Known but unimplemented properties are ignored.
         _ => {}
@@ -2518,28 +2605,46 @@ fn split_background_components(toks: &[Token]) -> (Vec<Vec<Token>>, Option<usize
     let mut cur: Vec<Token> = Vec::new();
     let mut depth = 0i32;
     let mut slash_idx = None;
+    let mut prev: Option<&Token> = None;
     for t in toks {
+        if depth <= 0 && !cur.is_empty() {
+            if let Some(p) = prev {
+                if component_boundary(p, t) {
+                    comps.push(std::mem::take(&mut cur));
+                    prev = None;
+                }
+            }
+        }
         match t {
             Token::Function(_) | Token::LParen | Token::LBracket => {
                 depth += 1;
                 cur.push(t.clone());
+                prev = Some(t);
             }
             Token::RParen | Token::RBracket => {
                 depth = (depth - 1).max(0);
                 cur.push(t.clone());
+                prev = Some(t);
             }
             Token::Whitespace if depth <= 0 => {
                 if !cur.is_empty() {
                     comps.push(std::mem::take(&mut cur));
                 }
+                prev = None;
             }
             Token::Delim('/') if depth <= 0 => {
                 if !cur.is_empty() {
                     comps.push(std::mem::take(&mut cur));
                 }
                 slash_idx = Some(comps.len());
+                prev = None;
             }
-            _ => cur.push(t.clone()),
+            _ => {
+                cur.push(t.clone());
+                if !matches!(t, Token::Whitespace) {
+                    prev = Some(t);
+                }
+            }
         }
     }
     if !cur.is_empty() {
@@ -2574,96 +2679,111 @@ fn parse_background_shorthand(
         let before_end = slash.unwrap_or(comps.len());
         let mut mut_pos: Vec<&[Token]> = Vec::new();
         let mut layer_image = None;
+        let mut recognized = false;
         for comp in &comps[..before_end] {
             let part = &comp[..];
             if let Some(r) = parse_repeat_token(part) {
                 parsed.repeat = r;
+                recognized = true;
                 continue;
             }
             if let Some(c) = parse_color_value(part, current_color) {
                 parsed.color = c;
+                recognized = true;
                 continue;
             }
             if let Some(img) = parse_background_image(part, ctx, current_color, base) {
                 parsed.legacy_image = Some(legacy_image_string(part, &img));
                 layer_image = Some(img);
+                recognized = true;
                 continue;
             }
             if let [Token::Ident(s)] = trim_ws(part) {
                 if s.eq_ignore_ascii_case("none") {
+                    recognized = true;
                     continue;
                 }
             }
             if parse_pos_term(part, ctx).is_some() {
                 mut_pos.push(part);
+                recognized = true;
                 continue;
             }
+            return None;
+        }
+        if !recognized {
+            return None;
         }
         if !mut_pos.is_empty() {
-            if let Some((x, y)) = parse_bg_position_parts(&mut_pos, ctx) {
-                parsed.position = BackgroundPosition { x, y };
-            }
+            let (x, y) = parse_bg_position_parts(&mut_pos, ctx)?;
+            parsed.position = BackgroundPosition { x, y };
         }
         if let Some(slash_idx) = slash {
             let after = &comps[slash_idx..];
-            if !after.is_empty() {
-                let first = &after[0][..];
-                if parse_bg_size_value(first, ctx).is_some() {
-                    let is_keyword = matches!(
-                        trim_ws(first),
-                        [Token::Ident(s)]
-                            if s.eq_ignore_ascii_case("cover") || s.eq_ignore_ascii_case("contain")
-                    );
-                    if is_keyword {
-                        parsed.size = parse_background_size(first, ctx)?;
-                    } else if after.len() >= 2 && parse_bg_size_value(&after[1][..], ctx).is_some()
-                    {
-                        let w = parse_bg_size_value(first, ctx)?;
-                        let h = parse_bg_size_value(&after[1][..], ctx)?;
-                        parsed.size = BackgroundSize::Explicit(w, h);
-                        for comp in &after[2..] {
-                            parse_bg_shorthand_component(
-                                &comp[..],
-                                ctx,
-                                current_color,
-                                base,
-                                &mut parsed,
-                                &mut layer_image,
-                            );
+            if after.is_empty() {
+                return None;
+            }
+            let first = &after[0][..];
+            if parse_bg_size_value(first, ctx).is_some() {
+                let is_keyword = matches!(
+                    trim_ws(first),
+                    [Token::Ident(s)]
+                        if s.eq_ignore_ascii_case("cover") || s.eq_ignore_ascii_case("contain")
+                );
+                if is_keyword {
+                    parsed.size = parse_background_size(first, ctx)?;
+                } else if after.len() >= 2 && parse_bg_size_value(&after[1][..], ctx).is_some() {
+                    let w = parse_bg_size_value(first, ctx)?;
+                    let h = parse_bg_size_value(&after[1][..], ctx)?;
+                    parsed.size = BackgroundSize::Explicit(w, h);
+                    for comp in &after[2..] {
+                        if !parse_bg_shorthand_component(
+                            &comp[..],
+                            ctx,
+                            current_color,
+                            base,
+                            &mut parsed,
+                            &mut layer_image,
+                        ) {
+                            return None;
                         }
-                        if let Some(img) = layer_image.take() {
-                            parsed.layers.push(img);
-                        }
-                        continue;
+                    }
+                    if let Some(img) = layer_image.take() {
+                        parsed.layers.push(img);
+                    }
+                    continue;
+                } else {
+                    let w = parse_bg_size_value(first, ctx)?;
+                    parsed.size = if matches!(w, LengthValue::Auto) {
+                        BackgroundSize::Auto
                     } else {
-                        let w = parse_bg_size_value(first, ctx)?;
-                        parsed.size = if matches!(w, LengthValue::Auto) {
-                            BackgroundSize::Auto
-                        } else {
-                            BackgroundSize::Explicit(w, LengthValue::Auto)
-                        };
+                        BackgroundSize::Explicit(w, LengthValue::Auto)
+                    };
+                }
+                for comp in &after[1..] {
+                    if !parse_bg_shorthand_component(
+                        &comp[..],
+                        ctx,
+                        current_color,
+                        base,
+                        &mut parsed,
+                        &mut layer_image,
+                    ) {
+                        return None;
                     }
-                    for comp in &after[1..] {
-                        parse_bg_shorthand_component(
-                            &comp[..],
-                            ctx,
-                            current_color,
-                            base,
-                            &mut parsed,
-                            &mut layer_image,
-                        );
-                    }
-                } else if let Some(sz) = parse_background_size(first, ctx) {
-                    parsed.size = sz;
-                    for comp in &after[1..] {
-                        parse_bg_shorthand_component(
-                            &comp[..],
-                            ctx,
-                            current_color,
-                            base,
-                            &mut parsed,
-                            &mut layer_image,
-                        );
+                }
+            } else {
+                parsed.size = parse_background_size(first, ctx)?;
+                for comp in &after[1..] {
+                    if !parse_bg_shorthand_component(
+                        &comp[..],
+                        ctx,
+                        current_color,
+                        base,
+                        &mut parsed,
+                        &mut layer_image,
+                    ) {
+                        return None;
                     }
                 }
             }
@@ -2682,28 +2802,30 @@ fn parse_bg_shorthand_component(
     base: Option<&str>,
     parsed: &mut ParsedBackgroundShorthand,
     layer_image: &mut Option<BackgroundImage>,
-) {
+) -> bool {
     if let Some(r) = parse_repeat_token(part) {
         parsed.repeat = r;
-        return;
+        return true;
     }
     if let Some(c) = parse_color_value(part, current_color) {
         parsed.color = c;
-        return;
+        return true;
     }
     if let Some(img) = parse_background_image(part, ctx, current_color, base) {
         parsed.legacy_image = Some(legacy_image_string(part, &img));
         *layer_image = Some(img);
-        return;
+        return true;
     }
     if let [Token::Ident(s)] = trim_ws(part) {
         if s.eq_ignore_ascii_case("none") {
-            return;
+            return true;
         }
     }
     if let Some((v, _)) = parse_pos_term(part, ctx) {
         let _ = v;
+        return true;
     }
+    false
 }
 
 fn legacy_image_string(toks: &[Token], image: &BackgroundImage) -> String {
@@ -3140,8 +3262,9 @@ fn parse_list_style_type(toks: &[Token]) -> Option<ListStyleType> {
     })
 }
 
-fn parse_cursor(s: &str) -> Cursor {
-    match s {
+fn parse_cursor(s: &str) -> Option<Cursor> {
+    Some(match s {
+        "auto" => Cursor::Auto,
         "default" => Cursor::Default,
         "pointer" => Cursor::Pointer,
         "text" => Cursor::Text,
@@ -3154,8 +3277,8 @@ fn parse_cursor(s: &str) -> Cursor {
         "grabbing" => Cursor::Grabbing,
         "progress" => Cursor::Progress,
         "vertical-text" => Cursor::VerticalText,
-        _ => Cursor::Auto,
-    }
+        _ => return None,
+    })
 }
 
 fn split_on_slash(toks: &[Token]) -> Vec<&[Token]> {
@@ -3223,7 +3346,11 @@ fn apply_flex_shorthand(toks: &[Token], flex: &mut FlexStyle, ctx: &ResolveConte
     if parts.len() > idx && basis.is_none() {
         if let Some(v) = parse_len_sizing(parts[idx], ctx) {
             basis = Some(v);
+            idx += 1;
         }
+    }
+    if idx != parts.len() || (grow.is_none() && basis.is_none()) {
+        return;
     }
     if let Some(g) = grow {
         flex.grow = g;
@@ -3366,9 +3493,10 @@ pub(crate) fn apply_font_shorthand(
             line_height: size * 1.2,
             ..*ctx
         };
-        if let Some(lh) = parse_line_height(&toks[lh_start..lh_end], size, &lh_ctx) {
-            line_height = lh;
-        }
+        let Some(lh) = parse_line_height(&toks[lh_start..lh_end], size, &lh_ctx) else {
+            return;
+        };
+        line_height = lh;
         pos = skip_ws(toks, lh_end);
     }
     let family = match parse_font_family(&toks[pos..]) {

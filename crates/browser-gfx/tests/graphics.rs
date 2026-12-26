@@ -851,6 +851,43 @@ fn decodes_simple_svg() {
 
 #[cfg(feature = "svg")]
 #[test]
+fn svg_text_renders_with_system_fonts() {
+    let mut db = resvg::usvg::fontdb::Database::new();
+    db.load_system_fonts();
+    if db.is_empty() {
+        // Headless CI hosts without fonts still exercise parsing; hosts with
+        // fonts verify that <text> produces visible pixels.
+        return;
+    }
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="140" height="48"><rect width="140" height="48" fill="#ffffff"/><text x="4" y="36" font-family="sans-serif, Arial" font-size="32" fill="#000000">BLOOD</text></svg>"##;
+    let image = decode_svg(svg, None, None).unwrap();
+    assert_eq!((image.width, image.height), (140, 48));
+    let dark = image
+        .pixels
+        .chunks_exact(4)
+        .filter(|p| p[0] < 128 && p[1] < 128 && p[2] < 128 && p[3] > 200)
+        .count();
+    assert!(
+        dark > 40,
+        "SVG <text> rendered no visible glyph pixels: {dark}"
+    );
+
+    // Wordmark-like markup: no font-family, currentColor fill, and textLength.
+    let wordmark = br##"<svg xmlns="http://www.w3.org/2000/svg" width="140" height="48" viewBox="0 0 1000 400"><text x="0" y="350" textLength="1000" lengthAdjust="spacingAndGlyphs" font-size="404" fill="currentColor">BLOOD</text></svg>"##;
+    let image = decode_svg(wordmark, None, None).unwrap();
+    let dark = image
+        .pixels
+        .chunks_exact(4)
+        .filter(|p| p[0] < 128 && p[1] < 128 && p[2] < 128 && p[3] > 200)
+        .count();
+    assert!(
+        dark > 40,
+        "wordmark-style SVG <text> rendered no visible glyph pixels: {dark}"
+    );
+}
+
+#[cfg(feature = "svg")]
+#[test]
 fn svg_does_not_load_external_file_hrefs() {
     // Write a green PNG and reference it via a local path. Untrusted SVG must
     // not read host files, so the <image> is skipped and the output stays

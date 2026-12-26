@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use browser_common::Rect;
 
-use browser_css::{ComputedStyle, Overflow, TextAlign, TextOverflow};
+use browser_css::{ComputedStyle, Overflow, Position, TextAlign, TextOverflow};
 
 use crate::TextFragment;
 use crate::boxtree::BoxId;
@@ -110,6 +110,7 @@ impl<'a> LayoutState<'a> {
         let indent = resolve_len(&style.inherited.text_indent, cw).unwrap_or(0.0);
         let mut ls = LineState::new(cy, left + indent, right, strut_ascent, strut_descent);
         let mut last_baseline: Option<f32> = None;
+        let mut deferred_abs: Vec<(PendingAbs, BoxId)> = Vec::new();
 
         for tok in tokens {
             match tok {
@@ -122,6 +123,8 @@ impl<'a> LayoutState<'a> {
                     };
                     if fixed {
                         self.pending_fixed.push(p);
+                    } else if let Some(container) = self.nearest_positioned_inline(&ls.open) {
+                        deferred_abs.push((p, container));
                     } else {
                         self.pending_abs.push(p);
                     }
@@ -206,8 +209,43 @@ impl<'a> LayoutState<'a> {
             let (_, base, _reopen) = self.finish_inline_line(&style, &mut ls, false);
             last_baseline = Some(base);
         }
+        // Absolute descendants of a positioned inline are resolved against the
+        // union of that inline element's line fragments, which is only known
+        // after every line has been laid out. If the inline produced no
+        // fragment, fall back to the enclosing block's pending list.
+        for (p, container) in deferred_abs {
+            if let Some(cb) = self.inline_containing_rect(container) {
+                self.layout_abs(p, cb, false);
+            } else {
+                self.pending_abs.push(p);
+            }
+        }
         let h = (ls.y - cy).max(0.0);
         (h, last_baseline)
+    }
+
+    fn nearest_positioned_inline(&self, open: &[OpenBox]) -> Option<BoxId> {
+        open.iter().rev().find_map(|open_box| {
+            let style = &self.boxes.get(open_box.box_id as usize)?.style;
+            (!matches!(style.position(), Position::Static) || style.has_transform())
+                .then_some(open_box.box_id)
+        })
+    }
+
+    fn inline_containing_rect(&self, box_id: BoxId) -> Option<Rect> {
+        let b = self.boxes.get(box_id as usize)?;
+        let mut union: Option<Rect> = None;
+        for fragment in &b.inline_fragments {
+            union = Some(match union {
+                Some(prev) => prev.union(*fragment),
+                None => *fragment,
+            });
+        }
+        if union.is_none() && b.rect.width > 0.0 && b.rect.height > 0.0 {
+            Some(b.rect)
+        } else {
+            union
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -10,7 +10,8 @@
 //!   `font_style`, `line_height`, `text_align`, `text_indent`, `white_space`,
 //!   `letter_spacing`, `word_spacing`, `text_decoration`, `text_transform`,
 //!   `visibility`, `list_style_type`, `cursor`, and `custom_props` (`--*`
-//!   declarations, stored in a copy-on-write `Arc` shared across descendants).
+//!   declarations, stored in a persistent parent-chained [`CustomProps`]
+//!   allocation shared across descendants without full-map clones).
 //! - [`BoxModelStyle`]: `display`, `position`, `float`, `clear`, sizing,
 //!   margins/paddings/borders/radius, insets, `box_sizing`, `overflow_x/y`,
 //!   `z_index`, `opacity`, `background_color`, `background_image`,
@@ -692,6 +693,147 @@ impl Default for EdgeStyles {
     }
 }
 
+/// Persistent, copy-on-write custom-property storage.
+///
+/// Each element that actually changes a custom property allocates one small
+/// node containing only its own overrides (and tombstones for `initial`) and
+/// points at the inherited parent node. Elements that do not declare custom
+/// properties share the parent's `Arc` unchanged, so large inherited maps are
+/// never cloned per element. Lookups walk the ancestor chain, whose depth is
+/// bounded by the DOM depth rather than the number of properties.
+#[derive(Clone, Debug, Default)]
+pub struct CustomProps {
+    parent: Option<Arc<CustomProps>>,
+    /// `Some(tokens)` is an override; `None` is a tombstone that hides an
+    /// inherited value (used by unregistered `initial` and registered
+    /// `inherits:false` resets).
+    overrides: FxHashMap<String, Option<Vec<Token>>>,
+}
+
+impl CustomProps {
+    /// Create a node inheriting from `parent` with the given overrides.
+    pub fn new(
+        parent: Option<Arc<Self>>,
+        overrides: FxHashMap<String, Option<Vec<Token>>>,
+    ) -> Self {
+        Self { parent, overrides }
+    }
+
+    /// Look up the effective raw token value for `name`.
+    pub fn get(&self, name: &str) -> Option<&[Token]> {
+        let mut current = Some(self);
+        while let Some(node) = current {
+            if let Some(value) = node.overrides.get(name) {
+                return value.as_deref();
+            }
+            current = node.parent.as_deref();
+        }
+        None
+    }
+
+    /// Parent node in the inheritance chain, if any.
+    pub fn parent(&self) -> Option<&Arc<Self>> {
+        self.parent.as_ref()
+    }
+
+    /// Number of overrides (including tombstones) on this node.
+    pub fn overrides_len(&self) -> usize {
+        self.overrides.len()
+    }
+
+    /// Whether this chain has no effective custom properties.
+    pub fn is_empty(&self) -> bool {
+        let mut current = Some(self);
+        while let Some(node) = current {
+            for name in node.overrides.keys() {
+                if self.get(name).is_some() {
+                    return false;
+                }
+            }
+            current = node.parent.as_deref();
+        }
+        true
+    }
+
+    fn own_estimated_bytes(&self) -> usize {
+        let map_slots = self
+            .overrides
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(String, Option<Vec<Token>>)>());
+        let entries = self
+            .overrides
+            .iter()
+            .map(|(k, v)| {
+                k.capacity().saturating_add(v.as_ref().map_or(0, |tokens| {
+                    tokens
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Token>())
+                }))
+            })
+            .sum::<usize>();
+        std::mem::size_of::<Self>()
+            .saturating_add(map_slots)
+            .saturating_add(entries)
+    }
+
+    /// Estimated retained bytes for this node and its ancestor chain.
+    pub fn estimated_bytes(&self) -> usize {
+        let mut total = 0usize;
+        let mut current = Some(self);
+        while let Some(node) = current {
+            total = total.saturating_add(node.own_estimated_bytes());
+            current = node.parent.as_deref();
+        }
+        total
+    }
+
+    fn effective_eq(&self, other: &Self) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        if self
+            .parent
+            .as_ref()
+            .zip(other.parent.as_ref())
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+            && self.overrides == other.overrides
+        {
+            return true;
+        }
+        // Compare every key that can possibly exist in either chain.
+        for node in self.ancestors() {
+            for name in node.overrides.keys() {
+                if self.get(name) != other.get(name) {
+                    return false;
+                }
+            }
+        }
+        for node in other.ancestors() {
+            for name in node.overrides.keys() {
+                if self.get(name) != other.get(name) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn ancestors(&self) -> impl Iterator<Item = &Self> {
+        let mut current = Some(self);
+        std::iter::from_fn(move || {
+            let node = current?;
+            current = node.parent.as_deref();
+            Some(node)
+        })
+    }
+}
+
+impl PartialEq for CustomProps {
+    fn eq(&self, other: &Self) -> bool {
+        self.effective_eq(other)
+    }
+}
+
 /// Inherited style group (shared via `Arc` whenever unchanged from parent).
 #[derive(Clone, Debug)]
 pub struct InheritedStyle {
@@ -714,14 +856,14 @@ pub struct InheritedStyle {
     pub cursor: Cursor,
     /// Raw (unexpanded) custom property values, inherited down the tree.
     ///
-    /// Shared immutably via `Arc` and copied on write only by elements that
-    /// declare or remove custom properties. This avoids cloning the entire
-    /// map (often thousands of entries) for every descendant element.
-    pub custom_props: Arc<FxHashMap<String, Vec<Token>>>,
+    /// Persistent shared storage: elements without custom declarations reuse
+    /// the parent `Arc`; elements with declarations append a small override
+    /// node instead of cloning the full inherited map.
+    pub custom_props: Arc<CustomProps>,
 }
 
-static EMPTY_CUSTOM_PROPS: LazyLock<Arc<FxHashMap<String, Vec<Token>>>> =
-    LazyLock::new(|| Arc::new(FxHashMap::default()));
+static EMPTY_CUSTOM_PROPS: LazyLock<Arc<CustomProps>> =
+    LazyLock::new(|| Arc::new(CustomProps::default()));
 
 impl PartialEq for InheritedStyle {
     fn eq(&self, other: &Self) -> bool {
@@ -1173,12 +1315,7 @@ impl MemoryUsage for ComputedStyle {
             + std::mem::size_of::<FlexStyle>()
             + std::mem::size_of::<GridStyle>();
         if !self.inherited.custom_props.is_empty() {
-            n += self
-                .inherited
-                .custom_props
-                .iter()
-                .map(|(k, v)| k.len() + v.len() * std::mem::size_of::<Token>())
-                .sum::<usize>();
+            n = n.saturating_add(self.inherited.custom_props.estimated_bytes());
         }
         n
     }
@@ -1198,7 +1335,7 @@ pub const MAX_VAR_DEPTH: u32 = 32;
 /// declaration is invalid at computed-value time.
 pub fn expand_vars(
     toks: &[Token],
-    custom: &FxHashMap<String, Vec<Token>>,
+    custom: &CustomProps,
     stack: &mut Vec<String>,
     depth: u32,
 ) -> Option<Vec<Token>> {
@@ -1260,7 +1397,7 @@ pub fn expand_vars(
 
 fn expand_fallback(
     fallback: Option<&[Token]>,
-    custom: &FxHashMap<String, Vec<Token>>,
+    custom: &CustomProps,
     stack: &mut Vec<String>,
     depth: u32,
     out: &mut Vec<Token>,
@@ -1346,7 +1483,13 @@ fn tier_for(origin: Origin, important: bool) -> u8 {
     }
 }
 
-type PropMap = FxHashMap<String, (Priority, Vec<Token>, Option<String>)>;
+/// Per-property cascade candidates sorted from highest to lowest priority.
+///
+/// Keeping all candidates (not just the raw-priority winner) lets the style
+/// resolver fall back to an earlier valid declaration when a higher-priority
+/// declaration is syntactically invalid for the property, as CSS requires
+/// parse-time invalid declarations to be ignored before the cascade.
+type PropMap = FxHashMap<String, Vec<(Priority, Vec<Token>, Option<String>)>>;
 
 #[derive(Clone, Copy, Debug)]
 struct Candidate {
@@ -1490,19 +1633,14 @@ fn insert_decl(
     value: Vec<Token>,
     source_base: Option<&str>,
 ) {
-    match map.get_mut(name) {
-        Some(existing) => {
-            if priority >= existing.0 {
-                *existing = (priority, value, source_base.map(str::to_string));
-            }
-        }
-        None => {
-            map.insert(
-                name.to_string(),
-                (priority, value, source_base.map(str::to_string)),
-            );
-        }
-    }
+    let entries = map.entry(name.to_string()).or_default();
+    // A later declaration at the exact same priority replaces the earlier one.
+    entries.retain(|entry| entry.0 != priority);
+    let pos = entries
+        .iter()
+        .position(|entry| priority > entry.0)
+        .unwrap_or(entries.len());
+    entries.insert(pos, (priority, value, source_base.map(str::to_string)));
 }
 
 fn cascade_element(
@@ -1803,12 +1941,12 @@ fn custom_wide(raw: &[Token]) -> Option<CustomWide> {
 }
 
 fn record_custom_change(
-    current: &FxHashMap<String, Vec<Token>>,
+    current: &CustomProps,
     changes: &mut Vec<(String, Option<Vec<Token>>)>,
     name: &str,
     desired: Option<&[Token]>,
 ) {
-    let existing = current.get(name).map(Vec::as_slice);
+    let existing = current.get(name);
     let same = match (existing, desired) {
         (None, None) => true,
         (Some(a), Some(b)) => trim_ws(a) == trim_ws(b),
@@ -1843,34 +1981,39 @@ fn compute_style_from_decls(
     let custom_decls: Vec<(&str, &[Token])> = prop_map
         .iter()
         .filter(|(name, _)| name.starts_with("--"))
-        .map(|(name, (_, raw, _))| (name.as_str(), raw.as_slice()))
+        .filter_map(|(name, entries)| {
+            entries
+                .first()
+                .map(|(_, raw, _)| (name.as_str(), raw.as_slice()))
+        })
         .collect();
     if !custom_decls.is_empty() || !registrations.is_empty() {
         let mut changes: Vec<(String, Option<Vec<Token>>)> = Vec::new();
         for registration in registrations.iter() {
             let name = registration.name.as_str();
-            let current = inherited.custom_props.get(name).map(Vec::as_slice);
-            let desired: Option<&[Token]> = match prop_map.get(name) {
-                Some((_, raw, _)) => match custom_wide(raw) {
-                    Some(CustomWide::Initial) => Some(&registration.initial_value),
-                    Some(CustomWide::Inherit) => current.or(Some(&registration.initial_value)),
-                    Some(CustomWide::Unset) => {
+            let current = inherited.custom_props.get(name);
+            let desired: Option<&[Token]> =
+                match prop_map.get(name).and_then(|entries| entries.first()) {
+                    Some((_, raw, _)) => match custom_wide(raw) {
+                        Some(CustomWide::Initial) => Some(&registration.initial_value),
+                        Some(CustomWide::Inherit) => current.or(Some(&registration.initial_value)),
+                        Some(CustomWide::Unset) => {
+                            if registration.inherits {
+                                current.or(Some(&registration.initial_value))
+                            } else {
+                                Some(&registration.initial_value)
+                            }
+                        }
+                        None => Some(trim_ws(raw)),
+                    },
+                    None => {
                         if registration.inherits {
                             current.or(Some(&registration.initial_value))
                         } else {
                             Some(&registration.initial_value)
                         }
                     }
-                    None => Some(trim_ws(raw)),
-                },
-                None => {
-                    if registration.inherits {
-                        current.or(Some(&registration.initial_value))
-                    } else {
-                        Some(&registration.initial_value)
-                    }
-                }
-            };
+                };
             record_custom_change(&inherited.custom_props, &mut changes, name, desired);
         }
         for (name, raw) in custom_decls {
@@ -1891,17 +2034,14 @@ fn compute_style_from_decls(
             }
         }
         if !changes.is_empty() {
-            let map = Arc::make_mut(&mut inherited.custom_props);
+            let mut overrides: FxHashMap<String, Option<Vec<Token>>> = FxHashMap::default();
             for (name, value) in changes {
-                match value {
-                    Some(value) => {
-                        map.insert(name, value);
-                    }
-                    None => {
-                        map.remove(&name);
-                    }
-                }
+                overrides.insert(name, value);
             }
+            inherited.custom_props = Arc::new(CustomProps::new(
+                Some(Arc::clone(&inherited.custom_props)),
+                overrides,
+            ));
         }
     }
 
@@ -1909,26 +2049,32 @@ fn compute_style_from_decls(
     // Keep priorities so shorthands/longhands apply in cascade order. Borrow the
     // shared custom property map directly (no second clone).
     let mut resolved: Vec<(Priority, &str, Vec<Token>, Option<&str>)> = Vec::new();
-    for (name, (priority, raw, base)) in prop_map {
+    for (name, entries) in prop_map {
         if name.starts_with("--") {
             continue;
         }
-        let raw = trim_ws(raw);
-        // CSS-wide keywords must be preserved for property handling.
-        if matches!(raw, [Token::Ident(s)] if matches!(s.to_ascii_lowercase().as_str(), "inherit" | "initial" | "unset" | "revert"))
-        {
-            resolved.push((*priority, name.as_str(), raw.to_vec(), base.as_deref()));
-            continue;
-        }
-        match expand_vars(raw, inherited.custom_props.as_ref(), &mut Vec::new(), 0) {
-            Some(v) => {
-                let v = trim_ws(&v).to_vec();
-                if !v.is_empty() {
-                    resolved.push((*priority, name.as_str(), v, base.as_deref()));
-                }
+        for (priority, raw, base) in entries {
+            let raw = trim_ws(raw);
+            // CSS-wide keywords must be preserved for property handling.
+            if matches!(raw, [Token::Ident(s)] if matches!(s.to_ascii_lowercase().as_str(), "inherit" | "initial" | "unset" | "revert"))
+            {
+                resolved.push((*priority, name.as_str(), raw.to_vec(), base.as_deref()));
+                continue;
             }
-            None => {
-                // Invalid at computed-value time: declaration ignored.
+            match expand_vars(raw, inherited.custom_props.as_ref(), &mut Vec::new(), 0) {
+                Some(v) => {
+                    let v = trim_ws(&v).to_vec();
+                    if !v.is_empty() {
+                        resolved.push((*priority, name.as_str(), v, base.as_deref()));
+                    }
+                }
+                None => {
+                    // Invalid at computed-value time: this winning declaration
+                    // makes the property unset rather than falling back to a
+                    // lower-priority declaration. Entries are ordered highest
+                    // priority first, so stop examining this property.
+                    break;
+                }
             }
         }
     }
@@ -2231,13 +2377,13 @@ impl StyleTree {
                     .iter()
                     .map(|s| s.len() + std::mem::size_of::<String>())
                     .sum::<usize>();
-                if sc.insert(Arc::as_ptr(&style.inherited.custom_props) as usize) {
-                    n += style
-                        .inherited
-                        .custom_props
-                        .iter()
-                        .map(|(k, v)| k.len() + v.len() * std::mem::size_of::<Token>())
-                        .sum::<usize>();
+                let mut custom_node = Some(Arc::clone(&style.inherited.custom_props));
+                while let Some(node) = custom_node {
+                    if !sc.insert(Arc::as_ptr(&node) as usize) {
+                        break;
+                    }
+                    n = n.saturating_add(node.own_estimated_bytes());
+                    custom_node = node.parent().cloned();
                 }
             }
             if sb.insert(Arc::as_ptr(&style.box_model) as usize) {

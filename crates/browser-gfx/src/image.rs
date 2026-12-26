@@ -3,6 +3,8 @@
 
 use std::collections::VecDeque;
 use std::io::Cursor;
+#[cfg(feature = "svg")]
+use std::sync::{Arc, LazyLock};
 
 use browser_common::{ImageId, MemoryUsage};
 use image::{ImageReader, Limits};
@@ -158,12 +160,83 @@ fn check_dimensions(width: u32, height: u32) -> Result<(), GfxError> {
     Ok(())
 }
 
+/// Cached system font database used for SVG `<text>` rendering.
+///
+/// Scanning system fonts is relatively expensive, so the database is built at
+/// most once per process and shared across all SVG decodes. SVG text currently
+/// uses installed system fonts (plus generic family fallbacks); web fonts
+/// registered with the page's text engine are not visible to this decoder.
+#[cfg(feature = "svg")]
+fn svg_font_db() -> Arc<resvg::usvg::fontdb::Database> {
+    static DB: LazyLock<Arc<resvg::usvg::fontdb::Database>> = LazyLock::new(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        configure_svg_font_families(&mut db);
+        Arc::new(db)
+    });
+    Arc::clone(&DB)
+}
+
+#[cfg(feature = "svg")]
+fn configure_svg_font_families(db: &mut resvg::usvg::fontdb::Database) {
+    use resvg::usvg::fontdb::Family;
+    let has_family = |db: &resvg::usvg::fontdb::Database, name: &str| {
+        db.faces().any(|face| {
+            face.families
+                .iter()
+                .any(|(family, _)| family.eq_ignore_ascii_case(name))
+        })
+    };
+    let preferred = [
+        "DejaVu Sans",
+        "Liberation Sans",
+        "Arial",
+        "FreeSans",
+        "Noto Sans",
+        "Helvetica",
+    ];
+    let fallback = preferred
+        .iter()
+        .copied()
+        .find(|name| has_family(db, name))
+        .map(str::to_string)
+        .or_else(|| {
+            db.faces()
+                .find_map(|face| face.families.first().map(|(name, _)| name.to_string()))
+        });
+    let Some(fallback) = fallback else {
+        return;
+    };
+    for family in [
+        Family::Serif,
+        Family::SansSerif,
+        Family::Monospace,
+        Family::Cursive,
+        Family::Fantasy,
+    ] {
+        let current = db.family_name(&family).to_string();
+        if has_family(db, &current) {
+            continue;
+        }
+        match family {
+            Family::Serif => db.set_serif_family(fallback.clone()),
+            Family::SansSerif => db.set_sans_serif_family(fallback.clone()),
+            Family::Monospace => db.set_monospace_family(fallback.clone()),
+            Family::Cursive => db.set_cursive_family(fallback.clone()),
+            Family::Fantasy => db.set_fantasy_family(fallback.clone()),
+            Family::Name(_) => {}
+        }
+    }
+}
+
 /// Rasterize SVG bytes to straight RGBA8.
 ///
 /// The intrinsic SVG size is used unless `max_width`/`max_height` require
 /// downscaling (aspect ratio is preserved). Rendered dimensions are clamped by
 /// the same [`MAX_IMAGE_DIMENSION`] / [`MAX_IMAGE_BYTES`] limits as raster
-/// images. With the `svg` feature disabled this returns
+/// images. `<text>` elements are rendered using installed system fonts (see
+/// [`svg_font_db`]); registered web fonts are not currently passed to the SVG
+/// decoder. With the `svg` feature disabled this returns
 /// [`GfxError::Unsupported`].
 #[cfg(feature = "svg")]
 pub fn decode_svg(
@@ -175,10 +248,12 @@ pub fn decode_svg(
         return Err(GfxError::Decode("empty SVG data".into()));
     }
     let options = resvg::usvg::Options::default();
+    let font_resolver = resvg::usvg::FontdbResolver::new(svg_font_db);
     let mut resolvers = resvg::usvg::Resolvers::default();
     // Never resolve external file paths or URLs from untrusted SVG content;
     // embedded `data:` images remain supported by the default data resolver.
     resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
+    resolvers.font = &font_resolver;
     let tree = resvg::usvg::Tree::from_data(bytes, &options, &resolvers)
         .map_err(|e| GfxError::Decode(e.to_string()))?;
     let size = tree.size();

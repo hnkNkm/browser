@@ -454,10 +454,11 @@ impl<'a> BoxTreeBuilder<'a> {
             return None;
         }
         let pstyle = self.styles.get_pseudo(node, pe).cloned()?;
-        let display = pstyle.display();
-        if matches!(display, Display::None) {
+        let raw_display = pstyle.display();
+        if matches!(raw_display, Display::None) {
             return None;
         }
+        let display = effective_element_display(&pstyle, raw_display);
         let content_text = self.resolve_content(node, pstyle.content())?;
         let pseudo_id = self.alloc(node, BoxKind::Pseudo(pe), Arc::clone(&pstyle), display)?;
         let host_tag = self
@@ -1198,53 +1199,57 @@ impl<'a> BoxTreeBuilder<'a> {
     }
 }
 
-impl crate::LayoutTree {
-    /// Whether `box_id` escapes the overflow clip of ancestor `clip_box`.
-    ///
-    /// An absolutely positioned box is clipped only when its containing block
-    /// is `clip_box` or a descendant of it; a fixed box always uses the
-    /// viewport as its containing block and escapes ancestor overflow clips.
-    pub(crate) fn box_escapes_clip(&self, clip_box: BoxId, box_id: BoxId) -> bool {
-        if clip_box == box_id {
-            return false;
-        }
-        let Some(b) = self.boxes.get(box_id as usize) else {
-            return false;
-        };
-        match b.style.position() {
-            Position::Fixed => true,
-            Position::Absolute => {
-                let mut current = b.parent;
-                let mut guard = 0usize;
-                while let Some(p) = current {
-                    guard += 1;
-                    if guard > 1024 {
-                        return true;
-                    }
-                    let Some(pb) = self.boxes.get(p as usize) else {
-                        return true;
-                    };
-                    if !matches!(pb.style.position(), Position::Static) {
-                        let mut ancestor = Some(p);
-                        let mut walk = 0usize;
-                        while let Some(a) = ancestor {
-                            if a == clip_box {
-                                return false;
-                            }
-                            walk += 1;
-                            if walk > 1024 {
-                                break;
-                            }
-                            ancestor = self.boxes.get(a as usize).and_then(|x| x.parent);
-                        }
-                        return true;
-                    }
-                    current = pb.parent;
+/// Whether `box_id` escapes the overflow clip of ancestor `clip_box`.
+///
+/// An absolutely positioned box is clipped only when its containing block
+/// is `clip_box` or a descendant of it; a fixed box always uses the
+/// viewport as its containing block and escapes ancestor overflow clips.
+pub(crate) fn box_escapes_clip(boxes: &[LayoutBox], clip_box: BoxId, box_id: BoxId) -> bool {
+    if clip_box == box_id {
+        return false;
+    }
+    let Some(b) = boxes.get(box_id as usize) else {
+        return false;
+    };
+    match b.style.position() {
+        Position::Fixed => true,
+        Position::Absolute => {
+            let mut current = b.parent;
+            let mut guard = 0usize;
+            while let Some(p) = current {
+                guard += 1;
+                if guard > 1024 {
+                    return true;
                 }
-                true
+                let Some(pb) = boxes.get(p as usize) else {
+                    return true;
+                };
+                if !matches!(pb.style.position(), Position::Static) {
+                    let mut ancestor = Some(p);
+                    let mut walk = 0usize;
+                    while let Some(a) = ancestor {
+                        if a == clip_box {
+                            return false;
+                        }
+                        walk += 1;
+                        if walk > 1024 {
+                            break;
+                        }
+                        ancestor = boxes.get(a as usize).and_then(|x| x.parent);
+                    }
+                    return true;
+                }
+                current = pb.parent;
             }
-            Position::Static | Position::Relative | Position::Sticky => false,
+            true
         }
+        Position::Static | Position::Relative | Position::Sticky => false,
+    }
+}
+
+impl crate::LayoutTree {
+    pub(crate) fn box_escapes_clip(&self, clip_box: BoxId, box_id: BoxId) -> bool {
+        box_escapes_clip(&self.boxes, clip_box, box_id)
     }
 }
 

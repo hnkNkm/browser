@@ -156,7 +156,11 @@ fn collect_hit_entries(
     let clip = active_clip(clips);
 
     // Own entry (background/border area).
-    if matches!(b.kind, BoxKind::Element | BoxKind::Text) && b.laid_out {
+    if matches!(
+        b.kind,
+        BoxKind::Element | BoxKind::Text | BoxKind::Pseudo(_)
+    ) && b.laid_out
+    {
         if b.kind == BoxKind::Text {
             let mut rects = Vec::new();
             let mut host = None;

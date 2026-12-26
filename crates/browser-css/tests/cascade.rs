@@ -1548,3 +1548,247 @@ fn container_shorthand_and_media_wrapped_container_rule() {
     let tree = compute_styles_with_container_sizes(&dom, &[sheet], &wide, Some(&sizes));
     assert_eq!(tree.get(child).unwrap().color(), Color::rgb(1, 2, 3));
 }
+
+#[test]
+fn persistent_custom_props_bound_memory_and_preserve_semantics() {
+    let (mut dom, _, body) = make_dom();
+    let mut css = String::from("body {");
+    for i in 0..800 {
+        css.push_str(&format!("--p{i}: {i}px;"));
+    }
+    css.push('}');
+    let plain = add(&mut dom, body, "div", &[("id", "plain")]);
+    let mut overridden = Vec::new();
+    for i in 0..250 {
+        let style = format!("--own-{i}: {i}px; --p0: {i}px");
+        overridden.push(add(&mut dom, body, "div", &[("style", style.as_str())]));
+    }
+    let tombstone = add(
+        &mut dom,
+        body,
+        "div",
+        &[("style", "--p1: initial; --own-t: 5px")],
+    );
+    let tombstone_child = add(&mut dom, tombstone, "div", &[]);
+    let restore = add(&mut dom, tombstone_child, "div", &[("style", "--p1: 77px")]);
+    let tree = compute(&dom, &css);
+    let body_style = tree.get(body).unwrap();
+    let root_map = body_style.inherited.custom_props.clone();
+
+    let plain_style = tree.get(plain).unwrap();
+    assert!(Arc::ptr_eq(&plain_style.inherited.custom_props, &root_map));
+
+    for (i, node) in overridden.iter().enumerate() {
+        let style = tree.get(*node).unwrap();
+        assert!(!Arc::ptr_eq(&style.inherited.custom_props, &root_map));
+        let parent = style
+            .inherited
+            .custom_props
+            .parent()
+            .expect("override node must chain to parent");
+        assert!(Arc::ptr_eq(parent, &root_map));
+        assert_eq!(
+            style.custom_property("--p0").as_deref(),
+            Some(format!("{i}px").as_str())
+        );
+        assert_eq!(
+            style.custom_property(&format!("--own-{i}")).as_deref(),
+            Some(format!("{i}px").as_str())
+        );
+        assert_eq!(style.custom_property("--p1").as_deref(), Some("1px"));
+        assert_eq!(style.custom_property("--p799").as_deref(), Some("799px"));
+    }
+
+    let tomb_style = tree.get(tombstone).unwrap();
+    assert_eq!(tomb_style.custom_property("--p1"), None);
+    assert_eq!(tomb_style.custom_property("--p0").as_deref(), Some("0px"));
+    let tomb_child_style = tree.get(tombstone_child).unwrap();
+    assert!(Arc::ptr_eq(
+        &tomb_style.inherited.custom_props,
+        &tomb_child_style.inherited.custom_props
+    ));
+    assert_eq!(tomb_child_style.custom_property("--p1"), None);
+    assert_eq!(
+        tomb_child_style.custom_property("--own-t").as_deref(),
+        Some("5px")
+    );
+    let restore_style = tree.get(restore).unwrap();
+    assert_eq!(
+        restore_style.custom_property("--p1").as_deref(),
+        Some("77px")
+    );
+    assert_eq!(
+        restore_style.custom_property("--p2").as_deref(),
+        Some("2px")
+    );
+
+    let bytes = tree.estimated_bytes();
+    assert!(
+        bytes < 4_000_000,
+        "persistent custom properties cloned the inherited map: {bytes} bytes"
+    );
+}
+
+#[test]
+fn persistent_custom_props_structural_equality_across_chains() {
+    let (mut dom, _, body) = make_dom();
+    let a = add(&mut dom, body, "div", &[("id", "a")]);
+    let b = add(&mut dom, body, "div", &[("id", "b")]);
+    let tree = compute(
+        &dom,
+        "#a { --x: 1px; --y: 2px; } #b { --y: 2px; --x: 1px; }",
+    );
+    let sa = tree.get(a).unwrap();
+    let sb = tree.get(b).unwrap();
+    assert_eq!(*sa.inherited, *sb.inherited);
+    assert_eq!(sa.custom_property("--x"), sb.custom_property("--x"));
+    assert_eq!(sa.custom_property("--y"), sb.custom_property("--y"));
+}
+
+#[test]
+fn calc_nested_math_minified_padding_and_invalid_fallback() {
+    let (mut dom, _, body) = make_dom();
+    let full = add(&mut dom, body, "div", &[("class", "bs-full")]);
+    let main = add(&mut dom, full, "main", &[("class", "bs-wide-main")]);
+    let field = add(&mut dom, main, "div", &[("class", "ink-field")]);
+    let fallback = add(&mut dom, body, "div", &[("id", "fallback")]);
+    let inline_bad = add(
+        &mut dom,
+        body,
+        "div",
+        &[
+            ("id", "inline-bad"),
+            ("style", "padding: 1px 2px 3px 4px 5px; width: 1px 2px"),
+        ],
+    );
+    let css = r#"
+        .bs-full {
+            --bs-gutter: clamp(16px, 4vw, 48px);
+            --bs-page: calc(1200px + 2*var(--bs-gutter));
+            --bs-offset: max(0px, (100vw - var(--bs-page))/2);
+        }
+        .bs-wide-main {
+            box-sizing: border-box; width: 100%; max-width: var(--bs-page);
+            padding: 22px max(var(--bs-gutter), env(safe-area-inset-right, 0px))0 max(var(--bs-gutter), env(safe-area-inset-left, 0px));
+            margin: 0 auto;
+        }
+        .ink-field {
+            position: absolute;
+            left: calc(-1*(var(--bs-offset) + var(--bs-gutter)));
+            width: 100vw;
+        }
+        #fallback { padding: 10px 11px 12px 13px; }
+        #fallback {
+            padding: 1px 2px 3px 4px 5px;
+            margin: 4px 5px 6px 7px;
+            background: rgb(1, 2, 3);
+            background: nonsense;
+            flex: 1;
+            flex: 1px 2px;
+            text-decoration: underline;
+            text-decoration: bogus;
+            cursor: pointer;
+            cursor: bogus;
+            grid-auto-flow: column;
+            grid-auto-flow: bogus;
+        }
+        #inline-bad { padding: 10px 11px 12px 13px; width: 50px; }
+    "#;
+
+    let media = MediaContext {
+        viewport_width: 1280.0,
+        viewport_height: 800.0,
+        prefers_dark: false,
+        prefers_reduced_motion: false,
+    };
+    let tree = compute_ctx(&dom, css, &media);
+    let main_style = tree.get(main).unwrap();
+    assert_eq!(px(&main_style.padding().top), Some(22.0));
+    assert_eq!(px(&main_style.padding().right), Some(48.0));
+    assert_eq!(px(&main_style.padding().bottom), Some(0.0));
+    assert_eq!(px(&main_style.padding().left), Some(48.0));
+    let field_style = tree.get(field).unwrap();
+    assert_eq!(field_style.box_model.left, LengthValue::Px(-48.0));
+    assert_eq!(
+        field_style.custom_property("--bs-offset").as_deref(),
+        Some("max(0px, (100vw - calc(1200px + 2*clamp(16px, 4vw, 48px)))/2)")
+    );
+
+    let wide = MediaContext {
+        viewport_width: 1920.0,
+        viewport_height: 1080.0,
+        ..media
+    };
+    let tree_wide = compute_ctx(&dom, css, &wide);
+    let main_wide = tree_wide.get(main).unwrap();
+    assert_eq!(px(&main_wide.padding().top), Some(22.0));
+    assert_eq!(px(&main_wide.padding().right), Some(48.0));
+    assert_eq!(px(&main_wide.padding().bottom), Some(0.0));
+    assert_eq!(px(&main_wide.padding().left), Some(48.0));
+    let field_wide = tree_wide.get(field).unwrap();
+    // At 1920px: offset=(1920-(1200+96))/2=312, left=-(312+48)=-360.
+    assert_eq!(field_wide.box_model.left, LengthValue::Px(-360.0));
+
+    let fb = tree.get(fallback).unwrap();
+    assert_eq!(px(&fb.padding().top), Some(10.0));
+    assert_eq!(px(&fb.padding().right), Some(11.0));
+    assert_eq!(px(&fb.padding().bottom), Some(12.0));
+    assert_eq!(px(&fb.padding().left), Some(13.0));
+    assert_eq!(px(&fb.margin().top), Some(4.0));
+    assert_eq!(fb.background_color(), Color::rgb(1, 2, 3));
+    assert_eq!(fb.flex.grow, 1.0);
+    assert_eq!(fb.flex.basis, LengthValue::Percent(0.0));
+    assert!(fb.text_decoration().underline);
+    assert_eq!(fb.cursor(), Cursor::Pointer);
+    assert_eq!(fb.grid.auto_flow, GridAutoFlow::Column);
+
+    let inline_bad_style = tree.get(inline_bad).unwrap();
+    assert_eq!(px(&inline_bad_style.padding().top), Some(10.0));
+    assert_eq!(px(inline_bad_style.width()), Some(50.0));
+}
+
+#[test]
+fn numeric_grid_area_and_axis_shorthands_parse() {
+    let (mut dom, _, body) = make_dom();
+    let a = add(&mut dom, body, "div", &[("id", "a")]);
+    let b = add(&mut dom, body, "div", &[("id", "b")]);
+    let c = add(&mut dom, body, "div", &[("id", "c")]);
+    let d = add(&mut dom, body, "div", &[("id", "d")]);
+    let e = add(&mut dom, body, "div", &[("id", "e")]);
+    let css = r#"
+        #a { grid-area: 1/1; }
+        #b { grid-area: 1/1/2/-1; }
+        #c { grid-area: 2/1; }
+        #d { grid-row: 1/2; grid-column: 2/3; }
+        #e { grid-row: 2 / span 2; grid-column: 1 / -1; }
+    "#;
+    let tree = compute(&dom, css);
+    let sa = tree.get(a).unwrap();
+    assert_eq!(sa.grid.area, None);
+    assert_eq!(sa.grid.row_start, Some(GridLine::Line(1)));
+    assert_eq!(sa.grid.column_start, Some(GridLine::Line(1)));
+    assert_eq!(sa.grid.row_end, Some(GridLine::Auto));
+    assert_eq!(sa.grid.column_end, Some(GridLine::Auto));
+
+    let sb = tree.get(b).unwrap();
+    assert_eq!(sb.grid.row_start, Some(GridLine::Line(1)));
+    assert_eq!(sb.grid.column_start, Some(GridLine::Line(1)));
+    assert_eq!(sb.grid.row_end, Some(GridLine::Line(2)));
+    assert_eq!(sb.grid.column_end, Some(GridLine::Line(-1)));
+
+    let sc = tree.get(c).unwrap();
+    assert_eq!(sc.grid.row_start, Some(GridLine::Line(2)));
+    assert_eq!(sc.grid.column_start, Some(GridLine::Line(1)));
+
+    let sd = tree.get(d).unwrap();
+    assert_eq!(sd.grid.row_start, Some(GridLine::Line(1)));
+    assert_eq!(sd.grid.row_end, Some(GridLine::Line(2)));
+    assert_eq!(sd.grid.column_start, Some(GridLine::Line(2)));
+    assert_eq!(sd.grid.column_end, Some(GridLine::Line(3)));
+
+    let se = tree.get(e).unwrap();
+    assert_eq!(se.grid.row_start, Some(GridLine::Line(2)));
+    assert_eq!(se.grid.row_end, Some(GridLine::Span(2)));
+    assert_eq!(se.grid.column_start, Some(GridLine::Line(1)));
+    assert_eq!(se.grid.column_end, Some(GridLine::Line(-1)));
+}
