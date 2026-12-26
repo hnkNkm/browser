@@ -1618,6 +1618,53 @@ fn render_region_pixels_matches_full_render_crop() {
 }
 
 #[test]
+fn text_rendering_is_translation_invariant_across_region_origins() {
+    let mut list = DisplayList::new();
+    let mut style = TextStyle::default();
+    style.font_size = 16.0;
+    style.color = Color::rgb(6, 69, 173);
+    list.push(DisplayItem::DrawText {
+        origin: Point::new(20.0, 163.09615),
+        text: "This translation may be out of date. To help with the translations please access the link.".to_string(),
+        style: style.clone(),
+    });
+    let mut raster = Rasterizer::new();
+    let full = raster.render(
+        &list,
+        Size::new(320.0, 200.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    let scrolled = raster.render(
+        &list,
+        Size::new(320.0, 80.0),
+        Point::new(0.0, 120.0),
+        1.0,
+        Color::WHITE,
+    );
+    let mut mismatches = 0;
+    for y in 0..80u32 {
+        for x in 0..320u32 {
+            if pixel(&full, x, y + 120) != pixel(&scrolled, x, y) {
+                if mismatches < 5 {
+                    eprintln!(
+                        "text mismatch at ({x},{y}): full={:?} scrolled={:?}",
+                        pixel(&full, x, y + 120),
+                        pixel(&scrolled, x, y)
+                    );
+                }
+                mismatches += 1;
+            }
+        }
+    }
+    assert_eq!(
+        mismatches, 0,
+        "text rendering must be translation invariant"
+    );
+}
+
+#[test]
 fn performance_sanity_800x600_many_items() {
     let mut list = DisplayList::with_capacity(160);
     for i in 0..100u32 {

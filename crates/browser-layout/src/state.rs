@@ -1,16 +1,17 @@
 //! Shared layout state, float context, sizing helpers and intrinsic widths.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use browser_common::{EdgeSizes, Rect, Size};
-use browser_css::{BoxSizing, ComputedStyle, Display, LengthValue, WhiteSpace};
+use browser_css::{BoxSizing, ComputedStyle, Display, LengthValue, Position, WhiteSpace};
 use browser_dom::DomTree;
 use browser_gfx::{TextEngine, TextMetrics};
 
 use crate::boxtree::{BoxId, BoxKind, FormWidget, ImageInfo, LayoutBox, MAX_BOXES};
 use crate::util::{
-    edge_px, edges_px, gfx_text_style, is_block_level_display, line_height_px, non_negative,
-    resolve_len, used_border,
+    edge_px, edges_px, gfx_text_style, is_block_level_display, is_out_of_flow, line_height_px,
+    non_negative, resolve_len, used_border,
 };
 use crate::{ImageResolver, LayoutTree, TextFragment};
 
@@ -183,7 +184,7 @@ impl<'a> LayoutState<'a> {
             return false;
         }
         if b.form.is_some() {
-            return true;
+            return !b.has_button_children();
         }
         self.dom
             .tag_name(b.node)
@@ -195,6 +196,9 @@ impl<'a> LayoutState<'a> {
     /// Also caches the resolved image info on the box.
     pub(crate) fn leaf_content_size(&mut self, id: BoxId) -> Option<(f32, f32)> {
         if self.boxes[id as usize].kind != BoxKind::Element {
+            return None;
+        }
+        if self.boxes[id as usize].has_button_children() {
             return None;
         }
         let node = self.boxes[id as usize].node;
@@ -281,6 +285,31 @@ impl<'a> LayoutState<'a> {
         Some((w, h))
     }
 
+    /// Resolve a replaced element's content size for layout, accounting for a
+    /// definite cross-axis size and intrinsic aspect ratio.
+    pub(crate) fn leaf_size_for_cb(
+        &mut self,
+        id: BoxId,
+        style: &ComputedStyle,
+        cb_height: Option<f32>,
+    ) -> Option<(f32, f32)> {
+        let (iw, ih) = self.leaf_content_size(id)?;
+        if iw <= 0.0 || ih <= 0.0 || style.width().is_definite() {
+            return Some((iw, ih));
+        }
+        let node = self.boxes[id as usize].node;
+        let is_img = self
+            .dom
+            .tag_name(node)
+            .is_some_and(|t| t.eq_ignore_ascii_case("img"));
+        if is_img {
+            if let Some(h) = self.specified_content_height(style, cb_height) {
+                return Some(((h * iw / ih).max(0.0), h));
+            }
+        }
+        Some((iw, ih))
+    }
+
     /// Measure a string's advance width with a computed style.
     pub(crate) fn measure_text(&mut self, text: &str, style: &ComputedStyle) -> TextMetrics {
         let ts = gfx_text_style(style);
@@ -346,9 +375,13 @@ impl<'a> LayoutState<'a> {
             let avail = available - ml - mr - pad_h - border_h;
             avail.max(0.0)
         };
+        let unclamped_w = content_w;
         content_w = clamp_width(style, content_w, pad_h, border_h, cb_width);
-
-        if spec.is_some() {
+        // A max-width clamp on an auto-width block makes the used width
+        // definite for auto-margin resolution (CSS 2.1 §10.3.3).
+        let width_definite =
+            spec.is_some() || (!shrink_to_fit && (content_w - unclamped_w).abs() > 0.001);
+        if width_definite {
             let outer = content_w + pad_h + border_h;
             let remaining = cb_width - outer - ml - mr;
             if ml_auto && mr_auto {
@@ -459,9 +492,31 @@ impl<'a> LayoutState<'a> {
             let t = text_opt.unwrap_or_default();
             self.text_intrinsic(&t, &style)
         } else if self.is_leaf(id) {
-            match self.leaf_content_size(id) {
-                Some((w, _)) => (w, w),
-                None => (0.0, 0.0),
+            let pad_h = edges_px(style.padding(), 0.0).horizontal();
+            let border_h = used_border(&style).horizontal();
+            if let LengthValue::Px(px) = style.width() {
+                let c = match style.box_sizing() {
+                    BoxSizing::BorderBox => (px - pad_h - border_h).max(0.0),
+                    BoxSizing::ContentBox => px.max(0.0),
+                };
+                (c, c)
+            } else {
+                let (iw, ih) = self.leaf_content_size(id).unwrap_or((0.0, 0.0));
+                let node = self.boxes[id as usize].node;
+                let is_img = self
+                    .dom
+                    .tag_name(node)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("img"));
+                if is_img && iw > 0.0 && ih > 0.0 {
+                    if let Some(h) = self.specified_content_height(&style, None) {
+                        let w = (h * iw / ih).max(0.0);
+                        (w, w)
+                    } else {
+                        (iw.max(0.0), iw.max(0.0))
+                    }
+                } else {
+                    (iw.max(0.0), iw.max(0.0))
+                }
             }
         } else {
             // Specified fixed width overrides shrink-to-fit.
@@ -502,18 +557,21 @@ impl<'a> LayoutState<'a> {
                 let mut row_max = 0.0f32;
                 let mut row_min = 0.0f32;
                 for c in children {
+                    let c_style = Arc::clone(&self.boxes[c as usize].style);
+                    if is_out_of_flow(&c_style) {
+                        continue;
+                    }
                     let (cmax, cmin) = self.child_intrinsic(c, depth + 1);
-                    let c_style = &self.boxes[c as usize].style;
                     let is_text = self.boxes[c as usize].kind == BoxKind::Text;
                     let (extra_h, extra_v) = if is_text {
                         (0.0, 0.0)
                     } else {
                         let ph = edges_px(c_style.padding(), 0.0).horizontal();
                         let mh = edges_px(c_style.margin(), 0.0).horizontal();
-                        let bh = used_border(c_style).horizontal();
+                        let bh = used_border(&c_style).horizontal();
                         let pv = edges_px(c_style.padding(), 0.0).vertical();
                         let mv = edges_px(c_style.margin(), 0.0).vertical();
-                        let bv = used_border(c_style).vertical();
+                        let bv = used_border(&c_style).vertical();
                         (ph + mh + bh, pv + mv + bv)
                     };
                     let _ = extra_v;
@@ -571,58 +629,73 @@ impl<'a> LayoutState<'a> {
     fn text_intrinsic(&mut self, text: &str, style: &ComputedStyle) -> (f32, f32) {
         let ws = style.white_space();
         let transformed = crate::util::apply_text_transform(text, style.inherited.text_transform);
+        let preserve_spaces = matches!(
+            ws,
+            WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces
+        );
+        let preserve_breaks = matches!(
+            ws,
+            WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine | WhiteSpace::BreakSpaces
+        );
         let mut max_w = 0.0f32;
         let mut min_w = 0.0f32;
-        for line in transformed.split('\n') {
-            let line = if matches!(
-                ws,
-                WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces
-            ) {
-                line.to_string()
-            } else {
-                let mut s = String::new();
-                let mut prev_space = false;
-                for ch in line.chars() {
-                    if ch == ' ' || ch == '\t' || ch == '\r' {
-                        if !prev_space {
-                            s.push(' ');
-                            prev_space = true;
-                        }
-                    } else {
-                        s.push(ch);
-                        prev_space = false;
-                    }
-                }
-                s
-            };
-            if line.is_empty() {
-                continue;
-            }
-            let w = self.measure_width(&line, style);
-            max_w = max_w.max(w);
-            // Min content width: widest unbreakable token.
-            let mut token = String::new();
-            let flush = |this: &mut Self, token: &mut String, min_w: &mut f32| {
-                if !token.is_empty() {
-                    let tw = this.measure_width(token, style);
-                    *min_w = min_w.max(tw);
-                    token.clear();
-                }
-            };
-            for ch in line.chars() {
-                if ch == ' ' || ch == '\t' {
-                    flush(self, &mut token, &mut min_w);
-                } else if is_cjk(ch) {
-                    flush(self, &mut token, &mut min_w);
-                    let cw = self.measure_width(&ch.to_string(), style);
-                    min_w = min_w.max(cw);
+        if preserve_breaks {
+            for raw_line in transformed.split('\n') {
+                let line: Cow<'_, str> = if preserve_spaces {
+                    Cow::Borrowed(raw_line)
                 } else {
-                    token.push(ch);
+                    collapse_ws(raw_line)
+                };
+                if !line.is_empty() {
+                    self.text_intrinsic_line(&line, style, &mut max_w, &mut min_w);
                 }
             }
-            flush(self, &mut token, &mut min_w);
+        } else {
+            let line: Cow<'_, str> = if preserve_spaces {
+                Cow::Borrowed(transformed.as_ref())
+            } else {
+                collapse_ws(transformed.as_ref())
+            };
+            if !line.is_empty() {
+                self.text_intrinsic_line(&line, style, &mut max_w, &mut min_w);
+            }
         }
         (min_w.min(max_w).max(0.0), max_w.max(0.0))
+    }
+
+    fn text_intrinsic_line(
+        &mut self,
+        line: &str,
+        style: &ComputedStyle,
+        max_w: &mut f32,
+        min_w: &mut f32,
+    ) {
+        let w = self.measure_width(line, style);
+        *max_w = max_w.max(w);
+        // Min content width: widest unbreakable token.
+        let mut token_start: Option<usize> = None;
+        for (idx, ch) in line.char_indices() {
+            if ch == ' ' || ch == '\t' {
+                if let Some(s) = token_start.take() {
+                    let tw = self.measure_width(&line[s..idx], style);
+                    *min_w = min_w.max(tw);
+                }
+            } else if is_cjk(ch) {
+                if let Some(s) = token_start.take() {
+                    let tw = self.measure_width(&line[s..idx], style);
+                    *min_w = min_w.max(tw);
+                }
+                let mut buf = [0u8; 4];
+                let cw = self.measure_width(ch.encode_utf8(&mut buf), style);
+                *min_w = min_w.max(cw);
+            } else if token_start.is_none() {
+                token_start = Some(idx);
+            }
+        }
+        if let Some(s) = token_start {
+            let tw = self.measure_width(&line[s..], style);
+            *min_w = min_w.max(tw);
+        }
     }
 
     pub(crate) fn intrinsic_width_depth_pub(&mut self, id: BoxId, depth: u32) -> (f32, f32) {
@@ -657,16 +730,23 @@ impl<'a> LayoutState<'a> {
                     f.x += dx;
                     f.y += dy;
                 }
-                (b.children.clone(), b.frag_indices.clone())
+                (
+                    std::mem::take(&mut b.children),
+                    std::mem::take(&mut b.frag_indices),
+                )
             };
-            for fi in frag_indices {
+            for &fi in &frag_indices {
                 if let Some(f) = self.fragments.get_mut(fi) {
                     f.rect.x += dx;
                     f.rect.y += dy;
                     f.baseline += dy;
                 }
             }
-            stack.extend(children);
+            stack.extend(children.iter().copied());
+            if let Some(b) = self.boxes.get_mut(idx) {
+                b.children = children;
+                b.frag_indices = frag_indices;
+            }
         }
     }
 
@@ -678,6 +758,9 @@ impl<'a> LayoutState<'a> {
         logical: Size,
         zoom: f32,
     ) -> LayoutTree {
+        let has_overlay = self.boxes.iter().any(|b| {
+            b.laid_out && (b.sticky.is_some() || matches!(b.style.position(), Position::Fixed))
+        });
         let mut max_x = 0.0f32;
         let mut max_y = 0.0f32;
         for b in &self.boxes {
@@ -709,6 +792,7 @@ impl<'a> LayoutState<'a> {
             zoom,
             content_size: Size::new(max_x.max(0.0), max_y.max(0.0)),
             capped: self.capped,
+            has_overlay,
         }
     }
 }
@@ -735,6 +819,42 @@ pub(crate) fn clamp_width(
         w = w.min(adjust(max).max(0.0));
     }
     w.max(0.0)
+}
+
+/// Collapse runs of ASCII whitespace into single spaces without allocating
+/// when the input is already collapsed.
+fn collapse_ws(line: &str) -> Cow<'_, str> {
+    let is_ws = |ch: char| matches!(ch, ' ' | '\t' | '\r' | '\n');
+    let mut needs_collapse = false;
+    let mut prev_space = false;
+    for ch in line.chars() {
+        if is_ws(ch) {
+            if prev_space || ch != ' ' {
+                needs_collapse = true;
+                break;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+    }
+    if !needs_collapse {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut prev_space = false;
+    for ch in line.chars() {
+        if is_ws(ch) {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    Cow::Owned(out)
 }
 
 pub(crate) fn is_cjk(ch: char) -> bool {

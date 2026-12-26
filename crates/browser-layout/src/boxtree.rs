@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use browser_common::{EdgeSizes, ImageId, NodeId, Size};
 use browser_css::{
-    BorderStyle, BoxModelStyle, ComputedStyle, Content, Display, EdgeLengths, ListStyleType,
-    Overflow, Position, PseudoElement, StyleTree,
+    BorderStyle, BoxModelStyle, ComputedStyle, Content, ContentItem, Display, EdgeLengths,
+    ListStyleType, Overflow, Position, PseudoElement, StyleTree,
 };
 use browser_dom::{DomTree, FormControlState, NodeData};
+use browser_gfx::StickyInsets;
 
 use crate::util::{anonymous_block_style, is_block_level_display, is_out_of_flow};
 
@@ -67,6 +68,15 @@ pub(crate) struct ImageInfo {
     pub size: Size,
 }
 
+/// Sticky positioning metadata captured during layout.
+#[derive(Clone, Debug)]
+pub(crate) struct StickyInfo {
+    /// Nearest block-container ancestor used as the containing block, if any.
+    pub containing_box: Option<BoxId>,
+    /// Resolved top/right/bottom/left insets in unzoomed CSS px.
+    pub insets: StickyInsets,
+}
+
 /// List item marker text and its paint geometry (computed during layout).
 #[derive(Clone, Debug)]
 pub(crate) struct MarkerInfo {
@@ -112,6 +122,8 @@ pub(crate) struct LayoutBox {
     pub clips: bool,
     /// True when this box establishes a block formatting context.
     pub bfc_root: bool,
+    /// Sticky positioning metadata (normal-flow geometry is kept in `rect`).
+    pub sticky: Option<StickyInfo>,
     /// Whether this box's own layout has completed.
     pub laid_out: bool,
 }
@@ -150,6 +162,7 @@ impl LayoutBox {
             intrinsic: None,
             clips,
             bfc_root,
+            sticky: None,
             laid_out: false,
         }
     }
@@ -160,6 +173,13 @@ impl LayoutBox {
 
     pub fn is_anonymous(&self) -> bool {
         self.kind == BoxKind::Anonymous
+    }
+
+    /// Whether this box is a `<button>` form control with layout children
+    /// (elements, text or generated pseudo content) instead of an empty
+    /// replaced widget.
+    pub(crate) fn has_button_children(&self) -> bool {
+        self.tag.as_deref() == Some("button") && self.form.is_some() && !self.children.is_empty()
     }
 
     /// Padding box in absolute coordinates.
@@ -332,7 +352,7 @@ impl<'a> BoxTreeBuilder<'a> {
             }
         }
 
-        let is_form_leaf = matches!(tag.as_str(), "input" | "select" | "textarea" | "button");
+        let is_form_leaf = matches!(tag.as_str(), "input" | "select" | "textarea");
         if is_form_leaf {
             let form = self.build_form_info(node, &tag);
             let disabled = self.dom.has_attribute(node, "disabled");
@@ -341,6 +361,18 @@ impl<'a> BoxTreeBuilder<'a> {
                 b.disabled = disabled;
             }
             return vec![id];
+        }
+        if tag == "button" {
+            // Buttons remain form controls, but their children (for example
+            // FontAwesome icon elements or pseudo-element content) still take
+            // part in layout and painting. Empty buttons keep the replaced
+            // native-widget path.
+            let form = self.build_form_info(node, &tag);
+            let disabled = self.dom.has_attribute(node, "disabled");
+            if let Some(b) = self.boxes.get_mut(id as usize) {
+                b.form = form;
+                b.disabled = disabled;
+            }
         }
         if tag == "br" || tag == "wbr" {
             return vec![id];
@@ -418,10 +450,10 @@ impl<'a> BoxTreeBuilder<'a> {
         if matches!(display, Display::None) {
             return None;
         }
-        let content_text = match pstyle.content() {
-            Content::Text(t) if !t.is_empty() => t.clone(),
-            _ => return None,
-        };
+        let content_text = self.resolve_content(node, pstyle.content())?;
+        if content_text.is_empty() {
+            return None;
+        }
         let pseudo_id = self.alloc(node, BoxKind::Pseudo(pe), Arc::clone(&pstyle), display)?;
         let host_tag = self
             .dom
@@ -442,6 +474,26 @@ impl<'a> BoxTreeBuilder<'a> {
         }
         self.set_children(pseudo_id, vec![text_id]);
         Some(pseudo_id)
+    }
+
+    /// Resolve computed `content` items against the host element's attributes.
+    fn resolve_content(&self, node: NodeId, content: &Content) -> Option<String> {
+        let attr = |name: &str| self.dom.get_attribute(node, name).unwrap_or("");
+        match content {
+            Content::Text(text) => Some(text.clone()),
+            Content::Attr(name) => Some(attr(name).to_string()),
+            Content::Parts(items) => {
+                let mut out = String::new();
+                for item in items {
+                    match item {
+                        ContentItem::Text(text) => out.push_str(text),
+                        ContentItem::Attr(name) => out.push_str(attr(name)),
+                    }
+                }
+                Some(out)
+            }
+            Content::Normal | Content::None => None,
+        }
     }
 
     fn build_form_info(&self, node: NodeId, tag: &str) -> Option<FormInfo> {
@@ -778,6 +830,15 @@ impl<'a> BoxTreeBuilder<'a> {
             }
         }
         flush(self, &mut run, &mut out);
+        // Flex and grid items establish independent formatting contexts, so
+        // their children's margins do not collapse through the item.
+        for &c in &out {
+            if let Some(b) = self.boxes.get_mut(c as usize) {
+                if !is_out_of_flow(&b.style) {
+                    b.bfc_root = true;
+                }
+            }
+        }
         out
     }
 
@@ -1104,6 +1165,56 @@ impl<'a> BoxTreeBuilder<'a> {
     }
 }
 
+impl crate::LayoutTree {
+    /// Whether `box_id` escapes the overflow clip of ancestor `clip_box`.
+    ///
+    /// An absolutely positioned box is clipped only when its containing block
+    /// is `clip_box` or a descendant of it; a fixed box always uses the
+    /// viewport as its containing block and escapes ancestor overflow clips.
+    pub(crate) fn box_escapes_clip(&self, clip_box: BoxId, box_id: BoxId) -> bool {
+        if clip_box == box_id {
+            return false;
+        }
+        let Some(b) = self.boxes.get(box_id as usize) else {
+            return false;
+        };
+        match b.style.position() {
+            Position::Fixed => true,
+            Position::Absolute => {
+                let mut current = b.parent;
+                let mut guard = 0usize;
+                while let Some(p) = current {
+                    guard += 1;
+                    if guard > 1024 {
+                        return true;
+                    }
+                    let Some(pb) = self.boxes.get(p as usize) else {
+                        return true;
+                    };
+                    if !matches!(pb.style.position(), Position::Static) {
+                        let mut ancestor = Some(p);
+                        let mut walk = 0usize;
+                        while let Some(a) = ancestor {
+                            if a == clip_box {
+                                return false;
+                            }
+                            walk += 1;
+                            if walk > 1024 {
+                                break;
+                            }
+                            ancestor = self.boxes.get(a as usize).and_then(|x| x.parent);
+                        }
+                        return true;
+                    }
+                    current = pb.parent;
+                }
+                true
+            }
+            Position::Static | Position::Relative | Position::Sticky => false,
+        }
+    }
+}
+
 /// Blockify inline-level elements that are floated or absolutely positioned.
 fn effective_element_display(style: &ComputedStyle, display: Display) -> Display {
     let blockify = is_out_of_flow(style)
@@ -1120,6 +1231,14 @@ fn effective_element_display(style: &ComputedStyle, display: Display) -> Display
         Display::InlineFlex => Display::Flex,
         Display::InlineGrid => Display::Grid,
         Display::InlineTable => Display::Table,
+        Display::TableCell
+        | Display::TableRow
+        | Display::TableRowGroup
+        | Display::TableHeaderGroup
+        | Display::TableFooterGroup
+        | Display::TableColumn
+        | Display::TableColumnGroup
+        | Display::TableCaption => Display::Block,
         other => other,
     }
 }

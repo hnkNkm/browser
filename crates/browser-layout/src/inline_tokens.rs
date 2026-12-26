@@ -210,7 +210,7 @@ impl<'a> LayoutState<'a> {
         let preserve = preserves_whitespace(ws);
         let preserve_nl = preserves_newlines(ws);
         let transformed = apply_text_transform(text, style.inherited.text_transform);
-        let ts = gfx_text_style(style);
+        let ts = Arc::new(gfx_text_style(style));
         let lh = line_height_px(style);
         let visible = matches!(style.visibility(), Visibility::Visible);
         let shift = vertical_shift(&style.box_model.vertical_align, style.font_size());
@@ -234,7 +234,7 @@ impl<'a> LayoutState<'a> {
                     ascent,
                     text_ascent: m.ascent,
                     text_descent: m.descent,
-                    style: Arc::new(ts.clone()),
+                    style: Arc::clone(&ts),
                     visible,
                     collapsible_space: $coll,
                     break_after: $ba,
@@ -264,15 +264,12 @@ impl<'a> LayoutState<'a> {
 
         let mut word = String::new();
         let mut col = 0usize;
-        let chars: Vec<char> = transformed.chars().collect();
-        let mut i = 0;
-        while i < chars.len() {
-            let ch = chars[i];
+        let mut chars = transformed.chars().peekable();
+        while let Some(ch) = chars.next() {
             if ch == '\n' && preserve_nl {
                 flush_word!(word);
                 out.push(Token::ForceBreak);
                 col = 0;
-                i += 1;
                 continue;
             }
             if ch == '\n' && !preserve_nl {
@@ -283,14 +280,13 @@ impl<'a> LayoutState<'a> {
                     let atom = make_atom!(" ", false, true);
                     out.push(Token::Atom(atom));
                 }
-                i += 1;
                 continue;
             }
             let is_ws = ch == ' ' || ch == '\t' || ch == '\r' || ch == '\x0c';
             if is_ws {
                 if collapsible {
-                    while i < chars.len() && matches!(chars[i], ' ' | '\t' | '\r' | '\x0c') {
-                        i += 1;
+                    while matches!(chars.peek(), Some(' ' | '\t' | '\r' | '\x0c')) {
+                        chars.next();
                     }
                     flush_word!(word);
                     emit_space!();
@@ -298,16 +294,23 @@ impl<'a> LayoutState<'a> {
                 }
                 flush_word!(word);
                 let mut spaces = 0usize;
-                while i < chars.len() && matches!(chars[i], ' ' | '\t' | '\r') {
-                    if chars[i] == '\t' {
+                let mut cur = Some(ch);
+                while let Some(c) = cur {
+                    if !matches!(c, ' ' | '\t' | '\r') {
+                        break;
+                    }
+                    if c == '\t' {
                         let n = 8 - (col % 8);
                         spaces += n;
                         col += n;
-                    } else if chars[i] == ' ' {
+                    } else if c == ' ' {
                         spaces += 1;
                         col += 1;
                     }
-                    i += 1;
+                    cur = match chars.peek() {
+                        Some(' ' | '\t' | '\r') => chars.next(),
+                        _ => None,
+                    };
                 }
                 if spaces > 0 {
                     let s = " ".repeat(spaces);
@@ -319,13 +322,12 @@ impl<'a> LayoutState<'a> {
             col += 1;
             if is_cjk_char(ch) {
                 flush_word!(word);
-                let atom = make_atom!(&ch.to_string(), false, true);
+                let mut buf = [0u8; 4];
+                let atom = make_atom!(ch.encode_utf8(&mut buf), false, true);
                 push_cjk_atom(self, out, atom);
-                i += 1;
                 continue;
             }
             word.push(ch);
-            i += 1;
         }
         flush_word!(word);
     }

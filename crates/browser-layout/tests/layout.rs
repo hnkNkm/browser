@@ -762,6 +762,101 @@ fn form_controls_geometry_and_paint() {
     assert!(texts.iter().any(|t| t == "Two"), "select label: {texts:?}");
 }
 
+#[test]
+fn button_children_and_pseudo_content_layout_and_paint() {
+    let f = html_doc(
+        r#"<button id="icon-btn"><i id="icon" class="icon"></i></button><button id="text-btn">Post</button><button id="pseudo-btn"></button><button id="empty-btn"></button>"#,
+        r#"
+        button { display: inline-block; padding: 0; border: 1px solid #000; background: #eee; }
+        .icon::before { content: "\f002"; }
+        #pseudo-btn::before { content: "!"; }
+        "#,
+        400.0,
+        200.0,
+    );
+    let icon_btn = rect_of(&f, "icon-btn");
+    let text_btn = rect_of(&f, "text-btn");
+    let pseudo_btn = rect_of(&f, "pseudo-btn");
+    let empty_btn = rect_of(&f, "empty-btn");
+    assert!(
+        empty_btn.width >= 2.0,
+        "empty button width {}",
+        empty_btn.width
+    );
+    assert!(
+        icon_btn.width > empty_btn.width,
+        "icon button should size from its child: {} vs {}",
+        icon_btn.width,
+        empty_btn.width
+    );
+    assert!(text_btn.width > empty_btn.width);
+    assert!(pseudo_btn.width > empty_btn.width);
+
+    let icon_node = f.dom.get_element_by_id("icon").unwrap();
+    let icon_fragments = f.layout.node_fragments(icon_node);
+    assert!(
+        !icon_fragments.is_empty(),
+        "icon child inside button must be laid out"
+    );
+    let icon_rect = icon_fragments[0];
+    assert!(icon_rect.width > 0.0);
+    assert!(
+        icon_rect.x >= icon_btn.x
+            && icon_rect.x + icon_rect.width <= icon_btn.x + icon_btn.width + 0.6,
+        "icon {icon_rect:?} should be inside button {icon_btn:?}"
+    );
+
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let texts: Vec<String> = dl
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::DrawText { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        texts.iter().filter(|t| t.as_str() == "\u{f002}").count(),
+        1,
+        "icon pseudo-element should paint once: {texts:?}"
+    );
+    assert_eq!(
+        texts.iter().filter(|t| t.as_str() == "!").count(),
+        1,
+        "button pseudo-element content should paint once: {texts:?}"
+    );
+    assert_eq!(
+        texts.iter().filter(|t| t.as_str() == "Post").count(),
+        1,
+        "button text child should paint once (no native label duplicate): {texts:?}"
+    );
+
+    // Hit testing on the icon resolves to the icon/button subtree; clicking it
+    // still activates the button through the DOM ancestor walk.
+    let hit = f
+        .layout
+        .hit_test(
+            Point::new(
+                icon_rect.x + icon_rect.width / 2.0,
+                icon_rect.y + icon_rect.height / 2.0,
+            ),
+            Point::ZERO,
+        )
+        .unwrap();
+    assert!(
+        hit == icon_node || hit == f.dom.get_element_by_id("icon-btn").unwrap(),
+        "unexpected icon hit node {hit:?}"
+    );
+    let text_center = Point::new(
+        text_btn.x + text_btn.width / 2.0,
+        text_btn.y + text_btn.height / 2.0,
+    );
+    assert_eq!(
+        f.layout.hit_test(text_center, Point::ZERO),
+        Some(f.dom.get_element_by_id("text-btn").unwrap())
+    );
+}
+
 // ---- Overflow & clipping ----
 
 #[test]
@@ -1162,4 +1257,278 @@ fn combined_document_smoke() {
             .iter()
             .any(|fr| fr.text.contains("Title"))
     );
+}
+
+#[test]
+fn pseudo_content_attr_resolves_from_host_attribute() {
+    let f = html_doc(
+        r#"<div id="note" title="Important Note"></div><div id="plain">x</div>"#,
+        r#"
+        #note::after { content: attr(title); }
+        #note::before { content: "[" attr(title) "]"; }
+        #plain::after { content: "(" attr(missing) ")" }
+        "#,
+        400.0,
+        200.0,
+    );
+    let all_text: String = f
+        .layout
+        .text_fragments()
+        .iter()
+        .map(|fr| fr.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        all_text.contains("Important Note"),
+        "attr(title) content missing: {all_text:?}"
+    );
+    assert!(
+        all_text.contains("[Important Note]"),
+        "mixed attr() content missing: {all_text:?}"
+    );
+    assert!(
+        all_text.contains("()"),
+        "missing attribute must resolve to empty: {all_text:?}"
+    );
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let texts: Vec<String> = dl
+        .items()
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::DrawText { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.iter().any(|t| t.contains("Important Note")));
+    assert!(texts.iter().any(|t| t.contains("[Important Note]")));
+}
+
+#[test]
+fn logical_margin_and_padding_properties_affect_block_and_flex_layout() {
+    let f = html_doc(
+        r#"<div id="row"><aside id="side"></aside><main id="content"></main></div><div id="block"></div>"#,
+        r#"
+        #row { display: flex; width: 480px; height: 20px; }
+        #side { flex: 0 0 16rem; height: 20px; margin-inline-start: -16rem; }
+        #content { flex: 1 1 auto; height: 20px; }
+        #block {
+            width: 100px; height: 20px;
+            margin-inline-start: 10px; margin-inline-end: 12px;
+            margin-block-start: 7px; margin-block-end: 9px;
+            padding-inline-start: 5px; padding-inline-end: 6px;
+            padding-block-start: 3px; padding-block-end: 4px;
+        }
+        "#,
+        480.0,
+        300.0,
+    );
+    let side = rect_of(&f, "side");
+    let content = rect_of(&f, "content");
+    approx(side.x, -256.0);
+    approx(side.width, 256.0);
+    approx(content.x, 0.0);
+    approx(content.width, 480.0);
+
+    let block = rect_of(&f, "block");
+    // margin-left 10; border box = content 100 + padding 5+6 = 111.
+    approx(block.x, 10.0);
+    approx(block.width, 111.0);
+    approx(block.y, 20.0 + 7.0);
+    // border box height = content 20 + padding 3+4 = 27.
+    approx(block.height, 27.0);
+}
+
+#[test]
+fn overflow_clip_does_not_apply_to_escaped_absolute_submenu() {
+    let f = html_doc(
+        r##"<header id="header"><div id="inner"><ul id="menu">
+          <li id="item"><label id="label">About</label>
+            <ul id="submenu"><li id="sub-item"><a id="sub-link" href="#history">History</a></li></ul>
+          </li>
+        </ul></div></header><div id="page-content"></div>"##,
+        r#"
+        #page-content { height: 300px; background: rgb(0, 0, 200); }
+        #header { position: sticky; top: 0; z-index: 9999; height: 60px; background: rgb(200, 0, 0); }
+        #menu { overflow: hidden; margin: 0; padding: 0; height: 40px; list-style: none; }
+        #item { height: 20px; background: rgb(1, 2, 3); }
+        #submenu { position: absolute; top: 50px; left: 20px; width: 120px; height: 80px; margin: 0; padding: 0; list-style: none; background: rgb(0, 200, 0); z-index: 999; }
+        #sub-link { display: block; height: 80px; }
+        "#,
+        400.0,
+        300.0,
+    );
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let mut clip_depth = 0i32;
+    let mut content_idx = None;
+    let mut header_idx = None;
+    let mut submenu_idx = None;
+    let mut submenu_depth = None;
+    let mut item_depth = None;
+    for (i, it) in dl.items().iter().enumerate() {
+        match it {
+            DisplayItem::PushClip { .. } => clip_depth += 1,
+            DisplayItem::PopClip => clip_depth -= 1,
+            DisplayItem::FillRect { color, .. } => {
+                if color.r == 0 && color.g == 0 && color.b == 200 {
+                    content_idx = Some(i);
+                } else if color.r == 200 && color.g == 0 && color.b == 0 {
+                    header_idx = Some(i);
+                } else if color.r == 0 && color.g == 200 && color.b == 0 {
+                    submenu_idx = Some(i);
+                    submenu_depth = Some(clip_depth);
+                } else if color.r == 1 && color.g == 2 && color.b == 3 {
+                    item_depth = Some(clip_depth);
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(clip_depth, 0, "clip stack must balance");
+    assert_eq!(
+        item_depth,
+        Some(1),
+        "normal-flow child inside overflow:hidden must still be clipped"
+    );
+    assert_eq!(
+        submenu_depth,
+        Some(0),
+        "absolute submenu positioned by header must escape the ul overflow clip"
+    );
+    let content_idx = content_idx.expect("page content painted");
+    let header_idx = header_idx.expect("header painted");
+    let submenu_idx = submenu_idx.expect("submenu painted");
+    assert!(header_idx > content_idx, "header paints above page content");
+    assert!(
+        submenu_idx > content_idx,
+        "submenu paints above page content"
+    );
+
+    let sub_link = f.dom.get_element_by_id("sub-link").unwrap();
+    let hit = f
+        .layout
+        .hit_test(Point::new(30.0, 70.0), Point::ZERO)
+        .expect("submenu item hit");
+    assert!(
+        hit == sub_link
+            || hit == f.dom.get_element_by_id("sub-item").unwrap()
+            || hit == f.dom.get_element_by_id("submenu").unwrap(),
+        "unexpected hit node {hit:?}"
+    );
+}
+
+#[test]
+fn absolutely_positioned_table_cell_is_out_of_flow_and_attr_title_fits() {
+    let f = html_doc(
+        r##"<table id="t"><tbody><tr>
+          <td id="icon" class="icon"><i id="i" title="Note"></i></td>
+          <td id="content">Body text</td>
+        </tr></tbody></table>"##,
+        r#"
+        #t { position: relative; width: 300px; table-layout: fixed; }
+        #icon { position: absolute; top: 0; left: 0; padding-bottom: 8px; }
+        #i { display: inline-flex; align-items: center; width: auto; }
+        #i::after { content: attr(title); padding: 0 .5em; font-weight: bolder; }
+        #content { width: 100%; }
+        "#,
+        400.0,
+        200.0,
+    );
+    let t = rect_of(&f, "t");
+    let content = rect_of(&f, "content");
+    let icon = rect_of(&f, "icon");
+    assert!(
+        (content.x - t.x).abs() < 6.0 && content.width > 290.0,
+        "absolute icon cell must not consume table column width: table {t:?} content {content:?}"
+    );
+    assert!(
+        (icon.x - t.x).abs() < 6.0 && (icon.y - t.y).abs() < 6.0,
+        "absolute icon cell must be positioned against the table: table {t:?} icon {icon:?}"
+    );
+    assert!(icon.width > 30.0 && icon.width < 150.0);
+    let texts: Vec<&str> = f
+        .layout
+        .text_fragments()
+        .iter()
+        .map(|fr| fr.text.as_str())
+        .collect();
+    assert!(
+        texts.contains(&"Note"),
+        "attr(title) should stay on one line: {texts:?}"
+    );
+}
+
+#[test]
+fn transform_paints_visually_without_changing_layout_geometry() {
+    let f = html_doc(
+        r#"<div id="a"></div><div id="b"></div><div id="c"></div>"#,
+        r#"
+        #a { width: 100px; height: 40px; margin-left: 10px; background: rgb(1, 2, 3); transform: translateX(20px) scale(2); transform-origin: 0 0; }
+        #b { width: 50px; height: 20px; background: rgb(4, 5, 6); transform: translate(50%, -10%); }
+        #c { width: 100px; height: 40px; background: rgb(7, 8, 9); transform: rotate(90deg); }
+        "#,
+        400.0,
+        300.0,
+    );
+    let a = rect_of(&f, "a");
+    let b = rect_of(&f, "b");
+    let c = rect_of(&f, "c");
+    rect_approx(a, 10.0, 0.0, 100.0, 40.0);
+    rect_approx(b, 0.0, 40.0, 50.0, 20.0);
+    rect_approx(c, 0.0, 60.0, 100.0, 40.0);
+
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let mut depth = 0i32;
+    let mut transforms = Vec::new();
+    let mut pops = 0usize;
+    let mut a_fill_depth = None;
+    for item in dl.items() {
+        match item {
+            DisplayItem::PushTransform { matrix } => {
+                depth += 1;
+                transforms.push(*matrix);
+            }
+            DisplayItem::PopTransform => {
+                depth -= 1;
+                pops += 1;
+            }
+            DisplayItem::FillRect { color, .. } if color.r == 1 && color.g == 2 && color.b == 3 => {
+                a_fill_depth = Some(depth);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(depth, 0, "transform stack must balance");
+    assert_eq!(pops, 3, "each transformed box pops its transform");
+    assert_eq!(transforms.len(), 3);
+    assert_eq!(
+        a_fill_depth,
+        Some(1),
+        "transformed box background must paint inside PushTransform"
+    );
+
+    // translateX(20px) scale(2) around origin (10, 0): scale then translate
+    // in local coordinates, then translate by the origin offset.
+    let ma = transforms[0];
+    approx(ma.a, 2.0);
+    approx(ma.d, 2.0);
+    approx(ma.b, 0.0);
+    approx(ma.c, 0.0);
+    approx(ma.e, 10.0);
+    approx(ma.f, 0.0);
+
+    // translate(50%, -10%) resolves percentages against the border box.
+    let mb = transforms[1];
+    approx(mb.a, 1.0);
+    approx(mb.d, 1.0);
+    approx(mb.e, 25.0);
+    approx(mb.f, -2.0);
+
+    // rotate(90deg) about the default 50% 50% origin (50, 80).
+    let mc = transforms[2];
+    approx(mc.a, 0.0);
+    approx(mc.b, 1.0);
+    approx(mc.c, -1.0);
+    approx(mc.d, 0.0);
+    approx(mc.e, 130.0);
+    approx(mc.f, 30.0);
 }

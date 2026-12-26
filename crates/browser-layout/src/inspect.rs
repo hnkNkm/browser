@@ -1,7 +1,8 @@
 //! Hit testing, find-in-page and layout dumps.
 
-use browser_common::{NodeId, Point, Rect};
+use browser_common::{Affine2D, NodeId, Point, Rect};
 use browser_css::{Display, PointerEvents, Position, Visibility};
+use browser_gfx::compute_sticky_offset;
 use serde_json::{Value, json};
 
 use crate::boxtree::{BoxId, BoxKind, LayoutBox};
@@ -13,8 +14,46 @@ struct HitEntry {
     node: NodeId,
     rects: Vec<Rect>,
     clip: Option<Rect>,
+    inverse: Option<Affine2D>,
     pointer_none: bool,
     visible: bool,
+}
+
+fn invert_affine(m: Affine2D) -> Option<Affine2D> {
+    let det = m.a * m.d - m.b * m.c;
+    if !det.is_finite() || det.abs() < 1.0e-9 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let out = Affine2D::new(
+        m.d * inv,
+        -m.b * inv,
+        -m.c * inv,
+        m.a * inv,
+        (m.c * m.f - m.d * m.e) * inv,
+        (m.b * m.e - m.a * m.f) * inv,
+    );
+    [out.a, out.b, out.c, out.d, out.e, out.f]
+        .iter()
+        .all(|v| v.is_finite())
+        .then_some(out)
+}
+
+#[derive(Clone, Copy)]
+struct HitClip {
+    owner: BoxId,
+    rect: Rect,
+}
+
+fn active_clip(clips: &[HitClip]) -> Option<Rect> {
+    let mut out: Option<Rect> = None;
+    for c in clips {
+        out = Some(match out {
+            Some(prev) => prev.intersect(c.rect).unwrap_or(Rect::ZERO),
+            None => c.rect,
+        });
+    }
+    out
 }
 
 /// Reverse paint-order hit testing.
@@ -27,7 +66,16 @@ pub(crate) fn hit_test(tree: &LayoutTree, viewport_point: Point, scroll: Point) 
     let scy = if scroll.y.is_finite() { scroll.y } else { 0.0 };
     let point = Point::new(viewport_point.x / zoom + scx, viewport_point.y / zoom + scy);
     let mut entries: Vec<HitEntry> = Vec::new();
-    collect_hit_entries(tree, tree.root, None, &mut entries, 0);
+    let mut clips: Vec<HitClip> = Vec::new();
+    collect_hit_entries(
+        tree,
+        tree.root,
+        &mut clips,
+        Affine2D::IDENTITY,
+        Point::new(scx, scy),
+        &mut entries,
+        0,
+    );
     for e in entries.iter().rev() {
         if e.pointer_none || !e.visible {
             continue;
@@ -37,7 +85,11 @@ pub(crate) fn hit_test(tree: &LayoutTree, viewport_point: Point, scroll: Point) 
                 continue;
             }
         }
-        if !e.rects.iter().any(|r| r.contains(point)) {
+        let Some(inverse) = e.inverse else {
+            continue;
+        };
+        let local_point = inverse.transform_point(point);
+        if !e.rects.iter().any(|r| r.contains(local_point)) {
             continue;
         }
         if e.node == NodeId::ROOT {
@@ -48,10 +100,13 @@ pub(crate) fn hit_test(tree: &LayoutTree, viewport_point: Point, scroll: Point) 
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_hit_entries(
     tree: &LayoutTree,
     id: BoxId,
-    clip: Option<Rect>,
+    clips: &mut Vec<HitClip>,
+    mut acc: Affine2D,
+    scroll: Point,
     out: &mut Vec<HitEntry>,
     depth: u32,
 ) {
@@ -64,6 +119,41 @@ fn collect_hit_entries(
     let style = &b.style;
     let visible = matches!(style.visibility(), Visibility::Visible);
     let pointer_none = matches!(style.pointer_events(), PointerEvents::None);
+
+    // Apply this box's sticky or fixed translation (in content coordinates).
+    if let Some(info) = &b.sticky {
+        let containing_rect = tree.sticky_containing_rect(info);
+        let effective = Point::new(scroll.x - acc.e, scroll.y - acc.f);
+        let delta = compute_sticky_offset(
+            b.rect,
+            containing_rect,
+            info.insets,
+            tree.viewport,
+            effective,
+        );
+        acc = Affine2D::translate(delta.x, delta.y) * acc;
+    } else if matches!(style.position(), Position::Fixed) {
+        acc = Affine2D::translate(scroll.x, scroll.y);
+    }
+    let box_acc = match crate::util::transform_matrix(style, b.rect) {
+        Some(matrix) => acc * matrix,
+        None => acc,
+    };
+    let inverse = invert_affine(box_acc);
+
+    // Pop clip frames this positioned box escapes (its containing block lies
+    // outside them); restore after its subtree.
+    let mut popped_clips: Vec<HitClip> = Vec::new();
+    if matches!(style.position(), Position::Absolute | Position::Fixed) {
+        while let Some(top) = clips.last().copied() {
+            if !tree.box_escapes_clip(top.owner, id) {
+                break;
+            }
+            clips.pop();
+            popped_clips.push(top);
+        }
+    }
+    let clip = active_clip(clips);
 
     // Own entry (background/border area).
     if matches!(b.kind, BoxKind::Element | BoxKind::Text) && b.laid_out {
@@ -83,6 +173,7 @@ fn collect_hit_entries(
                     node: host.unwrap_or(b.node),
                     rects,
                     clip,
+                    inverse,
                     pointer_none,
                     visible,
                 });
@@ -100,6 +191,7 @@ fn collect_hit_entries(
                     node: b.node,
                     rects,
                     clip,
+                    inverse,
                     pointer_none,
                     visible,
                 });
@@ -108,17 +200,22 @@ fn collect_hit_entries(
     }
 
     // Clip applies to descendants for overflow != visible.
-    let child_clip = if b.clips {
-        let pad = b.padding_rect();
-        Some(match clip {
-            Some(c) => c.intersect(pad).unwrap_or(Rect::ZERO),
-            None => pad,
-        })
+    let pushed_clip = if b.clips {
+        let pad = box_acc.transform_rect(b.padding_rect());
+        clips.push(HitClip {
+            owner: id,
+            rect: pad,
+        });
+        true
     } else {
-        clip
+        false
     };
 
     // Partition children into paint-order buckets.
+    let parent_flex_grid = matches!(
+        b.display,
+        Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+    );
     let children = &b.children;
     let mut neg: Vec<(i32, usize, BoxId)> = Vec::new();
     let mut normal_blocks: Vec<BoxId> = Vec::new();
@@ -136,7 +233,9 @@ fn collect_hit_entries(
         let z = cb.style.z_index();
         let opacity = cb.style.opacity();
         let is_positioned = !matches!(pos, Position::Static);
-        let creates_sc = (is_positioned && z.is_some()) || opacity < 1.0;
+        let z_applies = z.is_some() && (is_positioned || parent_flex_grid);
+        let has_transform = !cb.style.transform().is_empty();
+        let creates_sc = z_applies || has_transform || opacity < 1.0;
         if is_positioned || creates_sc {
             let zz = z.unwrap_or(0);
             if zz < 0 {
@@ -167,19 +266,25 @@ fn collect_hit_entries(
     positioned.sort_by_key(|(z, i, _)| (*z, *i));
 
     for (_, _, c) in neg {
-        collect_hit_entries(tree, c, child_clip, out, depth + 1);
+        collect_hit_entries(tree, c, clips, box_acc, scroll, out, depth + 1);
     }
     for c in normal_blocks {
-        collect_hit_entries(tree, c, child_clip, out, depth + 1);
+        collect_hit_entries(tree, c, clips, box_acc, scroll, out, depth + 1);
     }
     for c in floats {
-        collect_hit_entries(tree, c, child_clip, out, depth + 1);
+        collect_hit_entries(tree, c, clips, box_acc, scroll, out, depth + 1);
     }
     for c in inline {
-        collect_hit_entries(tree, c, child_clip, out, depth + 1);
+        collect_hit_entries(tree, c, clips, box_acc, scroll, out, depth + 1);
     }
     for (_, _, c) in positioned {
-        collect_hit_entries(tree, c, child_clip, out, depth + 1);
+        collect_hit_entries(tree, c, clips, box_acc, scroll, out, depth + 1);
+    }
+    if pushed_clip {
+        clips.pop();
+    }
+    for frame in popped_clips.into_iter().rev() {
+        clips.push(frame);
     }
 }
 

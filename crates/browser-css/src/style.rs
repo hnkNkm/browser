@@ -407,6 +407,13 @@ pub enum RepeatCount {
     AutoFit,
 }
 
+/// One item in a computed `content` value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContentItem {
+    Text(String),
+    Attr(String),
+}
+
 /// Computed `content` for pseudo-elements.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Content {
@@ -414,6 +421,34 @@ pub enum Content {
     Normal,
     None,
     Text(String),
+    Attr(String),
+    Parts(Vec<ContentItem>),
+}
+
+/// One CSS transform function in a `transform` list.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TransformFunction {
+    TranslateX(LengthValue),
+    TranslateY(LengthValue),
+    Translate(LengthValue, LengthValue),
+    Scale(f32, f32),
+    Rotate(f32),
+}
+
+/// Resolved `transform-origin` (defaults to 50% 50% of the border box).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransformOrigin {
+    pub x: LengthValue,
+    pub y: LengthValue,
+}
+
+impl Default for TransformOrigin {
+    fn default() -> Self {
+        Self {
+            x: LengthValue::Percent(50.0),
+            y: LengthValue::Percent(50.0),
+        }
+    }
 }
 
 /// Per-edge length values (margins, paddings, insets).
@@ -584,6 +619,9 @@ pub struct BoxModelStyle {
     pub border_collapse: BorderCollapse,
     pub border_spacing: (f32, f32),
     pub table_layout: TableLayout,
+    /// CSS `transform` function list (applied visually only).
+    pub transform: Vec<TransformFunction>,
+    pub transform_origin: TransformOrigin,
 }
 
 impl Default for BoxModelStyle {
@@ -622,6 +660,8 @@ impl Default for BoxModelStyle {
             border_collapse: BorderCollapse::Separate,
             border_spacing: (0.0, 0.0),
             table_layout: TableLayout::Auto,
+            transform: Vec::new(),
+            transform_origin: TransformOrigin::default(),
         }
     }
 }
@@ -667,6 +707,8 @@ impl Default for FlexStyle {
 pub struct GridStyle {
     pub template_columns: Vec<GridTrack>,
     pub template_rows: Vec<GridTrack>,
+    pub template_areas: Vec<Vec<Option<String>>>,
+    pub area: Option<String>,
     pub column_start: Option<GridLine>,
     pub column_end: Option<GridLine>,
     pub row_start: Option<GridLine>,
@@ -824,6 +866,12 @@ impl ComputedStyle {
     }
     pub fn content(&self) -> &Content {
         &self.box_model.content
+    }
+    pub fn transform(&self) -> &[TransformFunction] {
+        &self.box_model.transform
+    }
+    pub fn transform_origin(&self) -> &TransformOrigin {
+        &self.box_model.transform_origin
     }
     pub fn pointer_events(&self) -> PointerEvents {
         self.box_model.pointer_events

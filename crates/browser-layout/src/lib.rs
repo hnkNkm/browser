@@ -54,7 +54,7 @@ use std::sync::Arc;
 use browser_common::{ImageId, MemoryUsage, NodeId, Point, Rect, Size};
 use browser_css::{MediaContext, StyleTree};
 use browser_dom::DomTree;
-use browser_gfx::{DisplayList, TextEngine, TextStyle};
+use browser_gfx::{DisplayList, StickyInsets, TextEngine, TextStyle};
 
 use crate::boxtree::BoxId;
 use crate::state::LayoutState;
@@ -169,6 +169,23 @@ pub struct FindHighlight {
     pub current: Option<usize>,
 }
 
+/// Resolved sticky-positioning metadata for one laid-out box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StickyBox {
+    /// Internal layout box index.
+    pub box_id: u32,
+    /// DOM node of the sticky element.
+    pub node: NodeId,
+    /// Normal-flow border box in unzoomed content CSS pixels.
+    pub rect: Rect,
+    /// Containing block content box in unzoomed content CSS pixels.
+    pub containing_rect: Rect,
+    /// Resolved top/right/bottom/left insets (`None` when `auto`).
+    pub insets: StickyInsets,
+    /// `z-index` when specified.
+    pub z_index: Option<i32>,
+}
+
 /// Result of a full layout pass: box arena, text fragments and geometry.
 #[derive(Clone, Debug)]
 pub struct LayoutTree {
@@ -180,6 +197,8 @@ pub struct LayoutTree {
     pub(crate) zoom: f32,
     pub(crate) content_size: Size,
     pub(crate) capped: bool,
+    /// Whether the tree contains sticky or fixed boxes painted as overlays.
+    pub(crate) has_overlay: bool,
 }
 
 impl LayoutTree {
@@ -243,6 +262,76 @@ impl LayoutTree {
     /// The engine computes `max_scroll = max(0, content_size - viewport())`.
     pub fn content_size(&self) -> Size {
         self.content_size
+    }
+
+    /// Whether any laid-out box is sticky or fixed and must be painted as a
+    /// viewport-anchored overlay rather than baked into content tiles.
+    pub fn has_overlay(&self) -> bool {
+        self.has_overlay
+    }
+
+    /// Resolved sticky metadata for every laid-out sticky box.
+    ///
+    /// `rect` is the normal-flow border box (no static inset translation);
+    /// paint and hit testing apply the clamped offset for the current scroll.
+    pub fn sticky_boxes(&self) -> Vec<StickyBox> {
+        let mut out = Vec::new();
+        for (idx, b) in self.boxes.iter().enumerate() {
+            if !b.laid_out {
+                continue;
+            }
+            let Some(info) = &b.sticky else {
+                continue;
+            };
+            out.push(StickyBox {
+                box_id: idx as u32,
+                node: b.node,
+                rect: b.rect,
+                containing_rect: self.sticky_containing_rect(info),
+                insets: info.insets,
+                z_index: b.style.z_index(),
+            });
+        }
+        out
+    }
+
+    /// Bottom edge (unzoomed CSS px) of sticky elements pinned to the top that
+    /// span nearly the full viewport width (typically a site header).
+    ///
+    /// Used to offset anchor/fragment scrolls so targets land below the header.
+    pub fn sticky_top_extent(&self) -> f32 {
+        let mut extent = 0.0f32;
+        for b in &self.boxes {
+            if !b.laid_out {
+                continue;
+            }
+            let Some(info) = &b.sticky else {
+                continue;
+            };
+            let Some(top) = info.insets.top else {
+                continue;
+            };
+            if b.rect.width < self.viewport.width * 0.9 {
+                continue;
+            }
+            let bottom = top + b.rect.height;
+            if bottom.is_finite() && bottom > extent {
+                extent = bottom;
+            }
+        }
+        extent.clamp(0.0, self.viewport.height.max(0.0))
+    }
+
+    /// Containing block content box for a sticky box in unzoomed CSS px.
+    pub(crate) fn sticky_containing_rect(&self, info: &boxtree::StickyInfo) -> Rect {
+        let fallback = Rect::new(0.0, 0.0, self.viewport.width, self.viewport.height);
+        match info
+            .containing_box
+            .and_then(|id| self.boxes.get(id as usize))
+        {
+            Some(cb) => cb.content_rect(),
+            None => fallback,
+        }
     }
 
     /// Whether the box cap was reached while building the tree.

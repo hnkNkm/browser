@@ -27,8 +27,9 @@ pub use browser_common::BorderRadii;
 pub use error::CssError;
 pub use media::{MediaContext, MediaQuery, parse_media_query_list};
 pub use parser::{
-    Declaration, FontFace, MAX_RULES, Origin, StyleRule, StyleSheet, build_document_stylesheets,
-    default_ua_css, eval_supports, is_supported_property, parse_declaration_list, parse_stylesheet,
+    Declaration, FontFace, FontFaceSource, MAX_RULES, Origin, StyleRule, StyleSheet,
+    build_document_stylesheets, default_ua_css, eval_supports, is_supported_property,
+    parse_declaration_list, parse_stylesheet,
 };
 pub use selector::{
     AttrOp, AttrSelector, Combinator, ComplexSelector, CompoundSelector, Nth, PseudoClass,
@@ -38,11 +39,12 @@ pub use selector::{
 };
 pub use style::{
     AlignContent, AlignItems, AlignSelf, BorderCollapse, BorderStyle, BoxModelStyle, BoxSizing,
-    Clear, ComputedStyle, Content, Cursor, Display, EdgeColors, EdgeLengths, EdgeStyles,
-    FlexDirection, FlexStyle, FlexWrap, Float, FontStyle, GridAutoFlow, GridLine, GridStyle,
-    GridTrack, InheritedStyle, JustifyContent, LineHeight, ListStyleType, Overflow, PointerEvents,
-    Position, PseudoElement, RepeatCount, StyleTree, TableLayout, TextAlign, TextDecoration,
-    TextTransform, VerticalAlign, Visibility, WhiteSpace, compute_styles,
+    Clear, ComputedStyle, Content, ContentItem, Cursor, Display, EdgeColors, EdgeLengths,
+    EdgeStyles, FlexDirection, FlexStyle, FlexWrap, Float, FontStyle, GridAutoFlow, GridLine,
+    GridStyle, GridTrack, InheritedStyle, JustifyContent, LineHeight, ListStyleType, Overflow,
+    PointerEvents, Position, PseudoElement, RepeatCount, StyleTree, TableLayout, TextAlign,
+    TextDecoration, TextTransform, TransformFunction, TransformOrigin, VerticalAlign, Visibility,
+    WhiteSpace, compute_styles,
 };
 pub use tokenizer::{MAX_INPUT_BYTES, Token, tokenize};
 pub use values::{

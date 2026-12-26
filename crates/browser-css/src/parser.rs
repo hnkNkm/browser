@@ -58,11 +58,25 @@ pub struct StyleRule {
     pub media: Option<MediaQuery>,
 }
 
-/// A parsed `@font-face` block (stored but currently unused by layout).
+/// One source entry from an `@font-face` `src` descriptor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FontFaceSource {
+    /// A `url(...)` source with an optional `format(...)` hint.
+    Url {
+        /// URL as written in the stylesheet (resolved against the sheet base).
+        url: String,
+        /// Lowercased format hint (`woff`, `woff2`, `truetype`, ...), if any.
+        format: Option<String>,
+    },
+    /// A `local(...)` family name reference.
+    Local(String),
+}
+
+/// A parsed `@font-face` block.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FontFace {
     pub family: Option<String>,
-    pub src: Option<String>,
+    pub sources: Vec<FontFaceSource>,
     pub weight: Option<String>,
     pub style: Option<String>,
 }
@@ -394,9 +408,12 @@ impl<'a> RuleListParser<'a> {
                             layer: current_layer.clone(),
                             media: current_media.clone(),
                         });
-                    } else {
+                    } else if matches!(self.peek(), None | Some(Token::Eof)) {
+                        // End of input: nothing left to recover.
                         return;
                     }
+                    // A stray top-level `;` or `}` discarded a malformed
+                    // declaration/rule; continue with the remaining rules.
                 }
             }
         }
@@ -704,17 +721,143 @@ fn parse_import_prelude(prelude: &[Token]) -> Option<(String, Option<MediaQuery>
 fn font_face_from_decls(decls: &[Declaration]) -> FontFace {
     let mut ff = FontFace::default();
     for d in decls {
-        let text = tokens_to_string(&d.value);
-        let text = text.trim().to_string();
         match d.name.as_str() {
-            "font-family" => ff.family = Some(text.trim_matches('"').to_string()),
-            "src" => ff.src = Some(text),
-            "font-weight" => ff.weight = Some(text),
-            "font-style" => ff.style = Some(text),
+            "font-family" => ff.family = parse_font_face_family(&d.value),
+            "src" => {
+                let sources = parse_font_face_src(&d.value);
+                if !sources.is_empty() {
+                    ff.sources = sources;
+                }
+            }
+            "font-weight" => ff.weight = Some(tokens_to_string(&d.value).trim().to_string()),
+            "font-style" => ff.style = Some(tokens_to_string(&d.value).trim().to_string()),
             _ => {}
         }
     }
     ff
+}
+
+fn parse_font_face_family(toks: &[Token]) -> Option<String> {
+    let toks = trim_ws(toks);
+    if toks.is_empty() {
+        return None;
+    }
+    let name = match toks {
+        [Token::String(s)] => s.clone(),
+        _ => tokens_to_string(toks)
+            .trim()
+            .trim_matches(['"', '\''])
+            .to_string(),
+    };
+    let name = name.trim().to_string();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+fn parse_font_face_src(toks: &[Token]) -> Vec<FontFaceSource> {
+    let mut sources = Vec::new();
+    for part in split_commas(toks) {
+        if let Some(source) = parse_font_face_source(part) {
+            sources.push(source);
+        }
+    }
+    sources
+}
+
+fn parse_font_face_source(toks: &[Token]) -> Option<FontFaceSource> {
+    let toks = trim_ws(toks);
+    let first = toks.first()?;
+    match first {
+        Token::Url(url) => {
+            let url = url.trim();
+            if url.is_empty() {
+                return None;
+            }
+            let format = parse_font_format(&toks[1..]);
+            Some(FontFaceSource::Url {
+                url: url.to_string(),
+                format,
+            })
+        }
+        Token::Function(name) if name.eq_ignore_ascii_case("url") => {
+            let (arg, rest) = split_function_args(&toks[1..])?;
+            let arg = trim_ws(arg);
+            let url = match arg {
+                [Token::String(s)] => s.trim().to_string(),
+                [Token::Url(u)] => u.trim().to_string(),
+                _ => tokens_to_string(arg)
+                    .trim()
+                    .trim_matches(['"', '\''])
+                    .to_string(),
+            };
+            if url.is_empty() {
+                return None;
+            }
+            let format = parse_font_format(rest);
+            Some(FontFaceSource::Url { url, format })
+        }
+        Token::Function(name) if name.eq_ignore_ascii_case("local") => {
+            let (arg, _) = split_function_args(&toks[1..])?;
+            let arg = trim_ws(arg);
+            let local = match arg {
+                [Token::String(s)] => s.trim().to_string(),
+                _ => tokens_to_string(arg)
+                    .trim()
+                    .trim_matches(['"', '\''])
+                    .to_string(),
+            };
+            if local.is_empty() {
+                None
+            } else {
+                Some(FontFaceSource::Local(local))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Split tokens immediately after a function token into its arguments and the
+/// tokens following the matching `)`.
+fn split_function_args(toks: &[Token]) -> Option<(&[Token], &[Token])> {
+    let mut depth = 1i32;
+    for (index, tok) in toks.iter().enumerate() {
+        match tok {
+            Token::Function(_) | Token::LParen => depth += 1,
+            Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&toks[..index], &toks[index + 1..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_font_format(toks: &[Token]) -> Option<String> {
+    let mut index = 0usize;
+    while let Some(tok) = toks.get(index) {
+        match tok {
+            Token::Whitespace => index += 1,
+            Token::Function(name) if name.eq_ignore_ascii_case("format") => {
+                let (arg, _) = split_function_args(&toks[index + 1..])?;
+                let arg = trim_ws(arg);
+                let value = match arg {
+                    [Token::String(s)] => s.clone(),
+                    [Token::Ident(s)] => s.clone(),
+                    _ => tokens_to_string(arg)
+                        .trim()
+                        .trim_matches(['"', '\''])
+                        .to_string(),
+                };
+                let value = value.trim().to_ascii_lowercase();
+                return if value.is_empty() { None } else { Some(value) };
+            }
+            Token::Eof => break,
+            _ => index += 1,
+        }
+    }
+    None
 }
 
 /// Evaluate an `@supports` condition.
@@ -958,10 +1101,38 @@ fn supports_declaration(name: &str, value_toks: &[Token]) -> bool {
                 .as_str(),
             "static" | "relative" | "absolute" | "fixed" | "sticky"
         ),
-        "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
-        | "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "padding-top"
-        | "padding-right" | "padding-bottom" | "padding-left" | "top" | "right" | "bottom"
-        | "left" | "font-size" => {
+        "width"
+        | "height"
+        | "min-width"
+        | "max-width"
+        | "min-height"
+        | "max-height"
+        | "margin-top"
+        | "margin-right"
+        | "margin-bottom"
+        | "margin-left"
+        | "padding-top"
+        | "padding-right"
+        | "padding-bottom"
+        | "padding-left"
+        | "margin-inline"
+        | "margin-inline-start"
+        | "margin-inline-end"
+        | "margin-block"
+        | "margin-block-start"
+        | "margin-block-end"
+        | "padding-inline"
+        | "padding-inline-start"
+        | "padding-inline-end"
+        | "padding-block"
+        | "padding-block-start"
+        | "padding-block-end"
+        | "transform-origin"
+        | "top"
+        | "right"
+        | "bottom"
+        | "left"
+        | "font-size" => {
             let text = tokens_to_string(value_toks);
             let text = text.trim().to_ascii_lowercase();
             matches!(
@@ -1014,11 +1185,23 @@ pub fn is_supported_property(name: &str) -> bool {
             | "margin-right"
             | "margin-bottom"
             | "margin-left"
+            | "margin-inline"
+            | "margin-inline-start"
+            | "margin-inline-end"
+            | "margin-block"
+            | "margin-block-start"
+            | "margin-block-end"
             | "padding"
             | "padding-top"
             | "padding-right"
             | "padding-bottom"
             | "padding-left"
+            | "padding-inline"
+            | "padding-inline-start"
+            | "padding-inline-end"
+            | "padding-block"
+            | "padding-block-start"
+            | "padding-block-end"
             | "border"
             | "border-top"
             | "border-right"
@@ -1093,6 +1276,8 @@ pub fn is_supported_property(name: &str) -> bool {
             | "column-gap"
             | "grid-template-columns"
             | "grid-template-rows"
+            | "grid-template-areas"
+            | "grid-area"
             | "grid-column"
             | "grid-row"
             | "grid-column-start"
@@ -1108,6 +1293,7 @@ pub fn is_supported_property(name: &str) -> bool {
             | "word-break"
             | "overflow-wrap"
             | "transform"
+            | "transform-origin"
             | "box-shadow"
             | "text-shadow"
             | "outline"
@@ -1274,6 +1460,98 @@ mod tests {
         assert_eq!(sheet.rules.len(), 1);
         assert_eq!(sheet.font_faces.len(), 1);
         assert_eq!(sheet.font_faces[0].family.as_deref(), Some("Foo"));
+        assert_eq!(
+            sheet.font_faces[0].sources,
+            vec![FontFaceSource::Url {
+                url: "f.woff2".to_string(),
+                format: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn font_face_sources_are_structured() {
+        let css = "@font-face { font-family: 'My Font'; font-weight: 400; font-style: italic; src: local('My Font'), url('../fonts/a.woff2?v=1') format('WOFF2'), url(../fonts/a.woff?v=2) format(woff), url(\"../fonts/a.ttf\") format(\"truetype\"); }";
+        let sheet = parse_stylesheet(css, Origin::Author);
+        assert_eq!(sheet.font_faces.len(), 1);
+        let face = &sheet.font_faces[0];
+        assert_eq!(face.family.as_deref(), Some("My Font"));
+        assert_eq!(face.weight.as_deref(), Some("400"));
+        assert_eq!(face.style.as_deref(), Some("italic"));
+        assert_eq!(
+            face.sources,
+            vec![
+                FontFaceSource::Local("My Font".to_string()),
+                FontFaceSource::Url {
+                    url: "../fonts/a.woff2?v=1".to_string(),
+                    format: Some("woff2".to_string()),
+                },
+                FontFaceSource::Url {
+                    url: "../fonts/a.woff?v=2".to_string(),
+                    format: Some("woff".to_string()),
+                },
+                FontFaceSource::Url {
+                    url: "../fonts/a.ttf".to_string(),
+                    format: Some("truetype".to_string()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn font_awesome_malformed_css_recovers_all_rules() {
+        let css = include_str!("../tests/fixtures/font-awesome-min.css");
+        let sheet = parse_stylesheet(css, Origin::Author);
+        assert_eq!(sheet.font_faces.len(), 1);
+        let face = &sheet.font_faces[0];
+        assert_eq!(face.family.as_deref(), Some("FontAwesome"));
+        assert_eq!(
+            face.sources,
+            vec![
+                FontFaceSource::Url {
+                    url: "../fonts/fontawesome-webfont.woff2?v=4.7.0".to_string(),
+                    format: Some("woff2".to_string()),
+                },
+                FontFaceSource::Url {
+                    url: "../fonts/fontawesome-webfont.woff?v=4.7.0".to_string(),
+                    format: Some("woff".to_string()),
+                },
+            ]
+        );
+        assert_eq!(sheet.rules.len(), 710);
+        let fa = sheet
+            .rules
+            .iter()
+            .find(|rule| {
+                rule.selectors.selectors.iter().any(|selector| {
+                    selector
+                        .compounds
+                        .first()
+                        .and_then(|compound| compound.classes.first())
+                        .is_some_and(|class| class == "fa")
+                })
+            })
+            .unwrap();
+        assert!(
+            fa.declarations
+                .iter()
+                .any(|declaration| declaration.name == "font")
+        );
+        assert!(
+            sheet.rules.iter().any(|rule| {
+                rule.selectors.selectors.iter().any(|selector| {
+                    selector
+                        .compounds
+                        .first()
+                        .and_then(|compound| compound.classes.first())
+                        .is_some_and(|class| class == "fa-search")
+                }) && rule
+                    .declarations
+                    .iter()
+                    .any(|declaration| declaration.name == "content")
+            }),
+            "rules after the stray top-level declarations must be parsed"
+        );
     }
 
     #[test]

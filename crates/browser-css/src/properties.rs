@@ -233,6 +233,8 @@ fn copy_from_parent(
         "border-collapse" => box_m.border_collapse = pb.border_collapse,
         "border-spacing" => box_m.border_spacing = pb.border_spacing,
         "table-layout" => box_m.table_layout = pb.table_layout,
+        "transform" => box_m.transform = pb.transform.clone(),
+        "transform-origin" => box_m.transform_origin = pb.transform_origin.clone(),
         "flex" => *flex = (**pf).clone(),
         "flex-direction" => flex.direction = pf.direction,
         "flex-wrap" => flex.wrap = pf.wrap,
@@ -252,6 +254,8 @@ fn copy_from_parent(
         "column-gap" => flex.column_gap = pf.column_gap.clone(),
         "grid-template-columns" => grid.template_columns = pg.template_columns.clone(),
         "grid-template-rows" => grid.template_rows = pg.template_rows.clone(),
+        "grid-template-areas" => grid.template_areas = pg.template_areas.clone(),
+        "grid-area" => grid.area = pg.area.clone(),
         "grid-column" => {
             grid.column_start = pg.column_start;
             grid.column_end = pg.column_end;
@@ -578,18 +582,56 @@ fn parse_content(toks: &[Token]) -> Option<Content> {
             return Some(Content::Normal);
         }
     }
-    let mut text = String::new();
-    let mut found = false;
-    for t in toks {
-        if let Token::String(s) = t {
-            text.push_str(s);
-            found = true;
+    let mut items: Vec<ContentItem> = Vec::new();
+    let mut i = 0usize;
+    while i < toks.len() {
+        match &toks[i] {
+            Token::Whitespace => i += 1,
+            Token::String(s) => {
+                if let Some(ContentItem::Text(prev)) = items.last_mut() {
+                    prev.push_str(s);
+                } else {
+                    items.push(ContentItem::Text(s.clone()));
+                }
+                i += 1;
+            }
+            Token::Function(name) if name.eq_ignore_ascii_case("attr") => {
+                let mut depth = 1i32;
+                let mut j = i + 1;
+                while j < toks.len() {
+                    match &toks[j] {
+                        Token::Function(_) | Token::LParen => depth += 1,
+                        Token::RParen => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if j >= toks.len() {
+                    return None;
+                }
+                let arg = trim_ws(&toks[i + 1..j]);
+                let attr_name = match arg {
+                    [Token::Ident(s)] | [Token::String(s)] if !s.is_empty() => s.clone(),
+                    _ => return None,
+                };
+                items.push(ContentItem::Attr(attr_name));
+                i = j + 1;
+            }
+            _ => i += 1,
         }
     }
-    if found {
-        Some(Content::Text(text))
-    } else {
-        None
+    match items.len() {
+        0 => None,
+        1 => match items.pop()? {
+            ContentItem::Text(text) => Some(Content::Text(text)),
+            ContentItem::Attr(name) => Some(Content::Attr(name)),
+        },
+        _ => Some(Content::Parts(items)),
     }
 }
 
@@ -619,6 +661,36 @@ fn parse_grid_line(toks: &[Token]) -> Option<GridLine> {
         },
         _ => None,
     }
+}
+
+/// Parse `grid-template-areas`: whitespace-separated quoted row strings.
+fn parse_grid_template_areas(toks: &[Token]) -> Option<Vec<Vec<Option<String>>>> {
+    let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+    for part in split_whitespace(toks) {
+        match part {
+            [Token::String(s)] => {
+                let cells: Vec<Option<String>> = s
+                    .split_whitespace()
+                    .map(|w| if w == "." { None } else { Some(w.to_string()) })
+                    .collect();
+                if !cells.is_empty() {
+                    rows.push(cells);
+                }
+            }
+            [Token::Ident(s)] if s.eq_ignore_ascii_case("none") => return Some(Vec::new()),
+            _ => {}
+        }
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    for row in &mut rows {
+        while row.len() < cols {
+            row.push(None);
+        }
+    }
+    Some(rows)
 }
 
 /// Parse one `grid-template-columns/rows` track list.
@@ -796,6 +868,18 @@ pub(crate) fn apply_property(
     ctx: &ResolveContext,
     current_color: Color,
 ) {
+    // Logical longhands for the default `horizontal-tb` LTR writing mode.
+    let name = match name {
+        "margin-inline-start" => "margin-left",
+        "margin-inline-end" => "margin-right",
+        "margin-block-start" => "margin-top",
+        "margin-block-end" => "margin-bottom",
+        "padding-inline-start" => "padding-left",
+        "padding-inline-end" => "padding-right",
+        "padding-block-start" => "padding-top",
+        "padding-block-end" => "padding-bottom",
+        _ => name,
+    };
     if let Some(w) = wide {
         if is_inherited_property(name) {
             match w {
@@ -893,6 +977,22 @@ pub(crate) fn apply_property(
             }
         }
         // ---- margins ----
+        "margin-inline" => {
+            if let Some([s, e]) =
+                parse_four(value, |p| parse_len_auto(p, ctx)).map(|[a, b, _, _]| [a, b])
+            {
+                box_m.margin.left = s;
+                box_m.margin.right = e;
+            }
+        }
+        "margin-block" => {
+            if let Some([s, e]) =
+                parse_four(value, |p| parse_len_auto(p, ctx)).map(|[a, b, _, _]| [a, b])
+            {
+                box_m.margin.top = s;
+                box_m.margin.bottom = e;
+            }
+        }
         "margin" => {
             if let Some([t, r, b, l]) = parse_four(value, |p| parse_len_auto(p, ctx)) {
                 box_m.margin = EdgeLengths {
@@ -924,6 +1024,22 @@ pub(crate) fn apply_property(
             }
         }
         // ---- paddings ----
+        "padding-inline" => {
+            if let Some([s, e]) =
+                parse_four(value, |p| parse_length_value(p, ctx)).map(|[a, b, _, _]| [a, b])
+            {
+                box_m.padding.left = s;
+                box_m.padding.right = e;
+            }
+        }
+        "padding-block" => {
+            if let Some([s, e]) =
+                parse_four(value, |p| parse_length_value(p, ctx)).map(|[a, b, _, _]| [a, b])
+            {
+                box_m.padding.top = s;
+                box_m.padding.bottom = e;
+            }
+        }
         "padding" => {
             if let Some([t, r, b, l]) = parse_four(value, |p| parse_length_value(p, ctx)) {
                 box_m.padding = EdgeLengths {
@@ -1408,6 +1524,16 @@ pub(crate) fn apply_property(
                 }
             }
         }
+        "transform" => {
+            if let Some(transform) = parse_transform(value, ctx) {
+                box_m.transform = transform;
+            }
+        }
+        "transform-origin" => {
+            if let Some(origin) = parse_transform_origin(value, ctx) {
+                box_m.transform_origin = origin;
+            }
+        }
         // ---- flex ----
         "flex-direction" => {
             if let [Token::Ident(s)] = trim_ws(value) {
@@ -1553,6 +1679,27 @@ pub(crate) fn apply_property(
                 grid.template_rows = tracks;
             }
         }
+        "grid-template-areas" => {
+            if let Some(areas) = parse_grid_template_areas(value) {
+                grid.template_areas = areas;
+            }
+        }
+        "grid-area" => {
+            let t = trim_ws(value);
+            if let [Token::Ident(s)] = t {
+                if s.eq_ignore_ascii_case("auto") {
+                    grid.area = None;
+                } else {
+                    grid.area = Some(s.clone());
+                }
+            } else if let Some(first) = split_on_slash(value).first() {
+                if let [Token::Ident(s)] = trim_ws(first) {
+                    if !s.eq_ignore_ascii_case("auto") {
+                        grid.area = Some(s.clone());
+                    }
+                }
+            }
+        }
         "grid-column-start" => {
             if let Some(l) = parse_grid_line(value) {
                 grid.column_start = Some(l);
@@ -1675,6 +1822,212 @@ fn extract_url_or_gradient(toks: &[Token]) -> Option<String> {
             } else {
                 Some(s)
             }
+        }
+        _ => None,
+    }
+}
+
+fn split_transform_args(toks: &[Token]) -> Vec<Vec<Token>> {
+    let mut out = Vec::new();
+    let mut cur: Vec<Token> = Vec::new();
+    let mut depth = 0i32;
+    for t in toks {
+        match t {
+            Token::Function(_) | Token::LParen | Token::LBracket => {
+                depth += 1;
+                cur.push(t.clone());
+            }
+            Token::RParen | Token::RBracket => {
+                depth = depth.saturating_sub(1);
+                cur.push(t.clone());
+            }
+            Token::Whitespace | Token::Comma if depth == 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(t.clone()),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn parse_transform_number(toks: &[Token]) -> Option<f32> {
+    let t = trim_ws(toks);
+    match t {
+        [Token::Number(n)] if n.is_finite() => Some(*n),
+        [Token::Percentage(p)] if p.is_finite() => Some(*p / 100.0),
+        _ => None,
+    }
+}
+
+fn parse_transform_angle(toks: &[Token]) -> Option<f32> {
+    let t = trim_ws(toks);
+    match t {
+        [Token::Dimension(v, unit)] if v.is_finite() => match unit.to_ascii_lowercase().as_str() {
+            "deg" => Some(v.to_radians()),
+            "rad" => Some(*v),
+            "grad" => Some(*v * std::f32::consts::PI / 200.0),
+            "turn" => Some(*v * 2.0 * std::f32::consts::PI),
+            _ => None,
+        },
+        [Token::Number(v)] if *v == 0.0 => Some(0.0),
+        _ => None,
+    }
+}
+
+fn parse_transform_function(
+    name: &str,
+    args: &[Token],
+    ctx: &ResolveContext,
+) -> Option<TransformFunction> {
+    let parts = split_transform_args(args);
+    let lower = name.to_ascii_lowercase();
+    let length = |part: &[Token]| parse_length_value(part, ctx);
+    match lower.as_str() {
+        "translatex" if parts.len() == 1 => Some(TransformFunction::TranslateX(length(&parts[0])?)),
+        "translatey" if parts.len() == 1 => Some(TransformFunction::TranslateY(length(&parts[0])?)),
+        "translate" if parts.len() == 1 || parts.len() == 2 => {
+            let x = length(&parts[0])?;
+            let y = if parts.len() == 2 {
+                length(&parts[1])?
+            } else {
+                LengthValue::Px(0.0)
+            };
+            Some(TransformFunction::Translate(x, y))
+        }
+        "translate3d" if parts.len() == 2 || parts.len() == 3 => {
+            let x = length(&parts[0])?;
+            let y = length(&parts[1])?;
+            Some(TransformFunction::Translate(x, y))
+        }
+        "scale" if parts.len() == 1 || parts.len() == 2 => {
+            let sx = parse_transform_number(&parts[0])?;
+            let sy = if parts.len() == 2 {
+                parse_transform_number(&parts[1])?
+            } else {
+                sx
+            };
+            Some(TransformFunction::Scale(sx, sy))
+        }
+        "scalex" if parts.len() == 1 => Some(TransformFunction::Scale(
+            parse_transform_number(&parts[0])?,
+            1.0,
+        )),
+        "scaley" if parts.len() == 1 => Some(TransformFunction::Scale(
+            1.0,
+            parse_transform_number(&parts[0])?,
+        )),
+        "rotate" | "rotatez" if parts.len() == 1 => {
+            Some(TransformFunction::Rotate(parse_transform_angle(&parts[0])?))
+        }
+        _ => None,
+    }
+}
+
+fn parse_transform(toks: &[Token], ctx: &ResolveContext) -> Option<Vec<TransformFunction>> {
+    let toks = trim_ws(toks);
+    if toks.is_empty() {
+        return None;
+    }
+    if let [Token::Ident(s)] = toks {
+        if s.eq_ignore_ascii_case("none") {
+            return Some(Vec::new());
+        }
+        return None;
+    }
+    let mut funcs = Vec::new();
+    let mut i = 0usize;
+    while i < toks.len() {
+        match &toks[i] {
+            Token::Whitespace | Token::Comma => i += 1,
+            Token::Function(name) => {
+                let mut depth = 1i32;
+                let mut j = i + 1;
+                while j < toks.len() {
+                    match &toks[j] {
+                        Token::Function(_) | Token::LParen => depth += 1,
+                        Token::RParen => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if j >= toks.len() {
+                    return None;
+                }
+                funcs.push(parse_transform_function(name, &toks[i + 1..j], ctx)?);
+                i = j + 1;
+            }
+            _ => return None,
+        }
+    }
+    if funcs.is_empty() { None } else { Some(funcs) }
+}
+
+fn parse_transform_origin_axis(
+    toks: &[Token],
+    horizontal: bool,
+    ctx: &ResolveContext,
+) -> Option<LengthValue> {
+    let t = trim_ws(toks);
+    if let [Token::Ident(s)] = t {
+        let lower = s.to_ascii_lowercase();
+        if lower == "center" {
+            return Some(LengthValue::Percent(50.0));
+        }
+        if horizontal {
+            return match lower.as_str() {
+                "left" => Some(LengthValue::Px(0.0)),
+                "right" => Some(LengthValue::Percent(100.0)),
+                _ => None,
+            };
+        }
+        return match lower.as_str() {
+            "top" => Some(LengthValue::Px(0.0)),
+            "bottom" => Some(LengthValue::Percent(100.0)),
+            _ => None,
+        };
+    }
+    parse_length_value(t, ctx)
+}
+
+fn parse_transform_origin(toks: &[Token], ctx: &ResolveContext) -> Option<TransformOrigin> {
+    let parts = split_transform_args(toks);
+    match parts.len() {
+        1 => {
+            let t = trim_ws(&parts[0]);
+            if let [Token::Ident(s)] = t {
+                let lower = s.to_ascii_lowercase();
+                if lower == "top" || lower == "bottom" {
+                    let y = if lower == "top" {
+                        LengthValue::Px(0.0)
+                    } else {
+                        LengthValue::Percent(100.0)
+                    };
+                    return Some(TransformOrigin {
+                        x: LengthValue::Percent(50.0),
+                        y,
+                    });
+                }
+            }
+            let x = parse_transform_origin_axis(&parts[0], true, ctx)?;
+            Some(TransformOrigin {
+                x,
+                y: LengthValue::Percent(50.0),
+            })
+        }
+        2 => {
+            let x = parse_transform_origin_axis(&parts[0], true, ctx)?;
+            let y = parse_transform_origin_axis(&parts[1], false, ctx)?;
+            Some(TransformOrigin { x, y })
         }
         _ => None,
     }

@@ -294,6 +294,7 @@ dependencies = [
  "browser-common",
  "browser-platform",
  "cosmic-text",
+ "flate2",
  "image",
  "resvg",
  "rustc-hash",

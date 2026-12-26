@@ -901,3 +901,93 @@ fn rule_count_cap_does_not_panic() {
     let sheet = parse_stylesheet(&css, Origin::Author);
     assert_eq!(sheet.rules.len(), MAX_RULES);
 }
+
+#[test]
+fn content_attr_and_logical_box_properties() {
+    let (mut dom, _, body) = make_dom();
+    let el = add(&mut dom, body, "div", &[("class", "x"), ("title", "Note")]);
+    let css = "\
+        .x { \
+            margin-inline-start: -16rem; margin-inline-end: 2px; \
+            margin-block-start: 3px; margin-block-end: 4px; \
+            padding-inline-start: 5px; padding-inline-end: 6px; \
+            padding-block-start: 7px; padding-block-end: 8px; \
+        } \
+        .x::after { content: attr(title); } \
+        .x::before { content: \"[\" attr(\"title\") \"]\"; }";
+    let tree = compute(&dom, css);
+    let s = tree.get(el).unwrap();
+    approx(px(&s.margin().left).unwrap(), -256.0);
+    approx(px(&s.margin().right).unwrap(), 2.0);
+    approx(px(&s.margin().top).unwrap(), 3.0);
+    approx(px(&s.margin().bottom).unwrap(), 4.0);
+    approx(px(&s.padding().left).unwrap(), 5.0);
+    approx(px(&s.padding().right).unwrap(), 6.0);
+    approx(px(&s.padding().top).unwrap(), 7.0);
+    approx(px(&s.padding().bottom).unwrap(), 8.0);
+
+    let after = tree.get_pseudo(el, PseudoElement::After).unwrap();
+    assert_eq!(after.content(), &Content::Attr("title".into()));
+    let before = tree.get_pseudo(el, PseudoElement::Before).unwrap();
+    assert_eq!(
+        before.content(),
+        &Content::Parts(vec![
+            ContentItem::Text("[".into()),
+            ContentItem::Attr("title".into()),
+            ContentItem::Text("]".into()),
+        ])
+    );
+    assert!(is_supported_property("margin-inline-start"));
+    assert!(is_supported_property("padding-block-end"));
+}
+
+#[test]
+fn transform_and_origin_parsing() {
+    let (mut dom, _, body) = make_dom();
+    let el = add(&mut dom, body, "div", &[("class", "x")]);
+    let css = "\
+        .x { \
+            transform: translateX(16rem) translateY(-5px) translate(10%, 20px) \
+                scale(2) scaleX(0.5) scaleY(3) rotate(90deg) rotate(0.5rad) \
+                translate3d(1px, 2px, 3px); \
+            transform-origin: left bottom; \
+        }";
+    let tree = compute(&dom, css);
+    let s = tree.get(el).unwrap();
+    assert_eq!(
+        s.transform(),
+        &[
+            TransformFunction::TranslateX(LengthValue::Px(256.0)),
+            TransformFunction::TranslateY(LengthValue::Px(-5.0)),
+            TransformFunction::Translate(LengthValue::Percent(10.0), LengthValue::Px(20.0)),
+            TransformFunction::Scale(2.0, 2.0),
+            TransformFunction::Scale(0.5, 1.0),
+            TransformFunction::Scale(1.0, 3.0),
+            TransformFunction::Rotate(std::f32::consts::FRAC_PI_2),
+            TransformFunction::Rotate(0.5),
+            TransformFunction::Translate(LengthValue::Px(1.0), LengthValue::Px(2.0)),
+        ]
+    );
+    assert_eq!(s.transform_origin().x, LengthValue::Px(0.0));
+    assert_eq!(s.transform_origin().y, LengthValue::Percent(100.0));
+
+    let tree = compute(
+        &dom,
+        ".x { transform: translateX(5px); } .x { transform: none; }",
+    );
+    assert!(tree.get(el).unwrap().transform().is_empty());
+
+    let tree = compute(
+        &dom,
+        ".x { font-size: 20px; transform: translateX(2em); transform-origin: 10px 25%; }",
+    );
+    let s = tree.get(el).unwrap();
+    assert_eq!(
+        s.transform(),
+        &[TransformFunction::TranslateX(LengthValue::Px(40.0))]
+    );
+    assert_eq!(s.transform_origin().x, LengthValue::Px(10.0));
+    assert_eq!(s.transform_origin().y, LengthValue::Percent(25.0));
+
+    assert!(is_supported_property("transform-origin"));
+}

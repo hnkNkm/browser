@@ -19,6 +19,7 @@ pub(crate) fn build_display_list(
     let mut painter = Painter {
         tree,
         list: DisplayList::with_capacity(tree.boxes.len().saturating_mul(2)),
+        clips: Vec::new(),
     };
     if tree.zoom != 1.0 {
         painter.list.push(DisplayItem::PushTransform {
@@ -51,9 +52,17 @@ pub(crate) fn build_display_list(
     painter.list
 }
 
+#[derive(Clone, Copy)]
+struct ClipFrame {
+    owner: BoxId,
+    rect: Rect,
+}
+
 struct Painter<'a> {
     tree: &'a LayoutTree,
     list: DisplayList,
+    /// Overflow clip frames currently emitted into `list`.
+    clips: Vec<ClipFrame>,
 }
 
 impl<'a> Painter<'a> {
@@ -68,6 +77,40 @@ impl<'a> Painter<'a> {
             return;
         }
         let style = &b.style;
+        let position = style.position();
+        // Positioned boxes whose containing block lies outside an active
+        // overflow clip escape that clip; pop the inapplicable suffix of the
+        // clip stack and restore it after painting this subtree.
+        let mut popped_clips: Vec<ClipFrame> = Vec::new();
+        if matches!(position, Position::Absolute | Position::Fixed) {
+            while let Some(top) = self.clips.last().copied() {
+                if !self.tree.box_escapes_clip(top.owner, id) {
+                    break;
+                }
+                self.clips.pop();
+                self.list.push(DisplayItem::PopClip);
+                popped_clips.push(top);
+            }
+        }
+        let sticky_marker = position == Position::Sticky && b.sticky.is_some();
+        let fixed_marker = position == Position::Fixed;
+        if sticky_marker {
+            if let Some(info) = &b.sticky {
+                let containing_rect = self.tree.sticky_containing_rect(info);
+                self.list.push(DisplayItem::PushSticky {
+                    normal_rect: b.rect,
+                    containing_rect,
+                    insets: info.insets,
+                    viewport: self.tree.viewport,
+                });
+            }
+        } else if fixed_marker {
+            self.list.push(DisplayItem::PushFixed);
+        }
+        let transform = crate::util::transform_matrix(style, b.rect);
+        if let Some(matrix) = transform {
+            self.list.push(DisplayItem::PushTransform { matrix });
+        }
         let opacity = if style.opacity().is_finite() {
             style.opacity().clamp(0.0, 1.0)
         } else {
@@ -90,9 +133,17 @@ impl<'a> Painter<'a> {
                 rect: pad,
                 border_radius: BorderRadii::ZERO,
             });
+            self.clips.push(ClipFrame {
+                owner: id,
+                rect: pad,
+            });
         }
 
         // Categorize children by paint phase.
+        let parent_flex_grid = matches!(
+            b.display,
+            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+        );
         let mut neg: Vec<(i32, usize, BoxId)> = Vec::new();
         let mut blocks: Vec<BoxId> = Vec::new();
         let mut floats: Vec<BoxId> = Vec::new();
@@ -109,7 +160,9 @@ impl<'a> Painter<'a> {
             let z = cb.style.z_index();
             let op = cb.style.opacity();
             let is_positioned = !matches!(pos, Position::Static);
-            let creates_sc = (is_positioned && z.is_some()) || (op.is_finite() && op < 1.0);
+            let z_applies = z.is_some() && (is_positioned || parent_flex_grid);
+            let has_transform = !cb.style.transform().is_empty();
+            let creates_sc = z_applies || has_transform || (op.is_finite() && op < 1.0);
             if is_positioned || creates_sc {
                 let zz = z.unwrap_or(0);
                 if zz < 0 {
@@ -156,10 +209,26 @@ impl<'a> Painter<'a> {
         }
 
         if clips {
+            self.clips.pop();
             self.list.push(DisplayItem::PopClip);
         }
         if opacity_group {
             self.list.push(DisplayItem::PopOpacity);
+        }
+        if transform.is_some() {
+            self.list.push(DisplayItem::PopTransform);
+        }
+        if sticky_marker {
+            self.list.push(DisplayItem::PopSticky);
+        } else if fixed_marker {
+            self.list.push(DisplayItem::PopFixed);
+        }
+        for frame in popped_clips.into_iter().rev() {
+            self.list.push(DisplayItem::PushClip {
+                rect: frame.rect,
+                border_radius: BorderRadii::ZERO,
+            });
+            self.clips.push(frame);
         }
     }
 
@@ -315,6 +384,9 @@ impl<'a> Painter<'a> {
         };
         match &form.widget {
             FormWidget::Button { label } => {
+                if b.has_button_children() {
+                    return;
+                }
                 let w = estimate_text_width(label, fs);
                 let x = content.x + ((content.width - w) / 2.0).max(0.0);
                 let y = line_baseline(content.y, content.height);

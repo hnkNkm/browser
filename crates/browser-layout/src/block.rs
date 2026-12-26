@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use browser_common::{EdgeSizes, Rect};
 use browser_css::{BoxSizing, Clear, ComputedStyle, Display, Float, LengthValue, Position};
+use browser_gfx::StickyInsets;
 
-use crate::boxtree::BoxId;
+use crate::boxtree::{BoxId, BoxKind, StickyInfo};
 use crate::state::{BlockCb, FloatCtx, FloatSide, LayoutState, PendingAbs, WidthResult};
 use crate::util::{
     collapse_margins, edges_px, is_block_level_display, is_out_of_flow, line_height_px,
@@ -70,7 +71,7 @@ impl<'a> LayoutState<'a> {
 
         let style = self.style(id);
         let display = self.boxes[id as usize].display;
-        let leaf = self.leaf_content_size(id);
+        let leaf = self.leaf_size_for_cb(id, &style, cb.height);
         let is_table = matches!(display, Display::Table | Display::InlineTable);
         let wants_shrink = cb.shrink_to_fit
             || (is_table
@@ -199,7 +200,7 @@ impl<'a> LayoutState<'a> {
                         ignore_last,
                     )
                 };
-                if spec_h.is_none() {
+                if spec_h.is_none() && cb.height_override.is_none() {
                     content_h = Some(h);
                 }
                 baseline_abs = base;
@@ -241,8 +242,8 @@ impl<'a> LayoutState<'a> {
             }
         }
 
-        // Relative/sticky offsets are applied visually after normal flow.
-        if matches!(position, Position::Relative | Position::Sticky) {
+        // Relative offsets are applied visually after normal flow.
+        if matches!(position, Position::Relative) {
             let left = resolve_len(&style.box_model.left, cb.width);
             let right = resolve_len(&style.box_model.right, cb.width);
             let cb_h = cb.height.unwrap_or(0.0);
@@ -261,10 +262,48 @@ impl<'a> LayoutState<'a> {
             self.translate_subtree(id, dx, dy);
         }
 
+        // Sticky boxes keep their normal-flow geometry; insets are resolved
+        // here and applied at paint/hit-test time for the current page scroll.
+        if position == Position::Sticky {
+            let insets = StickyInsets {
+                top: resolve_vertical_inset(&style.box_model.top, cb.height),
+                right: resolve_len(&style.box_model.right, cb.width),
+                bottom: resolve_vertical_inset(&style.box_model.bottom, cb.height),
+                left: resolve_len(&style.box_model.left, cb.width),
+            };
+            let containing_box = self.sticky_containing_block(id);
+            if let Some(b) = self.boxes.get_mut(id as usize) {
+                b.sticky = Some(StickyInfo {
+                    containing_box,
+                    insets,
+                });
+            }
+        }
+
         // Position the list marker outside the padding box.
         self.finalize_marker(id, &style);
 
         self.depth = self.depth.saturating_sub(1);
+    }
+
+    /// Nearest block-container ancestor used as the sticky containing block.
+    fn sticky_containing_block(&self, id: BoxId) -> Option<BoxId> {
+        let mut current = self.boxes.get(id as usize).and_then(|b| b.parent);
+        let mut guard = 0usize;
+        while let Some(p) = current {
+            guard += 1;
+            if guard > 1024 {
+                break;
+            }
+            let Some(b) = self.boxes.get(p as usize) else {
+                break;
+            };
+            if b.kind != BoxKind::Text && is_block_container_display(b.display) {
+                return Some(p);
+            }
+            current = b.parent;
+        }
+        None
     }
 
     fn finalize_marker(&mut self, id: BoxId, style: &ComputedStyle) {
@@ -476,7 +515,12 @@ impl<'a> LayoutState<'a> {
             pending = mb_eff;
             has_any = true;
         }
-        let h = (y - content_y).max(0.0);
+        let mut h = (y - content_y).max(0.0);
+        // In a BFC (or when bottom padding/border prevents collapsing), the
+        // last child's bottom margin contributes to the parent's auto height.
+        if !ignore_last && has_any {
+            h += pending.max(0.0);
+        }
         (h, last_baseline)
     }
 
@@ -492,7 +536,7 @@ impl<'a> LayoutState<'a> {
         let style = self.style(id);
         let clear = style.clear();
         let start_y = floats.clear_y(y, clear);
-        let leaf = self.leaf_content_size(id);
+        let leaf = self.leaf_size_for_cb(id, &style, None);
         let wants_shrink = leaf.is_none() && !style.width().is_definite() && !self.is_leaf(id);
         let intrinsic = if wants_shrink {
             self.intrinsic_width(id)
@@ -599,7 +643,7 @@ impl<'a> LayoutState<'a> {
         let pad_v = pad.vertical();
         let border_h = border.horizontal();
         let border_v = border.vertical();
-        let leaf = self.leaf_content_size(id);
+        let leaf = self.leaf_size_for_cb(id, &style, Some(cb.height));
         let intrinsic = if leaf.is_none() && !self.is_leaf(id) {
             self.intrinsic_width(id)
         } else {
@@ -866,5 +910,23 @@ impl<'a> LayoutState<'a> {
             }
         }
         mb
+    }
+}
+
+fn is_block_container_display(d: Display) -> bool {
+    is_block_level_display(d)
+        || matches!(
+            d,
+            Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable
+        )
+}
+
+/// Resolve a vertical inset against an optional definite containing height.
+fn resolve_vertical_inset(value: &LengthValue, cb_height: Option<f32>) -> Option<f32> {
+    match value {
+        LengthValue::Px(px) if px.is_finite() => Some(*px),
+        LengthValue::Percent(p) => cb_height.map(|h| p * h / 100.0).filter(|v| v.is_finite()),
+        LengthValue::Calc(c) => cb_height.map(|h| c.resolve(h)).filter(|v| v.is_finite()),
+        _ => None,
     }
 }

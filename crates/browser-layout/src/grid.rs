@@ -267,8 +267,28 @@ impl<'a> LayoutState<'a> {
                 }
                 continue;
             }
-            let col_spec = parse_axis(cs.grid.column_start, cs.grid.column_end, col_template.len());
-            let row_spec = parse_axis(cs.grid.row_start, cs.grid.row_end, row_template.len());
+            let (col_spec, row_spec) = if let Some(area) = cs
+                .grid
+                .area
+                .as_deref()
+                .and_then(|name| find_grid_area(&style.grid.template_areas, name))
+            {
+                (
+                    AxisSpec {
+                        start: Some(area.1),
+                        span: area.3 - area.1 + 1,
+                    },
+                    AxisSpec {
+                        start: Some(area.0),
+                        span: area.2 - area.0 + 1,
+                    },
+                )
+            } else {
+                (
+                    parse_axis(cs.grid.column_start, cs.grid.column_end, col_template.len()),
+                    parse_axis(cs.grid.row_start, cs.grid.row_end, row_template.len()),
+                )
+            };
             raw_items.push((c, col_spec, row_spec));
         }
         if raw_items.is_empty() {
@@ -278,16 +298,26 @@ impl<'a> LayoutState<'a> {
         let flow = style.grid.auto_flow;
         let dense = matches!(flow, GridAutoFlow::RowDense | GridAutoFlow::ColumnDense);
         let row_flow = matches!(flow, GridAutoFlow::Row | GridAutoFlow::RowDense);
+        let area_cols = style
+            .grid
+            .template_areas
+            .iter()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0);
+        let area_rows = style.grid.template_areas.len();
         let mut num_cols = if row_flow {
             col_template.len().max(1)
         } else {
             col_template.len()
-        };
+        }
+        .max(area_cols);
         let mut num_rows = if row_flow {
             row_template.len()
         } else {
             row_template.len().max(1)
-        };
+        }
+        .max(area_rows);
         if num_cols == 0 {
             num_cols = 1;
         }
@@ -500,50 +530,61 @@ impl<'a> LayoutState<'a> {
             row_sizes.push(resolve_track(&t, ch_def.unwrap_or(0.0)));
         }
 
-        // Pre-compute item intrinsic widths for auto column sizing.
-        let mut item_intrinsic_w: Vec<f32> = Vec::with_capacity(grid_items.len());
-        for it in &grid_items {
-            let cs = Arc::clone(&self.boxes[it.box_id as usize].style);
-            let margins = edges_px(cs.margin(), cw);
-            let pad = edges_px(cs.padding(), cw);
-            let border = used_border(&cs);
-            let (_, max_c) = self.intrinsic_width(it.box_id);
-            let extra = margins.horizontal() + pad.horizontal() + border.horizontal();
-            let w_def = resolve_len(cs.width(), cw).map(|w| {
-                if matches!(cs.box_sizing(), BoxSizing::BorderBox) {
-                    w + margins.horizontal()
+        // Pre-compute item intrinsic widths for auto column sizing. Skip the
+        // expensive intrinsic traversal entirely when no track is auto.
+        let has_auto_cols = col_sizes.iter().any(|t| t.auto);
+        let mut item_intrinsic_w: Vec<f32> = Vec::new();
+        if has_auto_cols {
+            item_intrinsic_w.reserve(grid_items.len());
+            for it in &grid_items {
+                let cs = Arc::clone(&self.boxes[it.box_id as usize].style);
+                let margins = edges_px(cs.margin(), cw);
+                let pad = edges_px(cs.padding(), cw);
+                let border = used_border(&cs);
+                let leaf = self.leaf_size_for_cb(it.box_id, &cs, ch_def);
+                let (_, max_c) = if leaf.is_some() {
+                    (0.0, 0.0)
                 } else {
-                    w + pad.horizontal() + border.horizontal() + margins.horizontal()
-                }
-            });
-            item_intrinsic_w.push(w_def.unwrap_or(max_c + extra));
-        }
+                    self.intrinsic_width(it.box_id)
+                };
+                let leaf_w = leaf.map_or(0.0, |(w, _)| w);
+                let extra = margins.horizontal() + pad.horizontal() + border.horizontal();
+                let w_def = resolve_len(cs.width(), cw).map(|w| {
+                    if matches!(cs.box_sizing(), BoxSizing::BorderBox) {
+                        w + margins.horizontal()
+                    } else {
+                        w + pad.horizontal() + border.horizontal() + margins.horizontal()
+                    }
+                });
+                item_intrinsic_w.push(w_def.unwrap_or(leaf_w.max(max_c) + extra));
+            }
 
-        // Auto column sizing from item max-content contributions.
-        for (idx, it) in grid_items.iter().enumerate() {
-            let c0 = it.col.min(num_cols.saturating_sub(1));
-            let c1 = (it.col + it.colspan).min(num_cols);
-            if c1 <= c0 {
-                continue;
-            }
-            let spanned_gaps = col_gap * (c1 - c0 - 1) as f32;
-            let fixed_sum: f32 = (c0..c1)
-                .filter(|&c| col_sizes[c].fixed())
-                .map(|c| col_sizes[c].base)
-                .sum();
-            let auto_tracks: Vec<usize> = (c0..c1).filter(|&c| col_sizes[c].auto).collect();
-            if auto_tracks.is_empty() {
-                continue;
-            }
-            let contribution = (item_intrinsic_w[idx] - fixed_sum - spanned_gaps).max(0.0);
-            let share = contribution / auto_tracks.len() as f32;
-            for c in auto_tracks {
-                let ts = &mut col_sizes[c];
-                let mut new_base = ts.base.max(share);
-                if let Some(max) = ts.max {
-                    new_base = new_base.min(max);
+            // Auto column sizing from item max-content contributions.
+            for (idx, it) in grid_items.iter().enumerate() {
+                let c0 = it.col.min(num_cols.saturating_sub(1));
+                let c1 = (it.col + it.colspan).min(num_cols);
+                if c1 <= c0 {
+                    continue;
                 }
-                ts.base = new_base;
+                let spanned_gaps = col_gap * (c1 - c0 - 1) as f32;
+                let fixed_sum: f32 = (c0..c1)
+                    .filter(|&c| col_sizes[c].fixed())
+                    .map(|c| col_sizes[c].base)
+                    .sum();
+                let auto_tracks: Vec<usize> = (c0..c1).filter(|&c| col_sizes[c].auto).collect();
+                if auto_tracks.is_empty() {
+                    continue;
+                }
+                let contribution = (item_intrinsic_w[idx] - fixed_sum - spanned_gaps).max(0.0);
+                let share = contribution / auto_tracks.len() as f32;
+                for c in auto_tracks {
+                    let ts = &mut col_sizes[c];
+                    let mut new_base = ts.base.max(share);
+                    if let Some(max) = ts.max {
+                        new_base = new_base.min(max);
+                    }
+                    ts.base = new_base;
+                }
             }
         }
 
@@ -583,31 +624,98 @@ impl<'a> LayoutState<'a> {
         }
         col_widths = col_widths.into_iter().map(|w| w.max(0.0)).collect();
 
-        // Row auto sizing from item content heights (estimate at cell content width).
-        for (idx, it) in grid_items.iter().enumerate() {
+        // Lay out items provisionally at their cell widths to measure real
+        // content heights (no height estimates), then size rows from those.
+        struct ItemMetrics {
+            r0: usize,
+            r1: usize,
+            margins: browser_common::EdgeSizes,
+            pad: browser_common::EdgeSizes,
+            border: browser_common::EdgeSizes,
+            height_auto: bool,
+            is_leaf: bool,
+            outer_h: f32,
+        }
+        let mut metrics: Vec<ItemMetrics> = Vec::with_capacity(grid_items.len());
+        let mut col_x: Vec<f32> = Vec::with_capacity(num_cols);
+        let mut x = cx;
+        for w in &col_widths {
+            col_x.push(x);
+            x += *w + col_gap;
+        }
+        for it in &grid_items {
             let c0 = it.col.min(num_cols.saturating_sub(1));
             let c1 = (it.col + it.colspan).min(num_cols);
-            let cell_w: f32 = col_widths[c0..c1].iter().sum::<f32>()
-                + col_gap * (c1 - c0).saturating_sub(1) as f32;
             let r0 = it.row.min(num_rows.saturating_sub(1));
             let r1 = (it.row + it.rowspan).min(num_rows);
-            if r1 <= r0 {
-                continue;
-            }
+            let cell_w: f32 = col_widths[c0..c1].iter().sum::<f32>()
+                + col_gap * (c1 - c0).saturating_sub(1) as f32;
             let cs = Arc::clone(&self.boxes[it.box_id as usize].style);
             let margins = edges_px(cs.margin(), cell_w);
             let pad = edges_px(cs.padding(), cell_w);
             let border = used_border(&cs);
-            let content_w =
-                (cell_w - margins.horizontal() - pad.horizontal() - border.horizontal()).max(0.0);
-            let mut content_h = self.estimate_auto_height(it.box_id, content_w);
-            if let Some(h) = resolve_len(cs.height(), ch_def.unwrap_or(0.0)) {
-                content_h = match cs.box_sizing() {
-                    BoxSizing::BorderBox => (h - pad.vertical() - border.vertical()).max(0.0),
-                    BoxSizing::ContentBox => h.max(0.0),
-                };
+            let leaf = self.leaf_size_for_cb(it.box_id, &cs, None);
+            let width_auto = !cs.width().is_definite();
+            let is_leaf = leaf.is_some();
+            let content_w = if width_auto && !is_leaf {
+                let stretched =
+                    (cell_w - margins.horizontal() - pad.horizontal() - border.horizontal())
+                        .max(0.0);
+                crate::state::clamp_width(
+                    &cs,
+                    stretched,
+                    pad.horizontal(),
+                    border.horizontal(),
+                    cell_w,
+                )
+            } else {
+                let wr = self.resolve_width(
+                    &cs,
+                    cell_w,
+                    (cell_w - margins.horizontal()).max(0.0),
+                    true,
+                    leaf,
+                    (0.0, 0.0),
+                    None,
+                );
+                wr.content_w
+            };
+            let cell_x = col_x[c0];
+            let item_cb = BlockCb {
+                x: cell_x,
+                y: cy + margins.top,
+                width: cell_w,
+                height: None,
+                x_override: Some(cell_x + margins.left),
+                width_override: Some(content_w),
+                height_override: None,
+                shrink_to_fit: false,
+                collapse_top: false,
+                collapse_bottom: false,
+            };
+            let mut local = FloatCtx::default();
+            self.layout_box(it.box_id, item_cb, &mut local);
+            let outer_h = self.boxes[it.box_id as usize].rect.height + margins.vertical();
+            metrics.push(ItemMetrics {
+                r0,
+                r1,
+                margins,
+                pad,
+                border,
+                height_auto: !cs.height().is_definite(),
+                is_leaf,
+                outer_h,
+            });
+        }
+
+        // Row auto sizing from actual laid-out item heights.
+        for (idx, it) in grid_items.iter().enumerate() {
+            let m = &metrics[idx];
+            let (r0, r1) = (m.r0, m.r1);
+            if r1 <= r0 {
+                continue;
             }
-            let outer_h = content_h + pad.vertical() + border.vertical() + margins.vertical();
+            let outer_h = m.outer_h;
             let row_gaps = row_gap * (r1 - r0).saturating_sub(1) as f32;
             let fixed_sum: f32 = (r0..r1)
                 .filter(|&r| row_sizes[r].fixed() || row_sizes[r].fr.is_some())
@@ -619,7 +727,7 @@ impl<'a> LayoutState<'a> {
             if auto_rows.is_empty() {
                 continue;
             }
-            let _ = idx;
+            let _ = it;
             let contribution = (outer_h - fixed_sum - row_gaps).max(0.0);
             let share = contribution / auto_rows.len() as f32;
             for r in auto_rows {
@@ -662,13 +770,6 @@ impl<'a> LayoutState<'a> {
         }
         row_heights = row_heights.into_iter().map(|h| h.max(0.0)).collect();
 
-        // Compute track offsets.
-        let mut col_x: Vec<f32> = Vec::with_capacity(num_cols);
-        let mut x = cx;
-        for w in &col_widths {
-            col_x.push(x);
-            x += *w + col_gap;
-        }
         let mut row_y: Vec<f32> = Vec::with_capacity(num_rows);
         let mut y = cy;
         for h in &row_heights {
@@ -677,83 +778,96 @@ impl<'a> LayoutState<'a> {
         }
         let total_height = (y - cy - if num_rows > 0 { row_gap } else { 0.0 }).max(0.0);
 
-        // Lay out items into cells.
+        // Position items in their cells and stretch/align along the block axis.
         let align_items = style.flex.align_items;
-        for it in &grid_items {
-            let c0 = it.col.min(num_cols.saturating_sub(1));
-            let c1 = (it.col + it.colspan).min(num_cols);
-            let r0 = it.row.min(num_rows.saturating_sub(1));
-            let r1 = (it.row + it.rowspan).min(num_rows);
-            let cell_x = col_x[c0];
-            let cell_w: f32 = col_widths[c0..c1].iter().sum::<f32>()
-                + col_gap * (c1 - c0).saturating_sub(1) as f32;
-            let cell_y = row_y[r0];
-            let cell_h: f32 = row_heights[r0..r1].iter().sum::<f32>()
-                + row_gap * (r1 - r0).saturating_sub(1) as f32;
+        for (idx, it) in grid_items.iter().enumerate() {
+            let m = &metrics[idx];
+            let cell_y = row_y[m.r0];
+            let cell_h: f32 = row_heights[m.r0..m.r1].iter().sum::<f32>()
+                + row_gap * (m.r1 - m.r0).saturating_sub(1) as f32;
             let cs = Arc::clone(&self.boxes[it.box_id as usize].style);
-            let margins = edges_px(cs.margin(), cell_w);
-            let pad = edges_px(cs.padding(), cell_w);
-            let border = used_border(&cs);
-            let leaf = self.leaf_content_size(it.box_id);
-            let intrinsic = if leaf.is_none() && !self.is_leaf(it.box_id) {
-                self.intrinsic_width(it.box_id)
+            let margin_v = m.margins.vertical();
+            let pad_v = m.pad.vertical();
+            let border_v = m.border.vertical();
+            let stretch_h =
+                matches!(align_items, AlignItems::Stretch) && m.height_auto && !m.is_leaf;
+            let mut offset = 0.0f32;
+            if stretch_h {
+                let bs = cs.box_sizing();
+                let min_outer = resolve_len(&cs.box_model.min_height, cell_h).map(|h| {
+                    let h = h.max(0.0);
+                    if matches!(bs, BoxSizing::BorderBox) {
+                        h + margin_v
+                    } else {
+                        h + pad_v + border_v + margin_v
+                    }
+                });
+                let max_outer = resolve_len(&cs.box_model.max_height, cell_h).map(|h| {
+                    let h = h.max(0.0);
+                    if matches!(bs, BoxSizing::BorderBox) {
+                        h + margin_v
+                    } else {
+                        h + pad_v + border_v + margin_v
+                    }
+                });
+                let mut target_outer = (cell_h - margin_v).max(0.0);
+                if let Some(max) = max_outer {
+                    target_outer = target_outer.min(max);
+                }
+                if let Some(min) = min_outer {
+                    target_outer = target_outer.max(min);
+                }
+                let border_h = (target_outer - margin_v).max(0.0);
+                let b = &mut self.boxes[it.box_id as usize];
+                let old_h = b.rect.height;
+                if (old_h - border_h).abs() > 0.01 {
+                    b.rect.height = border_h;
+                    b.content_height = (border_h - pad_v - border_v).max(0.0);
+                    if (b.baseline - old_h).abs() < 0.01 {
+                        b.baseline = border_h;
+                    } else {
+                        b.baseline = b.baseline.min(border_h);
+                    }
+                }
             } else {
-                (0.0, 0.0)
-            };
-            let width_auto = !cs.width().is_definite();
-            let is_leaf = leaf.is_some();
-            let content_w = if width_auto && !is_leaf {
-                // Default justify-items: stretch.
-                (cell_w - margins.horizontal() - pad.horizontal() - border.horizontal()).max(0.0)
-            } else {
-                let wr = self.resolve_width(
-                    &cs,
-                    cell_w,
-                    (cell_w - margins.horizontal()).max(0.0),
-                    true,
-                    leaf,
-                    intrinsic,
-                    None,
-                );
-                wr.content_w
-            };
-            let height_auto = !cs.height().is_definite();
-            let stretch_h = matches!(align_items, AlignItems::Stretch) && height_auto && !is_leaf;
-            let h_override = if stretch_h {
-                Some((cell_h - margins.vertical() - pad.vertical() - border.vertical()).max(0.0))
-            } else {
-                None
-            };
-            let item_cb = BlockCb {
-                x: cell_x,
-                y: cell_y + margins.top,
-                width: cell_w,
-                height: Some(cell_h),
-                x_override: Some(cell_x + margins.left),
-                width_override: Some(content_w),
-                height_override: h_override,
-                shrink_to_fit: false,
-                collapse_top: false,
-                collapse_bottom: false,
-            };
-            let mut local = FloatCtx::default();
-            self.layout_box(it.box_id, item_cb, &mut local);
-            if h_override.is_none() {
-                let actual_outer = self.boxes[it.box_id as usize].rect.height + margins.vertical();
+                let actual_outer = self.boxes[it.box_id as usize].rect.height + margin_v;
                 let free = (cell_h - actual_outer).max(0.0);
-                let dy = match align_items {
+                offset = match align_items {
                     AlignItems::FlexEnd | AlignItems::End | AlignItems::SelfEnd => free,
                     AlignItems::Center => free / 2.0,
                     _ => 0.0,
                 };
-                if dy != 0.0 {
-                    self.translate_subtree(it.box_id, 0.0, dy);
-                }
+            }
+            let desired_y = cell_y + m.margins.top + offset;
+            let current_y = self.boxes[it.box_id as usize].rect.y;
+            let dy = desired_y - current_y;
+            if dy.abs() > 0.01 {
+                self.translate_subtree(it.box_id, 0.0, dy);
             }
         }
 
         total_height
     }
+}
+
+/// Find the bounding rectangle `(row_start, col_start, row_end, col_end)` of a
+/// named area in a parsed `grid-template-areas` matrix.
+fn find_grid_area(
+    areas: &[Vec<Option<String>>],
+    name: &str,
+) -> Option<(usize, usize, usize, usize)> {
+    let mut found: Option<(usize, usize, usize, usize)> = None;
+    for (r, row) in areas.iter().enumerate() {
+        for (c, cell) in row.iter().enumerate() {
+            if cell.as_deref() == Some(name) {
+                found = Some(match found {
+                    Some((r0, c0, r1, c1)) => (r0.min(r), c0.min(c), r1.max(r), c1.max(c)),
+                    None => (r, c, r, c),
+                });
+            }
+        }
+    }
+    found
 }
 
 /// CSS grid flexible track resolution (`fr` units) with min/max clamping.

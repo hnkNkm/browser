@@ -1,11 +1,12 @@
 //! Shared helpers for length resolution, margin collapsing and style mapping.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
-use browser_common::{Color, EdgeSizes};
+use browser_common::{Affine2D, Color, EdgeSizes, Rect};
 use browser_css::{
     BorderStyle, BoxModelStyle, BoxSizing, ComputedStyle, Display, EdgeLengths, LengthValue,
-    LineHeight, Overflow, Position, TextAlign, WhiteSpace,
+    LineHeight, Overflow, Position, TextAlign, TransformFunction, WhiteSpace,
 };
 use browser_gfx::{TextDecorations, TextStyle};
 
@@ -82,6 +83,65 @@ pub(crate) fn collapse_margins(a: f32, b: f32) -> f32 {
     }
 }
 
+/// Resolve a box's CSS `transform` into a local-to-content matrix.
+///
+/// Returns `None` when the box has no transform functions. Translation
+/// percentages resolve against the border box width/height; transforms rotate
+/// and scale about `transform-origin` (default 50% 50%).
+pub(crate) fn transform_matrix(style: &ComputedStyle, rect: Rect) -> Option<Affine2D> {
+    let funcs = style.transform();
+    if funcs.is_empty() {
+        return None;
+    }
+    let w = if rect.width.is_finite() {
+        rect.width.max(0.0)
+    } else {
+        0.0
+    };
+    let h = if rect.height.is_finite() {
+        rect.height.max(0.0)
+    } else {
+        0.0
+    };
+    let mut m = Affine2D::IDENTITY;
+    for func in funcs {
+        let fm = match func {
+            TransformFunction::TranslateX(x) => Affine2D::translate(resolve_or_zero(x, w), 0.0),
+            TransformFunction::TranslateY(y) => Affine2D::translate(0.0, resolve_or_zero(y, h)),
+            TransformFunction::Translate(x, y) => {
+                Affine2D::translate(resolve_or_zero(x, w), resolve_or_zero(y, h))
+            }
+            TransformFunction::Scale(sx, sy) => {
+                if !sx.is_finite() || !sy.is_finite() {
+                    return None;
+                }
+                Affine2D::scale(*sx, *sy)
+            }
+            TransformFunction::Rotate(rad) => {
+                if !rad.is_finite() {
+                    return None;
+                }
+                Affine2D::rotate(*rad)
+            }
+        };
+        m = m * fm;
+    }
+    let origin = style.transform_origin();
+    let ox = resolve_or_zero(&origin.x, w);
+    let oy = resolve_or_zero(&origin.y, h);
+    let cx = rect.x + ox;
+    let cy = rect.y + oy;
+    let out = Affine2D::translate(cx, cy) * m * Affine2D::translate(-cx, -cy);
+    if [out.a, out.b, out.c, out.d, out.e, out.f]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 /// Map a computed style to a graphics `TextStyle` (unzoomed CSS pixels).
 pub(crate) fn gfx_text_style(style: &ComputedStyle) -> TextStyle {
     let inh = &style.inherited;
@@ -121,12 +181,15 @@ pub(crate) fn line_height_px(style: &ComputedStyle) -> f32 {
 }
 
 /// Apply CSS `text-transform` to a string.
-pub(crate) fn apply_text_transform(text: &str, transform: browser_css::TextTransform) -> String {
+pub(crate) fn apply_text_transform<'a>(
+    text: &'a str,
+    transform: browser_css::TextTransform,
+) -> Cow<'a, str> {
     use browser_css::TextTransform;
     match transform {
-        TextTransform::None => text.to_string(),
-        TextTransform::Uppercase => text.to_uppercase(),
-        TextTransform::Lowercase => text.to_lowercase(),
+        TextTransform::None => Cow::Borrowed(text),
+        TextTransform::Uppercase => Cow::Owned(text.to_uppercase()),
+        TextTransform::Lowercase => Cow::Owned(text.to_lowercase()),
         TextTransform::Capitalize => {
             let mut out = String::with_capacity(text.len());
             let mut start_of_word = true;
@@ -143,7 +206,7 @@ pub(crate) fn apply_text_transform(text: &str, transform: browser_css::TextTrans
                     out.push(ch);
                 }
             }
-            out
+            Cow::Owned(out)
         }
     }
 }
@@ -186,7 +249,7 @@ pub(crate) fn establishes_bfc(style: &ComputedStyle, display: Display) -> bool {
     ) || matches!(
         style.float(),
         browser_css::Float::Left | browser_css::Float::Right
-    ) || matches!(style.position(), Position::Absolute)
+    ) || matches!(style.position(), Position::Absolute | Position::Fixed)
         || matches!(
             display,
             Display::InlineBlock

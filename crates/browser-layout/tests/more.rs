@@ -343,8 +343,119 @@ fn positioned_abs_left_right_and_static_and_sticky() {
     );
     let rel = r(&f2, "rel");
     let sticky = r(&f2, "sticky");
-    // Margin collapses with the parent, then the sticky top offset applies.
-    ap(sticky.y, rel.y + 5.0);
+    // Sticky keeps normal-flow geometry; the top inset is applied at paint /
+    // hit-test time for the current scroll rather than statically here.
+    ap(sticky.y, rel.y);
+    let meta = f2
+        .layout
+        .sticky_boxes()
+        .into_iter()
+        .find(|s| s.node == f2.dom.get_element_by_id("sticky").unwrap())
+        .unwrap();
+    ap(meta.rect.y, rel.y);
+    ap(meta.containing_rect.y, rel.y);
+    assert_eq!(meta.insets.top, Some(5.0));
+    assert_eq!(meta.insets.bottom, None);
+    assert_eq!(meta.insets.left, None);
+    assert_eq!(meta.insets.right, None);
+}
+
+#[test]
+fn sticky_layout_metadata_paint_markers_and_hit_test() {
+    let f = doc(
+        r##"<header id="hdr"><a id="hdr-link" href="#top">Home</a></header>
+           <div id="main">
+             <aside id="side"><div id="sticky-side"><a id="side-link" href="#top">Side</a></div></aside>
+             <div id="content"><div id="filler" style="height:900px"></div></div>
+             <aside id="toc-wrap"><div id="sticky-toc"><a id="toc-link" href="#top">TOC</a></div></aside>
+           </div>"##,
+        r#"
+        body { display: flex; flex-direction: column; }
+        #hdr { position: sticky; top: 0; z-index: 50; height: 40px; background: #cc0000; }
+        #main { display: flex; flex-direction: row; align-items: flex-start; }
+        #side { flex: 0 0 120px; height: 500px; padding-top: 110px; }
+        #sticky-side { position: sticky; top: 100px; height: 60px; background: #00aa00; }
+        #content { flex: 1 0 160px; height: 1000px; }
+        #toc-wrap { flex: 0 0 120px; height: 600px; padding-top: 110px; }
+        #sticky-toc { position: sticky; top: 100px; height: 150px; background: #0000cc; }
+        "#,
+        400.0,
+        300.0,
+    );
+    let hdr = r(&f, "hdr");
+    let side = r(&f, "sticky-side");
+    let toc = r(&f, "sticky-toc");
+    // Normal-flow layout positions (no static top-offset translation).
+    ap(hdr.y, 0.0);
+    ap(hdr.height, 40.0);
+    ap(side.y, 150.0);
+    ap(side.height, 60.0);
+    ap(toc.y, 150.0);
+    ap(toc.height, 150.0);
+
+    let sticky = f.layout.sticky_boxes();
+    let side_node = f.dom.get_element_by_id("sticky-side").unwrap();
+    let side_meta = sticky.iter().find(|s| s.node == side_node).unwrap();
+    assert_eq!(side_meta.rect, side);
+    ap(side_meta.containing_rect.y, 150.0);
+    ap(side_meta.containing_rect.height, 500.0);
+    assert_eq!(side_meta.insets.top, Some(100.0));
+    assert_eq!(side_meta.insets.bottom, None);
+    assert_eq!(side_meta.z_index, None);
+    let hdr_meta = sticky
+        .iter()
+        .find(|s| s.node == f.dom.get_element_by_id("hdr").unwrap())
+        .unwrap();
+    assert_eq!(hdr_meta.z_index, Some(50));
+    assert_eq!(hdr_meta.insets.top, Some(0.0));
+
+    // Display list wraps sticky boxes in overlay markers and leaves normal-flow
+    // static content outside them.
+    let list = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let push_count = list
+        .items()
+        .iter()
+        .filter(|item| matches!(item, DisplayItem::PushSticky { .. }))
+        .count();
+    let pop_count = list
+        .items()
+        .iter()
+        .filter(|item| matches!(item, DisplayItem::PopSticky))
+        .count();
+    assert_eq!(push_count, 3);
+    assert_eq!(pop_count, 3);
+
+    // At scroll 100 the sidebar sticks at viewport y = 100 (content y = 200)
+    // while its normal-flow position is content y = 150.
+    let side_node = f.dom.get_element_by_id("sticky-side").unwrap();
+    let hit = f
+        .layout
+        .hit_test(Point::new(100.0, 120.0), Point::new(0.0, 100.0));
+    assert_eq!(hit, Some(side_node));
+
+    // At scroll 500 the containing-block bottom (650) clamps the sticky offset
+    // to 440: visual content y = 590 -> viewport y = 90 (not 100).
+    let hit_clamped = f
+        .layout
+        .hit_test(Point::new(100.0, 95.0), Point::new(0.0, 500.0));
+    assert_eq!(hit_clamped, Some(side_node));
+    let hit_below = f
+        .layout
+        .hit_test(Point::new(100.0, 155.0), Point::new(0.0, 500.0));
+    assert_ne!(hit_below, Some(side_node));
+
+    // Fixed boxes remain viewport anchored in hit testing.
+    let fixed = doc(
+        r#"<div id="body" style="height:1000px"></div><div id="fix" style="position:fixed;right:10px;bottom:15px;width:60px;height:30px"></div>"#,
+        "",
+        400.0,
+        300.0,
+    );
+    let fix_node = fixed.dom.get_element_by_id("fix").unwrap();
+    let hit_fixed = fixed
+        .layout
+        .hit_test(Point::new(360.0, 270.0), Point::new(0.0, 500.0));
+    assert_eq!(hit_fixed, Some(fix_node));
 }
 
 #[test]
@@ -1006,6 +1117,200 @@ fn grid_row_definite_auto_column() {
     // Row 1 is empty (height 0), row-gap 10 pushes row 2 down.
     ap(a.y, 10.0);
     ap(a.width, 100.0);
+}
+
+#[test]
+fn flex_column_auto_height_tracks_final_row_heights() {
+    let f = doc(
+        r#"
+        <header id="header"></header>
+        <main id="main">
+            <aside id="aside"></aside>
+            <div id="book"><div class="cell" id="c1"></div><div class="cell" id="c2"></div></div>
+            <aside id="toc"></aside>
+        </main>
+        <footer id="footer"></footer>
+        "#,
+        r#"
+        body { display: flex; flex-direction: column; }
+        #header { height: 30px; }
+        #main { display: flex; width: 100%; max-width: 300px; margin: 0 auto; }
+        #aside, #toc { flex: 0 0 50px; }
+        #book {
+            flex: 1 1 auto; width: 100%; max-width: 200px; min-width: 0;
+            padding: 0 10px; display: flex; flex-wrap: wrap; align-content: flex-start;
+        }
+        #book .cell { width: 100px; height: 40px; }
+        #footer { margin-top: 10px; height: 20px; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let header = r(&f, "header");
+    let main = r(&f, "main");
+    let aside = r(&f, "aside");
+    let book = r(&f, "book");
+    let toc = r(&f, "toc");
+    let footer = r(&f, "footer");
+    ap(header.height, 30.0);
+    // max-width on the column flex item clamps and auto margins center it.
+    ap(main.width, 300.0);
+    ap(main.x, 50.0);
+    // Row flex shrink with padding: main 300 - aside 50 - toc 50 = 200
+    // border box for book (content 180 after 20px padding).
+    ap(book.width, 200.0);
+    // Two 100px cells wrap into two rows: final height 80, not an estimate.
+    ap(book.height, 80.0);
+    ap(main.height, 80.0);
+    // Stretched row siblings match the final line height.
+    ap(aside.height, 80.0);
+    ap(toc.height, 80.0);
+    // Column auto height includes main's final laid-out height.
+    ap(footer.y, header.bottom() + main.height + 10.0);
+    ap(footer.width, 400.0);
+}
+
+#[test]
+fn flex_row_item_max_width_clamps_with_grow() {
+    let f = doc(
+        r#"
+        <main id="main">
+            <aside id="aside"></aside>
+            <div id="book"></div>
+            <aside id="toc"></aside>
+        </main>
+        "#,
+        r#"
+        #main { display: flex; width: 100%; max-width: 400px; margin: 0 auto; }
+        #aside, #toc { flex: 0 0 50px; }
+        #book {
+            flex-grow: 1; width: 600px; max-width: 200px; min-width: 0;
+            padding: 0 10px;
+        }
+        "#,
+        600.0,
+        300.0,
+    );
+    let main = r(&f, "main");
+    let book = r(&f, "book");
+    ap(main.width, 400.0);
+    ap(main.x, 100.0);
+    // max-width is 200px content-box; padding adds 20px to the border box.
+    ap(book.width, 220.0);
+    ap(book.x, 150.0);
+}
+
+#[test]
+fn flex_header_logo_and_donate_geometry() {
+    let html = r#"<!DOCTYPE html><html><body>
+        <header id="header"><div id="hc">
+            <div id="lmb"><a id="logo"><img id="logoimg" src="logo.svg" width="160" height="50"></a></div>
+            <div id="menu"><span id="menuitem">About</span></div>
+            <div id="sd">
+                <form id="search"><input id="q" type="text" size="20"></form>
+                <div id="donate"><a id="dlink"><span id="heart">♥</span>
+Donate</a></div>
+            </div>
+        </div></header>
+    </body></html>"#;
+    let css = r#"
+        html, body { margin: 0; padding: 0; }
+        body { display: flex; flex-direction: column; }
+        #header { padding: 8px 32px; }
+        #hc { display: flex; width: 100%; max-width: 1450px; margin: 0 auto; align-items: center; }
+        #lmb { display: flex; align-items: center; }
+        #logo { display: flex; align-items: center; margin-right: 16px; }
+        img { width: 100%; max-width: 100%; }
+        #menu { display: flex; }
+        #menuitem { display: block; padding: 16px 0; line-height: 24px; }
+        #sd { display: flex; align-items: center; margin-left: auto; }
+        #search { display: flex; }
+        #donate { margin-left: 8px; }
+        #dlink { display: inline-block; padding: 8px 16px; line-height: 1.5; }
+        #heart { font-size: 19.2px; }
+    "#;
+    let dom = parse_document(html);
+    let media = browser_css::MediaContext {
+        viewport_width: 1280.0,
+        viewport_height: 800.0,
+        prefers_dark: false,
+        prefers_reduced_motion: false,
+    };
+    let sheets = build_document_stylesheets(&dom, &[(css.to_string(), Origin::Author)], "", &media);
+    let styles = compute_styles(&dom, &sheets, &media);
+    let img_node = dom.get_element_by_id("logoimg").unwrap();
+    let images = move |node: NodeId| -> Option<(browser_common::ImageId, Size)> {
+        if node == img_node {
+            Some((browser_common::ImageId(1), Size::new(746.16, 200.64)))
+        } else {
+            None
+        }
+    };
+    let mut text = TextEngine::new();
+    let ctx = LayoutContext {
+        viewport: Size::new(1280.0, 800.0),
+        zoom: 1.0,
+        media,
+    };
+    let layout = LayoutTree::layout(&dom, &styles, &ctx, &mut text, &images);
+    let rect = |id: &str| {
+        let n = dom.get_element_by_id(id).unwrap();
+        layout.node_rect(n).unwrap()
+    };
+    let header = rect("header");
+    let hc = rect("hc");
+    let logo = rect("logo");
+    let logoimg = rect("logoimg");
+    let dlink = rect("dlink");
+    let sd = rect("sd");
+    // Height attribute (50px) plus intrinsic aspect ratio gives the logo width.
+    ap(logoimg.height, 50.0);
+    ap(logoimg.width, 50.0 * 746.16 / 200.64);
+    ap(logo.width, logoimg.width);
+    ap(logo.x, 32.0);
+    ap(logo.y, 11.0);
+    // Menu item height 56 drives header-container height; header padding 8px.
+    ap(hc.height, 56.0);
+    ap(header.height, 72.0);
+    ap(sd.height, 44.8);
+    ap(dlink.height, 44.8);
+    assert!(dlink.width > 80.0, "donate link width {}", dlink.width);
+    // "Donate" stays on one line.
+    let frags = layout.text_fragments();
+    assert!(
+        frags.iter().any(|fr| fr.text.contains("Donate")),
+        "donate text wrapped: {frags:?}"
+    );
+}
+
+#[test]
+fn grid_template_areas_span_columns_and_rows() {
+    let f = doc(
+        r#"<div id="g"><div id="a"></div><div id="b"></div><div id="c"></div></div>"#,
+        r#"
+        #g {
+            display: grid; width: 200px; gap: 10px;
+            grid-template-columns: 50px 50px;
+            grid-template-areas: "a a" "b c";
+        }
+        #a { grid-area: a; height: 20px; }
+        #b { grid-area: b; height: 30px; }
+        #c { grid-area: c; height: 40px; }
+        "#,
+        300.0,
+        300.0,
+    );
+    let g = r(&f, "g");
+    let a = r(&f, "a");
+    let b = r(&f, "b");
+    let c = r(&f, "c");
+    ap(a.width, 110.0);
+    ap(a.y, 0.0);
+    ap(b.y, 30.0);
+    ap(c.y, 30.0);
+    ap(b.x, 0.0);
+    ap(c.x, 60.0);
+    ap(g.height, 70.0);
 }
 
 #[test]

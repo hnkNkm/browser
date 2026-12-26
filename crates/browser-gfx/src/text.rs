@@ -308,6 +308,7 @@ struct FontState {
     resolved: Arc<ResolvedFamilies>,
     has_fonts: bool,
     face_count: usize,
+    web_font_bytes: usize,
 }
 
 impl FontState {
@@ -325,6 +326,7 @@ impl FontState {
             resolved: Arc::new(resolved),
             has_fonts,
             face_count,
+            web_font_bytes: 0,
         }
     }
 }
@@ -417,6 +419,98 @@ impl TextEngine {
     /// been loaded yet (lazy initialization).
     pub fn face_count(&self) -> usize {
         self.state.as_deref().map_or(0, |state| state.face_count)
+    }
+
+    /// Whether a family (system or registered web font) is available for
+    /// shaping. Does not initialize lazy system fonts.
+    pub fn has_font_family(&self, family: &str) -> bool {
+        let Some(state) = self.state.as_deref() else {
+            return false;
+        };
+        let key = family_key(family);
+        !key.is_empty() && state.available_families.contains_key(&key)
+    }
+
+    /// Total bytes of web-font data registered with this engine.
+    pub fn web_font_bytes(&self) -> usize {
+        self.state
+            .as_deref()
+            .map_or(0, |state| state.web_font_bytes)
+    }
+
+    /// Register raw sfnt (TTF/OTF) bytes as a web font for `family`.
+    ///
+    /// Initializes the font database lazily if needed, updates family lookup
+    /// (including the `@font-face` family name as an alias when it differs
+    /// from the font's internal family), invalidates measurement and shaping
+    /// caches, and returns the font's internal family name on success.
+    pub fn register_web_font(&mut self, family: &str, data: Vec<u8>) -> Option<String> {
+        if data.is_empty() {
+            return None;
+        }
+        let data_len = data.len();
+        let (added, actual_family) = {
+            let state = self.ensure_initialized()?;
+            let source = cosmic_text::fontdb::Source::Binary(Arc::new(data));
+            let ids = state.font_system.db_mut().load_font_source(source);
+            let mut added = 0usize;
+            let mut actual_family: Option<String> = None;
+            for id in ids.iter().copied() {
+                if let Some(face) = state.font_system.db().face(id) {
+                    added += 1;
+                    if actual_family.is_none() {
+                        if let Some((name, _)) = face.families.first() {
+                            let name = name.clone();
+                            state
+                                .available_families
+                                .insert(family_key(&name), name.clone());
+                            actual_family = Some(name);
+                        }
+                    }
+                }
+            }
+            (added, actual_family)
+        };
+        if added == 0 {
+            return None;
+        }
+        if let Some(state) = self.state.as_deref_mut() {
+            state.face_count = state.face_count.saturating_add(added);
+            state.has_fonts = state.face_count > 0;
+            state.web_font_bytes = state.web_font_bytes.saturating_add(data_len);
+            if let Some(actual) = &actual_family {
+                let alias = family_key(family);
+                if !alias.is_empty() {
+                    state.available_families.insert(alias, actual.clone());
+                }
+            }
+        }
+        self.clear_caches();
+        actual_family
+    }
+
+    /// Map a CSS family name (for example an `@font-face` alias) to an
+    /// already-registered font family. Clears shaping caches on change.
+    pub fn register_font_family_alias(&mut self, family: &str, actual_family: &str) -> bool {
+        let alias = family_key(family);
+        let actual_key = family_key(actual_family);
+        if alias.is_empty() || actual_key.is_empty() {
+            return false;
+        }
+        let Some(state) = self.state.as_deref_mut() else {
+            return false;
+        };
+        let resolved = state
+            .available_families
+            .get(&actual_key)
+            .cloned()
+            .unwrap_or_else(|| actual_family.trim().trim_matches(['"', '\'']).to_string());
+        if resolved.is_empty() || state.available_families.get(&alias) == Some(&resolved) {
+            return false;
+        }
+        state.available_families.insert(alias, resolved);
+        self.clear_caches();
+        true
     }
 
     /// Measure a single-line string in logical pixels.
@@ -585,6 +679,7 @@ impl TextEngine {
             // Rough fixed overhead for the font database, fallback tables and
             // internal cosmic-text caches.
             bytes = bytes.saturating_add(state.face_count.saturating_mul(512));
+            bytes = bytes.saturating_add(state.web_font_bytes);
             bytes = bytes.saturating_add(4096);
         }
         bytes
@@ -873,6 +968,10 @@ impl TextEngine {
             .shape_until_scroll(&mut state.font_system, false);
         true
     }
+}
+
+fn family_key(name: &str) -> String {
+    name.trim().trim_matches(['"', '\'']).to_ascii_lowercase()
 }
 
 fn resolve_family_name(
@@ -1343,6 +1442,86 @@ mod tests {
             let third = engine.measure("cache me", &style);
             assert_eq!(first, third);
         }
+    }
+
+    fn minimal_sfnt_font(family: &str, postscript: &str) -> Vec<u8> {
+        fn utf16be(text: &str) -> Vec<u8> {
+            let mut out = Vec::new();
+            for unit in text.encode_utf16() {
+                out.extend_from_slice(&unit.to_be_bytes());
+            }
+            out
+        }
+        let family_utf16 = utf16be(family);
+        let postscript_utf16 = utf16be(postscript);
+        let record_count = 2usize;
+        let string_offset = 6 + record_count * 12;
+        let mut name = Vec::new();
+        name.extend_from_slice(&0u16.to_be_bytes());
+        name.extend_from_slice(&(record_count as u16).to_be_bytes());
+        name.extend_from_slice(&(string_offset as u16).to_be_bytes());
+        // Name ID 1: family.
+        name.extend_from_slice(&3u16.to_be_bytes());
+        name.extend_from_slice(&1u16.to_be_bytes());
+        name.extend_from_slice(&0x0409u16.to_be_bytes());
+        name.extend_from_slice(&1u16.to_be_bytes());
+        name.extend_from_slice(&(family_utf16.len() as u16).to_be_bytes());
+        name.extend_from_slice(&0u16.to_be_bytes());
+        // Name ID 6: PostScript name.
+        name.extend_from_slice(&3u16.to_be_bytes());
+        name.extend_from_slice(&1u16.to_be_bytes());
+        name.extend_from_slice(&0x0409u16.to_be_bytes());
+        name.extend_from_slice(&6u16.to_be_bytes());
+        name.extend_from_slice(&(postscript_utf16.len() as u16).to_be_bytes());
+        name.extend_from_slice(&(family_utf16.len() as u16).to_be_bytes());
+        name.extend_from_slice(&family_utf16);
+        name.extend_from_slice(&postscript_utf16);
+
+        let table_offset = 12usize + 16;
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&16u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(b"name");
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&(table_offset as u32).to_be_bytes());
+        out.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        out.extend_from_slice(&name);
+        out
+    }
+
+    #[test]
+    fn registers_web_font_and_invalidates_caches() {
+        let mut engine = TextEngine::new();
+        let style = TextStyle {
+            font_family: vec!["Test Web Family".into()],
+            ..TextStyle::default()
+        };
+        let _ = engine.measure("Hello", &style);
+        let before_faces = engine.face_count();
+        let before_bytes = engine.estimated_bytes();
+        let font = minimal_sfnt_font("Test Web Family", "TestWebFamily-Regular");
+        let font_len = font.len();
+        let actual = engine
+            .register_web_font("test web family", font)
+            .expect("synthetic font should register");
+        assert_eq!(actual, "Test Web Family");
+        assert!(engine.fonts_loaded());
+        assert!(engine.has_font_family("Test Web Family"));
+        assert!(engine.has_font_family("TEST WEB FAMILY"));
+        assert_eq!(engine.face_count(), before_faces + 1);
+        assert_eq!(engine.web_font_bytes(), font_len);
+        assert!(engine.measure_cache.is_empty());
+        assert!(engine.shape_cache.is_empty());
+        assert!(engine.estimated_bytes() >= before_bytes + font_len);
+        assert!(
+            engine
+                .register_web_font("Bad", b"not a font".to_vec())
+                .is_none()
+        );
+        assert!(engine.register_web_font("Empty", Vec::new()).is_none());
     }
 
     #[test]

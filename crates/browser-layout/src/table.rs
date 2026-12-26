@@ -6,11 +6,12 @@ use std::sync::Arc;
 
 use browser_common::{EdgeSizes, Rect};
 use browser_css::{
-    BorderCollapse, BoxSizing, ComputedStyle, Display, LengthValue, TableLayout, VerticalAlign,
+    BorderCollapse, BoxSizing, ComputedStyle, Display, LengthValue, Position, TableLayout,
+    VerticalAlign,
 };
 
 use crate::boxtree::BoxId;
-use crate::state::{BlockCb, FloatCtx, LayoutState};
+use crate::state::{BlockCb, FloatCtx, LayoutState, PendingAbs};
 
 struct CellPlace {
     box_id: BoxId,
@@ -139,6 +140,38 @@ fn parse_span_attr(state: &LayoutState<'_>, cell: BoxId, attr: &str, default: us
         .clamp(1, 1000)
 }
 
+/// Collect out-of-flow boxes attached to table rows/row groups/table itself.
+/// Cells and captions are laid out through `layout_box`, which already queues
+/// their own positioned descendants, so recursion stops there.
+fn collect_out_of_flow_rows(
+    state: &LayoutState<'_>,
+    parent: BoxId,
+    out: &mut Vec<BoxId>,
+    depth: u32,
+) {
+    if depth > 64 {
+        return;
+    }
+    for c in state.children(parent) {
+        let Some(b) = state.boxes.get(c as usize) else {
+            continue;
+        };
+        if crate::util::is_out_of_flow(&b.style) {
+            out.push(c);
+            continue;
+        }
+        if matches!(
+            b.display,
+            Display::TableRowGroup
+                | Display::TableHeaderGroup
+                | Display::TableFooterGroup
+                | Display::TableRow
+        ) {
+            collect_out_of_flow_rows(state, c, out, depth + 1);
+        }
+    }
+}
+
 impl<'a> LayoutState<'a> {
     /// Lay out table rows, cells and captions. Returns the content height.
     pub(crate) fn layout_table_children(
@@ -158,6 +191,25 @@ impl<'a> LayoutState<'a> {
             };
         let _ = style.box_model.table_layout;
         let (captions, rows) = collect_rows(self, id);
+
+        // Absolutely positioned table-row children (for example an
+        // `position:absolute` icon cell) are out of table flow; queue them so
+        // the table's containing-block drain lays them out like any other
+        // positioned descendant.
+        let mut out_of_flow = Vec::new();
+        collect_out_of_flow_rows(self, id, &mut out_of_flow, 0);
+        for box_id in out_of_flow {
+            let p = PendingAbs {
+                box_id,
+                static_x: cx,
+                static_y: cy,
+            };
+            if matches!(self.style(box_id).position(), Position::Fixed) {
+                self.pending_fixed.push(p);
+            } else {
+                self.pending_abs.push(p);
+            }
+        }
 
         // Layout captions above the table.
         let mut cap_y = cy;

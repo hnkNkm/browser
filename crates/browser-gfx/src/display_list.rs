@@ -3,7 +3,9 @@
 //! Items are emitted in CSS paint order. Logical coordinates are in CSS
 //! pixels; the rasterizer applies the scroll offset and device scale factor.
 
-use browser_common::{Affine2D, BorderRadii, Color, EdgeSizes, ImageId, MemoryUsage, Point, Rect};
+use browser_common::{
+    Affine2D, BorderRadii, Color, EdgeSizes, ImageId, MemoryUsage, Point, Rect, Size,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::text::TextStyle;
@@ -99,6 +101,80 @@ pub enum ImageSampling {
     Linear,
 }
 
+/// Resolved CSS inset values for a sticky-positioned box.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StickyInsets {
+    /// Distance from the viewport top (`None` when `auto`).
+    pub top: Option<f32>,
+    /// Distance from the viewport right (`None` when `auto`).
+    pub right: Option<f32>,
+    /// Distance from the viewport bottom (`None` when `auto`).
+    pub bottom: Option<f32>,
+    /// Distance from the viewport left (`None` when `auto`).
+    pub left: Option<f32>,
+}
+
+/// Compute the sticky translation for a box at `scroll` (unzoomed CSS px).
+///
+/// The returned offset is added to the box's normal-flow position so its
+/// border box stays inside the viewport insets while remaining within its
+/// containing block. When both opposite insets are non-`auto`, `top` takes
+/// precedence over `bottom` and `left` over `right` (CSS sticky precedence).
+pub fn compute_sticky_offset(
+    normal_rect: Rect,
+    containing_rect: Rect,
+    insets: StickyInsets,
+    viewport: Size,
+    scroll: Point,
+) -> Point {
+    let finite_rect =
+        |r: Rect| r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite();
+    if !finite_rect(normal_rect) || !finite_rect(containing_rect) {
+        return Point::ZERO;
+    }
+    let scroll_x = if scroll.x.is_finite() { scroll.x } else { 0.0 };
+    let scroll_y = if scroll.y.is_finite() { scroll.y } else { 0.0 };
+    let width = normal_rect.width.max(0.0);
+    let height = normal_rect.height.max(0.0);
+    let viewport_w = if viewport.width.is_finite() {
+        viewport.width.max(0.0)
+    } else {
+        0.0
+    };
+    let viewport_h = if viewport.height.is_finite() {
+        viewport.height.max(0.0)
+    } else {
+        0.0
+    };
+
+    let dy = if let Some(top) = insets.top.filter(|v| v.is_finite()) {
+        let desired = scroll_y + top - normal_rect.y;
+        let max = (containing_rect.bottom() - height - normal_rect.y).max(0.0);
+        desired.clamp(0.0, max)
+    } else if let Some(bottom) = insets.bottom.filter(|v| v.is_finite()) {
+        let desired = (scroll_y + viewport_h - bottom) - (normal_rect.y + height);
+        let min = (containing_rect.y - normal_rect.y).min(0.0);
+        desired.min(0.0).max(min)
+    } else {
+        0.0
+    };
+    let dx = if let Some(left) = insets.left.filter(|v| v.is_finite()) {
+        let desired = scroll_x + left - normal_rect.x;
+        let max = (containing_rect.right() - width - normal_rect.x).max(0.0);
+        desired.clamp(0.0, max)
+    } else if let Some(right) = insets.right.filter(|v| v.is_finite()) {
+        let desired = (scroll_x + viewport_w - right) - (normal_rect.x + width);
+        let min = (containing_rect.x - normal_rect.x).min(0.0);
+        desired.min(0.0).max(min)
+    } else {
+        0.0
+    };
+    Point::new(
+        if dx.is_finite() { dx } else { 0.0 },
+        if dy.is_finite() { dy } else { 0.0 },
+    )
+}
+
 /// One drawing command in a [`DisplayList`].
 ///
 /// Coordinates are logical CSS pixels in the current local coordinate system
@@ -128,6 +204,27 @@ pub enum DisplayItem {
     },
     /// Restore the transform saved by the matching `PushTransform`.
     PopTransform,
+    /// Begin a sticky-positioned subtree.
+    ///
+    /// Items until the matching [`DisplayItem::PopSticky`] are translated by
+    /// the rasterizer according to the sticky insets and the current scroll
+    /// offset, relative to any enclosing sticky translation.
+    PushSticky {
+        /// Normal-flow border box in unzoomed content CSS pixels.
+        normal_rect: Rect,
+        /// Containing block content box in unzoomed content CSS pixels.
+        containing_rect: Rect,
+        /// Resolved sticky insets.
+        insets: StickyInsets,
+        /// Layout viewport size in unzoomed CSS pixels.
+        viewport: Size,
+    },
+    /// Restore the transform saved by the matching `PushSticky`.
+    PopSticky,
+    /// Begin a fixed-positioned subtree anchored to the viewport.
+    PushFixed,
+    /// Restore the transform saved by the matching `PushFixed`.
+    PopFixed,
     /// Fill a (possibly rounded) rectangle.
     FillRect {
         /// Rectangle in current local coordinates.
@@ -298,6 +395,67 @@ mod tests {
         a.clear();
         assert!(a.is_empty());
         assert_eq!(DisplayList::default(), DisplayList::new());
+    }
+
+    #[test]
+    fn sticky_offset_clamps_top_bottom_and_horizontal_insets() {
+        let viewport = Size::new(400.0, 300.0);
+        let containing = Rect::new(0.0, 100.0, 400.0, 500.0);
+        let normal = Rect::new(20.0, 150.0, 100.0, 60.0);
+        let insets = StickyInsets {
+            top: Some(40.0),
+            right: None,
+            bottom: None,
+            left: None,
+        };
+        // Before reaching the top inset threshold the box stays in flow.
+        assert_eq!(
+            compute_sticky_offset(normal, containing, insets, viewport, Point::new(0.0, 50.0)),
+            Point::ZERO
+        );
+        // Once stuck it follows the scroll offset.
+        assert_eq!(
+            compute_sticky_offset(normal, containing, insets, viewport, Point::new(0.0, 200.0)),
+            Point::new(0.0, 90.0)
+        );
+        // Containing block bottom (600) clamps the offset to 600 - 60 - 150.
+        assert_eq!(
+            compute_sticky_offset(normal, containing, insets, viewport, Point::new(0.0, 900.0)),
+            Point::new(0.0, 390.0)
+        );
+
+        // Bottom/right sticky pull the box back into the sticky view rectangle
+        // and clamp against the containing block's top/left edge.
+        let bottom_right = StickyInsets {
+            top: None,
+            right: Some(10.0),
+            bottom: Some(20.0),
+            left: None,
+        };
+        let far = Rect::new(350.0, 500.0, 100.0, 60.0);
+        assert_eq!(
+            compute_sticky_offset(
+                far,
+                Rect::new(0.0, 100.0, 400.0, 500.0),
+                bottom_right,
+                viewport,
+                Point::new(0.0, 0.0)
+            ),
+            Point::new(-60.0, -280.0)
+        );
+
+        // When both opposite insets are present, top wins over bottom and
+        // left wins over right.
+        let both = StickyInsets {
+            top: Some(40.0),
+            right: Some(10.0),
+            bottom: Some(20.0),
+            left: Some(30.0),
+        };
+        assert_eq!(
+            compute_sticky_offset(normal, containing, both, viewport, Point::new(0.0, 200.0)),
+            Point::new(10.0, 90.0)
+        );
     }
 
     #[test]

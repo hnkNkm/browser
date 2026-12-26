@@ -34,6 +34,7 @@ use tiny_skia::{
 
 use crate::display_list::{
     BorderColors, BorderLineStyle, BorderStyles, DisplayItem, DisplayList, ImageSampling,
+    compute_sticky_offset,
 };
 use crate::error::GfxError;
 use crate::image::{DEFAULT_IMAGE_CACHE_BYTES, ImageCache, ImageData};
@@ -45,6 +46,52 @@ pub const MAX_FRAME_DIMENSION: u32 = 16_384;
 pub const MAX_FRAME_PIXELS: usize = 64 * 1024 * 1024;
 /// Default glyph cache budget (8 MiB).
 pub const DEFAULT_GLYPH_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Rendered sticky/fixed overlay layer cached by the engine.
+///
+/// Parts hold premultiplied RGBA pixels cropped to disjoint overlay bounds.
+/// The engine only compares/uses this as an opaque cache handle.
+pub struct OverlayLayer {
+    width: u32,
+    height: u32,
+    parts: Vec<OverlayLayerPart>,
+}
+
+type PixelBounds = (u32, u32, u32, u32);
+type OverlaySignature = (i64, i64, i64, i64);
+
+struct OverlayLayerPart {
+    x: i32,
+    y: i32,
+    pixmap: Pixmap,
+    opaque: bool,
+    /// Per-row opacity flags for mixed-alpha parts (empty when fully opaque).
+    row_opaque: Vec<bool>,
+}
+
+impl OverlayLayer {
+    /// Approximate retained heap bytes including cropped part pixels.
+    pub fn estimated_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>().saturating_add(
+            self.parts
+                .capacity()
+                .saturating_mul(std::mem::size_of::<OverlayLayerPart>()),
+        );
+        for part in &self.parts {
+            bytes = bytes.saturating_add(part.pixmap.data().len());
+        }
+        bytes
+    }
+}
+
+/// Which display-list scopes a rasterization pass processes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenderPass {
+    /// Paint everything (static content plus sticky/fixed overlays).
+    All,
+    /// Skip sticky/fixed overlay scopes so content-anchored tiles stay valid.
+    StaticOnly,
+}
 
 const MAX_PATH_COORD: f32 = 1_000_000.0;
 const MAX_TRANSLATION: f32 = 1.0e8;
@@ -349,6 +396,7 @@ impl Rasterizer {
             scale,
             clear_color,
             false,
+            RenderPass::All,
         )
     }
 
@@ -422,6 +470,7 @@ impl Rasterizer {
             scale,
             clear_color,
             true,
+            RenderPass::All,
         )
     }
 
@@ -432,7 +481,9 @@ impl Rasterizer {
     /// `[origin.0, origin.0 + size.0) x [origin.1, origin.1 + size.1)` of the
     /// full viewport rendered at `scroll` and `scale_factor` with the same
     /// clear color. Used to render chrome overlay regions and incremental
-    /// scroll exposed strips without rasterizing the whole window.
+    /// scroll exposed strips without rasterizing the whole window. Use
+    /// [`Rasterizer::render_static_region_pixels`] for content-anchored tiles
+    /// that must exclude sticky/fixed overlay scopes.
     ///
     /// Invalid sizes return a valid zero-sized blank frame; an origin outside
     /// the representable translation range returns a valid `size` frame filled
@@ -446,6 +497,664 @@ impl Rasterizer {
         scroll: Point,
         scale_factor: f32,
         clear_color: Color,
+    ) -> RenderedFrame {
+        self.render_region_pixels_pass(
+            list,
+            origin,
+            size,
+            scroll,
+            scale_factor,
+            clear_color,
+            RenderPass::All,
+        )
+    }
+
+    /// Render a physical-pixel sub-rectangle of static content only.
+    ///
+    /// Like [`Rasterizer::render_region_pixels`] but skips sticky/fixed
+    /// overlay scopes, so content-anchored scroll tiles never bake
+    /// viewport-anchored elements into the tile cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_static_region_pixels(
+        &mut self,
+        list: &DisplayList,
+        origin: (u32, u32),
+        size: (u32, u32),
+        scroll: Point,
+        scale_factor: f32,
+        clear_color: Color,
+    ) -> RenderedFrame {
+        self.render_region_pixels_pass(
+            list,
+            origin,
+            size,
+            scroll,
+            scale_factor,
+            clear_color,
+            RenderPass::StaticOnly,
+        )
+    }
+
+    /// Conservative physical-pixel bounds of sticky/fixed overlay scopes.
+    ///
+    /// Returns one clipped physical pixel rectangle per top-level sticky/fixed
+    /// scope covering all drawing items inside it at `scroll`. Used by the
+    /// engine to avoid seeding content-anchored scroll tiles from pixels that
+    /// contain viewport-anchored overlay content. Returns `None` when the
+    /// geometry is invalid or the overlay translation is unrepresentable.
+    pub fn overlay_content_bounds(
+        &self,
+        list: &DisplayList,
+        viewport: Size,
+        scroll: Point,
+        scale_factor: f32,
+    ) -> Option<Vec<(u32, u32, u32, u32)>> {
+        self.overlay_content_bounds_with_signature(list, viewport, scroll, scale_factor)
+            .map(|(bounds, _)| bounds)
+    }
+
+    /// Like [`Rasterizer::overlay_content_bounds`], and also returns a
+    /// quantized signature of each top-level overlay scope's unclipped visual
+    /// bounds. The signature changes whenever sticky/fixed content moves even
+    /// if its clipped viewport bounds stay saturated at a viewport edge, so
+    /// cached overlay layers cannot be reused for moved content.
+    pub fn overlay_content_bounds_with_signature(
+        &self,
+        list: &DisplayList,
+        viewport: Size,
+        scroll: Point,
+        scale_factor: f32,
+    ) -> Option<(Vec<PixelBounds>, Vec<OverlaySignature>)> {
+        let scale = sanitize_scale(scale_factor);
+        if !viewport.width.is_finite()
+            || !viewport.height.is_finite()
+            || viewport.width <= 0.0
+            || viewport.height <= 0.0
+        {
+            return None;
+        }
+        let phys_w = (viewport.width * scale).ceil();
+        let phys_h = (viewport.height * scale).ceil();
+        if !phys_w.is_finite()
+            || !phys_h.is_finite()
+            || phys_w < 1.0
+            || phys_h < 1.0
+            || phys_w > MAX_FRAME_DIMENSION as f32
+            || phys_h > MAX_FRAME_DIMENSION as f32
+        {
+            return None;
+        }
+        let width = phys_w as u32;
+        let height = phys_h as u32;
+        if (width as usize).saturating_mul(height as usize) > MAX_FRAME_PIXELS {
+            return None;
+        }
+        let scroll_x = if scroll.x.is_finite() { scroll.x } else { 0.0 };
+        let scroll_y = if scroll.y.is_finite() { scroll.y } else { 0.0 };
+        let e = -(scroll_x * scale);
+        let f = -(scroll_y * scale);
+        if !e.is_finite()
+            || !f.is_finite()
+            || e.abs() > MAX_TRANSLATION
+            || f.abs() > MAX_TRANSLATION
+        {
+            return None;
+        }
+
+        let base_transform = Affine2D::new(scale, 0.0, 0.0, scale, e, f);
+        let mut current_transform = base_transform;
+        let mut transform_stack: Vec<Affine2D> = Vec::new();
+        let mut current_clip: Option<Rect> = None;
+        let mut clip_stack: Vec<Option<Rect>> = Vec::new();
+        let mut overlay_depth = 0u32;
+        let mut scope_bounds: Option<Rect> = None;
+        let mut scope_raw_bounds: Option<Rect> = None;
+        let mut out: Vec<(u32, u32, u32, u32)> = Vec::new();
+        let mut signature: Vec<(i64, i64, i64, i64)> = Vec::new();
+
+        let flush_scope = |scope_bounds: &mut Option<Rect>,
+                           scope_raw_bounds: &mut Option<Rect>,
+                           out: &mut Vec<(u32, u32, u32, u32)>,
+                           signature: &mut Vec<(i64, i64, i64, i64)>| {
+            if let Some(bounds) = scope_bounds.take() {
+                if bounds.x.is_finite()
+                    && bounds.y.is_finite()
+                    && bounds.width.is_finite()
+                    && bounds.height.is_finite()
+                {
+                    let x0 = (bounds.x - 2.0).floor().clamp(0.0, width as f32);
+                    let y0 = (bounds.y - 2.0).floor().clamp(0.0, height as f32);
+                    let x1 = (bounds.right() + 2.0).ceil().clamp(0.0, width as f32);
+                    let y1 = (bounds.bottom() + 2.0).ceil().clamp(0.0, height as f32);
+                    if x1 > x0 && y1 > y0 {
+                        out.push((x0 as u32, y0 as u32, x1 as u32, y1 as u32));
+                    }
+                }
+            }
+            let raw = match scope_raw_bounds.take() {
+                Some(raw)
+                    if raw.x.is_finite()
+                        && raw.y.is_finite()
+                        && raw.width.is_finite()
+                        && raw.height.is_finite() =>
+                {
+                    let floor = |v: f32| -> i64 { v.clamp(-1.0e9, 1.0e9).floor() as i64 };
+                    let ceil = |v: f32| -> i64 { v.clamp(-1.0e9, 1.0e9).ceil() as i64 };
+                    (
+                        floor(raw.x),
+                        floor(raw.y),
+                        ceil(raw.right()),
+                        ceil(raw.bottom()),
+                    )
+                }
+                _ => (0, 0, 0, 0),
+            };
+            signature.push(raw);
+        };
+
+        for item in list.items() {
+            match item {
+                DisplayItem::PushSticky {
+                    normal_rect,
+                    containing_rect,
+                    insets,
+                    viewport: sticky_viewport,
+                } => {
+                    if overlay_depth == 0 {
+                        scope_bounds = None;
+                        scope_raw_bounds = None;
+                    }
+                    overlay_depth = overlay_depth.saturating_add(1);
+                    transform_stack.push(current_transform);
+                    let effective = effective_scroll(current_transform, 0.0, 0.0);
+                    let delta = compute_sticky_offset(
+                        *normal_rect,
+                        *containing_rect,
+                        *insets,
+                        *sticky_viewport,
+                        effective,
+                    );
+                    current_transform = current_transform * Affine2D::translate(delta.x, delta.y);
+                }
+                DisplayItem::PopSticky => {
+                    current_transform = transform_stack.pop().unwrap_or(base_transform);
+                    overlay_depth = overlay_depth.saturating_sub(1);
+                    if overlay_depth == 0 {
+                        flush_scope(
+                            &mut scope_bounds,
+                            &mut scope_raw_bounds,
+                            &mut out,
+                            &mut signature,
+                        );
+                    }
+                }
+                DisplayItem::PushFixed => {
+                    if overlay_depth == 0 {
+                        scope_bounds = None;
+                        scope_raw_bounds = None;
+                    }
+                    overlay_depth = overlay_depth.saturating_add(1);
+                    transform_stack.push(current_transform);
+                    let effective = effective_scroll(current_transform, 0.0, 0.0);
+                    current_transform =
+                        current_transform * Affine2D::translate(effective.x, effective.y);
+                }
+                DisplayItem::PopFixed => {
+                    current_transform = transform_stack.pop().unwrap_or(base_transform);
+                    overlay_depth = overlay_depth.saturating_sub(1);
+                    if overlay_depth == 0 {
+                        flush_scope(
+                            &mut scope_bounds,
+                            &mut scope_raw_bounds,
+                            &mut out,
+                            &mut signature,
+                        );
+                    }
+                }
+                DisplayItem::PushClip { rect, .. } => {
+                    clip_stack.push(current_clip);
+                    let transformed = current_transform.transform_rect(*rect);
+                    let clipped = if transformed.x.is_finite()
+                        && transformed.y.is_finite()
+                        && transformed.width.is_finite()
+                        && transformed.height.is_finite()
+                    {
+                        Some(match current_clip {
+                            Some(existing) => intersect_rects(existing, transformed),
+                            None => transformed,
+                        })
+                    } else {
+                        current_clip
+                    };
+                    current_clip = clipped;
+                }
+                DisplayItem::PopClip => {
+                    current_clip = clip_stack.pop().flatten();
+                }
+                DisplayItem::PushTransform { matrix } => {
+                    transform_stack.push(current_transform);
+                    if transform_is_finite(*matrix) {
+                        current_transform = current_transform * *matrix;
+                    }
+                }
+                DisplayItem::PopTransform => {
+                    current_transform = transform_stack.pop().unwrap_or(base_transform);
+                }
+                _ if overlay_depth > 0 => {
+                    let logical = match item {
+                        DisplayItem::FillRect { rect, .. } => Some(*rect),
+                        DisplayItem::StrokeBorder { rect, widths, .. } => {
+                            let max_width = [widths.top, widths.right, widths.bottom, widths.left]
+                                .into_iter()
+                                .filter(|w| w.is_finite())
+                                .map(f32::abs)
+                                .fold(0.0f32, f32::max);
+                            Some(Rect::new(
+                                rect.x - max_width,
+                                rect.y - max_width,
+                                rect.width + max_width * 2.0,
+                                rect.height + max_width * 2.0,
+                            ))
+                        }
+                        DisplayItem::BoxShadow {
+                            rect,
+                            offset,
+                            blur,
+                            spread,
+                            inset,
+                            ..
+                        } => {
+                            if *inset {
+                                Some(*rect)
+                            } else {
+                                let extra = if blur.is_finite() { blur.abs() } else { 0.0 }
+                                    + if spread.is_finite() {
+                                        spread.abs()
+                                    } else {
+                                        0.0
+                                    };
+                                let ox = if offset.x.is_finite() { offset.x } else { 0.0 };
+                                let oy = if offset.y.is_finite() { offset.y } else { 0.0 };
+                                Some(Rect::new(
+                                    rect.x + ox - extra,
+                                    rect.y + oy - extra,
+                                    rect.width + extra * 2.0,
+                                    rect.height + extra * 2.0,
+                                ))
+                            }
+                        }
+                        DisplayItem::DrawText {
+                            origin,
+                            text,
+                            style,
+                        } => {
+                            if text.is_empty()
+                                || !origin.x.is_finite()
+                                || !origin.y.is_finite()
+                                || !style.font_size.is_finite()
+                                || style.font_size <= 0.0
+                            {
+                                None
+                            } else {
+                                let font_size = style.font_size.min(4096.0);
+                                let chars = text.chars().count().min(1_000_000) as f32;
+                                let spacing = if style.letter_spacing.is_finite() {
+                                    style.letter_spacing.abs()
+                                } else {
+                                    0.0
+                                };
+                                let width_est =
+                                    (chars * (font_size * 1.25 + spacing) + font_size).min(1.0e7);
+                                Some(Rect::new(
+                                    origin.x - font_size * 0.25,
+                                    origin.y - font_size * 1.5,
+                                    width_est + font_size * 0.5,
+                                    font_size * 2.2,
+                                ))
+                            }
+                        }
+                        DisplayItem::DrawImage { dest, .. } => Some(*dest),
+                        _ => None,
+                    };
+                    if let Some(logical) = logical {
+                        let transformed = current_transform.transform_rect(logical);
+                        if transformed.x.is_finite()
+                            && transformed.y.is_finite()
+                            && transformed.width.is_finite()
+                            && transformed.height.is_finite()
+                        {
+                            scope_raw_bounds = Some(match scope_raw_bounds {
+                                Some(existing) => existing.union(transformed),
+                                None => transformed,
+                            });
+                            let clipped = match current_clip {
+                                Some(clip) => intersect_rects(clip, transformed),
+                                None => transformed,
+                            };
+                            if clipped.width > 0.0 && clipped.height > 0.0 {
+                                scope_bounds = Some(match scope_bounds {
+                                    Some(existing) => existing.union(clipped),
+                                    None => clipped,
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Unbalanced scopes: still exclude their accumulated bounds.
+        if overlay_depth > 0 {
+            flush_scope(
+                &mut scope_bounds,
+                &mut scope_raw_bounds,
+                &mut out,
+                &mut signature,
+            );
+        }
+        Some((out, signature))
+    }
+
+    /// Draw a filtered overlay display list (sticky/fixed scopes plus their
+    /// enclosing context) onto an opaque frame.
+    ///
+    /// `frame` must be an opaque straight-RGBA8 frame (alpha 255) matching
+    /// the physical viewport size for `viewport` and `scale_factor`. Returns
+    /// `false` without modifying the frame when the geometry is invalid.
+    pub fn render_overlay_onto_opaque_frame(
+        &mut self,
+        frame: &mut RenderedFrame,
+        list: &DisplayList,
+        viewport: Size,
+        scroll: Point,
+        scale_factor: f32,
+    ) -> bool {
+        let scale = sanitize_scale(scale_factor);
+        if !viewport.width.is_finite()
+            || !viewport.height.is_finite()
+            || viewport.width <= 0.0
+            || viewport.height <= 0.0
+        {
+            return false;
+        }
+        let phys_w = viewport.width * scale;
+        let phys_h = viewport.height * scale;
+        if !phys_w.is_finite() || !phys_h.is_finite() {
+            return false;
+        }
+        let phys_w = phys_w.ceil();
+        let phys_h = phys_h.ceil();
+        if phys_w < 1.0
+            || phys_h < 1.0
+            || phys_w > MAX_FRAME_DIMENSION as f32
+            || phys_h > MAX_FRAME_DIMENSION as f32
+        {
+            return false;
+        }
+        let width = phys_w as u32;
+        let height = phys_h as u32;
+        if (width as usize).saturating_mul(height as usize) > MAX_FRAME_PIXELS {
+            return false;
+        }
+        if frame.width != width || frame.height != height || !frame.is_valid() {
+            return false;
+        }
+        let Some(size) = IntSize::from_wh(width, height) else {
+            return false;
+        };
+        // Page frames are opaque, so straight RGBA equals premultiplied RGBA.
+        let pixels = std::mem::take(&mut frame.pixels);
+        let Some(mut pixmap) = Pixmap::from_vec(pixels, size) else {
+            return false;
+        };
+        let drawn = self.draw_region_items(
+            list,
+            &mut pixmap,
+            width,
+            height,
+            0.0,
+            0.0,
+            scroll,
+            scale,
+            RenderPass::All,
+        );
+        frame.pixels = pixmap.take();
+        drawn
+    }
+
+    /// Render a filtered overlay display list into a cropped, reusable layer.
+    ///
+    /// Returns `None` for invalid geometry or unsupported translucent content.
+    /// The returned layer holds premultiplied RGBA pixels cropped to disjoint
+    /// overlay bounds and can be composited onto opaque frames with
+    /// [`Rasterizer::composite_overlay_layer`].
+    pub fn render_overlay_layer(
+        &mut self,
+        list: &DisplayList,
+        viewport: Size,
+        scroll: Point,
+        scale_factor: f32,
+    ) -> Option<OverlayLayer> {
+        if !overlay_cache_supported(list) {
+            return None;
+        }
+        let scale = sanitize_scale(scale_factor);
+        let bounds = self.overlay_content_bounds(list, viewport, scroll, scale_factor)?;
+        let width_f = (viewport.width * scale).ceil();
+        let height_f = (viewport.height * scale).ceil();
+        if width_f < 1.0
+            || height_f < 1.0
+            || width_f > MAX_FRAME_DIMENSION as f32
+            || height_f > MAX_FRAME_DIMENSION as f32
+        {
+            return None;
+        }
+        let width = width_f as u32;
+        let height = height_f as u32;
+        let mut rects = partition_overlay_bounds(bounds);
+        if rects.is_empty() {
+            return Some(OverlayLayer {
+                width,
+                height,
+                parts: Vec::new(),
+            });
+        }
+        rects.retain(|&(x0, y0, x1, y1)| x1 > x0 && y1 > y0 && x0 < width && y0 < height);
+        if rects.is_empty() {
+            return Some(OverlayLayer {
+                width,
+                height,
+                parts: Vec::new(),
+            });
+        }
+        let mut parts = Vec::with_capacity(rects.len());
+        for (x0, y0, x1, y1) in rects {
+            let part_w = x1 - x0;
+            let part_h = y1 - y0;
+            let Some(mut pixmap) = Pixmap::new(part_w, part_h) else {
+                continue;
+            };
+            let drawn = self.draw_region_items(
+                list,
+                &mut pixmap,
+                part_w,
+                part_h,
+                x0 as f32,
+                y0 as f32,
+                scroll,
+                scale,
+                RenderPass::All,
+            );
+            if !drawn {
+                return None;
+            }
+            let data = pixmap.data();
+            let stride = part_w as usize * 4;
+            let mut min_x = part_w;
+            let mut min_y = part_h;
+            let mut max_x = 0u32;
+            let mut max_y = 0u32;
+            for row in 0..part_h as usize {
+                let row_data = &data[row * stride..(row + 1) * stride];
+                for (col, px) in row_data.chunks_exact(4).enumerate() {
+                    if px[3] != 0 {
+                        let col = col as u32;
+                        min_x = min_x.min(col);
+                        max_x = max_x.max(col + 1);
+                        min_y = min_y.min(row as u32);
+                        max_y = max_y.max(row as u32 + 1);
+                    }
+                }
+            }
+            if min_x >= max_x || min_y >= max_y {
+                continue;
+            }
+            let crop_w = max_x - min_x;
+            let crop_h = max_y - min_y;
+            let crop_stride = crop_w as usize * 4;
+            let mut pixels = Vec::with_capacity(crop_stride * crop_h as usize);
+            let mut all_opaque = true;
+            let mut row_opaque = Vec::with_capacity(crop_h as usize);
+            for row in min_y..max_y {
+                let src_start = (row as usize * part_w as usize + min_x as usize) * 4;
+                let src = &data[src_start..src_start + crop_stride];
+                pixels.extend_from_slice(src);
+                let row_is_opaque = src.chunks_exact(4).all(|px| px[3] == 255);
+                row_opaque.push(row_is_opaque);
+                if !row_is_opaque {
+                    all_opaque = false;
+                }
+            }
+            if all_opaque {
+                row_opaque = Vec::new();
+            }
+            let Some(part_size) = IntSize::from_wh(crop_w, crop_h) else {
+                continue;
+            };
+            let Some(pixmap) = Pixmap::from_vec(pixels, part_size) else {
+                continue;
+            };
+            parts.push(OverlayLayerPart {
+                x: (x0 + min_x) as i32,
+                y: (y0 + min_y) as i32,
+                pixmap,
+                opaque: all_opaque,
+                row_opaque,
+            });
+        }
+        Some(OverlayLayer {
+            width,
+            height,
+            parts,
+        })
+    }
+
+    /// Composite a cached overlay layer onto an opaque straight-RGBA8 frame.
+    ///
+    /// Returns `false` without modifying the frame when the geometry does not
+    /// match. Opaque overlay parts are copied directly; mixed-alpha parts are
+    /// blended with tiny-skia over their cropped bounds.
+    pub fn composite_overlay_layer(
+        &mut self,
+        frame: &mut RenderedFrame,
+        layer: &OverlayLayer,
+    ) -> bool {
+        if frame.width != layer.width || frame.height != layer.height || !frame.is_valid() {
+            return false;
+        }
+        if layer.parts.is_empty() {
+            return true;
+        }
+        let dst_stride = layer.width as usize * 4;
+        for part in &layer.parts {
+            if !part.opaque {
+                continue;
+            }
+            let part_w = part.pixmap.width() as usize;
+            let part_h = part.pixmap.height() as usize;
+            let src_stride = part_w * 4;
+            let Some(dst_x) = usize::try_from(part.x).ok() else {
+                return false;
+            };
+            let Some(dst_y) = usize::try_from(part.y).ok() else {
+                return false;
+            };
+            if dst_x + part_w > layer.width as usize || dst_y + part_h > layer.height as usize {
+                return false;
+            }
+            let src = part.pixmap.data();
+            for row in 0..part_h {
+                let src_start = row * src_stride;
+                let dst_start = (dst_y + row) * dst_stride + dst_x * 4;
+                let Some(dst) = frame.pixels.get_mut(dst_start..dst_start + src_stride) else {
+                    return false;
+                };
+                dst.copy_from_slice(&src[src_start..src_start + src_stride]);
+            }
+        }
+        for part in &layer.parts {
+            if part.opaque {
+                continue;
+            }
+            let part_w = part.pixmap.width() as usize;
+            let part_h = part.pixmap.height() as usize;
+            let src_stride = part_w * 4;
+            let Some(dst_x) = usize::try_from(part.x).ok() else {
+                return false;
+            };
+            let Some(dst_y) = usize::try_from(part.y).ok() else {
+                return false;
+            };
+            if dst_x + part_w > layer.width as usize || dst_y + part_h > layer.height as usize {
+                return false;
+            }
+            let src = part.pixmap.data();
+            for row in 0..part_h {
+                let src_start = row * src_stride;
+                let dst_start = (dst_y + row) * dst_stride + dst_x * 4;
+                let Some(dst) = frame.pixels.get_mut(dst_start..dst_start + src_stride) else {
+                    return false;
+                };
+                let src_row = &src[src_start..src_start + src_stride];
+                if part.row_opaque.get(row).copied().unwrap_or(false) {
+                    dst.copy_from_slice(src_row);
+                    continue;
+                }
+                for (dst_px, src_px) in dst.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                    let alpha = u32::from(src_px[3]);
+                    match alpha {
+                        0 => {}
+                        255 => {
+                            dst_px.copy_from_slice(src_px);
+                        }
+                        _ => {
+                            let inv = 255 - alpha;
+                            let blend = |src: u8, dst: u8| -> u8 {
+                                let value = u32::from(src) + ((u32::from(dst) * inv + 255) >> 8);
+                                value.min(255) as u8
+                            };
+                            dst_px[0] = blend(src_px[0], dst_px[0]);
+                            dst_px[1] = blend(src_px[1], dst_px[1]);
+                            dst_px[2] = blend(src_px[2], dst_px[2]);
+                            dst_px[3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_region_pixels_pass(
+        &mut self,
+        list: &DisplayList,
+        origin: (u32, u32),
+        size: (u32, u32),
+        scroll: Point,
+        scale_factor: f32,
+        clear_color: Color,
+        pass: RenderPass,
     ) -> RenderedFrame {
         let scale = sanitize_scale(scale_factor);
         let (width, height) = size;
@@ -475,6 +1184,7 @@ impl Rasterizer {
             scale,
             clear_color,
             false,
+            pass,
         )
     }
 
@@ -567,12 +1277,39 @@ impl Rasterizer {
         scale: f32,
         clear_color: Color,
         tile: bool,
+        pass: RenderPass,
     ) -> RenderedFrame {
         let Some(mut pixmap) = Pixmap::new(width, height) else {
             return self.empty_frame(scale);
         };
         pixmap.fill(to_skia_color(clear_color, 1.0));
+        self.draw_region_items(
+            list,
+            &mut pixmap,
+            width,
+            height,
+            offset_x,
+            offset_y,
+            scroll,
+            scale,
+            pass,
+        );
+        self.finish_frame(pixmap, width, height, scale, tile)
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_region_items(
+        &mut self,
+        list: &DisplayList,
+        pixmap: &mut Pixmap,
+        width: u32,
+        height: u32,
+        offset_x: f32,
+        offset_y: f32,
+        scroll: Point,
+        scale: f32,
+        pass: RenderPass,
+    ) -> bool {
         let scroll_x = if scroll.x.is_finite() { scroll.x } else { 0.0 };
         let scroll_y = if scroll.y.is_finite() { scroll.y } else { 0.0 };
         let e = -(scroll_x * scale) - offset_x;
@@ -582,7 +1319,7 @@ impl Rasterizer {
             || e.abs() > MAX_TRANSLATION
             || f.abs() > MAX_TRANSLATION
         {
-            return self.finish_frame(pixmap, width, height, scale, tile);
+            return false;
         }
 
         let base_transform = Affine2D::new(scale, 0.0, 0.0, scale, e, f);
@@ -593,10 +1330,54 @@ impl Rasterizer {
         let mut current_clip = ClipState::full(width, height);
         let mut clip_stack: Vec<ClipState> = Vec::new();
         let mut scratch = std::mem::take(&mut self.scratch);
+        let mut skip_depth = 0u32;
 
         let mut stats = std::mem::take(&mut self.stats);
         for item in list.items() {
+            if pass == RenderPass::StaticOnly {
+                match item {
+                    DisplayItem::PushSticky { .. } | DisplayItem::PushFixed => {
+                        skip_depth = skip_depth.saturating_add(1);
+                        continue;
+                    }
+                    DisplayItem::PopSticky | DisplayItem::PopFixed => {
+                        skip_depth = skip_depth.saturating_sub(1);
+                        continue;
+                    }
+                    _ if skip_depth > 0 => continue,
+                    _ => {}
+                }
+            }
             match item {
+                DisplayItem::PushSticky {
+                    normal_rect,
+                    containing_rect,
+                    insets,
+                    viewport,
+                } => {
+                    transform_stack.push(current_transform);
+                    let effective = effective_scroll(current_transform, offset_x, offset_y);
+                    let delta = compute_sticky_offset(
+                        *normal_rect,
+                        *containing_rect,
+                        *insets,
+                        *viewport,
+                        effective,
+                    );
+                    current_transform = current_transform * Affine2D::translate(delta.x, delta.y);
+                }
+                DisplayItem::PopSticky => {
+                    current_transform = transform_stack.pop().unwrap_or(base_transform);
+                }
+                DisplayItem::PushFixed => {
+                    transform_stack.push(current_transform);
+                    let effective = effective_scroll(current_transform, offset_x, offset_y);
+                    current_transform =
+                        current_transform * Affine2D::translate(effective.x, effective.y);
+                }
+                DisplayItem::PopFixed => {
+                    current_transform = transform_stack.pop().unwrap_or(base_transform);
+                }
                 DisplayItem::PushClip {
                     rect,
                     border_radius,
@@ -650,7 +1431,7 @@ impl Rasterizer {
                 } => {
                     if bounds_intersect_viewport(*rect, current_transform, width, height, 2.0) {
                         fill_logical_rect(
-                            &mut pixmap,
+                            pixmap,
                             &mut scratch,
                             *rect,
                             *border_radius,
@@ -682,7 +1463,7 @@ impl Rasterizer {
                     );
                     if bounds_intersect_viewport(expanded, current_transform, width, height, 2.0) {
                         draw_stroke_border(
-                            &mut pixmap,
+                            pixmap,
                             &mut scratch,
                             *rect,
                             *widths,
@@ -724,7 +1505,7 @@ impl Rasterizer {
                     }
                     if bounds_intersect_viewport(cull, current_transform, width, height, 2.0) {
                         draw_box_shadow(
-                            &mut pixmap,
+                            pixmap,
                             &mut scratch,
                             *rect,
                             *offset,
@@ -746,7 +1527,7 @@ impl Rasterizer {
                 } => {
                     if text_maybe_visible(*origin, text, style, current_transform, width, height) {
                         self.draw_text(
-                            &mut pixmap,
+                            pixmap,
                             &mut scratch,
                             *origin,
                             text,
@@ -764,7 +1545,7 @@ impl Rasterizer {
                     sampling,
                 } => {
                     self.draw_image(
-                        &mut pixmap,
+                        pixmap,
                         *dest,
                         *image_id,
                         *sampling,
@@ -779,7 +1560,7 @@ impl Rasterizer {
         self.stats = stats;
         self.enforce_glyph_budget();
         self.scratch = scratch;
-        self.finish_frame(pixmap, width, height, scale, tile)
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1977,6 +2758,301 @@ fn draw_scaled_entry(
 // Geometry / color helpers
 // ---------------------------------------------------------------------------
 
+/// Whether cached overlay compositing is pixel-exact for this display list.
+///
+/// Translucent fills/shadows/opacity groups stacked with other overlay items
+/// cannot be composited in two stages without fixed-point rounding differences,
+/// so those lists fall back to direct overlay rendering. Opaque backgrounds
+/// with text/antialiased glyphs and transparent-background text remain exact.
+fn overlay_cache_supported(list: &DisplayList) -> bool {
+    let mut depth = 0u32;
+    for item in list.items() {
+        match item {
+            DisplayItem::PushSticky { .. } | DisplayItem::PushFixed => {
+                depth = depth.saturating_add(1);
+            }
+            DisplayItem::PopSticky | DisplayItem::PopFixed => {
+                depth = depth.saturating_sub(1);
+            }
+            DisplayItem::PushOpacity { alpha } if alpha.is_finite() && *alpha < 1.0 => {
+                return false;
+            }
+            _ if depth > 0 => match item {
+                DisplayItem::FillRect { color, .. } if color.a != 255 => return false,
+                DisplayItem::StrokeBorder { colors, .. } => {
+                    let colors = [colors.top, colors.right, colors.bottom, colors.left];
+                    if colors.iter().any(|color| color.a != 255) {
+                        return false;
+                    }
+                }
+                DisplayItem::BoxShadow { color, .. } if color.a != 255 => return false,
+                DisplayItem::DrawText { style, .. } if style.color.a != 255 => return false,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    true
+}
+
+fn premultiply_u8(c: u8, a: u8) -> u8 {
+    let prod = u32::from(c) * u32::from(a) + 128;
+    ((prod + (prod >> 8)) >> 8) as u8
+}
+
+/// Fill an axis-aligned rectangle with exact area coverage in physical pixel
+/// space. Unlike tiny-skia's `fill_rect`/`fill_path` split, this produces
+/// identical anti-aliasing for identity and translated transforms, which is
+/// required for pixel-exact tile reuse across scroll offsets and subregions.
+fn fill_axis_aligned_rect(
+    pixmap: &mut Pixmap,
+    rect: Rect,
+    color: Color,
+    opacity: f32,
+    transform: Affine2D,
+) {
+    let effective_alpha = (f32::from(color.a) * opacity).round().clamp(0.0, 255.0) as u8;
+    if effective_alpha == 0 {
+        return;
+    }
+    let physical = transform.transform_rect(rect);
+    let px0 = physical.x.min(physical.right());
+    let px1 = physical.x.max(physical.right());
+    let py0 = physical.y.min(physical.bottom());
+    let py1 = physical.y.max(physical.bottom());
+    if !px0.is_finite() || !py0.is_finite() || !px1.is_finite() || !py1.is_finite() {
+        return;
+    }
+    let pix_w = i64::from(pixmap.width());
+    let pix_h = i64::from(pixmap.height());
+    let ix0 = (px0.floor() as i64).max(0);
+    let iy0 = (py0.floor() as i64).max(0);
+    let ix1 = (px1.ceil() as i64).min(pix_w);
+    let iy1 = (py1.ceil() as i64).min(pix_h);
+    if ix0 >= ix1 || iy0 >= iy1 {
+        return;
+    }
+    let sr = premultiply_u8(color.r, effective_alpha);
+    let sg = premultiply_u8(color.g, effective_alpha);
+    let sb = premultiply_u8(color.b, effective_alpha);
+    let stride = pixmap.width() as usize;
+    let data = pixmap.data_mut();
+    let full_x0 = px0.ceil().clamp(ix0 as f32, ix1 as f32) as i64;
+    let full_x1 = px1.floor().clamp(ix0 as f32, ix1 as f32) as i64;
+    let full_x0 = full_x0.clamp(ix0, ix1);
+    let full_x1 = full_x1.clamp(ix0, ix1);
+    for y in iy0..iy1 {
+        let fy0 = y as f32;
+        let cy = (py1.min(fy0 + 1.0) - py0.max(fy0)).clamp(0.0, 1.0);
+        if cy <= 0.0 {
+            continue;
+        }
+        let row_start = y as usize * stride * 4;
+        if effective_alpha == 255 && cy >= 1.0 {
+            if full_x0 < full_x1 {
+                let span_start = row_start + full_x0 as usize * 4;
+                let span_end = row_start + full_x1 as usize * 4;
+                for pixel in data[span_start..span_end].chunks_exact_mut(4) {
+                    pixel[0] = color.r;
+                    pixel[1] = color.g;
+                    pixel[2] = color.b;
+                    pixel[3] = 255;
+                }
+            }
+            for x in ix0..full_x0 {
+                let cx = (px1.min(x as f32 + 1.0) - px0.max(x as f32)).clamp(0.0, 1.0);
+                let cov = (cx * 255.0).round().clamp(0.0, 255.0) as u8;
+                if cov == 0 {
+                    continue;
+                }
+                blend_axis_pixel(
+                    &mut data[row_start + x as usize * 4..row_start + x as usize * 4 + 4],
+                    color.r,
+                    color.g,
+                    color.b,
+                    sr,
+                    sg,
+                    sb,
+                    255,
+                    cov,
+                );
+            }
+            for x in full_x1..ix1 {
+                let cx = (px1.min(x as f32 + 1.0) - px0.max(x as f32)).clamp(0.0, 1.0);
+                let cov = (cx * 255.0).round().clamp(0.0, 255.0) as u8;
+                if cov == 0 {
+                    continue;
+                }
+                blend_axis_pixel(
+                    &mut data[row_start + x as usize * 4..row_start + x as usize * 4 + 4],
+                    color.r,
+                    color.g,
+                    color.b,
+                    sr,
+                    sg,
+                    sb,
+                    255,
+                    cov,
+                );
+            }
+            continue;
+        }
+        for x in ix0..ix1 {
+            let fx0 = x as f32;
+            let cx = (px1.min(fx0 + 1.0) - px0.max(fx0)).clamp(0.0, 1.0);
+            let cov = (cx * cy * 255.0).round().clamp(0.0, 255.0) as u8;
+            if cov == 0 {
+                continue;
+            }
+            blend_axis_pixel(
+                &mut data[row_start + x as usize * 4..row_start + x as usize * 4 + 4],
+                color.r,
+                color.g,
+                color.b,
+                sr,
+                sg,
+                sb,
+                effective_alpha,
+                cov,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_axis_pixel(
+    dst: &mut [u8],
+    r: u8,
+    g: u8,
+    b: u8,
+    sr: u8,
+    sg: u8,
+    sb: u8,
+    src_alpha: u8,
+    coverage: u8,
+) {
+    if src_alpha == 255 && coverage == 255 {
+        dst[0] = r;
+        dst[1] = g;
+        dst[2] = b;
+        dst[3] = 255;
+        return;
+    }
+    let sa = premultiply_u8(src_alpha, coverage);
+    let inv = 255 - sa;
+    let pr = premultiply_u8(sr, coverage);
+    let pg = premultiply_u8(sg, coverage);
+    let pb = premultiply_u8(sb, coverage);
+    dst[0] = pr.saturating_add(premultiply_u8(dst[0], inv));
+    dst[1] = pg.saturating_add(premultiply_u8(dst[1], inv));
+    dst[2] = pb.saturating_add(premultiply_u8(dst[2], inv));
+    dst[3] = sa.saturating_add(premultiply_u8(dst[3], inv));
+}
+
+fn intersect_rects(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    if x1 <= x0 || y1 <= y0 {
+        Rect::new(x0, y0, 0.0, 0.0)
+    } else {
+        Rect::new(x0, y0, x1 - x0, y1 - y0)
+    }
+}
+
+fn subtract_pixel_rect(
+    rect: (u32, u32, u32, u32),
+    cut: (u32, u32, u32, u32),
+) -> Vec<(u32, u32, u32, u32)> {
+    let (x0, y0, x1, y1) = rect;
+    let (cx0, cy0, cx1, cy1) = cut;
+    let ix0 = x0.max(cx0);
+    let iy0 = y0.max(cy0);
+    let ix1 = x1.min(cx1);
+    let iy1 = y1.min(cy1);
+    if ix0 >= ix1 || iy0 >= iy1 {
+        return vec![rect];
+    }
+    let mut out = Vec::with_capacity(4);
+    if y0 < iy0 {
+        out.push((x0, y0, x1, iy0));
+    }
+    if iy1 < y1 {
+        out.push((x0, iy1, x1, y1));
+    }
+    if x0 < ix0 {
+        out.push((x0, iy0, ix0, iy1));
+    }
+    if ix1 < x1 {
+        out.push((ix1, iy0, x1, iy1));
+    }
+    out
+}
+
+/// Split overlay scope bounds into disjoint rectangles covering their union.
+///
+/// Merging overlapping bounds into one bounding box (e.g. a full-width sticky
+/// header overlapping a tall sidebar) would create a huge mostly-transparent
+/// layer part and make every scroll composite the whole viewport region.
+/// Partitioning keeps each part tight while remaining disjoint so mixed-alpha
+/// pixels are never composited twice.
+fn partition_overlay_bounds(mut bounds: Vec<(u32, u32, u32, u32)>) -> Vec<(u32, u32, u32, u32)> {
+    bounds.retain(|&(x0, y0, x1, y1)| x1 > x0 && y1 > y0);
+    if bounds.len() <= 1 {
+        return bounds;
+    }
+    bounds.sort_by(|a, b| {
+        let aw = a.2.saturating_sub(a.0);
+        let ah = a.3.saturating_sub(a.1);
+        let bw = b.2.saturating_sub(b.0);
+        let bh = b.3.saturating_sub(b.1);
+        bw.cmp(&aw).then(bh.cmp(&ah)).then(a.cmp(b))
+    });
+    let mut covered: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut out: Vec<(u32, u32, u32, u32)> = Vec::new();
+    for rect in bounds {
+        let mut pieces = vec![rect];
+        for &cut in &covered {
+            let mut next = Vec::new();
+            for piece in pieces {
+                next.extend(subtract_pixel_rect(piece, cut));
+            }
+            pieces = next;
+            if pieces.is_empty() {
+                break;
+            }
+        }
+        if pieces.is_empty() {
+            continue;
+        }
+        covered.push(rect);
+        out.extend(pieces);
+    }
+    out
+}
+
+/// Effective unzoomed CSS scroll offset in the current local transform.
+///
+/// Display lists are wrapped in `PushTransform(scale(zoom))`; combined with
+/// the rasterizer's base scroll translation, the current transform's
+/// translation divided by its scale yields the unzoomed scroll offset minus
+/// any sticky translation already applied by an enclosing sticky scope.
+fn effective_scroll(transform: Affine2D, offset_x: f32, offset_y: f32) -> Point {
+    if transform.a.abs() > 1.0e-12
+        && transform.d.abs() > 1.0e-12
+        && transform.b == 0.0
+        && transform.c == 0.0
+    {
+        let x = -(transform.e + offset_x) / transform.a;
+        let y = -(transform.f + offset_y) / transform.d;
+        if x.is_finite() && y.is_finite() {
+            return Point::new(x, y);
+        }
+    }
+    Point::ZERO
+}
+
 fn sanitize_scale(scale_factor: f32) -> f32 {
     if scale_factor.is_finite() && scale_factor > 0.0 {
         scale_factor
@@ -2372,11 +3448,7 @@ fn fill_logical_rect(
             }
             Rect::new(x0, y0, x1 - x0, y1 - y0)
         };
-        if let Some(sk_rect) =
-            SkiaRect::from_xywh(draw_rect.x, draw_rect.y, draw_rect.width, draw_rect.height)
-        {
-            pixmap.fill_rect(sk_rect, &paint, to_skia_transform(transform), None);
-        }
+        fill_axis_aligned_rect(pixmap, draw_rect, color, opacity, transform);
         return;
     }
 

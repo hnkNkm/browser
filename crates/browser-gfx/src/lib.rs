@@ -14,10 +14,11 @@ pub mod error;
 pub mod image;
 pub mod raster;
 pub mod text;
+pub mod webfont;
 
 pub use display_list::{
     BorderColors, BorderLineStyle, BorderStyles, DisplayItem, DisplayList, EdgeColors, EdgeStyles,
-    ImageSampling,
+    ImageSampling, StickyInsets, compute_sticky_offset,
 };
 pub use error::GfxError;
 pub use image::{
@@ -29,3 +30,4 @@ pub use raster::{
     Rasterizer,
 };
 pub use text::{TextDecorations, TextEngine, TextMetrics, TextStyle};
+pub use webfont::decode_woff1;
