@@ -28,7 +28,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::config::EngineConfig;
 use crate::forms;
 use crate::js_host::NavRequest;
-use crate::util::about_blank_url;
+use crate::util::{about_blank_url, unix_now_ms};
 
 /// Height of one row in the native `<select>` dropdown overlay (unzoomed CSS
 /// pixels). Option rows start at the select's bottom edge.
@@ -497,6 +497,15 @@ pub struct PageEngine {
     pub(crate) local_storage: FxHashMap<String, FxHashMap<String, String>>,
     pub(crate) pending_js_nav: Vec<NavRequest>,
     pub(crate) pending_js_title: Option<String>,
+    /// Script elements already executed/queued for the current document.
+    pub(crate) handled_scripts: FxHashSet<NodeId>,
+    /// Script elements that became connected and still need to be run.
+    pub(crate) pending_dynamic_scripts: Vec<NodeId>,
+    /// Image elements that became connected or changed `src` and need loading.
+    pub(crate) pending_dynamic_images: Vec<NodeId>,
+    /// Watchdog timeouts observed in the current document (to avoid letting a
+    /// repeatedly timing-out page monopolize the tab).
+    pub(crate) js_timeout_count: u32,
 
     // Site policy overrides (in-memory, mirrored to storage when available)
     pub(crate) site_blocker: FxHashMap<String, bool>,
@@ -613,6 +622,10 @@ impl PageEngine {
             local_storage: FxHashMap::default(),
             pending_js_nav: Vec::new(),
             pending_js_title: None,
+            handled_scripts: FxHashSet::default(),
+            pending_dynamic_scripts: Vec::new(),
+            pending_dynamic_images: Vec::new(),
+            js_timeout_count: 0,
             site_blocker: FxHashMap::default(),
             site_js: FxHashMap::default(),
             applied_blocker: FxHashSet::default(),
@@ -735,6 +748,51 @@ impl PageEngine {
     /// current document.
     pub fn js_enabled_for_current(&self) -> bool {
         self.js_enabled && !self.js_disabled_for_load
+    }
+
+    /// Whether JavaScript still has queued timers/scripts/images for the
+    /// current document.
+    pub(crate) fn has_pending_js_work(&self) -> bool {
+        if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
+            return false;
+        }
+        !self.pending_dynamic_scripts.is_empty()
+            || !self.pending_dynamic_images.is_empty()
+            || self.js.as_ref().is_some_and(|js| js.has_pending_work())
+    }
+
+    /// Bounded headless settle: tick timers/microtasks/dynamic scripts on a
+    /// virtual clock up to `max_ms`, stopping as soon as no queued work remains.
+    pub(crate) fn settle_js(&mut self, max_ms: u64) {
+        if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
+            return;
+        }
+        let base = self.timer_origin.unwrap_or_else(unix_now_ms);
+        let mut elapsed = 0u64;
+        let mut iterations = 0u32;
+        loop {
+            if iterations >= 512 {
+                break;
+            }
+            iterations += 1;
+            let _ = self.run_tick_js(base.saturating_add(elapsed));
+            let mut events = Vec::new();
+            let navigated = self.process_js_side_effects(&mut events);
+            if navigated {
+                break;
+            }
+            if !self.has_pending_js_work() || elapsed >= max_ms {
+                break;
+            }
+            elapsed = elapsed.saturating_add(16).min(max_ms);
+        }
+        if self.dom.generation() != self.last_built_generation {
+            forms::ensure_form_states(&mut self.dom);
+            self.rebuild_styles();
+            self.rebuild_layout();
+            self.rebuild_display_list();
+            self.last_built_generation = self.dom.generation();
+        }
     }
 
     /// Serialized HTML of the current DOM (`--dump-dom`).

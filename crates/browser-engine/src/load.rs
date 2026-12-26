@@ -9,7 +9,7 @@ use browser_common::{
 use browser_css::{FontFace, FontFaceSource, MediaContext, Origin};
 use browser_dom::DomTree;
 use browser_html::{ParseOptions, decode_html_bytes, parse_document_with_options};
-use browser_js::{DomEvent, JsEngine, JsError, JsLimits};
+use browser_js::{DomEvent, JsEngine, JsError, JsLimits, LifecyclePhase};
 use browser_net::about::{AboutContext, about_page};
 use browser_net::{CancellationToken, FetchRequest, NetError};
 use browser_storage::JsMode;
@@ -25,6 +25,9 @@ const MAX_STYLESHEET_BYTES: usize = 10 * 1024 * 1024;
 const MAX_IMPORT_DEPTH: usize = 8;
 const MAX_IMAGES: usize = 500;
 const MAX_JS_DEPTH: usize = 256;
+/// A single script may time out (watchdog) without discarding the runtime;
+/// repeated timeouts on the same document disable JavaScript for the load.
+const MAX_JS_TIMEOUTS_PER_LOAD: u32 = 3;
 
 impl PageEngine {
     /// Navigate the tab to `url`, replacing the current document.
@@ -295,6 +298,10 @@ impl PageEngine {
         self.timer_origin = None;
         self.pending_js_nav.clear();
         self.pending_js_title = None;
+        self.handled_scripts.clear();
+        self.pending_dynamic_scripts.clear();
+        self.pending_dynamic_images.clear();
+        self.js_timeout_count = 0;
 
         let host = normalize_host(url.host_str().unwrap_or(""));
         self.sync_blocker_override(&host);
@@ -510,11 +517,13 @@ impl PageEngine {
                 }
             }
         }
-        self.run_document_scripts(&final_url, &token);
+        let mut js_events = self.run_document_scripts(&final_url, &token);
+        js_events.extend(self.drain_dynamic_scripts(&final_url, Some(&token)));
+        js_events.extend(self.load_dynamic_images(&final_url, Some(&token)));
         if let Some(script_title) = self.pending_js_title.take() {
             parsed_title = script_title;
         }
-        let script_navs = std::mem::take(&mut self.pending_js_nav);
+        let mut script_navs = std::mem::take(&mut self.pending_js_nav);
         self.pending_js_nav.clear();
         self.pending_js_title = None;
 
@@ -534,6 +543,53 @@ impl PageEngine {
             }
         }
         self.rebuild_display_list();
+
+        // Document lifecycle: readyState loading -> interactive
+        // (DOMContentLoaded at document) -> complete (load at window).
+        if self.js.is_some() && self.js_enabled && !self.js_disabled_for_load {
+            let interactive = self
+                .with_js_host(|js, host| js.dispatch_lifecycle(LifecyclePhase::Interactive, host));
+            if let Some(Err(error)) = interactive {
+                self.note_js_error(error);
+            }
+            js_events.extend(self.drain_dynamic_scripts(&final_url, Some(&token)));
+            js_events.extend(self.load_dynamic_images(&final_url, Some(&token)));
+            if self.js.is_some() && !self.js_disabled_for_load {
+                let micro = self.with_js_host(|js, host| js.run_microtasks(host));
+                if let Some(Err(error)) = micro {
+                    self.note_js_error(error);
+                }
+            }
+            if let Some(script_title) = self.pending_js_title.take() {
+                parsed_title = script_title;
+            }
+            script_navs.extend(std::mem::take(&mut self.pending_js_nav));
+            if self.js.is_some() && !self.js_disabled_for_load {
+                let complete = self
+                    .with_js_host(|js, host| js.dispatch_lifecycle(LifecyclePhase::Complete, host));
+                if let Some(Err(error)) = complete {
+                    self.note_js_error(error);
+                }
+                js_events.extend(self.drain_dynamic_scripts(&final_url, Some(&token)));
+                js_events.extend(self.load_dynamic_images(&final_url, Some(&token)));
+                if self.js.is_some() && !self.js_disabled_for_load {
+                    let micro = self.with_js_host(|js, host| js.run_microtasks(host));
+                    if let Some(Err(error)) = micro {
+                        self.note_js_error(error);
+                    }
+                }
+                if let Some(script_title) = self.pending_js_title.take() {
+                    parsed_title = script_title;
+                }
+                script_navs.extend(std::mem::take(&mut self.pending_js_nav));
+            }
+        }
+        if self.dom.generation() != self.last_built_generation {
+            forms::ensure_form_states(&mut self.dom);
+            self.rebuild_styles();
+            self.rebuild_layout();
+            self.rebuild_display_list();
+        }
 
         self.title = parsed_title;
 
@@ -631,6 +687,7 @@ impl PageEngine {
             tab_id: self.tab_id,
             frame,
         });
+        events.extend(js_events);
 
         if !script_navs.is_empty() {
             let mut extra = self.process_nav_requests(script_navs);
@@ -946,6 +1003,76 @@ impl PageEngine {
         }
     }
 
+    fn image_src_for_node(&self, node: NodeId) -> Option<String> {
+        self.dom
+            .get_attribute(node, "src")
+            .map(str::trim)
+            .filter(|src| !src.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.dom
+                    .get_attribute(node, "srcset")
+                    .and_then(first_srcset_url)
+            })
+    }
+
+    /// Fetches and decodes one image element. Returns `None` when the element
+    /// has no usable source, `Some(true)` on decode success and `Some(false)`
+    /// on fetch/decode failure.
+    fn load_image_element(
+        &mut self,
+        node: NodeId,
+        doc_url: &Url,
+        token: Option<&CancellationToken>,
+    ) -> Option<bool> {
+        let src = self.image_src_for_node(node)?;
+        if src.to_ascii_lowercase().starts_with("javascript:") {
+            return Some(false);
+        }
+        let Some(abs) = resolve_url(&self.base_url, &src) else {
+            return Some(false);
+        };
+        if let Some(csp) = &self.csp {
+            if !csp.allows(ResourceType::Image, &abs, doc_url) {
+                return Some(false);
+            }
+        }
+        let mut request = FetchRequest::document(abs.clone())
+            .with_resource_type(ResourceType::Image)
+            .with_source_url(doc_url.clone());
+        if let Some(token) = token {
+            request = request.with_cancellation(token.clone());
+        }
+        match self.net.fetch_blocking(request) {
+            Ok(response) => {
+                let mime = response.mime().to_ascii_lowercase();
+                let is_svg =
+                    mime.contains("svg") || abs.path().to_ascii_lowercase().ends_with(".svg");
+                let decoded = if is_svg {
+                    browser_gfx::decode_svg(&response.body, Some(4096), Some(4096))
+                } else {
+                    browser_gfx::decode_image(&response.body)
+                };
+                match decoded {
+                    Ok(image) => {
+                        let id = browser_common::ImageId(self.next_image_id.max(1));
+                        self.next_image_id = id.0.wrapping_add(1).max(1);
+                        let size = Size::new(image.width as f32, image.height as f32);
+                        self.rasterizer.insert_image(id, image);
+                        self.images.insert(node, (id, size));
+                        Some(true)
+                    }
+                    Err(_) => Some(false),
+                }
+            }
+            Err(NetError::Blocked { .. }) => {
+                self.blocked_count = self.blocked_count.saturating_add(1);
+                Some(false)
+            }
+            Err(_) => Some(false),
+        }
+    }
+
     fn load_document_images(&mut self, doc_url: &Url, token: &CancellationToken) {
         let nodes: Vec<NodeId> = self
             .dom
@@ -967,60 +1094,57 @@ impl PageEngine {
             if count >= MAX_IMAGES || token.is_cancelled() {
                 break;
             }
-            let src = self
-                .dom
-                .get_attribute(node, "src")
-                .map(str::trim)
-                .filter(|src| !src.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    self.dom
-                        .get_attribute(node, "srcset")
-                        .and_then(first_srcset_url)
-                });
-            let Some(src) = src else {
-                continue;
-            };
-            if src.to_ascii_lowercase().starts_with("javascript:") {
+            if self.images.contains_key(&node) {
                 continue;
             }
-            let Some(abs) = resolve_url(&self.base_url, &src) else {
+            if self.image_src_for_node(node).is_none() {
                 continue;
-            };
-            if let Some(csp) = &self.csp {
-                if !csp.allows(ResourceType::Image, &abs, doc_url) {
-                    continue;
-                }
             }
             count += 1;
-            let request = FetchRequest::document(abs.clone())
-                .with_resource_type(ResourceType::Image)
-                .with_source_url(doc_url.clone())
-                .with_cancellation(token.clone());
-            match self.net.fetch_blocking(request) {
-                Ok(response) => {
-                    let mime = response.mime().to_ascii_lowercase();
-                    let is_svg =
-                        mime.contains("svg") || abs.path().to_ascii_lowercase().ends_with(".svg");
-                    let decoded = if is_svg {
-                        browser_gfx::decode_svg(&response.body, Some(4096), Some(4096))
-                    } else {
-                        browser_gfx::decode_image(&response.body)
-                    };
-                    if let Ok(image) = decoded {
-                        let id = browser_common::ImageId(self.next_image_id.max(1));
-                        self.next_image_id = id.0.wrapping_add(1).max(1);
-                        let size = Size::new(image.width as f32, image.height as f32);
-                        self.rasterizer.insert_image(id, image);
-                        self.images.insert(node, (id, size));
-                    }
+            let _ = self.load_image_element(node, doc_url, Some(token));
+        }
+    }
+
+    fn load_dynamic_images(
+        &mut self,
+        doc_url: &Url,
+        token: Option<&CancellationToken>,
+    ) -> Vec<EngineToUi> {
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut budget = 200u32;
+        loop {
+            if self.pending_dynamic_images.is_empty() || budget == 0 {
+                break;
+            }
+            let queued = std::mem::take(&mut self.pending_dynamic_images);
+            for node in queued {
+                if !seen.insert(node) {
+                    continue;
                 }
-                Err(NetError::Blocked { .. }) => {
-                    self.blocked_count = self.blocked_count.saturating_add(1);
+                if budget == 0 {
+                    break;
                 }
-                Err(_) => {}
+                budget -= 1;
+                if self.dom.node(node).is_none()
+                    || !self.tag_is_node(node, "img")
+                    || !self.is_node_connected(node)
+                {
+                    continue;
+                }
+                if self.images.contains_key(&node) {
+                    continue;
+                }
+                let Some(loaded) = self.load_image_element(node, doc_url, token) else {
+                    continue;
+                };
+                let mut event = DomEvent::new(if loaded { "load" } else { "error" });
+                event.bubbles = false;
+                event.cancelable = false;
+                event.target = node;
+                let _ = self.dispatch_js_event_queued(node, &event);
             }
         }
+        Vec::new()
     }
 
     fn load_favicon(
@@ -1202,6 +1326,10 @@ impl PageEngine {
         self.js = None;
         self.js_enabled = false;
         self.js_disabled_for_load = false;
+        self.handled_scripts.clear();
+        self.pending_dynamic_scripts.clear();
+        self.pending_dynamic_images.clear();
+        self.js_timeout_count = 0;
         self.loading = false;
         self.set_cancellation(None);
         self.pending_file_input = None;
@@ -1352,120 +1480,311 @@ impl PageEngine {
             local_storage: storage_map,
             csp: self.csp.clone(),
             cancellation: self.cancellation.clone(),
+            viewport: self.viewport,
+            scale_factor: self.scale_factor,
+            zoom: self.zoom,
+            prefers_dark: self.cfg.prefers_dark,
+            dynamic_scripts: Vec::new(),
+            dynamic_images: Vec::new(),
         };
         let result = f(js.as_mut(), &mut host);
         let navs = std::mem::take(&mut host.nav_requests);
         let title = host.title.take();
+        let dynamic_scripts = std::mem::take(&mut host.dynamic_scripts);
+        let dynamic_images = std::mem::take(&mut host.dynamic_images);
         self.pending_js_nav.extend(navs);
         if title.is_some() {
             self.pending_js_title = title;
         }
+        self.pending_dynamic_scripts.extend(dynamic_scripts);
+        self.pending_dynamic_images.extend(dynamic_images);
         Some(result)
     }
 
     pub(crate) fn note_js_error(&mut self, error: JsError) {
         tracing::warn!(%error, "JavaScript error");
-        if matches!(error, JsError::Timeout | JsError::OutOfMemory) {
-            self.js_disabled_for_load = true;
-            self.js = None;
+        match error {
+            JsError::Timeout => {
+                self.js_timeout_count = self.js_timeout_count.saturating_add(1);
+                if self.js_timeout_count >= MAX_JS_TIMEOUTS_PER_LOAD {
+                    tracing::warn!(
+                        "disabling JavaScript for this load after {} timeouts",
+                        self.js_timeout_count
+                    );
+                    self.js_disabled_for_load = true;
+                    self.js = None;
+                }
+            }
+            JsError::OutOfMemory => {
+                self.js_disabled_for_load = true;
+                self.js = None;
+            }
+            _ => {}
         }
     }
 
-    fn run_document_scripts(&mut self, final_url: &Url, token: &CancellationToken) {
-        if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
+    fn is_node_connected(&self, node: NodeId) -> bool {
+        let mut current = node;
+        let mut guard = 0usize;
+        while guard < 512 {
+            if current == NodeId::ROOT {
+                return true;
+            }
+            match self.dom.parent(current) {
+                Some(parent) => current = parent,
+                None => return false,
+            }
+            guard += 1;
+        }
+        false
+    }
+
+    fn tag_is_node(&self, node: NodeId, want: &str) -> bool {
+        self.dom
+            .tag_name(node)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case(want))
+    }
+
+    /// `Some(false)` for classic scripts, `Some(true)` for modules, `None`
+    /// for unsupported script types / `nomodule` classic scripts.
+    fn script_kind(&self, node: NodeId) -> Option<bool> {
+        let script_type = self
+            .dom
+            .get_attribute(node, "type")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match script_type.as_str() {
+            "module" => Some(true),
+            ""
+            | "text/javascript"
+            | "application/javascript"
+            | "text/ecmascript"
+            | "application/ecmascript"
+            | "application/x-javascript"
+            | "text/js" => {
+                if self.dom.has_attribute(node, "nomodule") {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn load_script_source(
+        &mut self,
+        node: NodeId,
+        final_url: &Url,
+        token: Option<&CancellationToken>,
+        inline_index: usize,
+    ) -> Result<(String, String), ()> {
+        let src = self
+            .dom
+            .get_attribute(node, "src")
+            .map(str::trim)
+            .filter(|src| !src.is_empty())
+            .map(str::to_string);
+        if let Some(src) = src {
+            let abs = resolve_url(&self.base_url, &src).ok_or(())?;
+            if let Some(csp) = &self.csp {
+                if !csp.allows(ResourceType::Script, &abs, final_url) {
+                    return Err(());
+                }
+            }
+            let mut request = FetchRequest::document(abs.clone())
+                .with_resource_type(ResourceType::Script)
+                .with_source_url(final_url.clone());
+            if let Some(token) = token {
+                request = request.with_cancellation(token.clone());
+            }
+            match self.net.fetch_blocking(request) {
+                Ok(response) if (200..300).contains(&response.status) => Ok((
+                    decode_text_bytes(&response.body, response.charset.as_deref()),
+                    abs.to_string(),
+                )),
+                Ok(_) => Err(()),
+                Err(NetError::Blocked { .. }) => {
+                    self.blocked_count = self.blocked_count.saturating_add(1);
+                    Err(())
+                }
+                Err(_) => Err(()),
+            }
+        } else {
+            if let Some(csp) = &self.csp {
+                if !csp.allows_inline_script() {
+                    return Err(());
+                }
+            }
+            let text = self.dom.text_content(node);
+            Ok((text, format!("{final_url}#inline-{inline_index}")))
+        }
+    }
+
+    fn eval_script_source(
+        &mut self,
+        source: &str,
+        filename: &str,
+        is_module: bool,
+    ) -> Result<(), JsError> {
+        match self.with_js_host(|js, host| {
+            if is_module {
+                js.eval_module(source, filename, host)
+            } else {
+                js.eval_script(source, filename, host)
+            }
+        }) {
+            Some(result) => result,
+            None => Ok(()),
+        }
+    }
+
+    fn execute_initial_script(
+        &mut self,
+        node: NodeId,
+        final_url: &Url,
+        token: &CancellationToken,
+        inline_index: usize,
+        is_module: bool,
+    ) {
+        if self.js_disabled_for_load || self.js.is_none() || token.is_cancelled() {
             return;
+        }
+        let Ok((source, filename)) =
+            self.load_script_source(node, final_url, Some(token), inline_index)
+        else {
+            return;
+        };
+        let has_src = self
+            .dom
+            .get_attribute(node, "src")
+            .is_some_and(|src| !src.trim().is_empty());
+        if !has_src && source.trim().is_empty() {
+            return;
+        }
+        let result = self.eval_script_source(&source, &filename, is_module);
+        if let Err(error) = result {
+            self.note_js_error(error);
+        }
+    }
+
+    fn dispatch_script_event(&mut self, node: NodeId, event_type: &str) -> Vec<EngineToUi> {
+        let mut event = DomEvent::new(event_type);
+        event.bubbles = false;
+        event.cancelable = false;
+        event.target = node;
+        // Side effects (title/navigation) queued by load/error handlers are
+        // processed by the enclosing navigate/tick/dispatch turn so a script
+        // event cannot recursively replace the document mid-drain.
+        let _ = self.dispatch_js_event_queued(node, &event);
+        Vec::new()
+    }
+
+    fn drain_dynamic_scripts(
+        &mut self,
+        final_url: &Url,
+        token: Option<&CancellationToken>,
+    ) -> Vec<EngineToUi> {
+        let mut events = Vec::new();
+        let mut budget = 256u32;
+        loop {
+            if self.pending_dynamic_scripts.is_empty() {
+                break;
+            }
+            let queued = std::mem::take(&mut self.pending_dynamic_scripts);
+            for node in queued {
+                if self.js_disabled_for_load || self.js.is_none() {
+                    self.pending_dynamic_scripts.clear();
+                    return events;
+                }
+                if token.is_some_and(CancellationToken::is_cancelled) {
+                    self.pending_dynamic_scripts.clear();
+                    return events;
+                }
+                if budget == 0 {
+                    tracing::warn!("dynamic script execution budget exceeded");
+                    self.pending_dynamic_scripts.clear();
+                    break;
+                }
+                if !self.handled_scripts.insert(node) {
+                    continue;
+                }
+                budget -= 1;
+                if self.dom.node(node).is_none()
+                    || !self.tag_is_node(node, "script")
+                    || !self.is_node_connected(node)
+                {
+                    continue;
+                }
+                let Some(is_module) = self.script_kind(node) else {
+                    continue;
+                };
+                let source = self.load_script_source(node, final_url, token, node.0 as usize);
+                let (source, filename) = match source {
+                    Ok(pair) => pair,
+                    Err(()) => {
+                        events.extend(self.dispatch_script_event(node, "error"));
+                        continue;
+                    }
+                };
+                if let Err(error) = self.eval_script_source(&source, &filename, is_module) {
+                    self.note_js_error(error);
+                }
+                events.extend(self.dispatch_script_event(node, "load"));
+            }
+        }
+        events
+    }
+
+    fn run_document_scripts(
+        &mut self,
+        final_url: &Url,
+        token: &CancellationToken,
+    ) -> Vec<EngineToUi> {
+        let mut events = Vec::new();
+        if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
+            return events;
         }
         let script_nodes: Vec<NodeId> = self
             .dom
             .descendants(NodeId::ROOT)
             .into_iter()
-            .filter(|node| {
-                self.dom
-                    .tag_name(*node)
-                    .is_some_and(|tag| tag.eq_ignore_ascii_case("script"))
-            })
+            .filter(|node| self.tag_is_node(*node, "script"))
             .collect();
+        for node in &script_nodes {
+            self.handled_scripts.insert(*node);
+        }
+        let mut deferred = Vec::new();
         for (index, node) in script_nodes.into_iter().enumerate() {
             if self.js_disabled_for_load || self.js.is_none() || token.is_cancelled() {
                 break;
             }
-            let script_type = self
-                .dom
-                .get_attribute(node, "type")
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            if !script_type.is_empty()
-                && !matches!(
-                    script_type.as_str(),
-                    "text/javascript"
-                        | "application/javascript"
-                        | "text/ecmascript"
-                        | "application/ecmascript"
-                        | "module"
-                        | "application/x-javascript"
-                        | "text/js"
-                )
-            {
+            let Some(is_module) = self.script_kind(node) else {
+                continue;
+            };
+            let is_deferred = is_module || self.dom.has_attribute(node, "defer");
+            if is_deferred {
+                deferred.push((node, is_module, index));
                 continue;
             }
-            let src = self
-                .dom
-                .get_attribute(node, "src")
-                .map(str::trim)
-                .filter(|src| !src.is_empty())
-                .map(str::to_string);
-            let (source, filename) = if let Some(src) = src {
-                let Some(abs) = resolve_url(&self.base_url, &src) else {
-                    continue;
-                };
-                if let Some(csp) = &self.csp {
-                    if !csp.allows(ResourceType::Script, &abs, final_url) {
-                        continue;
-                    }
-                }
-                let request = FetchRequest::document(abs.clone())
-                    .with_resource_type(ResourceType::Script)
-                    .with_source_url(final_url.clone())
-                    .with_cancellation(token.clone());
-                match self.net.fetch_blocking(request) {
-                    Ok(response) => (
-                        decode_text_bytes(&response.body, response.charset.as_deref()),
-                        abs.to_string(),
-                    ),
-                    Err(NetError::Blocked { .. }) => {
-                        self.blocked_count = self.blocked_count.saturating_add(1);
-                        continue;
-                    }
-                    Err(_) => continue,
-                }
-            } else {
-                if let Some(csp) = &self.csp {
-                    if !csp.allows_inline_script() {
-                        continue;
-                    }
-                }
-                let text = self.dom.text_content(node);
-                if text.trim().is_empty() {
-                    continue;
-                }
-                (text, format!("{final_url}#inline-{index}"))
-            };
-            let result = self.with_js_host(|js, host| js.eval_script(&source, &filename, host));
-            match result {
-                Some(Ok(())) => {}
-                Some(Err(error)) => {
-                    self.note_js_error(error);
-                }
-                None => break,
-            }
+            self.execute_initial_script(node, final_url, token, index, is_module);
         }
+        for (node, is_module, index) in deferred {
+            if self.js_disabled_for_load || self.js.is_none() || token.is_cancelled() {
+                break;
+            }
+            self.execute_initial_script(node, final_url, token, index, is_module);
+        }
+        events.extend(self.drain_dynamic_scripts(final_url, Some(token)));
         if self.js.is_some() && !self.js_disabled_for_load {
             let micro = self.with_js_host(|js, host| js.run_microtasks(host));
             if let Some(Err(error)) = micro {
                 self.note_js_error(error);
             }
+            events.extend(self.drain_dynamic_scripts(final_url, Some(token)));
         }
+        events
     }
 
     /// Apply side effects queued by the JS host (document.title, navigations
@@ -1495,9 +1814,26 @@ impl PageEngine {
         true
     }
 
-    /// Dispatch a DOM event into JavaScript if the runtime is active. Returns
-    /// `(default_prevented, events)`.
-    pub(crate) fn dispatch_js_event(
+    /// Dispatches an internal script/image event and leaves its title/nav
+    /// side effects queued on the engine for the enclosing turn.
+    fn dispatch_js_event_queued(&mut self, target: NodeId, event: &DomEvent) -> bool {
+        if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
+            return false;
+        }
+        let result = self.with_js_host(|js, host| js.dispatch_event(target, event, host));
+        match result {
+            Some(Ok(prevented)) => prevented,
+            Some(Err(error)) => {
+                self.note_js_error(error);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Dispatch a DOM event into JavaScript without draining dynamic script or
+    /// image work queued by the listeners.
+    fn dispatch_js_event_raw(
         &mut self,
         target: NodeId,
         event: &DomEvent,
@@ -1519,10 +1855,29 @@ impl PageEngine {
         (prevented, events)
     }
 
-    /// Run microtasks and due timers for `now_ms` (Unix epoch milliseconds).
-    pub(crate) fn run_tick_js(&mut self, now_ms: u64) {
+    /// Dispatch a DOM event into JavaScript if the runtime is active. Returns
+    /// `(default_prevented, events)`.
+    pub(crate) fn dispatch_js_event(
+        &mut self,
+        target: NodeId,
+        event: &DomEvent,
+    ) -> (bool, Vec<EngineToUi>) {
+        let (prevented, mut events) = self.dispatch_js_event_raw(target, event);
+        if self.js.is_some() && self.js_enabled && !self.js_disabled_for_load {
+            let final_url = self.url.clone();
+            events.extend(self.drain_dynamic_scripts(&final_url, None));
+            events.extend(self.load_dynamic_images(&final_url, None));
+            self.process_js_side_effects(&mut events);
+        }
+        (prevented, events)
+    }
+
+    /// Run microtasks and due timers for `now_ms` (Unix epoch milliseconds),
+    /// then process dynamic scripts/images queued by timers or handlers.
+    pub(crate) fn run_tick_js(&mut self, now_ms: u64) -> Vec<EngineToUi> {
+        let mut events = Vec::new();
         if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
-            return;
+            return events;
         }
         let origin = match self.timer_origin {
             Some(origin) if now_ms >= origin => origin,
@@ -1542,6 +1897,19 @@ impl PageEngine {
                 self.note_js_error(error);
             }
         }
+        if self.js.is_some() && !self.js_disabled_for_load {
+            let final_url = self.url.clone();
+            events.extend(self.drain_dynamic_scripts(&final_url, None));
+            events.extend(self.load_dynamic_images(&final_url, None));
+            let micro = self.with_js_host(|js, host| js.run_microtasks(host));
+            if let Some(Err(error)) = micro {
+                self.note_js_error(error);
+            }
+            if self.js.is_some() && !self.js_disabled_for_load {
+                events.extend(self.drain_dynamic_scripts(&final_url, None));
+            }
+        }
+        events
     }
 }
 

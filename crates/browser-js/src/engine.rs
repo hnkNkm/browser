@@ -1,6 +1,6 @@
 //! Pluggable JavaScript engine trait, no-op implementation and factory.
 
-use crate::{DomEvent, DomHostBridge, JsError, JsLimits};
+use crate::{DomEvent, DomHostBridge, JsError, JsLimits, LifecyclePhase};
 use browser_common::NodeId;
 
 /// Whether this crate was compiled with the `js-engine` feature (QuickJS-ng).
@@ -33,6 +33,39 @@ pub trait JsEngine {
         filename: &str,
         host: &mut dyn DomHostBridge,
     ) -> Result<(), JsError>;
+
+    /// Compiles and evaluates an ES module script with the given module URL
+    /// (or module name).
+    ///
+    /// `filename` is exposed as `import.meta.url`. Static `import` specifiers
+    /// are resolved relative to it and loaded through
+    /// [`DomHostBridge::fetch_module`]. Engines without module support fall
+    /// back to [`JsEngine::eval_script`].
+    fn eval_module(
+        &mut self,
+        source: &str,
+        filename: &str,
+        host: &mut dyn DomHostBridge,
+    ) -> Result<(), JsError> {
+        self.eval_script(source, filename, host)
+    }
+
+    /// Drives a document lifecycle transition: updates `document.readyState`
+    /// and dispatches `DOMContentLoaded`/`load` with microtask checkpoints
+    /// between listeners.
+    fn dispatch_lifecycle(
+        &mut self,
+        _phase: LifecyclePhase,
+        _host: &mut dyn DomHostBridge,
+    ) -> Result<(), JsError> {
+        Ok(())
+    }
+
+    /// Whether the engine still has queued work (timers, dynamic scripts,
+    /// pending jobs) that a headless settle loop should tick.
+    fn has_pending_work(&self) -> bool {
+        false
+    }
 
     /// Dispatches `event` at `target`: capture phase (window/document down to
     /// the parent), target phase, bubble phase (parent up to document/window).

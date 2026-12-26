@@ -7,13 +7,18 @@
 
 use crate::{
     DomEvent, DomHostBridge, FetchBridgeRequest, FetchBridgeResponse, JsEngine, JsError, JsLimits,
+    LifecyclePhase,
 };
-use browser_common::{MouseButton, NodeId, app_info};
+use browser_common::url::origin_of;
+use browser_common::{MouseButton, NodeId, Url, app_info};
 use rquickjs::context::EvalOptions;
+use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{
-    Coerced, Context, Ctx, Error as RqError, FromJs, Function, JobError, Object, Runtime, Value,
+    ArrayBuffer, Coerced, Context, Ctx, Error as RqError, FromJs, Function, JobError, Module,
+    Object, Runtime, Value,
 };
 use std::cell::Cell;
+use std::io::Read;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -95,9 +100,25 @@ fn ids(list: Vec<NodeId>) -> Vec<u32> {
 /// # Limitations
 /// - `fetch()` is implemented as a synchronously-resolved (or synchronously
 ///   rejected) `Promise` because the engine has no async event-loop hook; the
-///   network I/O happens in [`DomHostBridge::fetch`] during the call.
-/// - `Response.arrayBuffer()` is not provided; bodies are exposed as UTF-8
-///   lossy text (`text()` / `json()`).
+///   network I/O happens in [`DomHostBridge::fetch`] during the call. Response
+///   bodies are available as `ArrayBuffer`/`Blob` and UTF-8 text.
+/// - ES modules support static `import`/`export`, `import.meta.url` and
+///   `import.meta.resolve`. Relative/absolute specifiers resolve against the
+///   module URL and are fetched through [`DomHostBridge::fetch_module`]
+///   (same-origin, CSP `script-src` and blocker aware). Bare specifiers/import
+///   maps are not supported, and an async top-level `await` that stays pending
+///   returns a runtime error.
+///   Because rquickjs 0.15 only exposes `Module::meta()` after evaluation, a
+///   first-line `import.meta.url`/`resolve` initialization statement is
+///   prepended to every module source.
+/// - The execution watchdog uses `max_execution_ms` as the base budget and
+///   grants large script/module sources an extra 1 ms per 512 bytes (capped at
+///   8 s) so multi-megabyte bundles are not aborted at the small-script
+///   default.
+///   The embedding engine keeps the runtime alive after a single timeout and
+///   disables it after repeated timeouts; heap-limit errors still discard it.
+/// - The bootstrap API surface may use up to 8 MiB while initializing; the
+///   configured `max_heap_bytes` is applied once bootstrap completes.
 /// - Timer scheduling is driven by the caller-provided `now_ms` passed to
 ///   [`JsEngine::run_due_timers`]; timers scheduled between calls are relative
 ///   to the previous `now_ms` (0 before the first call).
@@ -119,12 +140,18 @@ impl QuickJsEngine {
     /// browser API bindings.
     pub fn new(limits: JsLimits) -> Result<Self, JsError> {
         let runtime = Runtime::new().map_err(map_setup_error)?;
-        runtime.set_memory_limit(limits.max_heap_bytes);
+        // The browser bootstrap itself needs a few MiB to compile and install
+        // the Web API surface. Apply the configured (possibly tiny) user-script
+        // heap cap once the bootstrap has run so a 1 MiB cap still boots and
+        // then constrains page scripts.
+        const BOOTSTRAP_HEAP_FLOOR: usize = 8 * 1024 * 1024;
+        runtime.set_memory_limit(limits.max_heap_bytes.max(BOOTSTRAP_HEAP_FLOOR));
         let stack_bytes = limits
             .max_call_stack_depth
             .saturating_mul(1024)
             .max(8 * 1024);
         runtime.set_max_stack_size(stack_bytes);
+        runtime.set_loader(BrowserModuleResolver, BrowserModuleLoader);
         let context = Context::full(&runtime).map_err(map_setup_error)?;
 
         let interrupted = Rc::new(Cell::new(false));
@@ -151,6 +178,10 @@ impl QuickJsEngine {
             deadline,
         };
         engine.install_bindings()?;
+        engine
+            .runtime
+            .set_memory_limit(engine.limits.max_heap_bytes);
+        engine.runtime.run_gc();
         Ok(engine)
     }
 
@@ -164,13 +195,19 @@ impl QuickJsEngine {
         let interrupted = self.interrupted.clone();
         context.with(|ctx| {
             let native = Object::new(ctx.clone()).map_err(map_setup_error)?;
-            register_native(&ctx, &native).map_err(map_setup_error)?;
+            register_native(&ctx, &native, Instant::now()).map_err(map_setup_error)?;
             let globals = ctx.globals();
             globals
                 .set("__browser_native", native)
                 .map_err(map_setup_error)?;
             globals
                 .set("__browser_user_agent", app_info::USER_AGENT)
+                .map_err(map_setup_error)?;
+            globals
+                .set("__browser_platform", platform_string())
+                .map_err(map_setup_error)?;
+            globals
+                .set("__browser_hardware_concurrency", hardware_concurrency())
                 .map_err(map_setup_error)?;
             let mut options = EvalOptions::default();
             options.global = true;
@@ -184,6 +221,12 @@ impl QuickJsEngine {
                 .map_err(map_setup_error)?;
             globals
                 .remove("__browser_user_agent")
+                .map_err(map_setup_error)?;
+            globals
+                .remove("__browser_platform")
+                .map_err(map_setup_error)?;
+            globals
+                .remove("__browser_hardware_concurrency")
                 .map_err(map_setup_error)?;
             Ok(())
         })
@@ -206,17 +249,56 @@ impl QuickJsEngine {
     }
 
     fn begin_execution(&self) -> ExecutionGuard {
+        self.begin_execution_with_extra(0)
+    }
+
+    /// Starts a watchdog window with the configured base budget plus an
+    /// optional per-call allowance.
+    fn begin_execution_with_extra(&self, extra_ms: u64) -> ExecutionGuard {
         self.interrupted.set(false);
         let deadline = if self.limits.max_execution_ms == 0 {
             None
         } else {
-            Some(Instant::now() + Duration::from_millis(self.limits.max_execution_ms))
+            Some(
+                Instant::now()
+                    + Duration::from_millis(self.limits.max_execution_ms.saturating_add(extra_ms)),
+            )
         };
         self.deadline.set(deadline);
         ExecutionGuard {
             deadline: self.deadline.clone(),
         }
     }
+}
+
+/// Per-script watchdog allowance for large scripts.
+///
+/// `max_execution_ms` remains the base budget for small scripts and all
+/// non-script turns, but parsing + evaluating a multi-megabyte bundle (for
+/// example YouTube's 1.26 MB Polymer/Closure base bundle) legitimately takes
+/// far longer than 100 ms. Grant one extra millisecond per 512 bytes of source
+/// (roughly 2 KiB/ms), capped at 8 seconds, so large scripts get a proportional
+/// budget while tiny infinite loops still abort at the configured limit.
+fn script_extra_budget(source_len: usize) -> u64 {
+    u64::try_from(source_len / 512)
+        .unwrap_or(u64::MAX)
+        .min(8_000)
+}
+
+fn platform_string() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "MacIntel"
+    } else if cfg!(target_os = "windows") {
+        "Win32"
+    } else {
+        "Linux x86_64"
+    }
+}
+
+fn hardware_concurrency() -> u32 {
+    std::thread::available_parallelism()
+        .map(|count| u32::try_from(count.get()).unwrap_or(4))
+        .unwrap_or(4)
 }
 
 struct ExecutionGuard {
@@ -229,6 +311,198 @@ impl Drop for ExecutionGuard {
     }
 }
 
+// ---------------------------------------------------------------------------
+// ES module resolution, loading and import.meta
+// ---------------------------------------------------------------------------
+
+fn resolve_module_specifier(base: &str, name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    if let Ok(abs) = Url::parse(name) {
+        return Some(abs.to_string());
+    }
+    if !(name.starts_with('/') || name.starts_with('.') || name.starts_with('#')) {
+        // Bare specifiers are not supported by browsers without an import map.
+        return None;
+    }
+    let base = Url::parse(base).ok()?;
+    base.join(name).ok().map(|url| url.to_string())
+}
+
+fn js_string_literal(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            other if (other as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", other as u32));
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// rquickjs 0.15 only exposes `Module::meta()` after evaluation, which is too
+/// late for module bodies that read `import.meta.url`. Prepending a tiny
+/// statement on the first line initializes `import.meta.url`/`resolve` before
+/// the module body executes without shifting line numbers.
+fn prepend_module_meta(filename: &str, source: &str) -> String {
+    let literal = js_string_literal(filename);
+    format!(
+        "import.meta.url={literal};import.meta.resolve=function(s){{return typeof __browser_resolve_module==='function'?__browser_resolve_module(import.meta.url,String(s)):String(s);}};{source}"
+    )
+}
+
+struct BrowserModuleResolver;
+
+impl Resolver for BrowserModuleResolver {
+    fn resolve<'js>(
+        &mut self,
+        _ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<String> {
+        resolve_module_specifier(base, name).ok_or_else(|| {
+            RqError::new_resolving_message(base, name, "unable to resolve module specifier")
+        })
+    }
+}
+
+struct BrowserModuleLoader;
+
+impl Loader for BrowserModuleLoader {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<Module<'js>> {
+        let fetched = with_host(|host| {
+            let source_url = host.current_url();
+            host.fetch_module(name, &source_url)
+        });
+        let response = match fetched {
+            Some(Ok(response)) => response,
+            Some(Err(message)) => return Err(RqError::new_loading_message(name, message)),
+            None => {
+                return Err(RqError::new_loading_message(
+                    name,
+                    "host bridge unavailable",
+                ));
+            }
+        };
+        if !(200..300).contains(&response.status) {
+            return Err(RqError::new_loading_message(
+                name,
+                format!("module request failed with HTTP status {}", response.status),
+            ));
+        }
+        let source = String::from_utf8_lossy(&response.body);
+        let source = source.strip_prefix('\u{feff}').unwrap_or(&source);
+        let patched = prepend_module_meta(name, source);
+        Module::declare(ctx.clone(), name, patched)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native fetch/URL helpers
+// ---------------------------------------------------------------------------
+
+fn fetch_result_object<'js>(
+    ctx: &Ctx<'js>,
+    result: Result<FetchBridgeResponse, String>,
+) -> rquickjs::Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    match result {
+        Ok(response) => {
+            obj.set("ok", response.ok)?;
+            obj.set("status", i32::from(response.status))?;
+            obj.set("url", response.url)?;
+            obj.set("contentType", response.content_type)?;
+            let text = String::from_utf8_lossy(&response.body).into_owned();
+            obj.set("text", text)?;
+            let buffer = ArrayBuffer::new(ctx.clone(), response.body)?;
+            obj.set("body", buffer)?;
+        }
+        Err(message) => {
+            obj.set("error", message)?;
+        }
+    }
+    Ok(obj)
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len().saturating_mul(3) / 4);
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for &byte in bytes {
+        if byte == b'=' {
+            break;
+        }
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        let value: u32 = match byte {
+            b'A'..=b'Z' => u32::from(byte - b'A'),
+            b'a'..=b'z' => u32::from(byte - b'a') + 26,
+            b'0'..=b'9' => u32::from(byte - b'0') + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err("invalid base64 request body".to_string()),
+        };
+        buffer = (buffer << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buffer >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_url_parts(input: &str, base: Option<&str>) -> Option<Vec<String>> {
+    let url = match base {
+        Some(base) => Url::parse(base).ok()?.join(input).ok()?,
+        None => Url::parse(input).ok()?,
+    };
+    let origin = origin_of(&url).unwrap_or_else(|| "null".to_string());
+    let host = match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) => format!("{host}:{port}"),
+        (Some(host), None) => host.to_string(),
+        (None, _) => String::new(),
+    };
+    Some(vec![
+        url.as_str().to_string(),
+        format!("{}:", url.scheme()),
+        url.username().to_string(),
+        url.password().unwrap_or("").to_string(),
+        host,
+        url.host_str().unwrap_or("").to_string(),
+        url.port().map(|port| port.to_string()).unwrap_or_default(),
+        url.path().to_string(),
+        url.query()
+            .map(|query| format!("?{query}"))
+            .unwrap_or_default(),
+        url.fragment()
+            .map(|fragment| format!("#{fragment}"))
+            .unwrap_or_default(),
+        origin,
+    ])
+}
+
 impl JsEngine for QuickJsEngine {
     fn eval_script(
         &mut self,
@@ -237,7 +511,7 @@ impl JsEngine for QuickJsEngine {
         host: &mut dyn DomHostBridge,
     ) -> Result<(), JsError> {
         let _scope = HostScope::new(host);
-        let _guard = self.begin_execution();
+        let _guard = self.begin_execution_with_extra(script_extra_budget(source.len()));
         let interrupted = self.interrupted.clone();
         let context = self.context.clone();
         let result = context.with(|ctx| {
@@ -251,6 +525,81 @@ impl JsEngine for QuickJsEngine {
             }
         });
         self.reclassify_oom(result)
+    }
+
+    fn eval_module(
+        &mut self,
+        source: &str,
+        filename: &str,
+        host: &mut dyn DomHostBridge,
+    ) -> Result<(), JsError> {
+        let _scope = HostScope::new(host);
+        let _guard = self.begin_execution_with_extra(script_extra_budget(source.len()));
+        let interrupted = self.interrupted.clone();
+        let context = self.context.clone();
+        let patched = prepend_module_meta(filename, source);
+        let result = context.with(|ctx| {
+            let module = match Module::declare(ctx.clone(), filename, patched) {
+                Ok(module) => module,
+                Err(err) => return Err(map_eval_error(&ctx, err, interrupted.get())),
+            };
+            let (module, promise) = match module.eval() {
+                Ok(evaluated) => evaluated,
+                Err(err) => return Err(map_eval_error(&ctx, err, interrupted.get())),
+            };
+            match promise.finish::<()>() {
+                Ok(()) => {}
+                Err(RqError::WouldBlock) => {
+                    return Err(JsError::Runtime(
+                        "module evaluation is still pending (async top-level await is not supported)"
+                            .to_string(),
+                    ));
+                }
+                Err(err) => return Err(map_eval_error(&ctx, err, interrupted.get())),
+            }
+            let _ = module;
+            drain_jobs(&ctx, &interrupted)
+        });
+        self.reclassify_oom(result)
+    }
+
+    fn dispatch_lifecycle(
+        &mut self,
+        phase: LifecyclePhase,
+        host: &mut dyn DomHostBridge,
+    ) -> Result<(), JsError> {
+        let _scope = HostScope::new(host);
+        let _guard = self.begin_execution();
+        let interrupted = self.interrupted.clone();
+        let context = self.context.clone();
+        let result = context.with(|ctx| {
+            let hook: Function = ctx
+                .globals()
+                .get("__browser_lifecycle")
+                .map_err(|err| map_eval_error(&ctx, err, interrupted.get()))?;
+            match hook.call::<_, ()>((phase.as_str(),)) {
+                Ok(()) => drain_jobs(&ctx, &interrupted),
+                Err(err) => Err(map_eval_error(&ctx, err, interrupted.get())),
+            }
+        });
+        self.reclassify_oom(result)
+    }
+
+    fn has_pending_work(&self) -> bool {
+        let context = self.context.clone();
+        context.with(|ctx| {
+            let hook: Function = match ctx.globals().get("__browser_has_pending_work") {
+                Ok(hook) => hook,
+                Err(_) => return false,
+            };
+            match hook.call::<_, bool>(()) {
+                Ok(pending) => pending,
+                Err(_) => {
+                    let _ = ctx.catch();
+                    false
+                }
+            }
+        })
     }
 
     fn dispatch_event(
@@ -472,7 +821,11 @@ fn build_event_detail<'js>(ctx: &Ctx<'js>, event: &DomEvent) -> rquickjs::Result
 // Native boundary registration
 // ---------------------------------------------------------------------------
 
-fn register_native<'js>(ctx: &Ctx<'js>, native: &Object<'js>) -> rquickjs::Result<()> {
+fn register_native<'js>(
+    ctx: &Ctx<'js>,
+    native: &Object<'js>,
+    start: Instant,
+) -> rquickjs::Result<()> {
     // DOM queries.
     let f = Function::new(ctx.clone(), |id: String| {
         host_or(-1, |h| id_or_none(h.get_element_by_id(&id)))
@@ -729,6 +1082,11 @@ fn register_native<'js>(ctx: &Ctx<'js>, native: &Object<'js>) -> rquickjs::Resul
     })?;
     native.set("storageClear", f)?;
 
+    let f = Function::new(ctx.clone(), || -> Vec<String> {
+        host_or(Vec::new(), |h| h.local_storage_keys())
+    })?;
+    native.set("storageKeys", f)?;
+
     let f = Function::new(ctx.clone(), |level: String, message: String| {
         host_or((), |h| h.console_log(&level, &message));
     })?;
@@ -741,54 +1099,122 @@ fn register_native<'js>(ctx: &Ctx<'js>, native: &Object<'js>) -> rquickjs::Resul
 
     let f = Function::new(
         ctx.clone(),
-        |url: String,
+        |ctx: Ctx<'js>,
+         url: String,
          method: String,
-         body: Option<String>,
+         body_base64: Option<String>,
          content_type: Option<String>|
-         -> Vec<String> {
-            let default = vec![
-                "error".to_string(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                "host bridge unavailable".to_string(),
-            ];
-            host_or(default, |h| {
+         -> rquickjs::Result<Object<'js>> {
+            let body = match body_base64 {
+                Some(encoded) => match decode_base64(&encoded) {
+                    Ok(bytes) => Some(bytes),
+                    Err(message) => {
+                        return fetch_result_object(&ctx, Err(message));
+                    }
+                },
+                None => None,
+            };
+            let result = host_or(Err("host bridge unavailable".to_string()), |h| {
                 let source_url = h.current_url();
                 let request = FetchBridgeRequest {
                     url,
                     method,
-                    body: body.map(String::into_bytes),
+                    body,
                     content_type,
                     source_url: Some(source_url),
                 };
-                match h.fetch(&request) {
-                    Ok(response) => fetch_ok_vec(&response),
-                    Err(message) => vec![
-                        "error".to_string(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        message,
-                    ],
-                }
-            })
+                h.fetch(&request)
+            });
+            fetch_result_object(&ctx, result)
         },
     )?;
     native.set("fetch", f)?;
 
-    Ok(())
-}
+    let f = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, url: String, source_url: String| -> rquickjs::Result<Object<'js>> {
+            let result = host_or(Err("host bridge unavailable".to_string()), |h| {
+                h.fetch_module(&url, &source_url)
+            });
+            fetch_result_object(&ctx, result)
+        },
+    )?;
+    native.set("fetchModule", f)?;
 
-fn fetch_ok_vec(response: &FetchBridgeResponse) -> Vec<String> {
-    vec![
-        "ok".to_string(),
-        if response.ok { "1" } else { "0" }.to_string(),
-        response.status.to_string(),
-        response.url.clone(),
-        response.content_type.clone().unwrap_or_default(),
-        String::from_utf8_lossy(&response.body).into_owned(),
-    ]
+    // Viewport, performance and platform APIs.
+    let f = Function::new(ctx.clone(), || -> f64 {
+        host_or(1024.0, |h| f64::from(h.viewport_size().0))
+    })?;
+    native.set("viewportWidth", f)?;
+
+    let f = Function::new(ctx.clone(), || -> f64 {
+        host_or(768.0, |h| f64::from(h.viewport_size().1))
+    })?;
+    native.set("viewportHeight", f)?;
+
+    let f = Function::new(ctx.clone(), || -> f64 {
+        host_or(1.0, |h| f64::from(h.device_pixel_ratio()))
+    })?;
+    native.set("devicePixelRatio", f)?;
+
+    let f = Function::new(ctx.clone(), || -> bool {
+        host_or(false, |h| h.prefers_dark())
+    })?;
+    native.set("prefersDark", f)?;
+
+    let f = Function::new(ctx.clone(), || -> bool {
+        host_or(false, |h| h.prefers_reduced_motion())
+    })?;
+    native.set("prefersReducedMotion", f)?;
+
+    let f = Function::new(ctx.clone(), move || -> f64 {
+        start.elapsed().as_secs_f64() * 1000.0
+    })?;
+    native.set("performanceNow", f)?;
+
+    let f = Function::new(
+        ctx.clone(),
+        |input: String, base: Option<String>| -> Option<Vec<String>> {
+            parse_url_parts(&input, base.as_deref())
+        },
+    )?;
+    native.set("parseUrl", f)?;
+
+    let f = Function::new(ctx.clone(), |tag: String, namespace: String| -> u32 {
+        host_or(0, |h| h.create_element_ns(&tag, &namespace).0)
+    })?;
+    native.set("createElementNS", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> Option<String> {
+        host_or(None, |h| h.namespace_uri(node_id(node)))
+    })?;
+    native.set("namespaceURI", f)?;
+
+    let f = Function::new(
+        ctx.clone(),
+        |base: String, specifier: String| -> Option<String> {
+            resolve_module_specifier(&base, &specifier)
+        },
+    )?;
+    native.set("resolveModule", f)?;
+
+    let f = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, len: u32| -> rquickjs::Result<ArrayBuffer<'js>> {
+            let len = usize::try_from(len).unwrap_or(0).min(1_048_576);
+            let mut bytes = vec![0u8; len];
+            if len > 0 {
+                let mut file = std::fs::File::open("/dev/urandom").map_err(|error| {
+                    RqError::new_from_js_message("crypto", "randomBytes", error.to_string())
+                })?;
+                file.read_exact(&mut bytes).map_err(|error| {
+                    RqError::new_from_js_message("crypto", "randomBytes", error.to_string())
+                })?;
+            }
+            ArrayBuffer::new(ctx, bytes)
+        },
+    )?;
+    native.set("randomBytes", f)?;
+
+    Ok(())
 }

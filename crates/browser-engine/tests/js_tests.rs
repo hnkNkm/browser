@@ -6,12 +6,15 @@ mod support;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use browser_common::{EngineToUi, KeyEvent, Modifiers, MouseButton, NodeId, TabId, UiToEngine};
+use browser_common::{
+    EngineToUi, KeyEvent, Modifiers, MouseButton, NodeId, Size, TabId, UiToEngine,
+};
+use browser_engine::headless::{HeadlessOptions, dump_dom};
 use browser_engine::{EngineConfig, PageEngine};
 use browser_storage::{Config, JsMode};
 use support::{
-    TestResponse, TestServer, fixture_text, has_event, last_frame, make_engine, make_net,
-    node_center,
+    TestResponse, TestServer, fixture_path, fixture_text, has_event, last_frame, make_engine,
+    make_net, node_center,
 };
 
 fn tab() -> TabId {
@@ -156,7 +159,14 @@ fn js_timeout_watchdog_stops_infinite_loop() {
     );
     assert_eq!(engine.title(), "Timeout");
     assert!(layout_text(&engine).contains("alive"));
-    assert!(!engine.js_enabled_for_current());
+    // A single watchdog timeout does not discard the runtime: remaining
+    // scripts and lifecycle events still run.
+    assert!(engine.js_enabled_for_current());
+    assert!(
+        layout_text(&engine).contains("ran-dcl"),
+        "{}",
+        layout_text(&engine)
+    );
     let frame = last_frame(&events).unwrap();
     assert!(frame.is_valid());
     // The tab remains usable after a script watchdog abort. The short page
@@ -593,5 +603,209 @@ document.getElementById('out').textContent = deep.tagName + '|' + deep.className
             .contains("id=\"out\">DIV|box|7|1|three|0|SPAN,B<"),
         "{}",
         engine.dump_dom()
+    );
+}
+
+#[test]
+fn js_module_scripts_inline_meta_and_external_relative_import() {
+    let server = TestServer::start(|request| {
+        match request.path() {
+        "/mod" => TestResponse::html(
+            "<!doctype html><title>Mod</title><body><p id='inline'>none</p>\
+<script type='module'>export const inlineValue = 1; document.getElementById('inline').textContent = 'inline:' + import.meta.url;</script>\
+</body>",
+        ),
+        "/ext" => TestResponse::html(
+            "<!doctype html><title>ModExt</title><body><p id='out'>none</p>\
+<script type='module' src='/mod-main.js'></script></body>",
+        ),
+        "/mod-main.js" => TestResponse::bytes(
+            b"import { value } from './mod-dep.js';\ndocument.getElementById('out').textContent = value + '|' + import.meta.url;\nexport const done = true;".to_vec(),
+            "text/javascript",
+        ),
+        "/mod-dep.js" => {
+            TestResponse::bytes(b"export const value = 'mod-ok';".to_vec(), "text/javascript")
+        }
+        _ => TestResponse::not_found(),
+    }
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/mod"), None);
+    let dom = engine.dump_dom();
+    assert!(
+        dom.contains(&format!("inline:{}#inline-0", server.url("/mod"))),
+        "{dom}"
+    );
+
+    let _ = engine.navigate(server.url("/ext"), None);
+    let dom = engine.dump_dom();
+    assert!(
+        dom.contains(&format!("id=\"out\">mod-ok|{}", server.url("/mod-main.js"))),
+        "{dom}"
+    );
+    assert_eq!(server.requests_for("/mod-dep.js").len(), 1);
+}
+
+#[test]
+fn js_lifecycle_dom_content_loaded_and_load_events() {
+    let html = "<!doctype html><title>Life</title><p id='out'>none</p><script>\
+document.addEventListener('DOMContentLoaded', function(e) { document.body.setAttribute('data-dcl', document.readyState + ':' + (e.target === document)); });\
+window.addEventListener('load', function(e) { document.body.setAttribute('data-load', document.readyState + ':' + (e.target === window)); document.title = 'Loaded'; });\
+document.getElementById('out').textContent = 'initial:' + document.readyState;\
+</script>";
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let events = engine.navigate(server.url("/js"), None);
+    let dom = engine.dump_dom();
+    assert!(dom.contains("id=\"out\">initial:loading<"), "{dom}");
+    assert!(dom.contains("data-dcl=\"interactive:true\""), "{dom}");
+    assert!(dom.contains("data-load=\"complete:true\""), "{dom}");
+    assert_eq!(engine.title(), "Loaded");
+    assert!(
+        events.iter().any(
+            |event| matches!(event, EngineToUi::TitleChanged { title, .. } if title == "Loaded")
+        )
+    );
+}
+
+#[test]
+fn js_dynamic_scripts_execute_once_and_fire_load_error() {
+    let server = TestServer::start(|request| {
+        match request.path() {
+        "/dyn" => TestResponse::html(
+            "<!doctype html><title>Dyn</title><head></head><body><p id='out'>none</p>\
+<p id='status'>idle</p><p id='err'>idle</p><script>\
+var s = document.createElement('script');\
+s.src = '/dyn-a.js';\
+s.async = true;\
+s.onload = function() { document.getElementById('status').textContent = 'loaded'; };\
+s.onerror = function() { document.getElementById('status').textContent = 'error'; };\
+document.head.appendChild(s);\
+document.body.appendChild(s);\
+var bad = document.createElement('script');\
+bad.src = '/missing.js';\
+bad.onerror = function() { document.getElementById('err').textContent = 'errored'; };\
+document.head.appendChild(bad);\
+var inline = document.createElement('script');\
+inline.textContent = \"window.__dynInline = (window.__dynInline || 0) + 1; document.getElementById('out').textContent = 'inline:' + window.__dynInline;\";\
+document.body.appendChild(inline);\
+</script></body>",
+        ),
+        "/dyn-a.js" => TestResponse::bytes(
+            b"window.__dynRuns = (window.__dynRuns || 0) + 1; document.getElementById('out').textContent = 'dyn:' + window.__dynRuns;".to_vec(),
+            "text/javascript",
+        ),
+        _ => TestResponse::not_found(),
+    }
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = engine.navigate(server.url("/dyn"), None);
+    let dom = engine.dump_dom();
+    assert!(dom.contains("id=\"status\">loaded<"), "{dom}");
+    assert!(dom.contains("id=\"err\">errored<"), "{dom}");
+    assert!(dom.contains("id=\"out\">inline:1<"), "{dom}");
+    assert_eq!(server.requests_for("/dyn-a.js").len(), 1);
+    assert_eq!(server.requests_for("/missing.js").len(), 1);
+}
+
+#[test]
+fn js_dynamic_image_is_loaded_and_fires_load() {
+    let png = std::fs::read(fixture_path("red.png")).unwrap();
+    let server = TestServer::start(move |request| match request.path() {
+        "/img" => TestResponse::html(
+            "<!doctype html><title>Img</title><body><p id='status'>idle</p><script>\
+var img = new Image();\
+img.src = '/red.png';\
+img.width = 5;\
+img.onload = function() { document.getElementById('status').textContent = 'loaded:' + img.tagName + ':' + img.width; };\
+img.onerror = function() { document.getElementById('status').textContent = 'error'; };\
+document.body.appendChild(img);\
+</script></body>",
+        ),
+        "/red.png" => TestResponse::bytes(png.clone(), "image/png"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = engine.navigate(server.url("/img"), None);
+    let dom = engine.dump_dom();
+    assert!(dom.contains("id=\"status\">loaded:IMG:5<"), "{dom}");
+    assert_eq!(server.requests_for("/red.png").len(), 1);
+}
+
+#[test]
+fn js_headless_dump_dom_settles_timers_xhr_and_dynamic_scripts() {
+    let server = TestServer::start(|request| match request.path() {
+        "/settle" => TestResponse::html(
+            "<!doctype html><title>Settle</title><head></head><body><p id='out'>none</p><script>\
+setTimeout(function() { document.getElementById('out').textContent += '|timer'; }, 50);\
+var x = new XMLHttpRequest();\
+x.onload = function() { document.getElementById('out').textContent += '|xhr:' + x.responseText; };\
+x.open('GET', '/data', true);\
+x.send();\
+Promise.resolve().then(function() { document.getElementById('out').setAttribute('data-promise', 'yes'); });\
+setTimeout(function() {\
+  var s = document.createElement('script');\
+  s.src = '/dyn.js';\
+  s.onload = function() { document.getElementById('out').textContent += '|dyn'; };\
+  document.head.appendChild(s);\
+}, 100);\
+</script></body>",
+        ),
+        "/data" => TestResponse::bytes(b"settled".to_vec(), "text/plain"),
+        "/dyn.js" => {
+            TestResponse::bytes(b"window.__settledDyn = true;".to_vec(), "text/javascript")
+        }
+        _ => TestResponse::not_found(),
+    });
+    let opts = HeadlessOptions {
+        config: js_config(JsMode::Enabled, 200),
+        ..Default::default()
+    };
+    let dom = dump_dom(server.url("/settle").as_ref(), &opts).unwrap();
+    assert!(dom.contains(">none|xhr:settled|timer|dyn<"), "{dom}");
+    assert!(dom.contains("data-promise=\"yes\""), "{dom}");
+    assert_eq!(server.requests_for("/data").len(), 1);
+    assert_eq!(server.requests_for("/dyn.js").len(), 1);
+}
+
+#[test]
+fn js_viewport_dimensions_drive_inner_size_and_match_media() {
+    let html = "<!doctype html><title>VP</title><p id='out'>none</p><script>\
+document.getElementById('out').textContent = innerWidth + 'x' + innerHeight + '|' + devicePixelRatio + '|' + matchMedia('(min-width: 700px)').matches + '|' + matchMedia('(orientation: landscape)').matches + '|' + matchMedia('(prefers-color-scheme: dark)').matches + '|' + screen.width;\
+</script>";
+    let server = serve_page(html.to_string());
+    let config = js_config(JsMode::Enabled, 100);
+    let net = make_net(&config);
+    let cfg = EngineConfig::from_config(config)
+        .with_viewport(Size::new(800.0, 600.0))
+        .with_prefers_dark(true);
+    let mut engine = PageEngine::new(TabId(1), cfg, net, None);
+    let _ = engine.navigate(server.url("/js"), None);
+    let dom = engine.dump_dom();
+    assert!(
+        dom.contains("id=\"out\">800x600|1|true|true|true|800<"),
+        "{dom}"
+    );
+}
+
+#[test]
+fn js_async_xhr_completes_on_tick() {
+    let html = "<!doctype html><title>XHR</title><p id='out'>none</p><script>\
+var x = new XMLHttpRequest();\
+x.onload = function() { document.getElementById('out').textContent = x.status + ':' + x.responseText; };\
+x.open('GET', '/data', true);\
+x.send();\
+</script>";
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = engine.navigate(server.url("/js"), None);
+    assert!(layout_text(&engine).contains("none"));
+    let now = now_ms().saturating_add(100);
+    let events = engine.tick(now);
+    assert!(last_frame(&events).is_some(), "events: {events:?}");
+    assert!(
+        layout_text(&engine).contains("200:hello-fetch"),
+        "{}",
+        layout_text(&engine)
     );
 }

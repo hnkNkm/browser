@@ -1,6 +1,6 @@
 use crate::*;
 use browser_common::{KeyEvent, Modifiers, MouseButton, NodeId};
-use browser_dom::{DomTree, FormControlState, NodeData};
+use browser_dom::{DomTree, FormControlState, Namespace, NodeData};
 use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
@@ -327,6 +327,25 @@ impl DomHostBridge for MockHost {
         self.dom.create_element(&tag.to_ascii_lowercase())
     }
 
+    fn create_element_ns(&mut self, tag: &str, namespace: &str) -> NodeId {
+        let ns = match namespace {
+            "http://www.w3.org/2000/svg" => Namespace::Svg,
+            "http://www.w3.org/1998/Math/MathML" => Namespace::MathMl,
+            _ => Namespace::Html,
+        };
+        self.dom.create_element_ns(&tag.to_ascii_lowercase(), ns)
+    }
+
+    fn namespace_uri(&mut self, node: NodeId) -> Option<String> {
+        self.dom
+            .element_data(node)
+            .map(|element| match element.namespace {
+                Namespace::Html => "http://www.w3.org/1999/xhtml".to_string(),
+                Namespace::Svg => "http://www.w3.org/2000/svg".to_string(),
+                Namespace::MathMl => "http://www.w3.org/1998/Math/MathML".to_string(),
+            })
+    }
+
     fn create_text_node(&mut self, text: &str) -> NodeId {
         self.dom.create_text(text)
     }
@@ -607,6 +626,10 @@ impl DomHostBridge for MockHost {
         true
     }
 
+    fn local_storage_keys(&mut self) -> Vec<String> {
+        self.local_storage.keys().cloned().collect()
+    }
+
     fn console_log(&mut self, level: &str, message: &str) {
         self.logs.push((level.to_string(), message.to_string()));
     }
@@ -789,9 +812,18 @@ fn noop_engine_is_inert() {
     assert_eq!(JS_ENGINE_AVAILABLE, cfg!(feature = "js-engine"));
     assert_eq!(engine.eval_script("throw 1", "x.js", &mut host), Ok(()));
     assert_eq!(
+        engine.eval_module("export const x = 1;", "m.js", &mut host),
+        Ok(())
+    );
+    assert_eq!(
         engine.dispatch_event(NodeId(1), &DomEvent::new("click"), &mut host),
         Ok(false)
     );
+    assert_eq!(
+        engine.dispatch_lifecycle(LifecyclePhase::Interactive, &mut host),
+        Ok(())
+    );
+    assert!(!engine.has_pending_work());
     assert_eq!(engine.run_microtasks(&mut host), Ok(()));
     assert_eq!(engine.run_due_timers(100, &mut host), Ok(()));
     assert_eq!(engine.memory_usage_bytes(), 0);
@@ -1218,7 +1250,7 @@ requestAnimationFrame(t => seen.push('raf' + t));
     fn fetch_promises_text_json_and_rejection() {
         let mut host = MockHost::with_html("<body></body>");
         host.responses.insert(
-            "/hello".into(),
+            "https://example.test/hello".into(),
             Ok(FetchBridgeResponse {
                 status: 200,
                 url: "https://example.test/hello".into(),
@@ -1228,7 +1260,7 @@ requestAnimationFrame(t => seen.push('raf' + t));
             }),
         );
         host.responses.insert(
-            "/json".into(),
+            "https://example.test/json".into(),
             Ok(FetchBridgeResponse {
                 status: 201,
                 url: "https://example.test/json".into(),
@@ -1237,8 +1269,10 @@ requestAnimationFrame(t => seen.push('raf' + t));
                 ok: true,
             }),
         );
-        host.responses
-            .insert("/fail".into(), Err("blocked by policy".into()));
+        host.responses.insert(
+            "https://example.test/fail".into(),
+            Err("blocked by policy".into()),
+        );
         let mut engine = new_engine(JsLimits::default());
         engine
             .eval_script(
@@ -1269,7 +1303,7 @@ fetch('/fail').then(() => console.log('bad')).catch(e => console.log('caught', e
         let hello = host
             .fetches
             .iter()
-            .find(|req| req.url == "/hello")
+            .find(|req| req.url == "https://example.test/hello")
             .expect("hello request recorded");
         assert_eq!(hello.method, "POST");
         assert_eq!(hello.body.as_deref(), Some(&b"ping"[..]));
@@ -1411,6 +1445,348 @@ console.log('destroyed3', g.parentNode === null ? 'null' : 'bad', g.appendChild(
                 "destroyed null",
                 "destroyed2 false null",
                 "destroyed3 null null null",
+            ]
+        );
+    }
+
+    #[test]
+    fn module_eval_supports_import_meta_and_relative_imports() {
+        let mut host = MockHost::with_html("<body></body>");
+        host.responses.insert(
+            "https://example.test/dep.js".into(),
+            Ok(FetchBridgeResponse {
+                status: 200,
+                url: "https://example.test/dep.js".into(),
+                content_type: Some("text/javascript".into()),
+                body: b"export const value = 41; export const depUrl = import.meta.url;".to_vec(),
+                ok: true,
+            }),
+        );
+        let mut engine = new_engine(JsLimits::default());
+        engine
+            .eval_module(
+                r#"
+import { value, depUrl } from './dep.js';
+console.log('meta', import.meta.url, import.meta.resolve('./dep.js'));
+console.log('dep', value, depUrl);
+export const answer = value + 1;
+"#,
+                "https://example.test/app.js",
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(
+            host.messages(),
+            vec![
+                "meta https://example.test/app.js https://example.test/dep.js",
+                "dep 41 https://example.test/dep.js",
+            ]
+        );
+        let dep = host
+            .fetches
+            .iter()
+            .find(|req| req.url == "https://example.test/dep.js")
+            .expect("dependency module fetched");
+        assert_eq!(dep.source_url.as_deref(), Some("https://example.test/page"));
+        let bare = engine.eval_module(
+            "import x from 'bare-specifier';",
+            "https://example.test/app.js",
+            &mut host,
+        );
+        assert!(bare.is_err(), "bare specifier must fail: {bare:?}");
+    }
+
+    #[test]
+    fn promise_rejection_event_and_prototype_chain() {
+        let mut host = MockHost::with_html("<body><button id='b'>B</button></body>");
+        let mut engine = new_engine(JsLimits::default());
+        engine
+            .eval_script(
+                r#"
+console.log('ctors', typeof PromiseRejectionEvent, typeof Event, typeof CustomEvent, typeof MouseEvent, typeof KeyboardEvent, typeof ErrorEvent);
+const reason = { code: 42 };
+const pre = new PromiseRejectionEvent('unhandledrejection', { promise: Promise.resolve(1), reason: reason, cancelable: true });
+console.log('pre', pre.type, pre.reason.code, pre.cancelable, pre instanceof Event);
+console.log('chain', window instanceof EventTarget, document instanceof Document, document instanceof Node, document.body instanceof HTMLElement, document.body instanceof Element, document.body instanceof Node, document.body instanceof EventTarget);
+const t = new EventTarget();
+let got = 0;
+t.addEventListener('x', function (e) { got = e.detail; });
+const ev = new CustomEvent('x', { detail: 9 });
+console.log('dispatch', t.dispatchEvent(ev), got, ev.target === t);
+console.log('nativePromise', Promise.resolve(5).then ? 'ok' : 'no');
+"#,
+                "web.js",
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(
+            host.messages(),
+            vec![
+                "ctors function function function function function function",
+                "pre unhandledrejection 42 true true",
+                "chain true true true true true true true",
+                "dispatch true 9 true",
+                "nativePromise ok",
+            ]
+        );
+    }
+
+    #[test]
+    fn event_constructors_bubbling_cancel_and_create_event() {
+        let mut host = MockHost::with_html(r#"<div id="parent"><button id="btn">B</button></div>"#);
+        let mut engine = new_engine(JsLimits::default());
+        engine
+            .eval_script(
+                r#"
+const order = [];
+const parent = document.getElementById('parent');
+const btn = document.getElementById('btn');
+parent.addEventListener('ping', function (e) { order.push('parent:' + e.eventPhase + ':' + (e.currentTarget === parent)); });
+btn.addEventListener('ping', function (e) { order.push('btn:' + e.eventPhase + ':' + (e.currentTarget === btn) + ':' + e.detail); e.preventDefault(); });
+const ev = new CustomEvent('ping', { bubbles: true, cancelable: true, detail: 7 });
+const result = btn.dispatchEvent(ev);
+console.log('ping', result, ev.defaultPrevented, ev.target === btn, order.join(','), ev.composedPath().length >= 3);
+const mouse = new MouseEvent('click', { bubbles: true, cancelable: true, clientX: 5, clientY: 6, button: 1, ctrlKey: true });
+let mouseSeen = '';
+btn.addEventListener('click', function (e) { mouseSeen = [e.clientX, e.clientY, e.button, e.ctrlKey, e instanceof MouseEvent, e instanceof Event].join('|'); });
+btn.dispatchEvent(mouse);
+console.log('mouse', mouseSeen);
+let keySeen = '';
+btn.addEventListener('keydown', function (e) { keySeen = [e.key, e.code, e.shiftKey, e instanceof KeyboardEvent].join('|'); });
+btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'A', code: 'KeyA', shiftKey: true, bubbles: true }));
+console.log('key', keySeen);
+const legacy = document.createEvent('MouseEvents');
+legacy.initMouseEvent('click', true, true, window, 0, 0, 0, 11, 12, false, false, false, false, 2, null);
+let legacySeen = '';
+btn.addEventListener('click', function (e) { if (e !== mouse) legacySeen = [e.clientX, e.clientY, e.button].join('|'); });
+btn.dispatchEvent(legacy);
+console.log('legacy', legacySeen);
+const err = new ErrorEvent('error', { message: 'boom', filename: 'a.js', lineno: 3 });
+console.log('error', err.message, err.filename, err.lineno);
+"#,
+                "events.js",
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(
+            host.messages(),
+            vec![
+                "ping false true true btn:2:true:7,parent:3:true true",
+                "mouse 5|6|1|true|true|true",
+                "key A|KeyA|true|true",
+                "legacy 11|12|2",
+                "error boom a.js 3",
+            ]
+        );
+    }
+
+    #[test]
+    fn web_apis_lifecycle_performance_fragment_image() {
+        let mut host = MockHost::with_html(
+            r#"<html><head><script id="s1"></script></head><body><p id="p">x</p></body></html>"#,
+        );
+        let mut engine = new_engine(JsLimits::default());
+        engine
+            .eval_script(
+                r#"
+globalThis.events = [];
+console.log('initial', document.readyState, document.scripts.length);
+document.addEventListener('DOMContentLoaded', function (e) { events.push('dcl:' + document.readyState + ':' + (e.target === document)); });
+window.addEventListener('load', function (e) { events.push('load:' + document.readyState + ':' + (e.target === window)); });
+const frag = document.createDocumentFragment();
+const span = document.createElement('span');
+span.textContent = 'frag';
+frag.appendChild(span);
+const fragClone = frag.cloneNode(true);
+document.body.appendChild(fragClone);
+console.log('frag', frag.childNodes.length, fragClone.childNodes.length, document.body.querySelector('span').textContent, span.parentNode === frag);
+const img = new Image(10, 20);
+img.setAttribute('src', '/pic.png');
+console.log('img', img.tagName, img.width, img.height, img.src, img instanceof Image, img instanceof HTMLElement);
+const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+console.log('ns', svg.namespaceURI, document.body.namespaceURI);
+console.log('perf', typeof performance.now, performance.now() >= 0, typeof performance.timeOrigin, typeof performance.timing.navigationStart, performance.timing.responseStart > 0);
+performance.mark('a');
+performance.mark('b');
+const m = performance.measure('m', 'a', 'b');
+console.log('marks', performance.getEntriesByName('a').length, performance.getEntriesByType('measure').length, m.name, m.duration >= 0);
+performance.clearMarks('a');
+console.log('cleared', performance.getEntriesByName('a').length, performance.getEntriesByName('b').length);
+console.log('impl', document.implementation.hasFeature('HTML', '1.0'), document.fonts.status);
+"#,
+                "web.js",
+                &mut host,
+            )
+            .unwrap();
+        engine
+            .dispatch_lifecycle(LifecyclePhase::Interactive, &mut host)
+            .unwrap();
+        engine
+            .dispatch_lifecycle(LifecyclePhase::Complete, &mut host)
+            .unwrap();
+        engine
+            .eval_script(
+                "console.log('events', events.join(','), document.readyState, typeof performance.timing.domContentLoadedEventStart, performance.timing.loadEventEnd >= performance.timing.loadEventStart);",
+                "after.js",
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(
+            host.messages(),
+            vec![
+                "initial loading 1",
+                "frag 1 0 frag true",
+                "img IMG 10 20 https://example.test/pic.png true true",
+                "ns http://www.w3.org/2000/svg http://www.w3.org/1999/xhtml",
+                "perf function true number number true",
+                "marks 1 1 m true",
+                "cleared 0 1",
+                "impl true loaded",
+                "events dcl:interactive:true,load:complete:true complete number true",
+            ]
+        );
+    }
+
+    #[test]
+    fn web_apis_url_encoding_blob_headers_abort_crypto_match_media() {
+        let mut host = MockHost::with_html("<body></body>");
+        let mut engine = new_engine(JsLimits::default());
+        engine
+            .eval_script(
+                r#"
+const u = new URL('/a/b?x=1#h', 'https://example.test/base');
+console.log('url', u.href, u.protocol, u.host, u.hostname, u.pathname, u.search, u.hash, u.origin);
+u.pathname = '/changed';
+u.searchParams.append('y', '2');
+console.log('url2', u.pathname, u.search, u.searchParams.get('x'), u.searchParams.get('y'), u.searchParams.toString());
+const sp = new URLSearchParams('a=1&a=2&b=hello+world');
+sp.set('a', '3');
+sp.delete('b');
+sp.append('c', 'x y');
+console.log('sp', sp.get('a'), sp.getAll('a').length, sp.has('b'), sp.toString());
+const enc = new TextEncoder();
+const bytes = enc.encode('hé😀');
+const dec = new TextDecoder();
+console.log('enc', bytes.length, dec.decode(bytes), dec.decode(bytes.buffer));
+const blob = new Blob(['hi', new Uint8Array([33])], { type: 'TEXT/Plain' });
+console.log('blob', blob.size, blob.type);
+blob.text().then(function (t) { console.log('blobtext', t); });
+blob.arrayBuffer().then(function (b) { console.log('blobbuf', new Uint8Array(b).length, new Uint8Array(b)[2]); });
+const h = new Headers({ 'Content-Type': 'text/plain', 'X-Test': '1' });
+h.append('x-test', '2');
+console.log('headers', h.get('content-type'), h.get('X-TEST'), h.has('missing'));
+const controller = new AbortController();
+let aborted = false;
+controller.signal.addEventListener('abort', function () { aborted = true; });
+controller.abort();
+console.log('abort', controller.signal.aborted, aborted, controller.signal.reason.name);
+console.log('b64', btoa('hello'), atob('aGVsbG8='));
+const rnd = new Uint8Array(8);
+crypto.getRandomValues(rnd);
+let nonzero = false;
+for (let i = 0; i < rnd.length; i++) if (rnd[i] !== 0) nonzero = true;
+console.log('crypto', nonzero, crypto.randomUUID().length);
+console.log('match', matchMedia('(min-width: 800px)').matches, matchMedia('(orientation: landscape)').matches, matchMedia('(prefers-color-scheme: dark)').matches);
+console.log('navigator', navigator.language, navigator.onLine, navigator.platform.length > 0);
+"#,
+                "apis.js",
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(
+            host.messages(),
+            vec![
+                "url https://example.test/a/b?x=1#h https: example.test example.test /a/b ?x=1 #h https://example.test",
+                "url2 /changed ?x=1&y=2 1 2 x=1&y=2",
+                "sp 3 1 false a=3&c=x+y",
+                "enc 7 hé😀 hé😀",
+                "blob 3 text/plain",
+                "headers text/plain 1, 2 false",
+                "abort true true AbortError",
+                "b64 aGVsbG8= hello",
+                "crypto true 36",
+                "match true true false",
+                "navigator en-US true true",
+                "blobtext hi!",
+                "blobbuf 3 33",
+            ]
+        );
+    }
+
+    #[test]
+    fn web_apis_fetch_response_message_channel_idle_xhr() {
+        let mut host = MockHost::with_html("<body></body>");
+        host.responses.insert(
+            "https://example.test/data".into(),
+            Ok(FetchBridgeResponse {
+                status: 200,
+                url: "https://example.test/data".into(),
+                content_type: Some("application/json".into()),
+                body: br#"{"n":5}"#.to_vec(),
+                ok: true,
+            }),
+        );
+        host.responses.insert(
+            "https://example.test/text".into(),
+            Ok(FetchBridgeResponse {
+                status: 200,
+                url: "https://example.test/text".into(),
+                content_type: Some("text/plain".into()),
+                body: b"hello xhr".to_vec(),
+                ok: true,
+            }),
+        );
+        host.responses.insert(
+            "https://example.test/fail".into(),
+            Err("blocked by policy".into()),
+        );
+        let mut engine = new_engine(JsLimits::default());
+        engine
+            .eval_script(
+                r#"
+fetch('/data').then(function (r) { console.log('fetch', r.ok, r.status, r.url, r.headers.get('content-type')); return r.json(); }).then(function (j) { console.log('fetchJson', j.n); });
+fetch('/fail').then(function () { console.log('fetchBad'); }).catch(function (e) { console.log('fetchErr', e instanceof TypeError, e.message); });
+const ch = new MessageChannel();
+let got = null;
+ch.port2.onmessage = function (e) { got = e.data; };
+ch.port1.postMessage('ping');
+let idleRan = false;
+requestIdleCallback(function (deadline) { idleRan = deadline.timeRemaining() >= 0; });
+const sync = new XMLHttpRequest();
+let syncEvents = [];
+sync.onreadystatechange = function () { syncEvents.push(sync.readyState); };
+sync.onload = function () { syncEvents.push('load'); };
+sync.open('GET', '/text', false);
+sync.send();
+console.log('xhrSync', sync.status, sync.responseText, sync.getResponseHeader('Content-Type'), syncEvents.join(','));
+const xhr = new XMLHttpRequest();
+let asyncEvents = [];
+xhr.onreadystatechange = function () { asyncEvents.push(xhr.readyState); };
+xhr.onload = function () { asyncEvents.push('load:' + xhr.responseType); };
+xhr.open('GET', '/data', true);
+xhr.responseType = 'json';
+xhr.send();
+console.log('xhrAsyncPending', xhr.readyState);
+globalThis.__report = function () { console.log('afterTick', got, idleRan, xhr.readyState, xhr.response.n, asyncEvents.join(',')); };
+"#,
+                "xhr.js",
+                &mut host,
+            )
+            .unwrap();
+        engine.run_due_timers(1, &mut host).unwrap();
+        engine.run_microtasks(&mut host).unwrap();
+        engine
+            .eval_script("__report();", "report.js", &mut host)
+            .unwrap();
+        assert_eq!(
+            host.messages(),
+            vec![
+                "xhrSync 200 hello xhr text/plain 1,2,3,4,load",
+                "xhrAsyncPending 1",
+                "fetch true 200 https://example.test/data application/json",
+                "fetchErr true blocked by policy",
+                "fetchJson 5",
+                "afterTick ping true 4 5 1,2,3,4,load:json",
             ]
         );
     }

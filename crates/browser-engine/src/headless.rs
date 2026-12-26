@@ -13,6 +13,10 @@ use browser_storage::Config;
 use crate::config::{DEFAULT_VIEWPORT, EngineConfig};
 use crate::page::PageEngine;
 
+/// Bounded virtual-time window used to settle timers, promises and dynamic
+/// scripts after a headless navigation.
+const HEADLESS_SETTLE_MS: u64 = 2_000;
+
 /// Options for headless rendering and dumps.
 #[derive(Debug, Clone)]
 pub struct HeadlessOptions {
@@ -98,6 +102,7 @@ pub fn load_page(input: &str, opts: &HeadlessOptions) -> Result<PageEngine, Stri
         .with_zoom(opts.zoom);
     let mut engine = PageEngine::new(TabId(1), engine_cfg, net, None);
     let _events = engine.navigate(url, None);
+    engine.settle_js(HEADLESS_SETTLE_MS);
     Ok(engine)
 }
 

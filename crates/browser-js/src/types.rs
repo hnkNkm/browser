@@ -272,6 +272,29 @@ pub struct FetchBridgeResponse {
     pub ok: bool,
 }
 
+/// Document lifecycle transition driven by the embedding engine.
+///
+/// `Interactive` transitions `document.readyState` to `"interactive"` and
+/// dispatches `DOMContentLoaded` at the document. `Complete` transitions it to
+/// `"complete"` and dispatches `load` at the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LifecyclePhase {
+    /// Parsing finished and deferred scripts have run (`DOMContentLoaded`).
+    Interactive,
+    /// Document and subresources finished loading (`load`).
+    Complete,
+}
+
+impl LifecyclePhase {
+    /// Lowercase wire name used by the bootstrap lifecycle hook.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::Complete => "complete",
+        }
+    }
+}
+
 /// Kind of scheduled callback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TimerKind {

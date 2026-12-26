@@ -15,7 +15,8 @@ browser-common.workspace = true
 browser-dom.workspace = true
 thiserror.workspace = true
 # The workspace dependency pins rquickjs's default feature set (`std` only).
-rquickjs = { workspace = true, optional = true }
+# `loader` adds the module resolver/loader hooks used for ES module scripts.
+rquickjs = { workspace = true, optional = true, features = ["loader"] }
 
 [dev-dependencies]
 browser-html.workspace = true

@@ -8,5 +8,11 @@
 <p id="keep">alive</p>
 <script>while (true) {}</script>
 <p id="after">after</p>
+<script>
+document.getElementById('after').textContent = 'ran';
+document.addEventListener('DOMContentLoaded', function () {
+  document.getElementById('after').textContent = 'ran-dcl';
+});
+</script>
 </body>
 </html>

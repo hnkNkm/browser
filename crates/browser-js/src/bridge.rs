@@ -51,6 +51,19 @@ pub trait DomHostBridge {
     /// Creates a detached element with the given tag name.
     fn create_element(&mut self, tag: &str) -> NodeId;
 
+    /// Creates a detached element in a namespace (`namespace` is the
+    /// namespace URI string, e.g. `http://www.w3.org/2000/svg`).
+    ///
+    /// Hosts that do not track namespaces fall back to HTML elements.
+    fn create_element_ns(&mut self, tag: &str, _namespace: &str) -> NodeId {
+        self.create_element(tag)
+    }
+
+    /// Returns the namespace URI of an element node, if tracked.
+    fn namespace_uri(&mut self, _node: NodeId) -> Option<String> {
+        None
+    }
+
     /// Creates a detached text node.
     fn create_text_node(&mut self, text: &str) -> NodeId;
 
@@ -152,6 +165,35 @@ pub trait DomHostBridge {
     /// which reject the JavaScript promise.
     fn fetch(&mut self, req: &FetchBridgeRequest) -> Result<FetchBridgeResponse, String>;
 
+    /// Fetches an ES module graph dependency (`import "..."`).
+    ///
+    /// `url` is already resolved to an absolute URL by the module resolver and
+    /// `source_url` is the document URL used for CSP/origin checks. The
+    /// default falls back to [`DomHostBridge::fetch`].
+    fn fetch_module(&mut self, url: &str, source_url: &str) -> Result<FetchBridgeResponse, String> {
+        self.fetch(&FetchBridgeRequest::get(url, Some(source_url.to_string())))
+    }
+
+    /// Returns the CSS-pixel viewport size `(width, height)`.
+    fn viewport_size(&mut self) -> (f32, f32) {
+        (1024.0, 768.0)
+    }
+
+    /// Returns the device pixel ratio (device scale factor times page zoom).
+    fn device_pixel_ratio(&mut self) -> f32 {
+        1.0
+    }
+
+    /// Whether the user prefers a dark color scheme.
+    fn prefers_dark(&mut self) -> bool {
+        false
+    }
+
+    /// Whether the user prefers reduced motion.
+    fn prefers_reduced_motion(&mut self) -> bool {
+        false
+    }
+
     /// Navigates the tab to `url` (resolved by the host). Returns `true` when
     /// navigation was accepted.
     fn navigate(&mut self, url: &str) -> bool;
@@ -183,6 +225,11 @@ pub trait DomHostBridge {
 
     /// Clears all persistent `localStorage` entries for the origin.
     fn local_storage_clear(&mut self) -> bool;
+
+    /// Returns all keys currently stored in `localStorage` for the origin.
+    fn local_storage_keys(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 
     /// Receives a `console.*` message. `level` is `"log"`, `"info"`,
     /// `"debug"`, `"warn"` or `"error"`.

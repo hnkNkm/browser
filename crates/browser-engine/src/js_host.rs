@@ -2,8 +2,8 @@
 //! network client, CSP and per-origin in-memory `localStorage`.
 
 use browser_common::url::origin_of;
-use browser_common::{NodeId, ResourceType, Url};
-use browser_dom::{DomTree, FormControlState, NodeData};
+use browser_common::{NodeId, ResourceType, Size, Url};
+use browser_dom::{DomTree, FormControlState, Namespace, NodeData};
 use browser_js::{DomHostBridge, FetchBridgeRequest, FetchBridgeResponse};
 use browser_net::{CspPolicy, FetchRequest, NetClient};
 use rustc_hash::FxHashMap;
@@ -35,6 +35,14 @@ pub(crate) struct JsHost<'a> {
     pub local_storage: &'a mut FxHashMap<String, String>,
     pub csp: Option<CspPolicy>,
     pub cancellation: Option<browser_net::CancellationToken>,
+    pub viewport: Size,
+    pub scale_factor: f32,
+    pub zoom: f32,
+    pub prefers_dark: bool,
+    /// Script elements that became connected during DOM mutations.
+    pub dynamic_scripts: Vec<NodeId>,
+    /// Image elements that became connected or had `src` updated.
+    pub dynamic_images: Vec<NodeId>,
 }
 
 fn resolve_against(base: &Url, raw: &str) -> Option<Url> {
@@ -177,6 +185,79 @@ fn style_declarations(style: &str) -> Vec<(String, String)> {
 }
 
 impl JsHost<'_> {
+    fn is_connected(&self, node: NodeId) -> bool {
+        let mut current = node;
+        let mut guard = 0usize;
+        while guard < 512 {
+            if current == NodeId::ROOT {
+                return true;
+            }
+            match self.dom.parent(current) {
+                Some(parent) => current = parent,
+                None => return false,
+            }
+            guard += 1;
+        }
+        false
+    }
+
+    fn tag_is(&self, node: NodeId, want: &str) -> bool {
+        self.dom
+            .tag_name(node)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case(want))
+    }
+
+    /// Records `<script>`/`<img>` nodes that just became connected (or whose
+    /// subtree was inserted) so the engine can execute/fetch them after the
+    /// current JS turn returns without re-entering the JS engine.
+    fn note_dynamic_nodes(&mut self, root: NodeId) {
+        if !self.is_connected(root) || self.dom.node(root).is_none() {
+            return;
+        }
+        let mut scripts = Vec::new();
+        let mut images = Vec::new();
+        let mut stack = vec![root];
+        let mut guard = 0usize;
+        while let Some(node) = stack.pop() {
+            if guard >= 200_000 {
+                break;
+            }
+            guard += 1;
+            if self.tag_is(node, "script") {
+                scripts.push(node);
+            } else if self.tag_is(node, "img") {
+                images.push(node);
+            }
+            for child in self.dom.child_ids(node) {
+                stack.push(child);
+            }
+        }
+        self.dynamic_scripts.extend(scripts);
+        self.dynamic_images.extend(images);
+    }
+
+    fn note_dynamic_images_in_subtree(&mut self, root: NodeId) {
+        if !self.is_connected(root) || self.dom.node(root).is_none() {
+            return;
+        }
+        let mut images = Vec::new();
+        let mut stack = vec![root];
+        let mut guard = 0usize;
+        while let Some(node) = stack.pop() {
+            if guard >= 200_000 {
+                break;
+            }
+            guard += 1;
+            if self.tag_is(node, "img") {
+                images.push(node);
+            }
+            for child in self.dom.child_ids(node) {
+                stack.push(child);
+            }
+        }
+        self.dynamic_images.extend(images);
+    }
+
     /// Keep the DOM `<title>` element in sync with `document.title` so that
     /// `document.title` reads, `--dump-dom` and serialization reflect script
     /// updates. Creates `<head>`/`<html>` wrappers when missing.
@@ -299,6 +380,25 @@ impl DomHostBridge for JsHost<'_> {
         self.dom.create_element(tag)
     }
 
+    fn create_element_ns(&mut self, tag: &str, namespace: &str) -> NodeId {
+        let ns = match namespace {
+            "http://www.w3.org/2000/svg" => Namespace::Svg,
+            "http://www.w3.org/1998/Math/MathML" => Namespace::MathMl,
+            _ => Namespace::Html,
+        };
+        self.dom.create_element_ns(tag, ns)
+    }
+
+    fn namespace_uri(&mut self, node: NodeId) -> Option<String> {
+        self.dom
+            .element_data(node)
+            .map(|element| match element.namespace {
+                Namespace::Html => "http://www.w3.org/1999/xhtml".to_string(),
+                Namespace::Svg => "http://www.w3.org/2000/svg".to_string(),
+                Namespace::MathMl => "http://www.w3.org/1998/Math/MathML".to_string(),
+            })
+    }
+
     fn create_text_node(&mut self, text: &str) -> NodeId {
         self.dom.create_text(text)
     }
@@ -311,7 +411,11 @@ impl DomHostBridge for JsHost<'_> {
             return false;
         }
         self.dom.append_child(parent, child);
-        self.dom.parent(child) == Some(parent)
+        let attached = self.dom.parent(child) == Some(parent);
+        if attached {
+            self.note_dynamic_nodes(child);
+        }
+        attached
     }
 
     fn insert_before(&mut self, parent: NodeId, child: NodeId, reference: Option<NodeId>) -> bool {
@@ -322,7 +426,11 @@ impl DomHostBridge for JsHost<'_> {
             return false;
         }
         self.dom.insert_before(parent, child, reference);
-        self.dom.parent(child) == Some(parent)
+        let attached = self.dom.parent(child) == Some(parent);
+        if attached {
+            self.note_dynamic_nodes(child);
+        }
+        attached
     }
 
     fn remove_child(&mut self, parent: NodeId, child: NodeId) -> bool {
@@ -414,6 +522,7 @@ impl DomHostBridge for JsHost<'_> {
             return false;
         }
         browser_html::parse_fragment_into(self.dom, node, html);
+        self.note_dynamic_images_in_subtree(node);
         true
     }
 
@@ -434,6 +543,9 @@ impl DomHostBridge for JsHost<'_> {
             return false;
         }
         self.dom.set_attribute(node, name, value);
+        if name.eq_ignore_ascii_case("src") && self.tag_is(node, "img") && self.is_connected(node) {
+            self.dynamic_images.push(node);
+        }
         true
     }
 
@@ -518,6 +630,86 @@ impl DomHostBridge for JsHost<'_> {
 
     fn document_node(&mut self) -> NodeId {
         NodeId::ROOT
+    }
+
+    fn fetch_module(&mut self, url: &str, source_url: &str) -> Result<FetchBridgeResponse, String> {
+        let source = Url::parse(source_url)
+            .ok()
+            .unwrap_or_else(|| self.current_url.clone());
+        let Some(target) = resolve_against(&source, url) else {
+            return Err("invalid module URL".to_string());
+        };
+        if matches!(
+            target.scheme(),
+            "javascript" | "about" | "blob" | "filesystem"
+        ) {
+            return Err("blocked by same-origin policy".to_string());
+        }
+        if matches!(source.scheme(), "http" | "https") {
+            if !matches!(target.scheme(), "http" | "https" | "data") {
+                return Err("blocked by same-origin policy".to_string());
+            }
+            if matches!(target.scheme(), "http" | "https")
+                && origin_of(&source) != origin_of(&target)
+            {
+                return Err("blocked by same-origin policy".to_string());
+            }
+        }
+        if let Some(csp) = &self.csp {
+            if !csp.allows(ResourceType::Script, &target, &source) {
+                return Err("blocked by Content-Security-Policy".to_string());
+            }
+        }
+        let mut request = FetchRequest::document(target.clone())
+            .with_resource_type(ResourceType::Script)
+            .with_source_url(source);
+        if let Some(token) = &self.cancellation {
+            request = request.with_cancellation(token.clone());
+        }
+        match self.net.fetch_blocking(request) {
+            Ok(response) => Ok(FetchBridgeResponse {
+                status: response.status,
+                url: response.url.to_string(),
+                content_type: response.header("content-type").map(str::to_string),
+                body: response.body,
+                ok: (200..300).contains(&response.status),
+            }),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn viewport_size(&mut self) -> (f32, f32) {
+        let zoom = if self.zoom.is_finite() && self.zoom > 0.0 {
+            self.zoom
+        } else {
+            1.0
+        };
+        (
+            (self.viewport.width / zoom).max(1.0),
+            (self.viewport.height / zoom).max(1.0),
+        )
+    }
+
+    fn device_pixel_ratio(&mut self) -> f32 {
+        let scale = if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
+            self.scale_factor
+        } else {
+            1.0
+        };
+        let zoom = if self.zoom.is_finite() && self.zoom > 0.0 {
+            self.zoom
+        } else {
+            1.0
+        };
+        scale * zoom
+    }
+
+    fn prefers_dark(&mut self) -> bool {
+        self.prefers_dark
+    }
+
+    fn prefers_reduced_motion(&mut self) -> bool {
+        false
     }
 
     fn fetch(&mut self, req: &FetchBridgeRequest) -> Result<FetchBridgeResponse, String> {
@@ -660,6 +852,10 @@ impl DomHostBridge for JsHost<'_> {
     fn local_storage_clear(&mut self) -> bool {
         self.local_storage.clear();
         true
+    }
+
+    fn local_storage_keys(&mut self) -> Vec<String> {
+        self.local_storage.keys().cloned().collect()
     }
 
     fn console_log(&mut self, level: &str, message: &str) {

@@ -124,7 +124,8 @@ impl PageEngine {
             return events;
         }
         if self.js.is_some() && self.js_enabled && !self.js_disabled_for_load {
-            self.run_tick_js(now_ms);
+            let mut js_events = self.run_tick_js(now_ms);
+            events.append(&mut js_events);
             let mut side = Vec::new();
             let navigated = self.process_js_side_effects(&mut side);
             events.append(&mut side);
