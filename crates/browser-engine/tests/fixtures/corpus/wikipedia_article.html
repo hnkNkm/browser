@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Rust (programming language) - Sample Encyclopedia</title>
+<style>
+body { font-family: sans-serif; margin: 0; padding: 16px 24px; line-height: 1.55; color: #202122; background: #ffffff; }
+#firstHeading { font-size: 28px; font-weight: normal; margin: 0 0 4px; border-bottom: 1px solid #a2a9b1; padding-bottom: 6px; }
+#siteSub { font-size: 13px; color: #54595d; margin-bottom: 12px; }
+.infobox { float: right; width: 240px; margin: 0 0 16px 20px; padding: 10px; border: 1px solid #a2a9b1; background: #f8f9fa; font-size: 13px; }
+.infobox h2 { font-size: 16px; text-align: center; margin: 0 0 8px; }
+.infobox table { width: 100%; border-collapse: collapse; }
+.infobox th, .infobox td { text-align: left; padding: 4px 6px; border-bottom: 1px solid #eaecf0; vertical-align: top; }
+.infobox th { width: 42%; font-weight: bold; }
+.infobox img { width: 36px; height: 36px; display: block; margin: 0 auto 8px; }
+h2 { font-size: 20px; font-weight: normal; border-bottom: 1px solid #a2a9b1; margin: 22px 0 8px; padding-bottom: 4px; }
+h3 { font-size: 16px; margin: 16px 0 6px; }
+p { margin: 8px 0; }
+a { color: #0645d5; text-decoration: none; }
+a:hover { text-decoration: underline; }
+ul, ol { margin: 8px 0 8px 24px; padding-left: 16px; }
+li { margin: 3px 0; }
+code { font-family: monospace; background: #eef1f4; padding: 1px 4px; border-radius: 3px; font-size: 90%; }
+.wikitable { border-collapse: collapse; width: 78%; margin: 12px 0; font-size: 14px; }
+.wikitable th, .wikitable td { border: 1px solid #a2a9b1; padding: 5px 8px; text-align: left; }
+.wikitable th { background: #eaecf0; }
+.references { font-size: 12.5px; color: #54595d; }
+.references li { margin: 4px 0; }
+.japanese { padding: 10px 12px; border-left: 4px solid #3366cc; background: #f1f5fb; margin: 14px 0; }
+</style>
+</head>
+<body>
+<h1 id="firstHeading">Rust (programming language)</h1>
+<div id="siteSub">From Sample Encyclopedia, the free static reference</div>
+
+<table class="infobox">
+<caption><h2>Rust</h2></caption>
+<tr><td colspan="2"><img src="tiny.png" alt="Rust logo"></td></tr>
+<tr><th>Paradigm</th><td>Multi-paradigm: concurrent, functional, imperative, structured</td></tr>
+<tr><th>Designed by</th><td>Graydon Hoare</td></tr>
+<tr><th>First appeared</th><td>2010; 16 years ago</td></tr>
+<tr><th>Stable release</th><td>1.80 / 25 July 2024</td></tr>
+<tr><th>Typing discipline</th><td>Affine, inferred, nominal, static, strong</td></tr>
+<tr><th>OS</th><td>Linux, macOS, Windows, BSD, embedded</td></tr>
+<tr><th>Website</th><td><a href="#">rust-lang.org</a></td></tr>
+</table>
+
+<p><b>Rust</b> is a general-purpose programming language that emphasizes performance, type safety, and concurrency. It enforces memory safety without a garbage collector, meaning that all references must point to valid memory. To ensure memory safety, the borrow checker tracks the ownership of values during compilation.</p>
+
+<p>The language grew out of a personal project by Graydon Hoare in 2006 and has been supported by the Rust Foundation since 2021. It is widely used for command-line tools, network services, embedded systems, and browser engines written from scratch.</p>
+
+<div class="japanese">
+<p>日本語の段落です。</p>
+</div>
+
+<h2>History</h2>
+<p>The design began in 2006 as a personal project. Early versions included a garbage collector, but the language moved to an ownership model before the 1.0 release in 2015.</p>
+<ul>
+<li>2006 — initial personal project by Graydon Hoare</li>
+<li>2010 — first public announcement at Mozilla</li>
+<li>2015 — Rust 1.0 released with stability guarantees</li>
+<li>2018 — Rust 2018 edition with async/await groundwork</li>
+<li>2021 — Rust Foundation formed</li>
+</ul>
+
+<h2>Design</h2>
+<p>Rust's type system enforces <strong>ownership</strong>, <strong>borrowing</strong>, and <strong>lifetimes</strong>. Values have a single owner, and ownership moves on assignment or when passed by value. References may be shared or mutable, but not both at the same time.</p>
+
+<table class="wikitable">
+<tr><th>Feature</th><th>Summary</th><th>Typical keyword</th></tr>
+<tr><td>Ownership</td><td>One owner per value; drop on scope exit</td><td><code>let</code></td></tr>
+<tr><td>Borrowing</td><td>Shared or mutable references checked at compile time</td><td><code>&amp;</code>, <code>&amp;mut</code></td></tr>
+<tr><td>Traits</td><td>Interfaces shared across types</td><td><code>trait</code></td></tr>
+<tr><td>Pattern matching</td><td>Exhaustive matching on enums and structs</td><td><code>match</code></td></tr>
+<tr><td>Error handling</td><td>Result and Option types instead of exceptions</td><td><code>Result</code></td></tr>
+</table>
+
+<h3>Memory safety</h3>
+<p>Safe Rust code cannot cause use-after-free, double free, or data races. Unsafe code is isolated behind explicit blocks and is subject to additional review. The compiler uses non-lexical lifetimes and the borrow checker to prove that references remain valid.</p>
+
+<h3>Tooling</h3>
+<p>The ecosystem includes Cargo for builds and dependencies, rustfmt for formatting, Clippy for lints, and rust-analyzer for editor support. Documentation is generated with rustdoc and published for local reading.</p>
+
+<h2>References</h2>
+<ol class="references">
+<li><a href="#">The Rust Programming Language, first edition</a> — official book.</li>
+<li><a href="#">Rust Reference</a> — language semantics and grammar.</li>
+<li><a href="#">The Cargo Book</a> — package manager documentation.</li>
+<li>日本語の参考資料です。</li>
+</ol>
+</body>
+</html>

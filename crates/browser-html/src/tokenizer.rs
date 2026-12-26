@@ -647,6 +647,7 @@ impl<'a> Tokenizer<'a> {
             return None;
         }
         let bytes = self.bytes();
+        let end_tag_bytes = end_tag.as_bytes();
         let mut search = start;
         let mut found: Option<usize> = None;
         while search < self.input.len() {
@@ -655,9 +656,11 @@ impl<'a> Tokenizer<'a> {
             };
             let idx = search + rel;
             let after = idx + 2;
-            let name_end = after + end_tag.len();
+            let name_end = after + end_tag_bytes.len();
             if name_end <= self.input.len()
-                && self.input[after..name_end].eq_ignore_ascii_case(end_tag)
+                && bytes
+                    .get(after..name_end)
+                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(end_tag_bytes))
             {
                 let next_ok = match bytes.get(name_end) {
                     None => true,

@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Flexbox - CSS Layout Guide | MDN Sample</title>
+<style>
+* { box-sizing: content-box; }
+body { margin: 0; font-family: sans-serif; color: #1b1b1b; background: #ffffff; line-height: 1.55; }
+.topbar { display: flex; align-items: center; gap: 16px; padding: 10px 18px; background: #1b1b1b; color: #ffffff; }
+.topbar .brand { font-weight: bold; font-size: 17px; color: #ffffff; text-decoration: none; }
+.topbar nav { display: flex; gap: 12px; flex: 1; }
+.topbar nav a { color: #f0f0f0; text-decoration: none; font-size: 14px; }
+.topbar input { width: 180px; padding: 4px 8px; border: 1px solid #666666; background: #2b2b2b; color: #ffffff; }
+.page { display: flex; align-items: flex-start; }
+.sidebar { width: 240px; padding: 16px; background: #f7f7f7; border-right: 1px solid #d0d0d0; font-size: 14px; }
+.sidebar h2 { font-size: 15px; margin: 0 0 8px; }
+.sidebar ul { list-style: none; margin: 0; padding: 0; }
+.sidebar li { margin: 5px 0; }
+.sidebar a { color: #2b4f8a; text-decoration: none; }
+.sidebar a:hover { text-decoration: underline; }
+.article { flex: 1; padding: 20px 28px; max-width: 720px; }
+.article h1 { font-size: 30px; margin: 0 0 8px; border-bottom: 1px solid #d0d0d0; padding-bottom: 8px; }
+.article h2 { font-size: 22px; margin: 24px 0 8px; border-bottom: 1px solid #e5e5e5; padding-bottom: 4px; }
+.article h3 { font-size: 17px; margin: 18px 0 6px; }
+.article p { margin: 10px 0; }
+.article a { color: #2b4f8a; }
+.note { border-left: 4px solid #3366cc; background: #eef4ff; padding: 10px 14px; margin: 14px 0; font-size: 14px; }
+pre { background: #f1f1f1; border: 1px solid #d8d8d8; padding: 12px; overflow: auto; font-family: monospace; font-size: 13px; line-height: 1.45; margin: 12px 0; }
+code { font-family: monospace; background: #f1f1f1; padding: 1px 4px; border-radius: 3px; font-size: 90%; }
+pre code { background: transparent; padding: 0; font-size: 13px; }
+table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 14px; }
+th, td { border: 1px solid #d0d0d0; padding: 6px 8px; text-align: left; vertical-align: top; }
+th { background: #f2f4f7; }
+.properties td:first-child { font-family: monospace; white-space: nowrap; }
+</style>
+</head>
+<body>
+<header class="topbar">
+<a class="brand" href="#">MDN Sample</a>
+<nav>
+<a href="#">References</a>
+<a href="#">Guides</a>
+<a href="#">Tutorials</a>
+<a href="#">CSS</a>
+</nav>
+<input type="search" placeholder="Search docs">
+</header>
+<div class="page">
+<aside class="sidebar">
+<h2>CSS Layout</h2>
+<ul>
+<li><a href="#">Box model</a></li>
+<li><a href="#">Block formatting</a></li>
+<li><a href="#">Inline formatting</a></li>
+<li><a href="#">Flexbox</a></li>
+<li><a href="#">Grid layout</a></li>
+<li><a href="#">Positioned layout</a></li>
+<li><a href="#">Table layout</a></li>
+<li><a href="#">Floats and clear</a></li>
+<li><a href="#">Responsive design</a></li>
+</ul>
+<h2>Related</h2>
+<ul>
+<li><a href="#">display</a></li>
+<li><a href="#">flex-direction</a></li>
+<li><a href="#">justify-content</a></li>
+<li><a href="#">align-items</a></li>
+</ul>
+</aside>
+<main class="article">
+<h1>Flexbox</h1>
+<p><b>Flexbox</b> (Flexible Box Layout) is a one-dimensional layout model for arranging items in rows or columns. It distributes space along a main axis and aligns items along a cross axis.</p>
+<div class="note"><strong>Note:</strong> Flexbox is designed for one-dimensional layouts. For two-dimensional layouts, use CSS Grid.</div>
+
+<h2>Using flexbox</h2>
+<p>Apply <code>display: flex</code> to a container. Its direct children become flex items and are laid out along the main axis.</p>
+<pre><code>.container {
+  display: flex;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.item {
+  flex: 1 1 auto;
+  min-width: 0;
+}</code></pre>
+<p>Flex items can grow and shrink according to the <code>flex-grow</code>, <code>flex-shrink</code>, and <code>flex-basis</code> properties. The shorthand <code>flex: 1</code> sets a basis of 0% and allows the item to grow.</p>
+<p>You can also use JavaScript to inspect layout state with APIs such as <code>getElementById</code> and <code>querySelector</code>, then apply inline styles in response to user actions.</p>
+
+<h2>Common properties</h2>
+<table class="properties">
+<tr><th>Property</th><th>Description</th><th>Initial value</th></tr>
+<tr><td>flex-direction</td><td>Sets the main axis direction (row, row-reverse, column, column-reverse)</td><td>row</td></tr>
+<tr><td>flex-wrap</td><td>Controls whether items wrap onto multiple lines</td><td>nowrap</td></tr>
+<tr><td>justify-content</td><td>Distributes free space along the main axis</td><td>flex-start</td></tr>
+<tr><td>align-items</td><td>Aligns items along the cross axis</td><td>stretch</td></tr>
+<tr><td>align-content</td><td>Aligns packed lines along the cross axis</td><td>normal</td></tr>
+<tr><td>gap</td><td>Sets spacing between flex items</td><td>0</td></tr>
+<tr><td>order</td><td>Changes visual order of flex items</td><td>0</td></tr>
+</table>
+
+<h2>Alignment</h2>
+<h3>Main axis</h3>
+<p>The <code>justify-content</code> property controls how leftover space is distributed: <code>flex-start</code>, <code>flex-end</code>, <code>center</code>, <code>space-between</code>, <code>space-around</code>, and <code>space-evenly</code>.</p>
+<h3>Cross axis</h3>
+<p>The <code>align-items</code> property aligns items across the cross axis. Values include <code>stretch</code>, <code>flex-start</code>, <code>flex-end</code>, <code>center</code>, and <code>baseline</code>.</p>
+<ul>
+<li>Use <code>min-height: 0</code> to allow flex children to shrink below their content size.</li>
+<li>Use <code>flex-wrap: wrap</code> for responsive card grids.</li>
+<li>Remember that margins do not collapse between flex items.</li>
+</ul>
+
+<h2>Browser compatibility</h2>
+<table>
+<tr><th>Feature</th><th>Desktop</th><th>Mobile</th></tr>
+<tr><td>Basic flexbox</td><td>Supported since 2013</td><td>Supported since 2013</td></tr>
+<tr><td>gap in flexbox</td><td>Supported since 2020</td><td>Supported since 2021</td></tr>
+<tr><td>flex-basis content</td><td>Supported since 2019</td><td>Supported since 2020</td></tr>
+</table>
+</main>
+</div>
+</body>
+</html>

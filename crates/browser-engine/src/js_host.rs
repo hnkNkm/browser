@@ -176,6 +176,70 @@ fn style_declarations(style: &str) -> Vec<(String, String)> {
     out
 }
 
+impl JsHost<'_> {
+    /// Keep the DOM `<title>` element in sync with `document.title` so that
+    /// `document.title` reads, `--dump-dom` and serialization reflect script
+    /// updates. Creates `<head>`/`<html>` wrappers when missing.
+    fn sync_title_element(&mut self, title: &str) {
+        let mut existing_title = None;
+        for node in self.dom.descendants(NodeId::ROOT) {
+            if self
+                .dom
+                .tag_name(node)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("title"))
+            {
+                existing_title = Some(node);
+                break;
+            }
+        }
+        let title_node = match existing_title {
+            Some(node) => node,
+            None => {
+                let mut head = None;
+                let mut html = None;
+                for node in self.dom.descendants(NodeId::ROOT) {
+                    let Some(tag) = self.dom.tag_name(node) else {
+                        continue;
+                    };
+                    if head.is_none() && tag.eq_ignore_ascii_case("head") {
+                        head = Some(node);
+                    }
+                    if html.is_none() && tag.eq_ignore_ascii_case("html") {
+                        html = Some(node);
+                    }
+                }
+                let head = match head {
+                    Some(head) => head,
+                    None => {
+                        let new_head = self.dom.create_element("head");
+                        match html {
+                            Some(html) => self.dom.append_child(html, new_head),
+                            None => {
+                                let new_html = self.dom.create_element("html");
+                                self.dom.append_child(NodeId::ROOT, new_html);
+                                self.dom.append_child(new_html, new_head);
+                            }
+                        }
+                        new_head
+                    }
+                };
+                let new_title = self.dom.create_element("title");
+                self.dom.append_child(head, new_title);
+                new_title
+            }
+        };
+        for child in self.dom.child_ids(title_node) {
+            self.dom.destroy_subtree(child);
+        }
+        if title.is_empty() {
+            self.dom.bump_generation();
+        } else {
+            let text_node = self.dom.create_text(title);
+            self.dom.append_child(title_node, text_node);
+        }
+    }
+}
+
 fn write_style_attribute(host: &mut JsHost<'_>, node: NodeId, declarations: &[(String, String)]) {
     if declarations.is_empty() {
         host.dom.remove_attribute(node, "style");
@@ -595,6 +659,7 @@ impl DomHostBridge for JsHost<'_> {
     }
 
     fn set_document_title(&mut self, title: &str) -> bool {
+        self.sync_title_element(title);
         self.title = Some(title.to_string());
         true
     }

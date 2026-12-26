@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ownership - The Rust Programming Language</title>
+<style>
+body { margin: 0; font-family: sans-serif; color: #2b2b2b; background: #ffffff; line-height: 1.6; }
+.book { display: flex; align-items: flex-start; }
+.sidebar { width: 260px; min-height: 700px; padding: 16px 12px; background: #fafafa; border-right: 1px solid #e0e0e0; font-size: 14px; }
+.sidebar h2 { font-size: 16px; margin: 0 0 10px; color: #7a3b00; }
+.sidebar ol { margin: 0; padding-left: 20px; }
+.sidebar li { margin: 4px 0; }
+.sidebar a { color: #2b2b2b; text-decoration: none; }
+.sidebar a:hover { color: #7a3b00; }
+.chapter { flex: 1; max-width: 720px; padding: 20px 28px; }
+.chapter h1 { font-size: 30px; margin: 0 0 12px; }
+.chapter h2 { font-size: 22px; margin: 26px 0 8px; padding-bottom: 4px; border-bottom: 1px solid #e5e5e5; }
+.chapter h3 { font-size: 17px; margin: 18px 0 6px; }
+.chapter p { margin: 10px 0; }
+.chapter a { color: #7a3b00; }
+blockquote { margin: 14px 0; padding: 10px 14px; border-left: 4px solid #ffb700; background: #fff8e7; }
+pre { background: #f7f7f7; border: 1px solid #dddddd; border-radius: 4px; padding: 12px; font-family: monospace; font-size: 13px; line-height: 1.45; margin: 12px 0; overflow: auto; }
+code { font-family: monospace; background: #f7f7f7; padding: 1px 4px; border-radius: 3px; font-size: 90%; }
+pre code { background: transparent; padding: 0; }
+ul, ol { padding-left: 24px; }
+li { margin: 4px 0; }
+table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 14px; }
+th, td { border: 1px solid #dddddd; padding: 6px 8px; text-align: left; }
+th { background: #f4f4f4; }
+.next { margin-top: 28px; padding-top: 12px; border-top: 1px solid #eeeeee; display: flex; justify-content: space-between; }
+.next a { text-decoration: none; font-weight: bold; }
+</style>
+</head>
+<body>
+<div class="book">
+<nav class="sidebar">
+<h2>The Rust Book</h2>
+<ol>
+<li><a href="#">Getting Started</a></li>
+<li><a href="#">Programming a Guessing Game</a></li>
+<li><a href="#">Common Programming Concepts</a></li>
+<li><a href="#">Understanding Ownership</a></li>
+<li><a href="#">Using Structs</a></li>
+<li><a href="#">Enums and Pattern Matching</a></li>
+<li><a href="#">Managing Growing Projects</a></li>
+<li><a href="#">Common Collections</a></li>
+<li><a href="#">Error Handling</a></li>
+<li><a href="#">Generic Types and Traits</a></li>
+<li><a href="#">Writing Automated Tests</a></li>
+<li><a href="#">Smart Pointers</a></li>
+<li><a href="#">Concurrency</a></li>
+</ol>
+</nav>
+<main class="chapter">
+<h1>Understanding Ownership</h1>
+<p>Ownership is a set of rules that govern how Rust manages memory. Some languages use a garbage collector, while others require explicit allocation and freeing. Rust uses a third approach: memory is managed through a system of ownership with a set of rules the compiler checks at compile time.</p>
+
+<h2>Ownership Rules</h2>
+<blockquote>
+<ul>
+<li>Each value in Rust has an <em>owner</em>.</li>
+<li>There can only be one owner at a time.</li>
+<li>When the owner goes out of scope, the value will be dropped.</li>
+</ul>
+</blockquote>
+<p>Because variables go out of scope at the closing brace of their block, memory is returned automatically when the owner leaves scope. This prevents leaks and use-after-free errors without runtime overhead.</p>
+
+<h2>The String Type</h2>
+<p>To illustrate the rules, we use a type that is more complex than the primitive types: <code>String</code>. This type manages data allocated on the heap and can store an amount of text that is unknown to us at compile time.</p>
+<pre><code>fn main() {
+    let mut s = String::from("hello");
+    s.push_str(", world!");
+    println!("{}", s);
+}</code></pre>
+<p>The string literal is immutable and fixed in size, while <code>String::from</code> allocates memory on the heap. Rust frees that memory automatically when the variable that owns it goes out of scope.</p>
+
+<h2>Variables and Data Interacting with Move</h2>
+<p>When a <code>String</code> is assigned to another variable, the data is moved rather than copied. The original variable is no longer valid and cannot be used afterwards.</p>
+<pre><code>let s1 = String::from("hello");
+let s2 = s1;
+// println!("{}", s1); // error: value borrowed here after move
+println!("{}", s2);</code></pre>
+<p>This avoids double-free errors: only one variable owns the heap buffer at any moment. If you do want to copy the heap data, use the <code>clone</code> method.</p>
+
+<h2>References and Borrowing</h2>
+<p>A reference lets you refer to a value without taking ownership of it. References are immutable by default. Mutable references are allowed, but only one mutable reference to a particular piece of data is allowed in a scope at a time.</p>
+<table>
+<tr><th>Concept</th><th>Syntax</th><th>Example</th></tr>
+<tr><td>Shared reference</td><td><code>&amp;T</code></td><td><code>let r = &amp;s;</code></td></tr>
+<tr><td>Mutable reference</td><td><code>&amp;mut T</code></td><td><code>let r = &amp;mut s;</code></td></tr>
+<tr><td>Dereference</td><td><code>*r</code></td><td><code>println!("{}", *r);</code></td></tr>
+</table>
+<p>At any given time, you can have either one mutable reference or any number of immutable references. References must always be valid. These rules are checked by the borrow checker.</p>
+
+<h3>Slice Type</h3>
+<p>A slice lets you reference a contiguous sequence of elements in a collection without taking ownership. Slices are useful for functions that operate on parts of a string, such as a word finder.</p>
+<pre><code>fn first_word(s: &amp;str) -&gt; &amp;str {
+    let bytes = s.as_bytes();
+    for (i, &amp;item) in bytes.iter().enumerate() {
+        if item == b' ' {
+            return &amp;s[0..i];
+        }
+    }
+    &amp;s[..]
+}</code></pre>
+
+<h2>Summary</h2>
+<p>Ownership, borrowing, and slices ensure memory safety in Rust programs at compile time. Rust gives you control over memory usage without needing to write and debug extra code like manual allocation and freeing.</p>
+<div class="next">
+<a href="#">← Structs</a>
+<a href="#">Enums and Pattern Matching →</a>
+</div>
+</main>
+</div>
+</body>
+</html>

@@ -302,6 +302,64 @@ document.getElementById('u').textContent = location.pathname;\
 }
 
 #[test]
+fn js_document_title_syncs_dom_getter_and_history() {
+    let titled = "<!DOCTYPE html><html><head><title>Old</title></head><body>\
+<p id='x'>pre</p><script>\
+document.title = 'JS Title';\
+document.getElementById('x').textContent = document.title;\
+</script></body></html>";
+    let untitled = "<!DOCTYPE html><body><p id='y'>pre</p><script>\
+document.title = 'Made Title';\
+document.getElementById('y').textContent = document.title;\
+</script></body>";
+    let server = TestServer::start(move |request| match request.path() {
+        "/titled" => TestResponse::html(titled),
+        "/untitled" => TestResponse::html(untitled),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let events = engine.navigate(server.url("/titled"), None);
+    assert_eq!(engine.title(), "JS Title");
+    let last_title = events.iter().rev().find_map(|event| match event {
+        EngineToUi::TitleChanged { title, .. } => Some(title.clone()),
+        _ => None,
+    });
+    assert_eq!(last_title.as_deref(), Some("JS Title"));
+    let dom_html = engine.dump_dom();
+    assert!(dom_html.contains("<title>JS Title</title>"), "{dom_html}");
+    let title_node = engine
+        .dom()
+        .descendants(NodeId::ROOT)
+        .into_iter()
+        .find(|node| engine.dom().tag_name(*node) == Some("title"))
+        .unwrap();
+    assert_eq!(engine.dom().text_content(title_node), "JS Title");
+    let x = engine.dom().get_element_by_id("x").unwrap();
+    assert_eq!(engine.dom().text_content(x), "JS Title");
+    let snapshot = engine.snapshot();
+    assert_eq!(
+        snapshot.history_stack[snapshot.history_index].title,
+        "JS Title"
+    );
+    assert!(last_frame(&events).is_some());
+
+    // A document without <title> gets a new <title> under <head>.
+    let _ = engine.navigate(server.url("/untitled"), None);
+    assert_eq!(engine.title(), "Made Title");
+    let dom_html = engine.dump_dom();
+    assert!(dom_html.contains("<title>Made Title</title>"), "{dom_html}");
+    let title_node = engine
+        .dom()
+        .descendants(NodeId::ROOT)
+        .into_iter()
+        .find(|node| engine.dom().tag_name(*node) == Some("title"))
+        .unwrap();
+    assert_eq!(engine.dom().text_content(title_node), "Made Title");
+    let y = engine.dom().get_element_by_id("y").unwrap();
+    assert_eq!(engine.dom().text_content(y), "Made Title");
+}
+
+#[test]
 fn js_keyboard_and_worker_smoke() {
     // A JS keydown listener sees keyboard events dispatched by the engine.
     let html = "<!doctype html><title>Keys</title><p id='k'>none</p><input id='in'><script>\

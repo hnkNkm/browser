@@ -595,6 +595,26 @@ fn textarea_title_rcdata_and_pre_newline() {
 }
 
 #[test]
+fn raw_text_end_tag_lookalike_with_multibyte_tail_does_not_panic() {
+    // A `</` followed by multibyte text must be compared as bytes, never by
+    // slicing a fixed `end_tag.len()` UTF-8 byte window out of the input.
+    let style = parse_document("<style></日本語");
+    assert_eq!(text_of(&style, "style"), "</日本語");
+    let title = parse_document("<title></あい");
+    assert_eq!(text_of(&title, "title"), "</あい");
+    let textarea = parse_document("<textarea></あいう");
+    assert_eq!(text_of(&textarea, "textarea"), "</あいう");
+    let script = parse_document("<script></😀😀");
+    assert_eq!(text_of(&script, "script"), "</😀😀");
+    // Real end tags still close raw text and RCDATA.
+    let closed = parse_document("<style>p{}</style><title>T</title><p>ok</p>");
+    assert_eq!(text_of(&closed, "style"), "p{}");
+    assert_eq!(text_of(&closed, "title"), "T");
+    let p = find_tag(&closed, NodeId::ROOT, "p").unwrap_or(NodeId::ROOT);
+    assert_eq!(closed.text_content(p), "ok");
+}
+
+#[test]
 fn html_and_body_attributes_and_repeated_tags() {
     let dom = parse_document(
         "<!DOCTYPE html><html lang=en><head></head><body class=a><p>1</p><body class=b id=body2><html dir=rtl><p>2</p></body></html>",
