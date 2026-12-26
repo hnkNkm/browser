@@ -884,6 +884,20 @@ fn svg_text_renders_with_system_fonts() {
         dark > 40,
         "wordmark-style SVG <text> rendered no visible glyph pixels: {dark}"
     );
+
+    // Engine injects the computed CSS color into the root style attribute;
+    // currentColor text must resolve that color rather than defaulting black.
+    let colored = br##"<svg xmlns="http://www.w3.org/2000/svg" width="140" height="48" viewBox="0 0 1000 400" style="aspect-ratio:969.97 / 347.19;color:#dc1f3a"><text x="0" y="350" textLength="1000" lengthAdjust="spacingAndGlyphs" font-size="404" fill="currentColor">BLOOD</text></svg>"##;
+    let image = decode_svg(colored, None, None).unwrap();
+    let red = image
+        .pixels
+        .chunks_exact(4)
+        .filter(|p| p[0] > 160 && p[1] < 80 && p[2] < 100 && p[3] > 200)
+        .count();
+    assert!(
+        red > 40,
+        "SVG currentColor text did not inherit root style color: {red} red pixels"
+    );
 }
 
 #[cfg(feature = "svg")]

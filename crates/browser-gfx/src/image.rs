@@ -229,6 +229,254 @@ fn configure_svg_font_families(db: &mut resvg::usvg::fontdb::Database) {
     }
 }
 
+/// Reorder root `<svg style="...">` declarations so `color` appears first.
+///
+/// usvg uses simplecss, which stops parsing an entire `style` attribute on
+/// unsupported slash values such as `aspect-ratio: 16 / 9`. The browser
+/// injects the computed CSS color into that attribute, so a preceding
+/// `aspect-ratio` declaration would otherwise hide `color` and make
+/// `fill="currentColor"` fall back to black.
+#[cfg(feature = "svg")]
+fn reorder_svg_root_color(bytes: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let (tag_start, tag_end) = find_svg_root_tag(text)?;
+    let tag = &text[tag_start..=tag_end];
+    let (rel_start, rel_end) = find_style_attr_range(tag)?;
+    let style = &tag[rel_start..rel_end];
+    let declarations: Vec<&str> = split_style_declarations(style)
+        .into_iter()
+        .map(str::trim)
+        .filter(|declaration| !declaration.is_empty())
+        .collect();
+    let first_color = declarations.iter().position(|declaration| {
+        declaration
+            .split_once(':')
+            .map(|(name, _)| name.trim())
+            .is_some_and(|name| name.eq_ignore_ascii_case("color"))
+    })?;
+    // Only rewrite when a declaration before the first `color` contains a
+    // top-level slash, which makes simplecss stop parsing the attribute and
+    // silently drop `color` and everything after it.
+    if !declarations[..first_color]
+        .iter()
+        .any(|declaration| declaration_has_top_level_slash(declaration))
+    {
+        return None;
+    }
+    let mut colors: Vec<&str> = Vec::new();
+    let mut others: Vec<&str> = Vec::new();
+    for declaration in declarations {
+        let name = declaration
+            .split_once(':')
+            .map(|(name, _)| name.trim())
+            .unwrap_or("");
+        if name.eq_ignore_ascii_case("color") {
+            colors.push(declaration);
+        } else {
+            others.push(declaration);
+        }
+    }
+    let mut new_style = String::with_capacity(style.len() + 8);
+    for declaration in colors.into_iter().chain(others) {
+        if !new_style.is_empty() {
+            new_style.push(';');
+        }
+        new_style.push_str(declaration);
+    }
+    let abs_start = tag_start + rel_start;
+    let abs_end = tag_start + rel_end;
+    let mut out = String::with_capacity(text.len() + new_style.len());
+    out.push_str(&text[..abs_start]);
+    out.push_str(&new_style);
+    out.push_str(&text[abs_end..]);
+    Some(out.into_bytes())
+}
+
+#[cfg(feature = "svg")]
+fn find_svg_root_tag(text: &str) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let rel = bytes[pos..].iter().position(|&b| b == b'<')?;
+        let start = pos + rel;
+        let rest = &text[start..];
+        if rest.starts_with("<?") {
+            let end = text[start + 2..].find("?>")?;
+            pos = start + 2 + end + 2;
+            continue;
+        }
+        if rest.starts_with("<!--") {
+            let end = text[start + 4..].find("-->")?;
+            pos = start + 4 + end + 3;
+            continue;
+        }
+        if rest.starts_with("<!") {
+            let end = text[start + 2..].find('>')?;
+            pos = start + 2 + end + 1;
+            continue;
+        }
+        let mut p = start + 1;
+        if p < bytes.len() && bytes[p] == b'/' {
+            pos = p + 1;
+            continue;
+        }
+        let name_start = p;
+        while p < bytes.len() && !matches!(bytes[p], b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>') {
+            p += 1;
+        }
+        let name = &text[name_start..p];
+        let local = name.rsplit(':').next().unwrap_or(name);
+        if local.eq_ignore_ascii_case("svg") {
+            let end = find_tag_end(text, start)?;
+            return Some((start, end));
+        }
+        pos = find_tag_end(text, start).map_or(start + 1, |end| end + 1);
+    }
+    None
+}
+
+#[cfg(feature = "svg")]
+fn find_tag_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(feature = "svg")]
+fn find_style_attr_range(tag: &str) -> Option<(usize, usize)> {
+    let bytes = tag.as_bytes();
+    let mut i = 1usize;
+    while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>') {
+        i += 1;
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' || bytes[i] == b'/' {
+            return None;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !matches!(bytes[i], b'=' | b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
+        {
+            i += 1;
+        }
+        let name = &tag[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            let value_start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            let value_end = i;
+            if name.eq_ignore_ascii_case("style") {
+                return Some((value_start, value_end));
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else {
+            while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b'>') {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+#[cfg(feature = "svg")]
+fn declaration_has_top_level_slash(declaration: &str) -> bool {
+    let bytes = declaration.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b'/' if depth == 0 => return true,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(feature = "svg")]
+fn split_style_declarations(style: &str) -> Vec<&str> {
+    let bytes = style.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b';' if depth == 0 => {
+                    out.push(&style[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    out.push(&style[start..]);
+    out
+}
+
 /// Rasterize SVG bytes to straight RGBA8.
 ///
 /// The intrinsic SVG size is used unless `max_width`/`max_height` require
@@ -254,7 +502,12 @@ pub fn decode_svg(
     // embedded `data:` images remain supported by the default data resolver.
     resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
     resolvers.font = &font_resolver;
-    let tree = resvg::usvg::Tree::from_data(bytes, &options, &resolvers)
+    let reordered = reorder_svg_root_color(bytes);
+    let input: &[u8] = match &reordered {
+        Some(reordered) => reordered,
+        None => bytes,
+    };
+    let tree = resvg::usvg::Tree::from_data(input, &options, &resolvers)
         .map_err(|e| GfxError::Decode(e.to_string()))?;
     let size = tree.size();
     let intrinsic_w = size.width();

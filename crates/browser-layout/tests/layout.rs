@@ -1878,6 +1878,41 @@ fn grid_minmax_fixed_max_grows_with_free_space() {
 }
 
 #[test]
+fn grid_auto_column_fits_container_and_uses_min_content_base() {
+    let f = html_doc(
+        r#"<div id="card"><div id="lead"></div><h3 id="heading">A long card heading that should wrap instead of widening the grid column</h3></div><div id="g"><div id="auto">A very long auto track item that should not push the grid past its container</div><div id="fr"></div></div>"#,
+        r#"
+        #card { display: grid; width: 300px; box-sizing: border-box; padding: 0 20px; }
+        #lead { display: flex; height: 12px; }
+        #heading { margin: 0; font-size: 16px; }
+        #g { display: grid; width: 300px; grid-template-columns: auto 1fr; }
+        #auto, #fr { height: 10px; }
+        "#,
+        500.0,
+        400.0,
+    );
+    let card = rect_of(&f, "card");
+    let lead = rect_of(&f, "lead");
+    let heading = rect_of(&f, "heading");
+    approx(card.width, 300.0);
+    approx(lead.width, 260.0);
+    approx(heading.width, 260.0);
+    let auto = rect_of(&f, "auto");
+    let fr = rect_of(&f, "fr");
+    approx(auto.x, 0.0);
+    approx(auto.width, 300.0);
+    approx(fr.x, 300.0);
+    approx(fr.width, 0.0);
+    assert!(
+        heading.right() <= 300.5 && auto.right() <= 300.5 && fr.right() <= 300.5,
+        "auto grid tracks must not overflow their container: heading={:?} auto={:?} fr={:?}",
+        heading,
+        auto,
+        fr
+    );
+}
+
+#[test]
 fn aspect_ratio_sizes_blocks_and_replaced_elements() {
     let f = html_doc(
         r#"<div id="a"></div><div id="b"></div><div id="c"></div><img id="i" src="x"><img id="j" src="x">"#,

@@ -15,13 +15,21 @@ use crate::util::{edges_px, is_out_of_flow, resolve_len, used_border};
 struct TrackSize {
     base: f32,
     fr: Option<f32>,
-    auto: bool,
+    auto_min: bool,
+    auto_max: bool,
     max: Option<f32>,
+    /// Max-content growth limit for tracks with an `auto` max sizing
+    /// function. Used before `fr` resolution and for auto stretching.
+    auto_limit: f32,
 }
 
 impl TrackSize {
     fn fixed(&self) -> bool {
-        !self.auto && self.fr.is_none()
+        !self.auto_min && !self.auto_max && self.fr.is_none()
+    }
+
+    fn auto(&self) -> bool {
+        self.auto_min || self.auto_max
     }
 }
 
@@ -97,26 +105,34 @@ fn resolve_track(track: &GridTrack, avail: f32) -> TrackSize {
         GridTrack::Px(v) => TrackSize {
             base: v.max(0.0),
             fr: None,
-            auto: false,
+            auto_min: false,
+            auto_max: false,
             max: None,
+            auto_limit: 0.0,
         },
         GridTrack::Percent(p) => TrackSize {
             base: (p * avail / 100.0).max(0.0),
             fr: None,
-            auto: false,
+            auto_min: false,
+            auto_max: false,
             max: None,
+            auto_limit: 0.0,
         },
         GridTrack::Fr(f) => TrackSize {
             base: 0.0,
             fr: Some(f.max(0.0)),
-            auto: false,
+            auto_min: false,
+            auto_max: false,
             max: None,
+            auto_limit: 0.0,
         },
         GridTrack::Auto | GridTrack::MinContent | GridTrack::MaxContent => TrackSize {
             base: 0.0,
             fr: None,
-            auto: true,
+            auto_min: true,
+            auto_max: true,
             max: None,
+            auto_limit: 0.0,
         },
         GridTrack::MinMax(min, max) => {
             let mut ts = TrackSize::default();
@@ -128,9 +144,13 @@ fn resolve_track(track: &GridTrack, avail: f32) -> TrackSize {
             } else if let GridTrack::MinMax(_, _) = **min {
                 let inner = resolve_track(min, avail);
                 ts.base = inner.base;
-                ts.auto = inner.auto;
+                ts.fr = inner.fr;
+                ts.auto_min = inner.auto_min;
+                ts.auto_max = inner.auto_max;
+                ts.max = inner.max;
+                ts.auto_limit = inner.auto_limit;
             } else {
-                ts.auto = true;
+                ts.auto_min = true;
             }
             // Max sizing.
             if let Some(m) = resolve_len(max) {
@@ -143,15 +163,17 @@ fn resolve_track(track: &GridTrack, avail: f32) -> TrackSize {
                 GridTrack::Auto | GridTrack::MinContent | GridTrack::MaxContent
             ) && ts.fr.is_none()
             {
-                ts.auto = true;
+                ts.auto_max = true;
             }
             ts
         }
         GridTrack::Repeat { .. } => TrackSize {
             base: 0.0,
             fr: Some(1.0),
-            auto: false,
+            auto_min: false,
+            auto_max: false,
             max: None,
+            auto_limit: 0.0,
         },
     }
 }
@@ -532,8 +554,8 @@ impl<'a> LayoutState<'a> {
 
         // Pre-compute item intrinsic widths for auto column sizing. Skip the
         // expensive intrinsic traversal entirely when no track is auto.
-        let has_auto_cols = col_sizes.iter().any(|t| t.auto);
-        let mut item_intrinsic_w: Vec<f32> = Vec::new();
+        let has_auto_cols = col_sizes.iter().any(|t| t.auto());
+        let mut item_intrinsic_w: Vec<(f32, f32)> = Vec::new();
         if has_auto_cols {
             item_intrinsic_w.reserve(grid_items.len());
             for it in &grid_items {
@@ -542,7 +564,7 @@ impl<'a> LayoutState<'a> {
                 let pad = edges_px(cs.padding(), cw);
                 let border = used_border(&cs);
                 let leaf = self.leaf_size_for_cb(it.box_id, &cs, ch_def);
-                let (_, max_c) = if leaf.is_some() {
+                let (min_c, max_c) = if leaf.is_some() {
                     (0.0, 0.0)
                 } else {
                     self.intrinsic_width(it.box_id)
@@ -556,10 +578,14 @@ impl<'a> LayoutState<'a> {
                         w + pad.horizontal() + border.horizontal() + margins.horizontal()
                     }
                 });
-                item_intrinsic_w.push(w_def.unwrap_or(leaf_w.max(max_c) + extra));
+                let min_contrib = w_def.unwrap_or(leaf_w.max(min_c) + extra);
+                let max_contrib = w_def.unwrap_or(leaf_w.max(max_c) + extra);
+                item_intrinsic_w.push((min_contrib, max_contrib));
             }
 
-            // Auto column sizing from item max-content contributions.
+            // Auto minimum sizing: base sizes start from min-content
+            // contributions so auto tracks never overflow their container
+            // just because a child's max-content is wider.
             for (idx, it) in grid_items.iter().enumerate() {
                 let c0 = it.col.min(num_cols.saturating_sub(1));
                 let c1 = (it.col + it.colspan).min(num_cols);
@@ -568,14 +594,14 @@ impl<'a> LayoutState<'a> {
                 }
                 let spanned_gaps = col_gap * (c1 - c0 - 1) as f32;
                 let fixed_sum: f32 = (c0..c1)
-                    .filter(|&c| col_sizes[c].fixed())
+                    .filter(|&c| !col_sizes[c].auto_min && col_sizes[c].fr.is_none())
                     .map(|c| col_sizes[c].base)
                     .sum();
-                let auto_tracks: Vec<usize> = (c0..c1).filter(|&c| col_sizes[c].auto).collect();
+                let auto_tracks: Vec<usize> = (c0..c1).filter(|&c| col_sizes[c].auto_min).collect();
                 if auto_tracks.is_empty() {
                     continue;
                 }
-                let contribution = (item_intrinsic_w[idx] - fixed_sum - spanned_gaps).max(0.0);
+                let contribution = (item_intrinsic_w[idx].0 - fixed_sum - spanned_gaps).max(0.0);
                 let share = contribution / auto_tracks.len() as f32;
                 for c in auto_tracks {
                     let ts = &mut col_sizes[c];
@@ -586,19 +612,60 @@ impl<'a> LayoutState<'a> {
                     ts.base = new_base;
                 }
             }
+
+            // Auto maximum sizing: record max-content growth limits for
+            // tracks whose max sizing function is auto.
+            for (idx, it) in grid_items.iter().enumerate() {
+                let c0 = it.col.min(num_cols.saturating_sub(1));
+                let c1 = (it.col + it.colspan).min(num_cols);
+                if c1 <= c0 {
+                    continue;
+                }
+                let spanned_gaps = col_gap * (c1 - c0 - 1) as f32;
+                let fixed_sum: f32 = (c0..c1)
+                    .filter(|&c| !col_sizes[c].auto_max && col_sizes[c].fr.is_none())
+                    .map(|c| col_sizes[c].base)
+                    .sum();
+                let auto_tracks: Vec<usize> = (c0..c1).filter(|&c| col_sizes[c].auto_max).collect();
+                if auto_tracks.is_empty() {
+                    continue;
+                }
+                let contribution = (item_intrinsic_w[idx].1 - fixed_sum - spanned_gaps).max(0.0);
+                let share = contribution / auto_tracks.len() as f32;
+                for c in auto_tracks {
+                    let ts = &mut col_sizes[c];
+                    let mut limit = ts.auto_limit.max(share);
+                    if let Some(max) = ts.max {
+                        limit = limit.min(max);
+                    }
+                    ts.auto_limit = limit;
+                }
+            }
+            for ts in &mut col_sizes {
+                if ts.auto_max {
+                    ts.auto_limit = ts.auto_limit.max(ts.base);
+                }
+            }
         }
 
-        // Maximize tracks with fixed growth limits (`minmax(min, fixed-max)`)
-        // and stretch auto tracks; flexible tracks then take the remainder.
+        // Maximize tracks with growth limits (`minmax(min, fixed-max)` and
+        // auto tracks up to max-content), then stretch auto tracks if no
+        // flexible tracks remain; flexible tracks take the rest.
         let gaps_total = col_gap * num_cols.saturating_sub(1) as f32;
         let base_total: f32 = col_sizes.iter().map(|t| t.base).sum::<f32>() + gaps_total;
         let free = (cw - base_total).max(0.0);
         let fr_sum: f32 = col_sizes.iter().filter_map(|t| t.fr).sum();
         let mut col_widths: Vec<f32> = col_sizes.iter().map(|t| t.base).collect();
         if free > 0.0 {
-            grow_tracks(&col_sizes, &mut col_widths, free, fr_sum == 0.0);
+            grow_tracks(&col_sizes, &mut col_widths, free);
         }
-        if fr_sum > 0.0 {
+        if fr_sum == 0.0 {
+            let used: f32 = col_widths.iter().sum::<f32>() + gaps_total;
+            let remaining = (cw - used).max(0.0);
+            if remaining > 0.0 {
+                stretch_auto_tracks(&col_sizes, &mut col_widths, remaining);
+            }
+        } else {
             let non_fr_total: f32 = col_sizes
                 .iter()
                 .enumerate()
@@ -709,7 +776,7 @@ impl<'a> LayoutState<'a> {
                 .map(|r| row_sizes[r].base)
                 .sum();
             let auto_rows: Vec<usize> = (r0..r1)
-                .filter(|&r| row_sizes[r].auto || (row_sizes[r].fr.is_some() && ch_def.is_none()))
+                .filter(|&r| row_sizes[r].auto() || (row_sizes[r].fr.is_some() && ch_def.is_none()))
                 .collect();
             if auto_rows.is_empty() {
                 continue;
@@ -736,7 +803,7 @@ impl<'a> LayoutState<'a> {
             let row_base_total = row_heights.iter().sum::<f32>() + row_gaps_total;
             let row_free = (ch - row_base_total).max(0.0);
             if row_free > 0.0 {
-                grow_tracks(&row_sizes, &mut row_heights, row_free, false);
+                grow_tracks(&row_sizes, &mut row_heights, row_free);
             }
             if row_fr_sum > 0.0 {
                 let non_fr_total: f32 = row_sizes
@@ -864,36 +931,40 @@ fn find_grid_area(
     found
 }
 
-/// Maximize track base sizes with free space, freezing tracks at their max.
-/// Auto tracks are included (uncapped unless they carry a max) when
-/// `include_auto` is true; flexible tracks are resolved separately.
-fn grow_tracks(tracks: &[TrackSize], widths: &mut [f32], free: f32, include_auto: bool) {
+/// Maximize track base sizes with free space, freezing tracks at their growth
+/// limit (`max` for fixed maxima, max-content limit for auto maxima).
+fn grow_tracks(tracks: &[TrackSize], widths: &mut [f32], free: f32) {
     let mut remaining = free.max(0.0);
     if remaining <= 0.0 {
         return;
     }
+    let growth_cap = |t: &TrackSize| -> Option<f32> {
+        if t.fr.is_some() {
+            None
+        } else if t.auto_max {
+            Some(t.auto_limit)
+        } else {
+            t.max
+        }
+    };
     let mut active: Vec<usize> = Vec::new();
     for (i, t) in tracks.iter().enumerate() {
-        if t.fr.is_some() || i >= widths.len() {
+        if i >= widths.len() {
             continue;
         }
-        let growable = t.max.is_some() || (include_auto && t.auto);
-        if !growable {
+        let Some(cap) = growth_cap(t) else {
             continue;
+        };
+        if widths[i] < cap - 0.001 {
+            active.push(i);
         }
-        if let Some(max) = t.max {
-            if widths[i] >= max - 0.001 {
-                continue;
-            }
-        }
-        active.push(i);
     }
     while remaining > 0.001 && !active.is_empty() {
         let share = remaining / active.len() as f32;
         let mut consumed = 0.0f32;
         let mut next = Vec::new();
         for &i in &active {
-            let cap = tracks[i].max.unwrap_or(f32::INFINITY);
+            let cap = growth_cap(&tracks[i]).unwrap_or(f32::INFINITY);
             let room = (cap - widths[i]).max(0.0);
             let add = share.min(room);
             if add > 0.0 {
@@ -909,6 +980,24 @@ fn grow_tracks(tracks: &[TrackSize], widths: &mut [f32], free: f32, include_auto
         }
         remaining -= consumed;
         active = next;
+    }
+}
+
+/// Stretch auto-max tracks equally into remaining free space (CSS grid's
+/// default `justify-content: normal` behavior when no flexible tracks exist).
+fn stretch_auto_tracks(tracks: &[TrackSize], widths: &mut [f32], remaining: f32) {
+    let active: Vec<usize> = tracks
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| *i < widths.len() && t.auto_max && t.fr.is_none())
+        .map(|(i, _)| i)
+        .collect();
+    if active.is_empty() || remaining <= 0.0 {
+        return;
+    }
+    let share = remaining / active.len() as f32;
+    for i in active {
+        widths[i] += share;
     }
 }
 

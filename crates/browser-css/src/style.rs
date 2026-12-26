@@ -45,7 +45,8 @@
 //! A Blocker rule written `display: none !important` therefore beats both
 //! normal and `!important` author `display` declarations.
 
-use std::sync::{Arc, LazyLock};
+use std::cell::RefCell;
+use std::sync::{Arc, LazyLock, Weak};
 
 use browser_common::{BorderRadii, Color, EdgeSizes, MemoryUsage, NodeId};
 use browser_dom::DomTree;
@@ -54,9 +55,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::media::MediaContext;
 use crate::parser::{Declaration, MAX_RULES, Origin, PropertyRegistration, StyleRule, StyleSheet};
 use crate::selector::{
-    ComplexSelector, MatchState, SelectorKey, Specificity, complex_selector_uses_has,
-    complex_selector_uses_hover, matches_complex_ignoring_pseudo_element_state,
-    matches_complex_state,
+    ComplexSelector, CompoundSelector, MatchState, PseudoClass, Specificity, TypeSelector,
+    complex_selector_uses_has, complex_selector_uses_hover,
+    matches_complex_ignoring_pseudo_element_state, matches_complex_state,
 };
 use crate::tokenizer::Token;
 use crate::values::{LengthValue, ResolveContext, trim_ws};
@@ -791,16 +792,25 @@ impl CustomProps {
         if std::ptr::eq(self, other) {
             return true;
         }
-        if self
-            .parent
-            .as_ref()
-            .zip(other.parent.as_ref())
-            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
-            && self.overrides == other.overrides
-        {
+        // Fast path for independently recomputed but structurally identical
+        // chains (the common case for style-tree equality after hover/resize).
+        let mut a = Some(self);
+        let mut b = Some(other);
+        while let (Some(na), Some(nb)) = (a, b) {
+            if std::ptr::eq(na, nb) {
+                return true;
+            }
+            if na.overrides != nb.overrides {
+                break;
+            }
+            a = na.parent.as_deref();
+            b = nb.parent.as_deref();
+        }
+        if a.is_none() && b.is_none() {
             return true;
         }
-        // Compare every key that can possibly exist in either chain.
+        // Different representations can still resolve to the same effective
+        // values; compare every key that can exist in either chain.
         for node in self.ancestors() {
             for name in node.overrides.keys() {
                 if self.get(name) != other.get(name) {
@@ -832,6 +842,58 @@ impl PartialEq for CustomProps {
     fn eq(&self, other: &Self) -> bool {
         self.effective_eq(other)
     }
+}
+
+struct CustomEqCacheEntry {
+    a: Weak<CustomProps>,
+    b: Weak<CustomProps>,
+    equal: bool,
+}
+
+thread_local! {
+    /// Repeated style-tree equality checks compare the same old/new custom
+    /// property `Arc` pairs once per DOM node. Cache the verified result by
+    /// weak pointer identity (weak refs prevent stale pointer-reuse hits and
+    /// avoid retaining old style trees).
+    static CUSTOM_EQ_CACHE: RefCell<Vec<CustomEqCacheEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+fn custom_props_arc_eq(a: &Arc<CustomProps>, b: &Arc<CustomProps>) -> bool {
+    if Arc::ptr_eq(a, b) {
+        return true;
+    }
+    let a_ptr = Arc::as_ptr(a) as usize;
+    let b_ptr = Arc::as_ptr(b) as usize;
+    let cached = CUSTOM_EQ_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        for entry in cache.iter() {
+            if let (Some(ea), Some(eb)) = (entry.a.upgrade(), entry.b.upgrade()) {
+                if Arc::as_ptr(&ea) as usize == a_ptr && Arc::as_ptr(&eb) as usize == b_ptr {
+                    return Some(entry.equal);
+                }
+            }
+        }
+        None
+    });
+    if let Some(equal) = cached {
+        return equal;
+    }
+    let equal = **a == **b;
+    CUSTOM_EQ_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.len() >= 1024 {
+            cache.retain(|entry| entry.a.strong_count() > 0 && entry.b.strong_count() > 0);
+            if cache.len() >= 1024 {
+                cache.clear();
+            }
+        }
+        cache.push(CustomEqCacheEntry {
+            a: Arc::downgrade(a),
+            b: Arc::downgrade(b),
+            equal,
+        });
+    });
+    equal
 }
 
 /// Inherited style group (shared via `Arc` whenever unchanged from parent).
@@ -867,8 +929,7 @@ static EMPTY_CUSTOM_PROPS: LazyLock<Arc<CustomProps>> =
 
 impl PartialEq for InheritedStyle {
     fn eq(&self, other: &Self) -> bool {
-        let custom_eq = Arc::ptr_eq(&self.custom_props, &other.custom_props)
-            || self.custom_props == other.custom_props;
+        let custom_eq = custom_props_arc_eq(&self.custom_props, &other.custom_props);
         custom_eq
             && self.color == other.color
             && self.font_family == other.font_family
@@ -1497,6 +1558,87 @@ struct Candidate {
     rule: usize,
     selector: usize,
     pseudo: Option<PseudoElement>,
+    id: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum RuleBucketKey {
+    Id(String),
+    Class(String),
+    Tag(String),
+    Attr(String),
+    Root,
+    Universal,
+}
+
+fn compound_bucket_keys(
+    compound: &CompoundSelector,
+    out: &mut Vec<RuleBucketKey>,
+    depth: u32,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    if let Some(id) = &compound.id {
+        out.push(RuleBucketKey::Id(id.clone()));
+        return true;
+    }
+    if let Some(class) = compound.classes.first() {
+        out.push(RuleBucketKey::Class(class.clone()));
+        return true;
+    }
+    if let Some(TypeSelector::Tag(tag)) = &compound.type_selector {
+        out.push(RuleBucketKey::Tag(tag.to_ascii_lowercase()));
+        return true;
+    }
+    if let Some(attr) = compound.attrs.first() {
+        out.push(RuleBucketKey::Attr(attr.name.to_ascii_lowercase()));
+        return true;
+    }
+    for pseudo in &compound.pseudos {
+        match pseudo {
+            PseudoClass::Root => {
+                out.push(RuleBucketKey::Root);
+                return true;
+            }
+            PseudoClass::Is(list) | PseudoClass::Where(list) => {
+                let mut inner_keys = Vec::new();
+                let mut narrow = !list.selectors.is_empty();
+                for selector in &list.selectors {
+                    let Some(last) = selector.compounds.last() else {
+                        narrow = false;
+                        break;
+                    };
+                    let mut keys = Vec::new();
+                    if !compound_bucket_keys(last, &mut keys, depth + 1) {
+                        narrow = false;
+                        break;
+                    }
+                    inner_keys.extend(keys);
+                }
+                if narrow && !inner_keys.is_empty() {
+                    out.extend(inner_keys);
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn selector_bucket_keys(selector: &ComplexSelector) -> Vec<RuleBucketKey> {
+    let mut keys = Vec::new();
+    if let Some(last) = selector.compounds.last() {
+        if !compound_bucket_keys(last, &mut keys, 0) {
+            keys.push(RuleBucketKey::Universal);
+        }
+    } else {
+        keys.push(RuleBucketKey::Universal);
+    }
+    keys.sort();
+    keys.dedup();
+    keys
 }
 
 /// Rules bucketed by their rightmost key for fast candidate lookup.
@@ -1504,6 +1646,8 @@ struct RuleIndex {
     id_map: FxHashMap<String, Vec<Candidate>>,
     class_map: FxHashMap<String, Vec<Candidate>>,
     tag_map: FxHashMap<String, Vec<Candidate>>,
+    attr_map: FxHashMap<String, Vec<Candidate>>,
+    root_map: Vec<Candidate>,
     universal: Vec<Candidate>,
     layer_ranks: FxHashMap<String, usize>,
 }
@@ -1523,9 +1667,12 @@ impl RuleIndex {
             id_map: FxHashMap::default(),
             class_map: FxHashMap::default(),
             tag_map: FxHashMap::default(),
+            attr_map: FxHashMap::default(),
+            root_map: Vec::new(),
             universal: Vec::new(),
             layer_ranks,
         };
+        let mut next_id = 0u32;
         for (sheet_idx, sheet) in sheets.iter().enumerate() {
             for (rule_idx, rule) in sheet.rules.iter().enumerate() {
                 for (sel_idx, sel) in rule.selectors.selectors.iter().enumerate() {
@@ -1534,12 +1681,20 @@ impl RuleIndex {
                         rule: rule_idx,
                         selector: sel_idx,
                         pseudo: sel.pseudo_element,
+                        id: next_id,
                     };
-                    match sel.rightmost_key() {
-                        SelectorKey::Id(id) => idx.id_map.entry(id).or_default().push(cand),
-                        SelectorKey::Class(c) => idx.class_map.entry(c).or_default().push(cand),
-                        SelectorKey::Tag(t) => idx.tag_map.entry(t).or_default().push(cand),
-                        SelectorKey::Universal => idx.universal.push(cand),
+                    next_id = next_id.wrapping_add(1);
+                    for key in selector_bucket_keys(sel) {
+                        match key {
+                            RuleBucketKey::Id(id) => idx.id_map.entry(id).or_default().push(cand),
+                            RuleBucketKey::Class(c) => {
+                                idx.class_map.entry(c).or_default().push(cand)
+                            }
+                            RuleBucketKey::Tag(t) => idx.tag_map.entry(t).or_default().push(cand),
+                            RuleBucketKey::Attr(a) => idx.attr_map.entry(a).or_default().push(cand),
+                            RuleBucketKey::Root => idx.root_map.push(cand),
+                            RuleBucketKey::Universal => idx.universal.push(cand),
+                        }
                     }
                 }
             }
@@ -1643,11 +1798,13 @@ fn insert_decl(
     entries.insert(pos, (priority, value, source_base.map(str::to_string)));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cascade_element(
     dom: &DomTree,
     node: NodeId,
     sheets: &[StyleSheet],
     index: &RuleIndex,
+    media_active: &[Vec<bool>],
     media: &MediaContext,
     containers: &[ContainerInfo],
     match_state: &mut MatchState,
@@ -1682,15 +1839,28 @@ fn cascade_element(
             candidates.extend(list.iter());
         }
     }
+    for attr in &elem.attrs {
+        let name = dom.resolve(attr.name);
+        let list = index.attr_map.get(name).or_else(|| {
+            let lower = name.to_ascii_lowercase();
+            index.attr_map.get(lower.as_str())
+        });
+        if let Some(list) = list {
+            candidates.extend(list.iter());
+        }
+    }
+    if dom.parent(node).is_none_or(|p| !dom.is_element(p)) {
+        candidates.extend(index.root_map.iter());
+    }
     candidates.extend(index.universal.iter());
+    candidates.sort_unstable_by_key(|cand| cand.id);
+    candidates.dedup_by_key(|cand| cand.id);
 
     for cand in candidates {
         let sheet = &sheets[cand.sheet];
         let rule: &StyleRule = &sheet.rules[cand.rule];
-        if let Some(m) = &rule.media {
-            if !m.matches(media) {
-                continue;
-            }
+        if !media_active[cand.sheet][cand.rule] {
+            continue;
         }
         if !rule.container_queries.is_empty()
             && !rule
@@ -2476,6 +2646,16 @@ pub fn compute_styles_with_index_and_container_sizes(
     index: &StyleIndex,
     container_sizes: Option<&ContainerSizeMap>,
 ) -> StyleTree {
+    let rule_media_active: Vec<Vec<bool>> = sheets
+        .iter()
+        .map(|sheet| {
+            sheet
+                .rules
+                .iter()
+                .map(|rule| rule.media.as_ref().is_none_or(|m| m.matches(media)))
+                .collect()
+        })
+        .collect();
     let registrations = PropertyRegistry::from_registrations(index.registrations(), media);
     let mut tree = StyleTree::with_capacity(dom.nodes().len());
     let mut root_font_size = 16.0f32;
@@ -2507,6 +2687,7 @@ pub fn compute_styles_with_index_and_container_sizes(
             node,
             sheets,
             &index.index,
+            &rule_media_active,
             media,
             &containers,
             &mut match_state,

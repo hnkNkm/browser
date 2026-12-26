@@ -273,6 +273,10 @@ fn copy_from_parent(
         "object-fit" => box_m.object_fit = pb.object_fit,
         "text-overflow" => box_m.text_overflow = pb.text_overflow,
         "flex" => *flex = (**pf).clone(),
+        "flex-flow" => {
+            flex.direction = pf.direction;
+            flex.wrap = pf.wrap;
+        }
         "flex-direction" => flex.direction = pf.direction,
         "flex-wrap" => flex.wrap = pf.wrap,
         "justify-content" => flex.justify_content = pf.justify_content,
@@ -289,6 +293,11 @@ fn copy_from_parent(
         }
         "row-gap" => flex.row_gap = pf.row_gap.clone(),
         "column-gap" => flex.column_gap = pf.column_gap.clone(),
+        "grid-template" => {
+            grid.template_columns = pg.template_columns.clone();
+            grid.template_rows = pg.template_rows.clone();
+            grid.template_areas = pg.template_areas.clone();
+        }
         "grid-template-columns" => grid.template_columns = pg.template_columns.clone(),
         "grid-template-rows" => grid.template_rows = pg.template_rows.clone(),
         "grid-template-areas" => grid.template_areas = pg.template_areas.clone(),
@@ -764,6 +773,123 @@ fn parse_grid_template_areas(toks: &[Token]) -> Option<Vec<Vec<Option<String>>>>
         }
     }
     Some(rows)
+}
+
+/// Split a `grid-template` shorthand at its top-level `/`.
+fn split_grid_template_slash(toks: &[Token]) -> Option<(&[Token], Option<&[Token]>)> {
+    let mut depth = 0i32;
+    let mut slash = None;
+    for (i, tok) in toks.iter().enumerate() {
+        match tok {
+            Token::LParen | Token::LBracket | Token::LBrace | Token::Function(_) => depth += 1,
+            Token::RParen | Token::RBracket | Token::RBrace => depth = depth.saturating_sub(1),
+            Token::Delim('/') if depth == 0 => {
+                if slash.is_some() {
+                    return None;
+                }
+                slash = Some(i);
+            }
+            _ => {}
+        }
+    }
+    match slash {
+        Some(i) => Some((&toks[..i], Some(&toks[i + 1..]))),
+        None => Some((toks, None)),
+    }
+}
+
+struct GridTemplateShorthand {
+    rows: Vec<GridTrack>,
+    columns: Vec<GridTrack>,
+    areas: Vec<Vec<Option<String>>>,
+}
+
+/// Parse `grid-template` shorthand: area strings with optional row track
+/// sizes, optionally followed by `/ <column-track-list>`.
+fn parse_grid_template_shorthand(
+    toks: &[Token],
+    ctx: &ResolveContext,
+) -> Option<GridTemplateShorthand> {
+    let toks = trim_ws(toks);
+    if let [Token::Ident(s)] = toks {
+        if s.eq_ignore_ascii_case("none") {
+            return Some(GridTemplateShorthand {
+                rows: Vec::new(),
+                columns: Vec::new(),
+                areas: Vec::new(),
+            });
+        }
+    }
+    let (left, right) = split_grid_template_slash(toks)?;
+    let left_parts = split_whitespace(left);
+    let has_strings = left_parts
+        .iter()
+        .any(|part| matches!(part, [Token::String(_)]));
+    let mut row_tracks: Vec<GridTrack> = Vec::new();
+    let mut areas: Vec<Vec<Option<String>>> = Vec::new();
+    if has_strings {
+        areas = parse_grid_template_areas(left)?;
+        let mut pending: Vec<Token> = Vec::new();
+        let mut seen_string = false;
+        for part in &left_parts {
+            if matches!(part, [Token::String(_)]) {
+                if seen_string {
+                    if pending.is_empty() {
+                        row_tracks.push(GridTrack::Auto);
+                    } else {
+                        let tracks = parse_grid_tracks(&pending, ctx)?;
+                        if tracks.len() != 1 {
+                            return None;
+                        }
+                        row_tracks.push(tracks[0].clone());
+                    }
+                    pending.clear();
+                }
+                seen_string = true;
+            } else if seen_string {
+                if !pending.is_empty() {
+                    pending.push(Token::Whitespace);
+                }
+                pending.extend_from_slice(part);
+            }
+        }
+        if seen_string {
+            if pending.is_empty() {
+                row_tracks.push(GridTrack::Auto);
+            } else {
+                let tracks = parse_grid_tracks(&pending, ctx)?;
+                if tracks.len() != 1 {
+                    return None;
+                }
+                row_tracks.push(tracks[0].clone());
+            }
+        }
+        // Keep row tracks aligned with area rows when a row size is omitted.
+        while row_tracks.len() < areas.len() {
+            row_tracks.push(GridTrack::Auto);
+        }
+        row_tracks.truncate(areas.len());
+    } else {
+        let left_trim = trim_ws(left);
+        if !left_trim.is_empty() {
+            row_tracks = parse_grid_tracks(left_trim, ctx)?;
+        }
+    }
+    let columns = match right {
+        Some(right) => {
+            let right_trim = trim_ws(right);
+            if right_trim.is_empty() {
+                return None;
+            }
+            parse_grid_tracks(right_trim, ctx)?
+        }
+        None => Vec::new(),
+    };
+    Some(GridTemplateShorthand {
+        rows: row_tracks,
+        columns,
+        areas,
+    })
 }
 
 /// Parse one `grid-template-columns/rows` track list.
@@ -1789,6 +1915,75 @@ pub(crate) fn apply_property(
             }
         }
         // ---- flex ----
+        "flex-flow" => {
+            let mut direction = FlexDirection::Row;
+            let mut wrap = FlexWrap::Nowrap;
+            let parts = split_whitespace(value);
+            if parts.is_empty() || parts.len() > 2 {
+                return;
+            }
+            let mut saw_direction = false;
+            let mut saw_wrap = false;
+            for part in parts {
+                let [Token::Ident(s)] = part else {
+                    return;
+                };
+                match s.to_ascii_lowercase().as_str() {
+                    "row" => {
+                        if saw_direction {
+                            return;
+                        }
+                        direction = FlexDirection::Row;
+                        saw_direction = true;
+                    }
+                    "row-reverse" => {
+                        if saw_direction {
+                            return;
+                        }
+                        direction = FlexDirection::RowReverse;
+                        saw_direction = true;
+                    }
+                    "column" => {
+                        if saw_direction {
+                            return;
+                        }
+                        direction = FlexDirection::Column;
+                        saw_direction = true;
+                    }
+                    "column-reverse" => {
+                        if saw_direction {
+                            return;
+                        }
+                        direction = FlexDirection::ColumnReverse;
+                        saw_direction = true;
+                    }
+                    "nowrap" => {
+                        if saw_wrap {
+                            return;
+                        }
+                        wrap = FlexWrap::Nowrap;
+                        saw_wrap = true;
+                    }
+                    "wrap" => {
+                        if saw_wrap {
+                            return;
+                        }
+                        wrap = FlexWrap::Wrap;
+                        saw_wrap = true;
+                    }
+                    "wrap-reverse" => {
+                        if saw_wrap {
+                            return;
+                        }
+                        wrap = FlexWrap::WrapReverse;
+                        saw_wrap = true;
+                    }
+                    _ => return,
+                }
+            }
+            flex.direction = direction;
+            flex.wrap = wrap;
+        }
         "flex-direction" => {
             if let [Token::Ident(s)] = trim_ws(value) {
                 flex.direction = match s.to_ascii_lowercase().as_str() {
@@ -1923,6 +2118,13 @@ pub(crate) fn apply_property(
             }
         }
         // ---- grid ----
+        "grid-template" => {
+            if let Some(template) = parse_grid_template_shorthand(value, ctx) {
+                grid.template_rows = template.rows;
+                grid.template_columns = template.columns;
+                grid.template_areas = template.areas;
+            }
+        }
         "grid-template-columns" => {
             if let Some(tracks) = parse_grid_tracks(value, ctx) {
                 grid.template_columns = tracks;

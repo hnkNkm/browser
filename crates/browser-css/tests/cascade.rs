@@ -690,6 +690,88 @@ fn flex_and_grid_properties() {
 }
 
 #[test]
+fn flex_flow_shorthand_sets_and_resets_direction_and_wrap() {
+    let (mut dom, _, body) = make_dom();
+    let a = add(&mut dom, body, "div", &[("id", "a")]);
+    let b = add(&mut dom, body, "div", &[("id", "b")]);
+    let c = add(&mut dom, body, "div", &[("id", "c")]);
+    let d = add(&mut dom, body, "div", &[("id", "d")]);
+    let e = add(&mut dom, body, "div", &[("id", "e")]);
+    let css = "\
+        #a { flex-direction: row; flex-wrap: wrap; flex-flow: column; } \
+        #b { flex-flow: wrap column-reverse; } \
+        #c { flex-flow: row wrap-reverse; } \
+        #d { flex-flow: column nowrap; } \
+        #e { flex-flow: wrap; }";
+    let tree = compute(&dom, css);
+    let sa = tree.get(a).unwrap();
+    assert_eq!(sa.flex.direction, FlexDirection::Column);
+    assert_eq!(sa.flex.wrap, FlexWrap::Nowrap);
+    let sb = tree.get(b).unwrap();
+    assert_eq!(sb.flex.direction, FlexDirection::ColumnReverse);
+    assert_eq!(sb.flex.wrap, FlexWrap::Wrap);
+    let sc = tree.get(c).unwrap();
+    assert_eq!(sc.flex.direction, FlexDirection::Row);
+    assert_eq!(sc.flex.wrap, FlexWrap::WrapReverse);
+    let sd = tree.get(d).unwrap();
+    assert_eq!(sd.flex.direction, FlexDirection::Column);
+    assert_eq!(sd.flex.wrap, FlexWrap::Nowrap);
+    let se = tree.get(e).unwrap();
+    assert_eq!(se.flex.direction, FlexDirection::Row);
+    assert_eq!(se.flex.wrap, FlexWrap::Wrap);
+    assert!(is_supported_property("flex-flow"));
+}
+
+#[test]
+fn grid_template_shorthand_parses_areas_rows_and_columns() {
+    let (mut dom, _, body) = make_dom();
+    let a = add(&mut dom, body, "div", &[("id", "a")]);
+    let b = add(&mut dom, body, "div", &[("id", "b")]);
+    let c = add(&mut dom, body, "div", &[("id", "c")]);
+    let none = add(&mut dom, body, "div", &[("id", "none")]);
+    let css = "\
+        #a { display: grid; grid-template: \"head head\" 30px \"left right\" 40px / 1fr 2fr; } \
+        #b { grid-template: \"only\" / 100px; } \
+        #c { grid-template: 20px 30px / 10px 20px; } \
+        #none { grid-template: \"x y\" / 1fr 1fr; grid-template: none; }";
+    let tree = compute(&dom, css);
+    let sa = tree.get(a).unwrap();
+    assert_eq!(sa.grid.template_areas.len(), 2);
+    assert_eq!(sa.grid.template_areas[0][0].as_deref(), Some("head"));
+    assert_eq!(sa.grid.template_areas[0][1].as_deref(), Some("head"));
+    assert_eq!(sa.grid.template_areas[1][0].as_deref(), Some("left"));
+    assert_eq!(sa.grid.template_areas[1][1].as_deref(), Some("right"));
+    assert_eq!(sa.grid.template_rows.len(), 2);
+    assert!(matches!(sa.grid.template_rows[0], GridTrack::Px(v) if (v - 30.0).abs() < 0.01));
+    assert!(matches!(sa.grid.template_rows[1], GridTrack::Px(v) if (v - 40.0).abs() < 0.01));
+    assert_eq!(sa.grid.template_columns.len(), 2);
+    assert!(matches!(sa.grid.template_columns[0], GridTrack::Fr(v) if (v - 1.0).abs() < 0.01));
+    assert!(matches!(sa.grid.template_columns[1], GridTrack::Fr(v) if (v - 2.0).abs() < 0.01));
+
+    let sb = tree.get(b).unwrap();
+    assert_eq!(sb.grid.template_areas.len(), 1);
+    assert_eq!(sb.grid.template_rows, vec![GridTrack::Auto]);
+    assert!(
+        matches!(sb.grid.template_columns.as_slice(), [GridTrack::Px(v)] if (v - 100.0).abs() < 0.01)
+    );
+
+    let sc = tree.get(c).unwrap();
+    assert_eq!(sc.grid.template_areas.len(), 0);
+    assert!(
+        matches!(sc.grid.template_rows.as_slice(), [GridTrack::Px(a), GridTrack::Px(b)] if (a - 20.0).abs() < 0.01 && (b - 30.0).abs() < 0.01)
+    );
+    assert!(
+        matches!(sc.grid.template_columns.as_slice(), [GridTrack::Px(a), GridTrack::Px(b)] if (a - 10.0).abs() < 0.01 && (b - 20.0).abs() < 0.01)
+    );
+
+    let sn = tree.get(none).unwrap();
+    assert!(sn.grid.template_areas.is_empty());
+    assert!(sn.grid.template_rows.is_empty());
+    assert!(sn.grid.template_columns.is_empty());
+    assert!(is_supported_property("grid-template"));
+}
+
+#[test]
 fn border_width_keywords_and_default_medium() {
     let (mut dom, _, body) = make_dom();
     let solid = add(&mut dom, body, "div", &[("id", "solid")]);
@@ -1172,6 +1254,40 @@ fn inset_aspect_ratio_text_indent_and_math_properties() {
     assert_eq!(sb2.box_model.aspect_ratio, None);
     assert!(is_supported_property("inset"));
     assert!(is_supported_property("text-indent"));
+}
+
+#[test]
+fn rule_bucketing_attribute_root_is_and_media_cascade() {
+    let (mut dom, html, body) = make_dom();
+    let a = add(
+        &mut dom,
+        body,
+        "div",
+        &[("id", "a"), ("class", "foo"), ("data-x", "1")],
+    );
+    let child = add(&mut dom, a, "span", &[("id", "child")]);
+    let b = add(&mut dom, body, "div", &[("id", "b"), ("data-y", "")]);
+    let css = "\
+        :root { color: red; } \
+        [data-x] { display: flex; } \
+        [data-x=\"1\"] { width: 50px; } \
+        :is(.foo, .bar) { height: 20px; } \
+        :where([data-x]) { padding-top: 3px; } \
+        .foo[data-x] { color: green; } \
+        :is(.foo, .bar) span { color: blue; } \
+        .foo, .foo { border-top-style: solid; border-top-width: 2px; } \
+        @media print { [data-x] { color: pink; } }";
+    let tree = compute(&dom, css);
+    assert_eq!(tree.get(html).unwrap().color(), Color::rgb(255, 0, 0));
+    let sa = tree.get(a).unwrap();
+    assert_eq!(sa.display(), Display::Flex);
+    assert_eq!(px(sa.width()), Some(50.0));
+    assert_eq!(px(sa.height()), Some(20.0));
+    assert_eq!(px(&sa.padding().top), Some(3.0));
+    assert_eq!(sa.color(), Color::rgb(0, 128, 0));
+    approx(sa.box_model.border_width.top, 2.0);
+    assert_eq!(tree.get(child).unwrap().color(), Color::rgb(0, 0, 255));
+    assert_ne!(tree.get(b).unwrap().color(), Color::rgb(255, 192, 203));
 }
 
 #[test]
