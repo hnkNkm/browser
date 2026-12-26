@@ -11,10 +11,15 @@
 //!   parallel lines and `Other` as solid.
 //! * `DrawText` rasterizes glyphs at the transform's uniform scale; rotated or
 //!   skewed transforms move glyph origins but do not rotate glyph outlines.
-//! * `DrawImage` samples directly from straight RGBA8 pixels (nearest or
-//!   bilinear) through the inverse transform, so arbitrary transforms and clips
-//!   are respected without allocating a temporary pixmap.
+//!   Shaped runs are cached per text/style so repeated frames do not reshape.
+//! * `DrawImage` samples from straight RGBA8 pixels (nearest or bilinear).
+//!   Axis-aligned positive-scale draws reuse a bounded physical-resolution
+//!   scaled-image cache; arbitrary transforms sample through the inverse
+//!   transform. Clips are always respected.
+//! * Rectangular clips use an intersected pixel scissor; rounded or transformed
+//!   clips allocate masks only over their intersected bounding box.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use browser_common::{
@@ -22,7 +27,10 @@ use browser_common::{
     RenderedFrame, Size,
 };
 use cosmic_text::{CacheKey, SwashCache};
-use tiny_skia::{FillRule, Mask, Paint, Path, PathBuilder, Pixmap, Rect as SkiaRect, Transform};
+use rustc_hash::FxHashMap;
+use tiny_skia::{
+    FillRule, IntSize, Mask, Paint, Path, PathBuilder, Pixmap, Rect as SkiaRect, Transform,
+};
 
 use crate::display_list::{
     BorderColors, BorderLineStyle, BorderStyles, DisplayItem, DisplayList, ImageSampling,
@@ -32,7 +40,7 @@ use crate::image::{DEFAULT_IMAGE_CACHE_BYTES, ImageCache, ImageData};
 use crate::text::{TextDecorations, TextEngine, TextStyle};
 
 /// Maximum physical width or height of a rendered frame or tile.
-pub const MAX_FRAME_DIMENSION: u32 = 8192;
+pub const MAX_FRAME_DIMENSION: u32 = 16_384;
 /// Maximum physical pixels in a rendered frame (64 megapixels).
 pub const MAX_FRAME_PIXELS: usize = 64 * 1024 * 1024;
 /// Default glyph cache budget (8 MiB).
@@ -62,10 +70,24 @@ pub struct RasterStats {
     pub glyph_cache_evictions: u64,
     /// Byte capacity of the last produced frame.
     pub last_frame_bytes: usize,
+    /// Text shaping operations actually performed (cache misses).
+    pub text_shapes: u64,
+    /// Text shaping cache hits.
+    pub text_shape_cache_hits: u64,
+    /// Bounded clip masks allocated for rounded or transformed clips.
+    pub clip_masks_allocated: u64,
+    /// Total bytes allocated for bounded clip masks.
+    pub clip_mask_bytes_allocated: u64,
+    /// Scaled image cache hits.
+    pub scaled_image_cache_hits: u64,
+    /// Scaled image cache misses.
+    pub scaled_image_cache_misses: u64,
     /// Estimated glyph cache bytes at the last frame / query.
     pub glyph_cache_bytes: usize,
     /// Estimated decoded image cache bytes at the last frame / query.
     pub image_cache_bytes: usize,
+    /// Estimated scaled image cache bytes at the last frame / query.
+    pub scaled_image_cache_bytes: usize,
 }
 
 /// Backend abstraction so a future GPU (`wgpu`/`vello`) renderer can replace
@@ -91,8 +113,10 @@ pub struct Rasterizer {
     text: TextEngine,
     glyph_cache: SwashCache,
     glyph_cache_budget: usize,
+    glyph_cache_bytes: usize,
     glyph_check_len: usize,
     images: ImageCache,
+    scaled_images: ScaledImageCache,
     stats: RasterStats,
 }
 
@@ -101,7 +125,9 @@ impl std::fmt::Debug for Rasterizer {
         f.debug_struct("Rasterizer")
             .field("text", &self.text)
             .field("glyph_cache_budget", &self.glyph_cache_budget)
+            .field("glyph_cache_bytes", &self.glyph_cache_bytes)
             .field("images", &self.images)
+            .field("scaled_images", &self.scaled_images)
             .field("stats", &self.stats)
             .finish_non_exhaustive()
     }
@@ -121,13 +147,19 @@ impl Rasterizer {
     }
 
     /// Create a rasterizer with explicit image and glyph cache budgets.
+    ///
+    /// The derived scaled-image cache is bounded to half of `image_cache_bytes`.
     pub fn with_limits(image_cache_bytes: usize, glyph_cache_bytes: usize) -> Self {
         Self {
             text: TextEngine::new(),
             glyph_cache: SwashCache::new(),
             glyph_cache_budget: glyph_cache_bytes,
+            glyph_cache_bytes: 0,
             glyph_check_len: 0,
             images: ImageCache::new(image_cache_bytes),
+            // Keep the derived scaled-image cache bounded relative to the
+            // decoded-image budget so total image memory stays proportional.
+            scaled_images: ScaledImageCache::new(image_cache_bytes / 2),
             stats: RasterStats::default(),
         }
     }
@@ -155,15 +187,47 @@ impl Rasterizer {
     /// Insert decoded image data into the image cache.
     pub fn insert_image(&mut self, id: ImageId, data: ImageData) {
         self.images.insert(id, data);
+        self.scaled_images.invalidate_image(id);
     }
 
     /// Decode `bytes` and insert the image into the image cache.
     pub fn insert_encoded_image(&mut self, id: ImageId, bytes: &[u8]) -> Result<(), GfxError> {
-        self.images.insert_encoded(id, bytes)
+        self.images.insert_encoded(id, bytes)?;
+        self.scaled_images.invalidate_image(id);
+        Ok(())
     }
 
     /// Estimated glyph cache bytes (swash image + outline caches).
+    ///
+    /// Accounted incrementally as glyphs are inserted so per-frame budget and
+    /// memory checks do not scan the whole cache.
     pub fn glyph_cache_bytes(&self) -> usize {
+        self.glyph_cache_bytes
+    }
+
+    /// Estimated scaled image cache bytes.
+    pub fn scaled_image_cache_bytes(&self) -> usize {
+        self.scaled_images.estimated_bytes()
+    }
+
+    /// Number of cached scaled images.
+    pub fn scaled_image_cache_len(&self) -> usize {
+        self.scaled_images.len()
+    }
+
+    /// Current scaled image cache byte budget.
+    pub fn scaled_image_cache_budget(&self) -> usize {
+        self.scaled_images.budget()
+    }
+
+    /// Change the scaled image cache byte budget, evicting entries as needed.
+    pub fn set_scaled_image_cache_budget(&mut self, bytes: usize) {
+        self.scaled_images.set_budget(bytes);
+    }
+
+    /// Recompute glyph cache bytes by scanning the caches (test helper).
+    #[cfg(test)]
+    fn recompute_glyph_cache_bytes(&self) -> usize {
         let mut bytes = 0usize;
         for image in self.glyph_cache.image_cache.values().flatten() {
             bytes = bytes.saturating_add(image.data.capacity().max(image.data.len()));
@@ -204,6 +268,7 @@ impl Rasterizer {
         let mut stats = self.stats.clone();
         stats.glyph_cache_bytes = self.glyph_cache_bytes();
         stats.image_cache_bytes = self.images.estimated_bytes();
+        stats.scaled_image_cache_bytes = self.scaled_images.estimated_bytes();
         stats
     }
 
@@ -214,9 +279,11 @@ impl Rasterizer {
         self.glyph_cache.image_cache.shrink_to_fit();
         self.glyph_cache.outline_command_cache.clear();
         self.glyph_cache.outline_command_cache.shrink_to_fit();
+        self.glyph_cache_bytes = 0;
         self.glyph_check_len = 0;
         let image_budget = self.images.budget();
         self.images.set_budget(image_budget);
+        self.scaled_images.trim();
         self.text.trim_memory();
         self.stats.last_frame_bytes = 0;
     }
@@ -323,6 +390,9 @@ impl Rasterizer {
         if tile_size == 0 || tile_size > MAX_FRAME_DIMENSION {
             return self.empty_frame(scale);
         }
+        if (tile_size as usize).saturating_mul(tile_size as usize) > MAX_FRAME_PIXELS {
+            return self.empty_frame(scale);
+        }
         let tiles = f64::from(tile_size);
         let offset_x = f64::from(tile_x) * tiles;
         let offset_y = f64::from(tile_y) * tiles;
@@ -417,8 +487,9 @@ impl Rasterizer {
             self.stats.tiles_rendered = self.stats.tiles_rendered.saturating_add(1);
         }
         self.stats.last_frame_bytes = capacity;
-        self.stats.glyph_cache_bytes = self.glyph_cache_bytes();
+        self.stats.glyph_cache_bytes = self.glyph_cache_bytes;
         self.stats.image_cache_bytes = self.images.estimated_bytes();
+        self.stats.scaled_image_cache_bytes = self.scaled_images.estimated_bytes();
         frame
     }
 
@@ -457,8 +528,9 @@ impl Rasterizer {
         let mut transform_stack: Vec<Affine2D> = Vec::new();
         let mut current_opacity = 1.0f32;
         let mut opacity_stack: Vec<f32> = Vec::new();
-        let mut current_clip: Option<Arc<Mask>> = None;
-        let mut clip_stack: Vec<Option<Arc<Mask>>> = Vec::new();
+        let mut current_clip = ClipState::full(width, height);
+        let mut clip_stack: Vec<ClipState> = Vec::new();
+        let mut scratch = Scratch::default();
 
         let mut stats = std::mem::take(&mut self.stats);
         for item in list.items() {
@@ -467,25 +539,26 @@ impl Rasterizer {
                     rect,
                     border_radius,
                 } => {
-                    if clip_covers_viewport(*rect, *border_radius, current_transform, width, height)
-                    {
-                        // No-op clip: share the current mask across the pair.
-                        clip_stack.push(current_clip.clone());
-                    } else {
-                        let mask = build_clip_mask(
-                            width,
-                            height,
-                            *rect,
-                            *border_radius,
-                            current_transform,
-                            current_clip.as_deref(),
-                        );
-                        clip_stack.push(current_clip.take());
-                        current_clip = mask.map(Arc::new);
+                    let (next_clip, mask_bytes) = push_clip_state(
+                        &current_clip,
+                        *rect,
+                        *border_radius,
+                        current_transform,
+                        width,
+                        height,
+                    );
+                    if mask_bytes > 0 {
+                        stats.clip_masks_allocated = stats.clip_masks_allocated.saturating_add(1);
+                        stats.clip_mask_bytes_allocated =
+                            stats.clip_mask_bytes_allocated.saturating_add(mask_bytes);
                     }
+                    clip_stack.push(current_clip);
+                    current_clip = next_clip;
                 }
                 DisplayItem::PopClip => {
-                    current_clip = clip_stack.pop().unwrap_or(None);
+                    current_clip = clip_stack
+                        .pop()
+                        .unwrap_or_else(|| ClipState::full(width, height));
                 }
                 DisplayItem::PushOpacity { alpha } => {
                     let factor = if alpha.is_finite() {
@@ -516,12 +589,13 @@ impl Rasterizer {
                     if bounds_intersect_viewport(*rect, current_transform, width, height, 2.0) {
                         fill_logical_rect(
                             &mut pixmap,
+                            &mut scratch,
                             *rect,
                             *border_radius,
                             *color,
                             current_transform,
                             current_opacity,
-                            current_clip.as_deref(),
+                            &current_clip,
                         );
                     }
                     stats.items_drawn = stats.items_drawn.saturating_add(1);
@@ -547,6 +621,7 @@ impl Rasterizer {
                     if bounds_intersect_viewport(expanded, current_transform, width, height, 2.0) {
                         draw_stroke_border(
                             &mut pixmap,
+                            &mut scratch,
                             *rect,
                             *widths,
                             *colors,
@@ -554,7 +629,8 @@ impl Rasterizer {
                             *radii,
                             current_transform,
                             current_opacity,
-                            current_clip.as_deref(),
+                            &current_clip,
+                            &mut stats,
                         );
                     }
                     stats.items_drawn = stats.items_drawn.saturating_add(1);
@@ -587,6 +663,7 @@ impl Rasterizer {
                     if bounds_intersect_viewport(cull, current_transform, width, height, 2.0) {
                         draw_box_shadow(
                             &mut pixmap,
+                            &mut scratch,
                             *rect,
                             *offset,
                             *blur,
@@ -595,7 +672,7 @@ impl Rasterizer {
                             *inset,
                             current_transform,
                             current_opacity,
-                            current_clip.as_deref(),
+                            &current_clip,
                         );
                     }
                     stats.items_drawn = stats.items_drawn.saturating_add(1);
@@ -608,12 +685,13 @@ impl Rasterizer {
                     if text_maybe_visible(*origin, text, style, current_transform, width, height) {
                         self.draw_text(
                             &mut pixmap,
+                            &mut scratch,
                             *origin,
                             text,
                             style,
                             current_transform,
                             current_opacity,
-                            current_clip.as_deref(),
+                            &current_clip,
                             &mut stats,
                         );
                     }
@@ -630,7 +708,7 @@ impl Rasterizer {
                         *sampling,
                         current_transform,
                         current_opacity,
-                        current_clip.as_deref(),
+                        &current_clip,
                         &mut stats,
                     );
                 }
@@ -645,18 +723,20 @@ impl Rasterizer {
     fn draw_text(
         &mut self,
         pixmap: &mut Pixmap,
+        scratch: &mut Scratch,
         origin: Point,
         text: &str,
         style: &TextStyle,
         transform: Affine2D,
         opacity: f32,
-        mask: Option<&Mask>,
+        clip: &ClipState,
         stats: &mut RasterStats,
     ) {
         if text.is_empty()
             || !origin.x.is_finite()
             || !origin.y.is_finite()
             || !transform_is_finite(transform)
+            || clip.is_empty()
         {
             return;
         }
@@ -678,8 +758,13 @@ impl Rasterizer {
         if !scale_est.is_finite() || scale_est <= 0.0 {
             return;
         }
-        if !self.text.prepare_for_draw(text, style) {
+        let Some((shaped, cache_hit)) = self.text.shape_for_draw(text, style) else {
             return;
+        };
+        if cache_hit {
+            stats.text_shape_cache_hits = stats.text_shape_cache_hits.saturating_add(1);
+        } else {
+            stats.text_shapes = stats.text_shapes.saturating_add(1);
         }
 
         stats.text_runs = stats.text_runs.saturating_add(1);
@@ -687,14 +772,15 @@ impl Rasterizer {
         let pixmap_w = pixmap.width();
         let pixmap_h = pixmap.height();
         let glyphs_before = self.glyph_cache.image_cache.len();
+        let mut added_glyph_bytes = 0usize;
 
         {
-            let Some((font_system, buffer)) = self.text.font_parts_mut() else {
+            let Some(font_system) = self.text.font_system_mut() else {
                 return;
             };
             let glyph_cache = &mut self.glyph_cache;
             let mut first_line_y: Option<f32> = None;
-            for run in buffer.layout_runs() {
+            for run in shaped.runs.iter() {
                 // `run.line_y` is measured from the top of the text block;
                 // DrawText specifies the baseline of the first line, so
                 // subsequent lines are offset relative to it.
@@ -703,7 +789,7 @@ impl Rasterizer {
                 let baseline_y = origin.y + line_delta;
                 let ascent = (run.line_y - run.line_top).max(style.font_size * 0.5);
                 let run_width = run.line_w.max(0.0);
-                for glyph in run.glyphs {
+                for glyph in run.glyphs.iter() {
                     let anchor = Point::new(
                         origin.x + glyph.x + glyph.font_size * glyph.x_offset,
                         baseline_y + glyph.y - glyph.font_size * glyph.y_offset,
@@ -723,13 +809,15 @@ impl Rasterizer {
                         continue;
                     }
                     let (cache_key, gx, gy) = CacheKey::new(
-                        glyph.font_id,
-                        glyph.glyph_id,
+                        glyph.cache_key.font_id,
+                        glyph.cache_key.glyph_id,
                         physical_size,
                         (phys.x, phys.y),
-                        glyph.font_weight,
-                        glyph.cache_key_flags,
+                        glyph.cache_key.font_weight,
+                        glyph.cache_key.flags,
                     );
+                    let before_len = glyph_cache.image_cache.len();
+                    let before_cap = glyph_cache.image_cache.capacity();
                     glyph_cache.with_pixels(font_system, cache_key, base_color, |dx, dy, color| {
                         let px = gx.saturating_add(dx);
                         let py = gy.saturating_add(dy);
@@ -741,8 +829,20 @@ impl Rasterizer {
                             return;
                         }
                         let [r, g, b, a] = color.as_rgba();
-                        composite_straight(pixmap, px, py, r, g, b, a, effective_opacity, mask);
+                        composite_straight(pixmap, px, py, r, g, b, a, effective_opacity, clip);
                     });
+                    let after_len = glyph_cache.image_cache.len();
+                    let after_cap = glyph_cache.image_cache.capacity();
+                    let mut delta = after_cap.saturating_sub(before_cap).saturating_mul(96);
+                    if after_len > before_len {
+                        if let Some(Some(image)) = glyph_cache.image_cache.get(&cache_key) {
+                            delta = delta
+                                .saturating_add(image.data.capacity().max(image.data.len()))
+                                .saturating_add(std::mem::size_of::<cosmic_text::SwashImage>())
+                                .saturating_add(64);
+                        }
+                    }
+                    added_glyph_bytes = added_glyph_bytes.saturating_add(delta);
                 }
                 if !style.decoration.is_empty() && run_width > 0.0 {
                     let thickness = (style.font_size / 16.0).max(1.0);
@@ -750,12 +850,13 @@ impl Rasterizer {
                         if y.is_finite() {
                             fill_logical_rect(
                                 pixmap,
+                                scratch,
                                 Rect::new(origin.x, y, run_width, thickness),
                                 BorderRadii::ZERO,
                                 style.color,
                                 transform,
                                 opacity,
-                                mask,
+                                clip,
                             );
                         }
                     };
@@ -772,6 +873,7 @@ impl Rasterizer {
             }
         }
 
+        self.glyph_cache_bytes = self.glyph_cache_bytes.saturating_add(added_glyph_bytes);
         let glyphs_after = self.glyph_cache.image_cache.len();
         if glyphs_after > glyphs_before {
             stats.glyphs_rasterized = stats
@@ -797,10 +899,10 @@ impl Rasterizer {
         sampling: ImageSampling,
         transform: Affine2D,
         opacity: f32,
-        mask: Option<&Mask>,
+        clip: &ClipState,
         stats: &mut RasterStats,
     ) {
-        if !rect_is_valid(dest) || !transform_is_finite(transform) {
+        if !rect_is_valid(dest) || !transform_is_finite(transform) || clip.is_empty() {
             return;
         }
         let opacity = if opacity.is_finite() {
@@ -824,15 +926,25 @@ impl Rasterizer {
         }
         let pixmap_w = i64::from(pixmap.width());
         let pixmap_h = i64::from(pixmap.height());
-        let x0 = (bounds.x.floor() as i64).clamp(0, pixmap_w);
-        let y0 = (bounds.y.floor() as i64).clamp(0, pixmap_h);
-        let x1 = (bounds.right().ceil() as i64).clamp(0, pixmap_w);
-        let y1 = (bounds.bottom().ceil() as i64).clamp(0, pixmap_h);
+        let x0 = (bounds.x.floor() as i64)
+            .clamp(0, pixmap_w)
+            .max(i64::from(clip.bounds.x0));
+        let y0 = (bounds.y.floor() as i64)
+            .clamp(0, pixmap_h)
+            .max(i64::from(clip.bounds.y0));
+        let x1 = (bounds.right().ceil() as i64)
+            .clamp(0, pixmap_w)
+            .min(i64::from(clip.bounds.x1));
+        let y1 = (bounds.bottom().ceil() as i64)
+            .clamp(0, pixmap_h)
+            .min(i64::from(clip.bounds.y1));
         if x1 <= x0 || y1 <= y0 {
             return;
         }
 
-        let Some(image) = self.images.get(image_id) else {
+        let images = &mut self.images;
+        let scaled_images = &mut self.scaled_images;
+        let Some((image, version)) = images.get_with_version(image_id) else {
             return;
         };
         let iw = image.width as usize;
@@ -842,6 +954,91 @@ impl Rasterizer {
         };
         if iw == 0 || ih == 0 || image.pixels.len() < expected {
             return;
+        }
+
+        // Common axis-aligned, positive-scale case: sample into a cached
+        // physical-resolution buffer keyed by image version, destination
+        // size and subpixel phase. Integer translations (scrolling) reuse it.
+        if transform.b == 0.0 && transform.c == 0.0 && transform.a > 0.0 && transform.d > 0.0 {
+            let dx0 = transform.e + transform.a * dest.x;
+            let dy0 = transform.f + transform.d * dest.y;
+            let dw = transform.a * dest.width;
+            let dh = transform.d * dest.height;
+            if dx0.is_finite()
+                && dy0.is_finite()
+                && dw.is_finite()
+                && dh.is_finite()
+                && dw > 0.0
+                && dh > 0.0
+            {
+                let origin_x = dx0.floor();
+                let origin_y = dy0.floor();
+                let width_f = (dx0 + dw).ceil() - origin_x;
+                let height_f = (dy0 + dh).ceil() - origin_y;
+                if width_f > 0.0
+                    && height_f > 0.0
+                    && width_f <= MAX_FRAME_DIMENSION as f32
+                    && height_f <= MAX_FRAME_DIMENSION as f32
+                    && origin_x.abs() <= 1.0e9
+                    && origin_y.abs() <= 1.0e9
+                {
+                    let width = width_f as u32;
+                    let height = height_f as u32;
+                    let pixel_count = (width as usize).saturating_mul(height as usize);
+                    if pixel_count <= MAX_FRAME_PIXELS {
+                        let phase_x = dx0 - origin_x;
+                        let phase_y = dy0 - origin_y;
+                        let key = ScaledImageKey {
+                            image_id,
+                            version,
+                            dest_width_bits: dw.to_bits(),
+                            dest_height_bits: dh.to_bits(),
+                            phase_x_bits: phase_x.to_bits(),
+                            phase_y_bits: phase_y.to_bits(),
+                            sampling,
+                        };
+                        if let Some(entry) = scaled_images.get(key) {
+                            stats.scaled_image_cache_hits =
+                                stats.scaled_image_cache_hits.saturating_add(1);
+                            draw_scaled_entry(
+                                pixmap,
+                                entry,
+                                origin_x as i64,
+                                origin_y as i64,
+                                opacity,
+                                clip,
+                            );
+                            stats.images_drawn = stats.images_drawn.saturating_add(1);
+                            stats.items_drawn = stats.items_drawn.saturating_add(1);
+                            return;
+                        }
+                        stats.scaled_image_cache_misses =
+                            stats.scaled_image_cache_misses.saturating_add(1);
+                        if let Some(entry_bytes) = scaled_entry_bytes(width, height) {
+                            if entry_bytes <= scaled_images.budget() {
+                                if let Some(pixels) = build_scaled_pixels(
+                                    image, width, height, phase_x, phase_y, dw, dh, sampling,
+                                ) {
+                                    scaled_images.insert(key, width, height, pixels);
+                                    if let Some(entry) = scaled_images.get(key) {
+                                        draw_scaled_entry(
+                                            pixmap,
+                                            entry,
+                                            origin_x as i64,
+                                            origin_y as i64,
+                                            opacity,
+                                            clip,
+                                        );
+                                        stats.images_drawn = stats.images_drawn.saturating_add(1);
+                                        stats.items_drawn = stats.items_drawn.saturating_add(1);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         for y in y0..y1 {
@@ -863,7 +1060,7 @@ impl Rasterizer {
                     ImageSampling::Linear => sample_bilinear(image, u, v),
                 };
                 composite_pixel(
-                    pixmap, x as u32, y as u32, src[0], src[1], src[2], src[3], opacity, mask,
+                    pixmap, x as u32, y as u32, src[0], src[1], src[2], src[3], opacity, clip,
                 );
             }
         }
@@ -872,7 +1069,7 @@ impl Rasterizer {
     }
 
     fn enforce_glyph_budget(&mut self) {
-        if self.glyph_cache_bytes() <= self.glyph_cache_budget {
+        if self.glyph_cache_bytes <= self.glyph_cache_budget {
             return;
         }
         let had_entries = !self.glyph_cache.image_cache.is_empty()
@@ -881,6 +1078,7 @@ impl Rasterizer {
         self.glyph_cache.image_cache.shrink_to_fit();
         self.glyph_cache.outline_command_cache.clear();
         self.glyph_cache.outline_command_cache.shrink_to_fit();
+        self.glyph_cache_bytes = 0;
         self.glyph_check_len = 0;
         if had_entries {
             self.stats.glyph_cache_evictions = self.stats.glyph_cache_evictions.saturating_add(1);
@@ -893,6 +1091,7 @@ impl MemoryUsage for Rasterizer {
         std::mem::size_of::<Self>()
             .saturating_add(self.text.estimated_bytes())
             .saturating_add(self.images.estimated_bytes())
+            .saturating_add(self.scaled_images.estimated_bytes())
             .saturating_add(self.glyph_cache_bytes())
             .saturating_add(self.stats.last_frame_bytes)
     }
@@ -912,6 +1111,683 @@ impl CanvasBackend for Rasterizer {
 
     fn trim_memory(&mut self) {
         Rasterizer::trim_memory(self);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clip state, scratch buffers and derived caches
+// ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct PixelRect {
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+}
+
+impl PixelRect {
+    const EMPTY: Self = Self {
+        x0: 0,
+        y0: 0,
+        x1: 0,
+        y1: 0,
+    };
+
+    fn from_viewport(width: u32, height: u32) -> Self {
+        Self {
+            x0: 0,
+            y0: 0,
+            x1: width,
+            y1: height,
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+
+    fn width(self) -> u32 {
+        self.x1.saturating_sub(self.x0)
+    }
+
+    fn height(self) -> u32 {
+        self.y1.saturating_sub(self.y0)
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.max(other.x0),
+            y0: self.y0.max(other.y0),
+            x1: self.x1.min(other.x1),
+            y1: self.y1.min(other.y1),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct PhysicalRect {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+impl PhysicalRect {
+    fn new(x0: f32, y0: f32, x1: f32, y1: f32) -> Self {
+        Self { x0, y0, x1, y1 }
+    }
+
+    fn from_viewport(width: u32, height: u32) -> Self {
+        Self {
+            x0: 0.0,
+            y0: 0.0,
+            x1: width as f32,
+            y1: height as f32,
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.max(other.x0),
+            y0: self.y0.max(other.y0),
+            x1: self.x1.min(other.x1),
+            y1: self.y1.min(other.y1),
+        }
+    }
+
+    fn pixel_bounds(self, width: u32, height: u32) -> PixelRect {
+        let max_x = width as f32;
+        let max_y = height as f32;
+        let x0 = self.x0.floor().clamp(0.0, max_x) as u32;
+        let y0 = self.y0.floor().clamp(0.0, max_y) as u32;
+        let x1 = self.x1.ceil().clamp(0.0, max_x) as u32;
+        let y1 = self.y1.ceil().clamp(0.0, max_y) as u32;
+        PixelRect { x0, y0, x1, y1 }
+    }
+
+    fn is_pixel_aligned(self) -> bool {
+        self.x0.fract() == 0.0
+            && self.y0.fract() == 0.0
+            && self.x1.fract() == 0.0
+            && self.y1.fract() == 0.0
+    }
+}
+
+fn rect_coverage(rect: PhysicalRect, x: u32, y: u32) -> f32 {
+    let px0 = x as f32;
+    let py0 = y as f32;
+    let px1 = px0 + 1.0;
+    let py1 = py0 + 1.0;
+    let ox = (rect.x1.min(px1) - rect.x0.max(px0)).clamp(0.0, 1.0);
+    let oy = (rect.y1.min(py1) - rect.y0.max(py0)).clamp(0.0, 1.0);
+    if ox <= 0.0 || oy <= 0.0 { 0.0 } else { ox * oy }
+}
+
+struct ClipMask {
+    bounds: PixelRect,
+    data: Vec<u8>,
+}
+
+impl ClipMask {
+    fn alpha_at(&self, x: u32, y: u32) -> u8 {
+        if x < self.bounds.x0 || x >= self.bounds.x1 || y < self.bounds.y0 || y >= self.bounds.y1 {
+            return 0;
+        }
+        let width = self.bounds.width() as usize;
+        let index = (y - self.bounds.y0) as usize * width + (x - self.bounds.x0) as usize;
+        self.data.get(index).copied().unwrap_or(0)
+    }
+}
+
+#[derive(Clone)]
+struct ClipState {
+    /// Rectangular clip in physical pixels, intersected with the viewport.
+    rect: PhysicalRect,
+    /// Integer pixel bounds where the clip can be non-zero.
+    bounds: PixelRect,
+    /// Optional bbox-limited mask for rounded or transformed clips.
+    mask: Option<Arc<ClipMask>>,
+    rect_aligned: bool,
+    full: bool,
+}
+
+impl ClipState {
+    fn full(width: u32, height: u32) -> Self {
+        Self {
+            rect: PhysicalRect::from_viewport(width, height),
+            bounds: PixelRect::from_viewport(width, height),
+            mask: None,
+            rect_aligned: true,
+            full: true,
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            rect: PhysicalRect::new(0.0, 0.0, 0.0, 0.0),
+            bounds: PixelRect::EMPTY,
+            mask: None,
+            rect_aligned: true,
+            full: false,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.bounds.is_empty()
+    }
+
+    fn contains_physical_rect(&self, rect: PhysicalRect) -> bool {
+        rect.x0 >= self.rect.x0
+            && rect.y0 >= self.rect.y0
+            && rect.x1 <= self.rect.x1
+            && rect.y1 <= self.rect.y1
+    }
+
+    fn coverage_at(&self, x: u32, y: u32) -> f32 {
+        if self.full {
+            return 1.0;
+        }
+        if self.is_empty()
+            || x < self.bounds.x0
+            || x >= self.bounds.x1
+            || y < self.bounds.y0
+            || y >= self.bounds.y1
+        {
+            return 0.0;
+        }
+        let mut coverage = if self.rect_aligned {
+            1.0
+        } else {
+            rect_coverage(self.rect, x, y)
+        };
+        if coverage <= 0.0 {
+            return 0.0;
+        }
+        if let Some(mask) = self.mask.as_deref() {
+            let alpha = mask.alpha_at(x, y);
+            if alpha == 0 {
+                return 0.0;
+            }
+            coverage *= f32::from(alpha) / 255.0;
+        }
+        coverage
+    }
+}
+
+fn build_path_clip(
+    current: &ClipState,
+    rect: Rect,
+    radii: BorderRadii,
+    transform: Affine2D,
+    width: u32,
+    height: u32,
+) -> (ClipState, u64) {
+    if !rect_is_valid(rect) || !transform_is_finite(transform) {
+        return (ClipState::empty(), 0);
+    }
+    let transformed = transform.transform_rect(rect);
+    if !transformed.x.is_finite()
+        || !transformed.y.is_finite()
+        || !transformed.right().is_finite()
+        || !transformed.bottom().is_finite()
+    {
+        return (ClipState::empty(), 0);
+    }
+    let viewport = PhysicalRect::from_viewport(width, height);
+    let physical = PhysicalRect::new(
+        transformed.x,
+        transformed.y,
+        transformed.right(),
+        transformed.bottom(),
+    )
+    .intersect(viewport)
+    .intersect(current.rect);
+    if physical.is_empty() {
+        return (ClipState::empty(), 0);
+    }
+    let bounds = physical
+        .pixel_bounds(width, height)
+        .intersect(current.bounds);
+    if bounds.is_empty() {
+        return (ClipState::empty(), 0);
+    }
+    let mask_width = bounds.width();
+    let mask_height = bounds.height();
+    let Some(mut mask) = Mask::new(mask_width, mask_height) else {
+        return (ClipState::empty(), 0);
+    };
+    if let Some(clamped) = clamp_rect(rect) {
+        if let Some(path) = rounded_rect_path(clamped, radii) {
+            let combined =
+                Affine2D::translate(-(bounds.x0 as f32), -(bounds.y0 as f32)) * transform;
+            mask.fill_path(&path, FillRule::Winding, true, to_skia_transform(combined));
+        }
+    }
+    if let Some(parent) = current.mask.as_deref() {
+        let row_width = mask_width as usize;
+        for y in bounds.y0..bounds.y1 {
+            let row = (y - bounds.y0) as usize * row_width;
+            for x in bounds.x0..bounds.x1 {
+                let index = row + (x - bounds.x0) as usize;
+                let alpha = mask.data()[index];
+                if alpha != 0 {
+                    let parent_alpha = parent.alpha_at(x, y);
+                    mask.data_mut()[index] = mul255(alpha, parent_alpha);
+                }
+            }
+        }
+    }
+    let mask_bytes = u64::from(mask_width).saturating_mul(u64::from(mask_height));
+    let clip = ClipState {
+        rect: current.rect,
+        bounds,
+        mask: Some(Arc::new(ClipMask {
+            bounds,
+            data: mask.take(),
+        })),
+        rect_aligned: current.rect_aligned,
+        full: false,
+    };
+    (clip, mask_bytes)
+}
+
+fn push_clip_state(
+    current: &ClipState,
+    rect: Rect,
+    radii: BorderRadii,
+    transform: Affine2D,
+    width: u32,
+    height: u32,
+) -> (ClipState, u64) {
+    if current.is_empty() {
+        return (current.clone(), 0);
+    }
+    if clip_covers_viewport(rect, radii, transform, width, height) {
+        return (current.clone(), 0);
+    }
+    if !rect_is_valid(rect) || !transform_is_finite(transform) {
+        return (ClipState::empty(), 0);
+    }
+    let transformed = transform.transform_rect(rect);
+    if !transformed.x.is_finite()
+        || !transformed.y.is_finite()
+        || !transformed.right().is_finite()
+        || !transformed.bottom().is_finite()
+    {
+        return (ClipState::empty(), 0);
+    }
+    let viewport = PhysicalRect::from_viewport(width, height);
+    let physical = PhysicalRect::new(
+        transformed.x,
+        transformed.y,
+        transformed.right(),
+        transformed.bottom(),
+    )
+    .intersect(viewport);
+    if physical.is_empty() {
+        return (ClipState::empty(), 0);
+    }
+    let axis_aligned = transform.b == 0.0 && transform.c == 0.0;
+    if radii.is_zero() && axis_aligned {
+        let new_rect = current.rect.intersect(physical);
+        if new_rect.is_empty() {
+            return (ClipState::empty(), 0);
+        }
+        let bounds = current
+            .bounds
+            .intersect(new_rect.pixel_bounds(width, height));
+        if bounds.is_empty() {
+            return (ClipState::empty(), 0);
+        }
+        if new_rect == current.rect && bounds == current.bounds {
+            return (current.clone(), 0);
+        }
+        return (
+            ClipState {
+                rect: new_rect,
+                bounds,
+                mask: current.mask.clone(),
+                rect_aligned: new_rect.is_pixel_aligned(),
+                full: false,
+            },
+            0,
+        );
+    }
+    build_path_clip(current, rect, radii, transform, width, height)
+}
+
+#[derive(Default)]
+struct Scratch {
+    data: Vec<u8>,
+}
+
+impl Scratch {
+    fn render<R>(
+        &mut self,
+        width: u32,
+        height: u32,
+        draw: impl FnOnce(&mut Pixmap) -> R,
+    ) -> Option<R> {
+        let size = IntSize::from_wh(width, height)?;
+        let len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        self.data.clear();
+        self.data.resize(len, 0);
+        let data = std::mem::take(&mut self.data);
+        let mut pixmap = Pixmap::from_vec(data, size)?;
+        let result = draw(&mut pixmap);
+        self.data = pixmap.take();
+        Some(result)
+    }
+
+    fn composite_onto(
+        &self,
+        pixmap: &mut Pixmap,
+        origin_x: u32,
+        origin_y: u32,
+        width: u32,
+        height: u32,
+        clip: &ClipState,
+    ) {
+        let src_width = width as usize;
+        let src_height = height as usize;
+        let dst_width = pixmap.width() as usize;
+        let dst_height = pixmap.height() as usize;
+        let dst_data = pixmap.data_mut();
+        for sy in 0..src_height {
+            let y = origin_y as usize + sy;
+            if y >= dst_height {
+                break;
+            }
+            for sx in 0..src_width {
+                let x = origin_x as usize + sx;
+                if x >= dst_width {
+                    break;
+                }
+                let index = (sy * src_width + sx) * 4;
+                let alpha = self.data[index + 3];
+                if alpha == 0 {
+                    continue;
+                }
+                let coverage = clip.coverage_at(x as u32, y as u32);
+                if coverage <= 0.0 {
+                    continue;
+                }
+                composite_premultiplied(
+                    dst_data,
+                    dst_width,
+                    dst_height,
+                    x as u32,
+                    y as u32,
+                    f32::from(self.data[index]),
+                    f32::from(self.data[index + 1]),
+                    f32::from(self.data[index + 2]),
+                    f32::from(alpha),
+                    coverage,
+                );
+            }
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+struct ScaledImageKey {
+    image_id: ImageId,
+    version: u64,
+    dest_width_bits: u32,
+    dest_height_bits: u32,
+    phase_x_bits: u32,
+    phase_y_bits: u32,
+    sampling: ImageSampling,
+}
+
+#[derive(Debug)]
+struct ScaledImageEntry {
+    width: u32,
+    height: u32,
+    pixels: Vec<[f32; 4]>,
+    generation: u64,
+    bytes: usize,
+}
+
+#[derive(Debug)]
+struct ScaledImageCache {
+    max_bytes: usize,
+    current_bytes: usize,
+    entries: FxHashMap<ScaledImageKey, ScaledImageEntry>,
+    order: VecDeque<(ScaledImageKey, u64)>,
+    next_generation: u64,
+}
+
+impl ScaledImageCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            current_bytes: 0,
+            entries: FxHashMap::default(),
+            order: VecDeque::new(),
+            next_generation: 1,
+        }
+    }
+
+    fn budget(&self) -> usize {
+        self.max_bytes
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn set_budget(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+        self.evict_until(self.max_bytes);
+    }
+
+    fn get(&mut self, key: ScaledImageKey) -> Option<&ScaledImageEntry> {
+        if !self.entries.contains_key(&key) {
+            return None;
+        }
+        self.compact_order_if_needed();
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        let entry = self.entries.get_mut(&key)?;
+        entry.generation = generation;
+        self.order.push_back((key, generation));
+        Some(entry)
+    }
+
+    fn insert(&mut self, key: ScaledImageKey, width: u32, height: u32, pixels: Vec<[f32; 4]>) {
+        if let Some(old) = self.entries.remove(&key) {
+            self.current_bytes = self.current_bytes.saturating_sub(old.bytes);
+        }
+        let Some(_) = scaled_entry_bytes(width, height) else {
+            return;
+        };
+        let bytes = pixels
+            .capacity()
+            .saturating_mul(std::mem::size_of::<[f32; 4]>())
+            .saturating_add(std::mem::size_of::<ScaledImageEntry>())
+            .saturating_add(std::mem::size_of::<ScaledImageKey>());
+        if bytes > self.max_bytes {
+            return;
+        }
+        self.evict_until(self.max_bytes.saturating_sub(bytes));
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        self.current_bytes = self.current_bytes.saturating_add(bytes);
+        self.entries.insert(
+            key,
+            ScaledImageEntry {
+                width,
+                height,
+                pixels,
+                generation,
+                bytes,
+            },
+        );
+        self.order.push_back((key, generation));
+        self.compact_order_if_needed();
+    }
+
+    fn evict_until(&mut self, target_bytes: usize) {
+        while self.current_bytes > target_bytes {
+            let Some((key, generation)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.generation == generation)
+            {
+                if let Some(old) = self.entries.remove(&key) {
+                    self.current_bytes = self.current_bytes.saturating_sub(old.bytes);
+                }
+            }
+        }
+    }
+
+    fn compact_order_if_needed(&mut self) {
+        let limit = self.entries.len().saturating_mul(4).saturating_add(64);
+        if self.order.len() <= limit {
+            return;
+        }
+        let mut live: Vec<(ScaledImageKey, u64)> = self
+            .entries
+            .iter()
+            .map(|(key, entry)| (*key, entry.generation))
+            .collect();
+        live.sort_unstable_by_key(|&(_, generation)| generation);
+        self.order.clear();
+        self.order.extend(live);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.current_bytes = 0;
+    }
+
+    fn trim(&mut self) {
+        self.clear();
+        self.entries.shrink_to_fit();
+        self.order.shrink_to_fit();
+    }
+
+    fn invalidate_image(&mut self, id: ImageId) {
+        let mut removed = 0usize;
+        self.entries.retain(|key, entry| {
+            if key.image_id == id {
+                removed = removed.saturating_add(entry.bytes);
+                false
+            } else {
+                true
+            }
+        });
+        self.current_bytes = self.current_bytes.saturating_sub(removed);
+        self.compact_order_if_needed();
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.current_bytes)
+            .saturating_add(
+                self.entries
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<ScaledImageKey>()),
+            )
+            .saturating_add(
+                self.order
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(ScaledImageKey, u64)>()),
+            )
+    }
+}
+
+fn scaled_entry_bytes(width: u32, height: u32) -> Option<usize> {
+    let pixels = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(std::mem::size_of::<[f32; 4]>())?;
+    Some(
+        pixels
+            .saturating_add(std::mem::size_of::<ScaledImageEntry>())
+            .saturating_add(std::mem::size_of::<ScaledImageKey>()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_scaled_pixels(
+    image: &ImageData,
+    width: u32,
+    height: u32,
+    phase_x: f32,
+    phase_y: f32,
+    dest_width: f32,
+    dest_height: f32,
+    sampling: ImageSampling,
+) -> Option<Vec<[f32; 4]>> {
+    let count = (width as usize).checked_mul(height as usize)?;
+    let mut pixels = Vec::with_capacity(count);
+    for j in 0..height {
+        let v_raw = j as f32 + 0.5 - phase_y;
+        let v_inside = v_raw >= 0.0 && v_raw < dest_height;
+        let v = if v_inside {
+            (v_raw / dest_height).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        for i in 0..width {
+            let u_raw = i as f32 + 0.5 - phase_x;
+            if !v_inside || u_raw < 0.0 || u_raw >= dest_width {
+                pixels.push([0.0; 4]);
+                continue;
+            }
+            let u = (u_raw / dest_width).clamp(0.0, 1.0);
+            let src = match sampling {
+                ImageSampling::Nearest => sample_nearest(image, u, v),
+                ImageSampling::Linear => sample_bilinear(image, u, v),
+            };
+            pixels.push(src);
+        }
+    }
+    Some(pixels)
+}
+
+fn draw_scaled_entry(
+    pixmap: &mut Pixmap,
+    entry: &ScaledImageEntry,
+    origin_x: i64,
+    origin_y: i64,
+    opacity: f32,
+    clip: &ClipState,
+) {
+    let pixmap_w = i64::from(pixmap.width());
+    let pixmap_h = i64::from(pixmap.height());
+    let x0 = origin_x.max(i64::from(clip.bounds.x0)).max(0);
+    let y0 = origin_y.max(i64::from(clip.bounds.y0)).max(0);
+    let x1 = (origin_x + i64::from(entry.width))
+        .min(i64::from(clip.bounds.x1))
+        .min(pixmap_w);
+    let y1 = (origin_y + i64::from(entry.height))
+        .min(i64::from(clip.bounds.y1))
+        .min(pixmap_h);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let stride = entry.width as usize;
+    for y in y0..y1 {
+        let row = (y - origin_y) as usize * stride;
+        for x in x0..x1 {
+            let src = entry.pixels[row + (x - origin_x) as usize];
+            composite_pixel(
+                pixmap, x as u32, y as u32, src[0], src[1], src[2], src[3], opacity, clip,
+            );
+        }
     }
 }
 
@@ -1209,48 +2085,42 @@ fn clip_covers_viewport(
         && transformed.bottom() >= height as f32
 }
 
-fn build_clip_mask(
-    width: u32,
-    height: u32,
+fn draw_shape_direct(
+    pixmap: &mut Pixmap,
     rect: Rect,
     radii: BorderRadii,
+    paint: &Paint<'_>,
     transform: Affine2D,
-    parent: Option<&Mask>,
-) -> Option<Mask> {
-    let mut mask = Mask::new(width, height)?;
-    if transform_is_finite(transform) {
-        if let Some(clamped) = clamp_rect(rect) {
-            if let Some(path) = rounded_rect_path(clamped, radii) {
-                mask.fill_path(&path, FillRule::Winding, true, to_skia_transform(transform));
-            }
+) {
+    let sk_transform = to_skia_transform(transform);
+    if radii.is_zero() {
+        if let Some(sk_rect) = SkiaRect::from_xywh(rect.x, rect.y, rect.width, rect.height) {
+            pixmap.fill_rect(sk_rect, paint, sk_transform, None);
         }
+        return;
     }
-    if let Some(parent) = parent {
-        if parent.width() == mask.width() && parent.height() == mask.height() {
-            for (slot, value) in mask.data_mut().iter_mut().zip(parent.data().iter()) {
-                *slot = mul255(*slot, *value);
-            }
-        }
+    if let Some(path) = rounded_rect_path(rect, radii) {
+        pixmap.fill_path(&path, paint, FillRule::Winding, sk_transform, None);
     }
-    Some(mask)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn fill_logical_rect(
     pixmap: &mut Pixmap,
+    scratch: &mut Scratch,
     rect: Rect,
     radii: BorderRadii,
     color: Color,
     transform: Affine2D,
     opacity: f32,
-    mask: Option<&Mask>,
+    clip: &ClipState,
 ) {
     let opacity = if opacity.is_finite() {
         opacity.clamp(0.0, 1.0)
     } else {
         1.0
     };
-    if color.a == 0 || opacity <= 0.0 || !transform_is_finite(transform) {
+    if color.a == 0 || opacity <= 0.0 || !transform_is_finite(transform) || clip.is_empty() {
         return;
     }
     let Some(clamped) = clamp_rect(rect) else {
@@ -1259,18 +2129,86 @@ fn fill_logical_rect(
     let mut paint = Paint::default();
     paint.set_color(to_skia_color(color, opacity));
     paint.anti_alias = true;
-    let sk_transform = to_skia_transform(transform);
-    if radii.is_zero() {
+
+    let axis_aligned = transform.b == 0.0 && transform.c == 0.0;
+    if radii.is_zero() && axis_aligned && clip.mask.is_none() {
+        // Fast path: scissor-clip axis-aligned rectangles by intersecting the
+        // logical rectangle with the inverse-transformed clip rectangle.
+        let draw_rect = if clip.full {
+            clamped
+        } else {
+            if transform.a.abs() < 1.0e-12 || transform.d.abs() < 1.0e-12 {
+                return;
+            }
+            let lx0 = (clip.rect.x0 - transform.e) / transform.a;
+            let lx1 = (clip.rect.x1 - transform.e) / transform.a;
+            let ly0 = (clip.rect.y0 - transform.f) / transform.d;
+            let ly1 = (clip.rect.y1 - transform.f) / transform.d;
+            let lx_min = lx0.min(lx1);
+            let lx_max = lx0.max(lx1);
+            let ly_min = ly0.min(ly1);
+            let ly_max = ly0.max(ly1);
+            if !lx_min.is_finite()
+                || !lx_max.is_finite()
+                || !ly_min.is_finite()
+                || !ly_max.is_finite()
+            {
+                return;
+            }
+            let x0 = clamped.x.max(lx_min);
+            let y0 = clamped.y.max(ly_min);
+            let x1 = clamped.right().min(lx_max);
+            let y1 = clamped.bottom().min(ly_max);
+            if x1 <= x0 || y1 <= y0 {
+                return;
+            }
+            Rect::new(x0, y0, x1 - x0, y1 - y0)
+        };
         if let Some(sk_rect) =
-            SkiaRect::from_xywh(clamped.x, clamped.y, clamped.width, clamped.height)
+            SkiaRect::from_xywh(draw_rect.x, draw_rect.y, draw_rect.width, draw_rect.height)
         {
-            pixmap.fill_rect(sk_rect, &paint, sk_transform, mask);
+            pixmap.fill_rect(sk_rect, &paint, to_skia_transform(transform), None);
         }
         return;
     }
-    if let Some(path) = rounded_rect_path(clamped, radii) {
-        pixmap.fill_path(&path, &paint, FillRule::Winding, sk_transform, mask);
+
+    let shape_physical = transform.transform_rect(clamped);
+    if !shape_physical.x.is_finite()
+        || !shape_physical.y.is_finite()
+        || !shape_physical.right().is_finite()
+        || !shape_physical.bottom().is_finite()
+    {
+        return;
     }
+    let shape_rect = PhysicalRect::new(
+        shape_physical.x,
+        shape_physical.y,
+        shape_physical.right(),
+        shape_physical.bottom(),
+    );
+    if clip.full || (clip.mask.is_none() && clip.contains_physical_rect(shape_rect)) {
+        draw_shape_direct(pixmap, clamped, radii, &paint, transform);
+        return;
+    }
+
+    let viewport = PixelRect::from_viewport(pixmap.width(), pixmap.height());
+    let bbox = shape_rect
+        .pixel_bounds(pixmap.width(), pixmap.height())
+        .intersect(viewport)
+        .intersect(clip.bounds);
+    if bbox.is_empty() {
+        return;
+    }
+    let shifted = Affine2D::translate(-(bbox.x0 as f32), -(bbox.y0 as f32)) * transform;
+    if scratch
+        .render(bbox.width(), bbox.height(), |scratch_pixmap| {
+            draw_shape_direct(scratch_pixmap, clamped, radii, &paint, shifted);
+        })
+        .is_none()
+    {
+        return;
+    }
+    scratch.composite_onto(pixmap, bbox.x0, bbox.y0, bbox.width(), bbox.height(), clip);
 }
 
 fn sanitize_width(width: f32) -> f32 {
@@ -1284,6 +2222,7 @@ fn sanitize_width(width: f32) -> f32 {
 #[allow(clippy::too_many_arguments)]
 fn draw_stroke_border(
     pixmap: &mut Pixmap,
+    scratch: &mut Scratch,
     rect: Rect,
     widths: EdgeSizes,
     colors: BorderColors,
@@ -1291,7 +2230,8 @@ fn draw_stroke_border(
     radii: BorderRadii,
     transform: Affine2D,
     opacity: f32,
-    mask: Option<&Mask>,
+    clip: &ClipState,
+    stats: &mut RasterStats,
 ) {
     let Some(clamped) = clamp_rect(rect) else {
         return;
@@ -1301,7 +2241,7 @@ fn draw_stroke_border(
     } else {
         1.0
     };
-    if opacity <= 0.0 || !transform_is_finite(transform) {
+    if opacity <= 0.0 || !transform_is_finite(transform) || clip.is_empty() {
         return;
     }
     let top = sanitize_width(widths.top);
@@ -1312,25 +2252,30 @@ fn draw_stroke_border(
         return;
     }
 
-    // When the outer outline is rounded, clip the edge strips to it so outer
-    // corners follow the radius.
-    let rounded_mask: Option<Mask> = if radii.is_zero() {
+    // When the outer outline is rounded, clip the edge strips to a
+    // bbox-limited mask so outer corners follow the radius.
+    let rounded_clip = if radii.is_zero() {
         None
     } else {
-        rounded_rect_path(clamped, radii).and_then(|path| {
-            let mut outer = Mask::new(pixmap.width(), pixmap.height())?;
-            outer.fill_path(&path, FillRule::Winding, true, to_skia_transform(transform));
-            if let Some(parent) = mask {
-                if parent.width() == outer.width() && parent.height() == outer.height() {
-                    for (slot, value) in outer.data_mut().iter_mut().zip(parent.data().iter()) {
-                        *slot = mul255(*slot, *value);
-                    }
-                }
-            }
-            Some(outer)
-        })
+        let (outer, mask_bytes) = build_path_clip(
+            clip,
+            clamped,
+            radii,
+            transform,
+            pixmap.width(),
+            pixmap.height(),
+        );
+        if mask_bytes > 0 {
+            stats.clip_masks_allocated = stats.clip_masks_allocated.saturating_add(1);
+            stats.clip_mask_bytes_allocated =
+                stats.clip_mask_bytes_allocated.saturating_add(mask_bytes);
+        }
+        if outer.is_empty() {
+            return;
+        }
+        Some(outer)
     };
-    let effective_mask = rounded_mask.as_ref().or(mask);
+    let effective_clip = rounded_clip.as_ref().unwrap_or(clip);
 
     let top_h = top.min(clamped.height);
     let bottom_h = bottom.min(clamped.height);
@@ -1339,18 +2284,20 @@ fn draw_stroke_border(
     if top_h > 0.0 {
         draw_edge_strip(
             pixmap,
+            scratch,
             Rect::new(clamped.x, clamped.y, clamped.width, top_h),
             true,
             styles.top,
             colors.top,
             transform,
             opacity,
-            effective_mask,
+            effective_clip,
         );
     }
     if bottom_h > 0.0 {
         draw_edge_strip(
             pixmap,
+            scratch,
             Rect::new(
                 clamped.x,
                 clamped.bottom() - bottom_h,
@@ -1362,24 +2309,26 @@ fn draw_stroke_border(
             colors.bottom,
             transform,
             opacity,
-            effective_mask,
+            effective_clip,
         );
     }
     if inner_h > 0.0 && left > 0.0 {
         draw_edge_strip(
             pixmap,
+            scratch,
             Rect::new(clamped.x, inner_y, left.min(clamped.width), inner_h),
             false,
             styles.left,
             colors.left,
             transform,
             opacity,
-            effective_mask,
+            effective_clip,
         );
     }
     if inner_h > 0.0 && right > 0.0 {
         draw_edge_strip(
             pixmap,
+            scratch,
             Rect::new(
                 clamped.right() - right.min(clamped.width),
                 inner_y,
@@ -1391,7 +2340,7 @@ fn draw_stroke_border(
             colors.right,
             transform,
             opacity,
-            effective_mask,
+            effective_clip,
         );
     }
 }
@@ -1399,13 +2348,14 @@ fn draw_stroke_border(
 #[allow(clippy::too_many_arguments)]
 fn draw_edge_strip(
     pixmap: &mut Pixmap,
+    scratch: &mut Scratch,
     strip: Rect,
     horizontal: bool,
     style: BorderLineStyle,
     color: Color,
     transform: Affine2D,
     opacity: f32,
-    mask: Option<&Mask>,
+    clip: &ClipState,
 ) {
     if style == BorderLineStyle::None || color.a == 0 || !rect_is_valid(strip) {
         return;
@@ -1428,12 +2378,13 @@ fn draw_edge_strip(
         BorderLineStyle::Solid | BorderLineStyle::Other => {
             fill_logical_rect(
                 pixmap,
+                scratch,
                 strip,
                 BorderRadii::ZERO,
                 color,
                 transform,
                 opacity,
-                mask,
+                clip,
             );
         }
         BorderLineStyle::Dashed | BorderLineStyle::Dotted => {
@@ -1453,12 +2404,13 @@ fn draw_edge_strip(
                 };
                 fill_logical_rect(
                     pixmap,
+                    scratch,
                     piece,
                     BorderRadii::ZERO,
                     color,
                     transform,
                     opacity,
-                    mask,
+                    clip,
                 );
                 pos += dash + gap;
                 count += 1;
@@ -1474,12 +2426,13 @@ fn draw_edge_strip(
             };
             fill_logical_rect(
                 pixmap,
+                scratch,
                 first,
                 BorderRadii::ZERO,
                 color,
                 transform,
                 opacity,
-                mask,
+                clip,
             );
             if offset > line * 0.5 {
                 let second = if horizontal {
@@ -1489,12 +2442,13 @@ fn draw_edge_strip(
                 };
                 fill_logical_rect(
                     pixmap,
+                    scratch,
                     second,
                     BorderRadii::ZERO,
                     color,
                     transform,
                     opacity,
-                    mask,
+                    clip,
                 );
             }
         }
@@ -1504,6 +2458,7 @@ fn draw_edge_strip(
 #[allow(clippy::too_many_arguments)]
 fn draw_box_shadow(
     pixmap: &mut Pixmap,
+    scratch: &mut Scratch,
     rect: Rect,
     offset: Point,
     blur: f32,
@@ -1512,7 +2467,7 @@ fn draw_box_shadow(
     inset: bool,
     transform: Affine2D,
     opacity: f32,
-    mask: Option<&Mask>,
+    clip: &ClipState,
 ) {
     let Some(clamped) = clamp_rect(rect) else {
         return;
@@ -1558,12 +2513,13 @@ fn draw_box_shadow(
             if rect_is_valid(strip) {
                 fill_logical_rect(
                     pixmap,
+                    scratch,
                     strip,
                     BorderRadii::ZERO,
                     color,
                     transform,
                     opacity,
-                    mask,
+                    clip,
                 );
             }
         }
@@ -1580,27 +2536,49 @@ fn draw_box_shadow(
         if rect_is_valid(shadow) {
             fill_logical_rect(
                 pixmap,
+                scratch,
                 shadow,
                 BorderRadii::ZERO,
                 color,
                 transform,
                 opacity,
-                mask,
+                clip,
             );
         }
     }
 }
 
-fn mask_factor(mask: Option<&Mask>, x: usize, y: usize, width: usize, height: usize) -> f32 {
-    let Some(mask) = mask else {
-        return 1.0;
-    };
-    if mask.width() as usize != width || mask.height() as usize != height {
-        return 1.0;
+#[allow(clippy::too_many_arguments)]
+fn composite_premultiplied(
+    data: &mut [u8],
+    width: usize,
+    height: usize,
+    x: u32,
+    y: u32,
+    r_pre: f32,
+    g_pre: f32,
+    b_pre: f32,
+    alpha: f32,
+    factor: f32,
+) {
+    if !alpha.is_finite() || alpha <= 0.0 || factor <= 0.0 {
+        return;
     }
-    mask.data()
-        .get(y * width + x)
-        .map_or(1.0, |alpha| f32::from(*alpha) / 255.0)
+    let (xu, yu) = (x as usize, y as usize);
+    if xu >= width || yu >= height {
+        return;
+    }
+    let sa = (alpha / 255.0).clamp(0.0, 1.0) * factor;
+    let inv = 1.0 - sa;
+    let idx = (yu * width + xu) * 4;
+    let dst_r = f32::from(data[idx]);
+    let dst_g = f32::from(data[idx + 1]);
+    let dst_b = f32::from(data[idx + 2]);
+    let dst_a = f32::from(data[idx + 3]);
+    data[idx] = (r_pre * factor + dst_r * inv).round().clamp(0.0, 255.0) as u8;
+    data[idx + 1] = (g_pre * factor + dst_g * inv).round().clamp(0.0, 255.0) as u8;
+    data[idx + 2] = (b_pre * factor + dst_b * inv).round().clamp(0.0, 255.0) as u8;
+    data[idx + 3] = (sa * 255.0 + dst_a * inv).round().clamp(0.0, 255.0) as u8;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1613,33 +2591,21 @@ fn composite_pixel(
     b_pre: f32,
     alpha: f32,
     opacity: f32,
-    mask: Option<&Mask>,
+    clip: &ClipState,
 ) {
     if !alpha.is_finite() || alpha <= 0.0 || opacity <= 0.0 {
         return;
     }
-    let width = pixmap.width() as usize;
-    let height = pixmap.height() as usize;
-    let (xu, yu) = (x as usize, y as usize);
-    if xu >= width || yu >= height {
-        return;
-    }
-    let factor = opacity * mask_factor(mask, xu, yu, width, height);
+    let factor = opacity * clip.coverage_at(x, y);
     if factor <= 0.0 {
         return;
     }
-    let sa = (alpha / 255.0).clamp(0.0, 1.0) * factor;
-    let inv = 1.0 - sa;
-    let idx = (yu * width + xu) * 4;
+    let width = pixmap.width() as usize;
+    let height = pixmap.height() as usize;
     let data = pixmap.data_mut();
-    let dst_r = f32::from(data[idx]);
-    let dst_g = f32::from(data[idx + 1]);
-    let dst_b = f32::from(data[idx + 2]);
-    let dst_a = f32::from(data[idx + 3]);
-    data[idx] = (r_pre * factor + dst_r * inv).round().clamp(0.0, 255.0) as u8;
-    data[idx + 1] = (g_pre * factor + dst_g * inv).round().clamp(0.0, 255.0) as u8;
-    data[idx + 2] = (b_pre * factor + dst_b * inv).round().clamp(0.0, 255.0) as u8;
-    data[idx + 3] = (sa * 255.0 + dst_a * inv).round().clamp(0.0, 255.0) as u8;
+    composite_premultiplied(
+        data, width, height, x, y, r_pre, g_pre, b_pre, alpha, factor,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1652,7 +2618,7 @@ fn composite_straight(
     b: u8,
     a: u8,
     opacity: f32,
-    mask: Option<&Mask>,
+    clip: &ClipState,
 ) {
     let alpha_factor = f32::from(a) / 255.0;
     composite_pixel(
@@ -1664,7 +2630,7 @@ fn composite_straight(
         f32::from(b) * alpha_factor,
         f32::from(a),
         opacity,
-        mask,
+        clip,
     );
 }
 
@@ -1712,4 +2678,55 @@ fn sample_bilinear(image: &ImageData, u: f32, v: f32) -> [f32; 4] {
         s00[2] * w00 + s10[2] * w10 + s01[2] * w01 + s11[2] * w11,
         s00[3] * w00 + s10[3] * w10 + s01[3] * w01 + s11[3] * w11,
     ]
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_glyph_cache_bytes_match_scan() {
+        let mut raster = Rasterizer::new();
+        if !raster.text_engine_mut().ensure_fonts_loaded() {
+            return;
+        }
+        let mut list = DisplayList::new();
+        let style = TextStyle {
+            font_size: 32.0,
+            ..TextStyle::default()
+        };
+        list.push(DisplayItem::DrawText {
+            origin: Point::new(2.0, 40.0),
+            text: "WWWWWW cache".into(),
+            style,
+        });
+        let viewport = Size::new(240.0, 64.0);
+        let frame = raster.render(&list, viewport, Point::ZERO, 1.0, Color::WHITE);
+        assert!(frame.is_valid());
+        assert!(raster.glyph_cache_bytes() > 0);
+        assert_eq!(
+            raster.glyph_cache_bytes(),
+            raster.recompute_glyph_cache_bytes()
+        );
+
+        // Repeated render hits existing glyphs and keeps accounting exact.
+        let bytes_before = raster.glyph_cache_bytes();
+        raster.render(&list, viewport, Point::ZERO, 1.0, Color::WHITE);
+        assert_eq!(raster.glyph_cache_bytes(), bytes_before);
+        assert_eq!(
+            raster.glyph_cache_bytes(),
+            raster.recompute_glyph_cache_bytes()
+        );
+
+        // Budget enforcement and trimming reset the counter consistently.
+        raster.set_glyph_cache_budget(1);
+        assert_eq!(raster.glyph_cache_bytes(), 0);
+        assert_eq!(
+            raster.glyph_cache_bytes(),
+            raster.recompute_glyph_cache_bytes()
+        );
+        raster.trim_memory();
+        assert_eq!(raster.glyph_cache_bytes(), 0);
+    }
 }

@@ -7,12 +7,15 @@
 //! fonts the engine falls back to deterministic metric estimates so layout can
 //! still run headlessly.
 
+use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use bitflags::bitflags;
 use browser_common::{Color, Size};
-use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, Weight, Wrap};
+use cosmic_text::{
+    Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, Style, Weight, Wrap,
+};
 use rustc_hash::{FxHashMap, FxHasher};
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +25,8 @@ const MIN_FONT_SIZE: f32 = 0.01;
 const MAX_FONT_SIZE: f32 = 4096.0;
 const MEASURE_CACHE_MAX_ENTRIES: usize = 4096;
 const MEASURE_CACHE_MAX_TEXT_BYTES: usize = 2048;
+const SHAPING_CACHE_MAX_ENTRIES: usize = 4096;
+const SHAPING_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Ratio of the line box above the baseline used by the synthetic fallback
 /// metrics when no font is available.
 const FALLBACK_ASCENT_RATIO: f32 = 0.8;
@@ -200,6 +205,97 @@ impl MeasureCacheEntry {
     }
 }
 
+/// One glyph captured from a shaped `cosmic-text` layout run.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShapedGlyph {
+    /// X offset within the line, in logical pixels.
+    pub x: f32,
+    /// Y offset within the line, in logical pixels.
+    pub y: f32,
+    /// Additional horizontal offset as a fraction of the font size.
+    pub x_offset: f32,
+    /// Additional vertical offset as a fraction of the font size.
+    pub y_offset: f32,
+    /// Logical font size of the glyph.
+    pub font_size: f32,
+    /// Base glyph cache key (font id, glyph id, weight and flags).
+    pub cache_key: CacheKey,
+}
+
+/// One shaped line captured from `cosmic-text`.
+#[derive(Clone, Debug)]
+pub(crate) struct ShapedRun {
+    /// Baseline Y relative to the top of the text block.
+    pub line_y: f32,
+    /// Top of the line box relative to the top of the text block.
+    pub line_top: f32,
+    /// Width of the line in logical pixels.
+    pub line_w: f32,
+    /// Shaped glyphs in visual order.
+    pub glyphs: Box<[ShapedGlyph]>,
+}
+
+/// Snapshot of shaped text, independent of the reusable shaping buffer.
+#[derive(Clone, Debug)]
+pub(crate) struct ShapedText {
+    /// Visible layout runs.
+    pub runs: Box<[ShapedRun]>,
+}
+
+impl ShapedText {
+    fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.runs
+                    .len()
+                    .saturating_mul(std::mem::size_of::<ShapedRun>()),
+            )
+            .saturating_add(
+                self.runs
+                    .iter()
+                    .map(|run| {
+                        run.glyphs
+                            .len()
+                            .saturating_mul(std::mem::size_of::<ShapedGlyph>())
+                    })
+                    .sum::<usize>(),
+            )
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ShapingCacheEntry {
+    text: Box<str>,
+    font_family: Vec<String>,
+    font_size_bits: u32,
+    font_weight: u16,
+    italic: bool,
+    letter_spacing_bits: u32,
+    wrap_tag: u8,
+    max_width_bits: u32,
+    shaped: Arc<ShapedText>,
+    bytes: usize,
+    generation: u64,
+}
+
+impl ShapingCacheEntry {
+    fn matches(&self, text: &str, style: &TextStyle, wrap: Wrap, max_width: Option<f32>) -> bool {
+        self.text.as_ref() == text
+            && self.font_size_bits == style.font_size.to_bits()
+            && self.font_weight == style.font_weight
+            && self.italic == style.italic
+            && self.letter_spacing_bits == style.letter_spacing.to_bits()
+            && self.wrap_tag == wrap_tag(wrap)
+            && self.max_width_bits == max_width.map_or(u32::MAX, f32::to_bits)
+            && self.font_family.len() == style.font_family.len()
+            && self
+                .font_family
+                .iter()
+                .zip(style.font_family.iter())
+                .all(|(a, b)| a == b)
+    }
+}
+
 /// Lazily-initialized fonts and shaping state.
 ///
 /// Constructing this struct scans all system fonts and allocates the
@@ -243,6 +339,10 @@ impl FontState {
 pub struct TextEngine {
     state: Option<Box<FontState>>,
     measure_cache: FxHashMap<u64, MeasureCacheEntry>,
+    shape_cache: FxHashMap<u64, ShapingCacheEntry>,
+    shape_cache_order: VecDeque<(u64, u64)>,
+    shape_cache_next_generation: u64,
+    shape_cache_bytes: usize,
     #[cfg(test)]
     init_count: usize,
 }
@@ -258,6 +358,7 @@ impl std::fmt::Debug for TextEngine {
             .field("has_fonts", &has_fonts)
             .field("face_count", &face_count)
             .field("cached_measurements", &self.measure_cache.len())
+            .field("cached_shapes", &self.shape_cache.len())
             .finish_non_exhaustive()
     }
 }
@@ -279,6 +380,10 @@ impl TextEngine {
         Self {
             state: None,
             measure_cache: FxHashMap::default(),
+            shape_cache: FxHashMap::default(),
+            shape_cache_order: VecDeque::new(),
+            shape_cache_next_generation: 1,
+            shape_cache_bytes: 0,
             #[cfg(test)]
             init_count: 0,
         }
@@ -414,10 +519,13 @@ impl TextEngine {
         Size::new(max_line_width.max(0.0), total_height.max(0.0))
     }
 
-    /// Clear measurement caches (keeps fonts and the shaping buffer, and does
-    /// not initialize lazy fonts).
+    /// Clear measurement and shaping caches (keeps fonts and the shaping
+    /// buffer, and does not initialize lazy fonts).
     pub fn clear_caches(&mut self) {
         self.measure_cache.clear();
+        self.shape_cache.clear();
+        self.shape_cache_order.clear();
+        self.shape_cache_bytes = 0;
     }
 
     /// Release cached allocations and reset the shaping buffer contents.
@@ -427,6 +535,11 @@ impl TextEngine {
     pub fn trim_memory(&mut self) {
         self.measure_cache.clear();
         self.measure_cache.shrink_to_fit();
+        self.shape_cache.clear();
+        self.shape_cache.shrink_to_fit();
+        self.shape_cache_order.clear();
+        self.shape_cache_order.shrink_to_fit();
+        self.shape_cache_bytes = 0;
         if let Some(state) = self.state.as_deref_mut() {
             let attrs = Attrs::new();
             state.buffer.set_text("", &attrs, Shaping::Advanced, None);
@@ -437,7 +550,7 @@ impl TextEngine {
     /// Approximate retained bytes (measurement cache plus, once initialized,
     /// fonts metadata and the shaping buffer).
     pub fn estimated_bytes(&self) -> usize {
-        let mut bytes = std::mem::size_of::<Self>();
+        let mut bytes = std::mem::size_of::<Self>().saturating_add(self.shape_cache_bytes);
         for entry in self.measure_cache.values() {
             bytes = bytes.saturating_add(std::mem::size_of::<MeasureCacheEntry>());
             bytes = bytes.saturating_add(entry.text.len());
@@ -489,18 +602,182 @@ impl TextEngine {
         self.state.as_deref_mut()
     }
 
-    /// Borrow the shaped buffer and font system for rasterization after
-    /// [`Self::prepare_for_draw`] succeeded.
-    pub(crate) fn font_parts_mut(&mut self) -> Option<(&mut FontSystem, &mut Buffer)> {
+    /// Borrow the font system for glyph rasterization.
+    pub(crate) fn font_system_mut(&mut self) -> Option<&mut FontSystem> {
         let state = self.state.as_deref_mut()?;
-        Some((&mut state.font_system, &mut state.buffer))
+        Some(&mut state.font_system)
     }
 
-    /// Shape `text` into the reusable buffer for rasterization.
+    /// Shape `text` for rasterization, using a bounded shaping cache.
     ///
-    /// Returns `false` when the style is invalid or no fonts are available.
-    pub(crate) fn prepare_for_draw(&mut self, text: &str, style: &TextStyle) -> bool {
-        self.shape_line(text, style, None, Wrap::None)
+    /// Shaping runs at the logical font size; device scale is applied later
+    /// when rasterizing glyphs, so the shaping cache is scale-independent.
+    /// The cache key covers text, family list, size, weight, italic and
+    /// letter spacing, and entries are invalidated by [`Self::clear_caches`]
+    /// and [`Self::trim_memory`].
+    ///
+    /// Returns the cached or freshly shaped runs plus `true` when the result
+    /// came from the cache. Returns `None` when the style is invalid or no
+    /// fonts are available.
+    pub(crate) fn shape_for_draw(
+        &mut self,
+        text: &str,
+        style: &TextStyle,
+    ) -> Option<(Arc<ShapedText>, bool)> {
+        sanitize_font_size(style.font_size)?;
+        if !self.ensure_initialized()?.has_fonts {
+            return None;
+        }
+        let hash = hash_shaping(text, style, Wrap::None, None);
+        if let Some(shaped) = self.shape_cache_lookup(hash, text, style, Wrap::None, None) {
+            return Some((shaped, true));
+        }
+        if !self.shape_line(text, style, None, Wrap::None) {
+            return None;
+        }
+        let shaped = Arc::new(self.snapshot_shaped_text()?);
+        self.shape_cache_insert(hash, text, style, Wrap::None, None, Arc::clone(&shaped));
+        Some((shaped, false))
+    }
+
+    fn snapshot_shaped_text(&self) -> Option<ShapedText> {
+        let state = self.state.as_deref()?;
+        let mut runs = Vec::new();
+        for run in state.buffer.layout_runs() {
+            let mut glyphs = Vec::with_capacity(run.glyphs.len());
+            for glyph in run.glyphs {
+                let (cache_key, _, _) = CacheKey::new(
+                    glyph.font_id,
+                    glyph.glyph_id,
+                    glyph.font_size,
+                    (0.0, 0.0),
+                    glyph.font_weight,
+                    glyph.cache_key_flags,
+                );
+                glyphs.push(ShapedGlyph {
+                    x: glyph.x,
+                    y: glyph.y,
+                    x_offset: glyph.x_offset,
+                    y_offset: glyph.y_offset,
+                    font_size: glyph.font_size,
+                    cache_key,
+                });
+            }
+            runs.push(ShapedRun {
+                line_y: run.line_y,
+                line_top: run.line_top,
+                line_w: run.line_w,
+                glyphs: glyphs.into_boxed_slice(),
+            });
+        }
+        Some(ShapedText {
+            runs: runs.into_boxed_slice(),
+        })
+    }
+
+    fn shape_cache_lookup(
+        &mut self,
+        hash: u64,
+        text: &str,
+        style: &TextStyle,
+        wrap: Wrap,
+        max_width: Option<f32>,
+    ) -> Option<Arc<ShapedText>> {
+        let shaped = {
+            let entry = self.shape_cache.get_mut(&hash)?;
+            if !entry.matches(text, style, wrap, max_width) {
+                return None;
+            }
+            let generation = self.shape_cache_next_generation;
+            self.shape_cache_next_generation =
+                self.shape_cache_next_generation.wrapping_add(1).max(1);
+            entry.generation = generation;
+            let shaped = Arc::clone(&entry.shaped);
+            self.shape_cache_order.push_back((hash, generation));
+            shaped
+        };
+        self.compact_shape_order_if_needed();
+        Some(shaped)
+    }
+
+    fn shape_cache_insert(
+        &mut self,
+        hash: u64,
+        text: &str,
+        style: &TextStyle,
+        wrap: Wrap,
+        max_width: Option<f32>,
+        shaped: Arc<ShapedText>,
+    ) {
+        let family_bytes = style
+            .font_family
+            .iter()
+            .map(|family| family.len() + std::mem::size_of::<String>())
+            .sum::<usize>();
+        let bytes = std::mem::size_of::<ShapingCacheEntry>()
+            .saturating_add(text.len())
+            .saturating_add(family_bytes)
+            .saturating_add(shaped.estimated_bytes());
+        if bytes > SHAPING_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(old) = self.shape_cache.remove(&hash) {
+            self.shape_cache_bytes = self.shape_cache_bytes.saturating_sub(old.bytes);
+        }
+        while self.shape_cache.len() >= SHAPING_CACHE_MAX_ENTRIES
+            || self.shape_cache_bytes.saturating_add(bytes) > SHAPING_CACHE_MAX_BYTES
+        {
+            let Some((old_hash, generation)) = self.shape_cache_order.pop_front() else {
+                self.shape_cache.clear();
+                self.shape_cache_bytes = 0;
+                break;
+            };
+            if self
+                .shape_cache
+                .get(&old_hash)
+                .is_some_and(|entry| entry.generation == generation)
+            {
+                if let Some(old) = self.shape_cache.remove(&old_hash) {
+                    self.shape_cache_bytes = self.shape_cache_bytes.saturating_sub(old.bytes);
+                }
+            }
+        }
+        let generation = self.shape_cache_next_generation;
+        self.shape_cache_next_generation = self.shape_cache_next_generation.wrapping_add(1).max(1);
+        self.shape_cache_bytes = self.shape_cache_bytes.saturating_add(bytes);
+        self.shape_cache.insert(
+            hash,
+            ShapingCacheEntry {
+                text: text.into(),
+                font_family: style.font_family.clone(),
+                font_size_bits: style.font_size.to_bits(),
+                font_weight: style.font_weight,
+                italic: style.italic,
+                letter_spacing_bits: style.letter_spacing.to_bits(),
+                wrap_tag: wrap_tag(wrap),
+                max_width_bits: max_width.map_or(u32::MAX, f32::to_bits),
+                shaped,
+                bytes,
+                generation,
+            },
+        );
+        self.shape_cache_order.push_back((hash, generation));
+        self.compact_shape_order_if_needed();
+    }
+
+    fn compact_shape_order_if_needed(&mut self) {
+        let limit = self.shape_cache.len().saturating_mul(4).saturating_add(64);
+        if self.shape_cache_order.len() <= limit {
+            return;
+        }
+        let mut live: Vec<(u64, u64)> = self
+            .shape_cache
+            .iter()
+            .map(|(hash, entry)| (*hash, entry.generation))
+            .collect();
+        live.sort_unstable_by_key(|&(_, generation)| generation);
+        self.shape_cache_order.clear();
+        self.shape_cache_order.extend(live);
     }
 
     fn measure_uncached(&mut self, text: &str, style: &TextStyle, font_size: f32) -> TextMetrics {
@@ -865,6 +1142,32 @@ fn hash_measure(text: &str, style: &TextStyle) -> u64 {
     style.font_weight.hash(&mut hasher);
     style.italic.hash(&mut hasher);
     style.letter_spacing.to_bits().hash(&mut hasher);
+    hasher.finish()
+}
+
+fn wrap_tag(wrap: Wrap) -> u8 {
+    match wrap {
+        Wrap::None => 0,
+        Wrap::Glyph => 1,
+        Wrap::Word => 2,
+        Wrap::WordOrGlyph => 3,
+    }
+}
+
+fn hash_shaping(text: &str, style: &TextStyle, wrap: Wrap, max_width: Option<f32>) -> u64 {
+    let mut hasher = FxHasher::default();
+    0x5au8.hash(&mut hasher);
+    text.hash(&mut hasher);
+    for family in &style.font_family {
+        family.hash(&mut hasher);
+    }
+    0xa5u8.hash(&mut hasher);
+    style.font_size.to_bits().hash(&mut hasher);
+    style.font_weight.hash(&mut hasher);
+    style.italic.hash(&mut hasher);
+    style.letter_spacing.to_bits().hash(&mut hasher);
+    wrap_tag(wrap).hash(&mut hasher);
+    max_width.map_or(u32::MAX, f32::to_bits).hash(&mut hasher);
     hasher.finish()
 }
 

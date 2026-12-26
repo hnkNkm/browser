@@ -1120,6 +1120,406 @@ fn rasterizer_initializes_fonts_lazily() {
 }
 
 #[test]
+fn frame_dimension_cap_accepts_16k_axis_and_enforces_pixel_limit() {
+    assert_eq!(browser_gfx::MAX_FRAME_DIMENSION, 16_384);
+    let list = DisplayList::new();
+    let mut raster = Rasterizer::new();
+    for (w, h, ok) in [
+        (8192.0, 1.0, true),
+        (8193.0, 1.0, true),
+        (16_384.0, 1.0, true),
+        (16_385.0, 1.0, false),
+        (1.0, 16_384.0, true),
+        (1.0, 16_385.0, false),
+    ] {
+        let frame = raster.render(&list, Size::new(w, h), Point::ZERO, 1.0, Color::WHITE);
+        assert!(frame.is_valid(), "size {w}x{h} must produce a valid frame");
+        if ok {
+            assert_eq!((frame.width, frame.height), (w as u32, h as u32));
+        } else {
+            assert_eq!((frame.width, frame.height), (0, 0), "size {w}x{h}");
+        }
+    }
+
+    // Dimensions fit but total pixels exceed the 64 MiPixel safety cap.
+    let huge = raster.render(
+        &list,
+        Size::new(16_384.0, 16_384.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    assert_eq!((huge.width, huge.height), (0, 0));
+
+    // Tiles obey both the dimension and pixel caps without allocating.
+    let tile = raster.render_tile(&list, 0, 0, 8193, 1.0, Point::ZERO);
+    assert_eq!((tile.width, tile.height), (0, 0));
+    let tile = raster.render_tile(&list, 0, 0, 16_385, 1.0, Point::ZERO);
+    assert_eq!((tile.width, tile.height), (0, 0));
+}
+
+#[test]
+fn rectangular_clips_use_scissor_and_skip_offscreen_clips() {
+    let mut raster = Rasterizer::new();
+    let mut offscreen = DisplayList::new();
+    offscreen.push(DisplayItem::PushClip {
+        rect: Rect::new(1000.0, 1000.0, 20.0, 20.0),
+        border_radius: BorderRadii::uniform(4.0),
+    });
+    offscreen.push(fill(Rect::new(0.0, 0.0, 20.0, 20.0), Color::rgb(255, 0, 0)));
+    offscreen.push(DisplayItem::PopClip);
+    let frame = raster.render(
+        &offscreen,
+        Size::new(20.0, 20.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    assert_eq!(pixel(&frame, 5, 5), [255, 255, 255, 255]);
+    let stats = raster.stats();
+    assert_eq!(stats.clip_masks_allocated, 0);
+    assert_eq!(stats.clip_mask_bytes_allocated, 0);
+
+    let mut cards = DisplayList::new();
+    for i in 0..200u32 {
+        let x = (i % 20) as f32 * 10.0;
+        let y = (i / 20) as f32 * 10.0;
+        cards.push(DisplayItem::PushClip {
+            rect: Rect::new(x, y, 8.0, 8.0),
+            border_radius: BorderRadii::ZERO,
+        });
+        cards.push(fill(Rect::new(x, y, 10.0, 10.0), Color::rgb(0, 128, 0)));
+        cards.push(DisplayItem::PopClip);
+    }
+    let before = raster.stats();
+    let frame = raster.render(
+        &cards,
+        Size::new(200.0, 100.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    let after = raster.stats();
+    assert_eq!(after.clip_masks_allocated, before.clip_masks_allocated);
+    assert_eq!(
+        after.clip_mask_bytes_allocated,
+        before.clip_mask_bytes_allocated
+    );
+    assert_eq!(pixel(&frame, 5, 5), [0, 128, 0, 255]);
+    assert_eq!(pixel(&frame, 9, 5), [255, 255, 255, 255]);
+}
+
+#[test]
+fn rounded_clip_is_bounded_and_handles_transform() {
+    let mut raster = Rasterizer::new();
+    let mut list = DisplayList::new();
+    list.push(DisplayItem::PushTransform {
+        matrix: Affine2D::scale(2.0, 2.0),
+    });
+    list.push(DisplayItem::PushClip {
+        rect: Rect::new(5.0, 5.0, 10.0, 10.0),
+        border_radius: BorderRadii::uniform(5.0),
+    });
+    list.push(fill(Rect::new(0.0, 0.0, 40.0, 40.0), Color::rgb(0, 0, 255)));
+    list.push(DisplayItem::PopClip);
+    list.push(DisplayItem::PopTransform);
+
+    let frame = raster.render(&list, Size::new(80.0, 80.0), Point::ZERO, 1.0, Color::WHITE);
+    assert_eq!(pixel(&frame, 20, 20), [0, 0, 255, 255]);
+    assert_eq!(pixel(&frame, 8, 20), [255, 255, 255, 255]);
+    assert_eq!(pixel(&frame, 11, 11), [255, 255, 255, 255]);
+    let stats = raster.stats();
+    assert_eq!(stats.clip_masks_allocated, 1);
+    // Transformed clip bbox is 20x20, not the 80x80 viewport.
+    assert_eq!(stats.clip_mask_bytes_allocated, 20 * 20);
+}
+
+#[test]
+fn nested_rounded_clips_with_opacity_blend_inside_clip() {
+    let mut raster = Rasterizer::new();
+    let mut list = DisplayList::new();
+    list.push(DisplayItem::PushOpacity { alpha: 0.5 });
+    list.push(DisplayItem::PushClip {
+        rect: Rect::new(0.0, 0.0, 30.0, 30.0),
+        border_radius: BorderRadii::uniform(8.0),
+    });
+    list.push(DisplayItem::PushClip {
+        rect: Rect::new(0.0, 0.0, 10.0, 30.0),
+        border_radius: BorderRadii::ZERO,
+    });
+    list.push(fill(Rect::new(0.0, 0.0, 40.0, 40.0), Color::BLACK));
+    list.push(DisplayItem::PopClip);
+    list.push(DisplayItem::PopClip);
+    list.push(DisplayItem::PopOpacity);
+
+    let frame = raster.render(&list, Size::new(40.0, 40.0), Point::ZERO, 1.0, Color::WHITE);
+    let inside = pixel(&frame, 5, 15);
+    assert!((126..=129).contains(&inside[0]), "inside {inside:?}");
+    assert_eq!(inside[0], inside[1]);
+    assert_eq!(inside[1], inside[2]);
+    assert_eq!(pixel(&frame, 1, 1), [255, 255, 255, 255]);
+    assert_eq!(pixel(&frame, 15, 15), [255, 255, 255, 255]);
+    let stats = raster.stats();
+    assert_eq!(stats.clip_masks_allocated, 1);
+    assert_eq!(stats.clip_mask_bytes_allocated, 30 * 30);
+}
+
+#[test]
+fn text_shaping_cache_reuses_runs_across_frames() {
+    let mut raster = Rasterizer::new();
+    if !raster.text_engine_mut().ensure_fonts_loaded() {
+        return;
+    }
+    let mut style = TextStyle::default();
+    style.font_size = 20.0;
+    let mut list = DisplayList::new();
+    list.push(DisplayItem::DrawText {
+        origin: Point::new(4.0, 30.0),
+        text: "Cache this shaped run".into(),
+        style: style.clone(),
+    });
+    let viewport = Size::new(300.0, 48.0);
+    let frame1 = raster.render(&list, viewport, Point::ZERO, 1.0, Color::WHITE);
+    let stats1 = raster.stats();
+    assert_eq!(stats1.text_shapes, 1);
+    assert_eq!(stats1.text_shape_cache_hits, 0);
+
+    let frame2 = raster.render(&list, viewport, Point::ZERO, 1.0, Color::WHITE);
+    let stats2 = raster.stats();
+    assert_eq!(stats2.text_shapes, 1, "second frame must reuse shaped runs");
+    assert_eq!(stats2.text_shape_cache_hits, 1);
+    assert_eq!(frame1.pixels, frame2.pixels);
+
+    style.font_size = 28.0;
+    let mut changed = DisplayList::new();
+    changed.push(DisplayItem::DrawText {
+        origin: Point::new(4.0, 34.0),
+        text: "Cache this shaped run".into(),
+        style: style.clone(),
+    });
+    let frame3 = raster.render(&changed, viewport, Point::ZERO, 1.0, Color::WHITE);
+    assert_ne!(frame3.pixels, frame2.pixels);
+    let stats3 = raster.stats();
+    assert_eq!(stats3.text_shapes, 2);
+    assert_eq!(stats3.text_shape_cache_hits, 1);
+
+    // Changing scale still rasterizes glyphs at the new physical size while
+    // reusing the logical shaping result.
+    let frame4 = raster.render(&changed, viewport, Point::ZERO, 2.0, Color::WHITE);
+    assert_eq!((frame4.width, frame4.height), (600, 96));
+    let stats4 = raster.stats();
+    assert_eq!(stats4.text_shapes, 2);
+    assert_eq!(stats4.text_shape_cache_hits, 2);
+
+    // Letter spacing is part of the shaping key.
+    style.letter_spacing = 4.0;
+    let mut spaced = DisplayList::new();
+    spaced.push(DisplayItem::DrawText {
+        origin: Point::new(4.0, 34.0),
+        text: "Cache this shaped run".into(),
+        style,
+    });
+    let frame5 = raster.render(&spaced, viewport, Point::ZERO, 1.0, Color::WHITE);
+    assert_ne!(frame5.pixels, frame3.pixels);
+    assert_eq!(raster.stats().text_shapes, 3);
+
+    // Clearing caches forces a fresh shaping pass.
+    raster.text_engine_mut().clear_caches();
+    let _ = raster.render(&list, viewport, Point::ZERO, 1.0, Color::WHITE);
+    assert_eq!(raster.stats().text_shapes, 4);
+}
+
+fn solid_image(width: u32, height: u32, color: [u8; 4]) -> ImageData {
+    ImageData {
+        width,
+        height,
+        pixels: color.repeat((width * height) as usize),
+    }
+}
+
+fn patterned_image() -> ImageData {
+    let mut pixels = Vec::with_capacity(4 * 4 * 4);
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            pixels.extend_from_slice(&[(x * 60) as u8, (y * 60) as u8, ((x + y) * 30) as u8, 255]);
+        }
+    }
+    ImageData {
+        width: 4,
+        height: 4,
+        pixels,
+    }
+}
+
+#[test]
+fn scaled_image_cache_reuses_and_matches_uncached_render() {
+    let mut list = DisplayList::new();
+    list.push(DisplayItem::PushTransform {
+        matrix: Affine2D::scale(1.5, 1.5),
+    });
+    list.push(DisplayItem::DrawImage {
+        dest: Rect::new(3.0, 2.0, 20.0, 16.0),
+        image_id: ImageId(1),
+        sampling: ImageSampling::Linear,
+    });
+    list.push(DisplayItem::PopTransform);
+    let viewport = Size::new(64.0, 48.0);
+
+    let mut cached = Rasterizer::new();
+    cached.insert_image(ImageId(1), patterned_image());
+    let frame1 = cached.render(&list, viewport, Point::ZERO, 1.0, Color::WHITE);
+    assert!(cached.stats().scaled_image_cache_misses >= 1);
+    assert_eq!(cached.scaled_image_cache_len(), 1);
+    let frame2 = cached.render(&list, viewport, Point::ZERO, 1.0, Color::WHITE);
+    assert!(cached.stats().scaled_image_cache_hits >= 1);
+    assert_eq!(frame1.pixels, frame2.pixels);
+
+    // Integer scroll translation reuses the cached scaled image.
+    let hits_before = cached.stats().scaled_image_cache_hits;
+    let scrolled = cached.render(&list, viewport, Point::new(2.0, 1.0), 1.0, Color::WHITE);
+    let scrolled_again = cached.render(&list, viewport, Point::new(2.0, 1.0), 1.0, Color::WHITE);
+    assert!(cached.stats().scaled_image_cache_hits > hits_before);
+    assert_eq!(scrolled.pixels, scrolled_again.pixels);
+
+    // Reference with caching disabled still samples directly.
+    let mut uncached = Rasterizer::new();
+    uncached.set_scaled_image_cache_budget(0);
+    uncached.insert_image(ImageId(1), patterned_image());
+    let reference = uncached.render(&list, viewport, Point::ZERO, 1.0, Color::WHITE);
+    assert_eq!(uncached.scaled_image_cache_len(), 0);
+    assert_frames_close(&frame1, &reference, 1);
+}
+
+fn assert_frames_close(
+    a: &browser_common::RenderedFrame,
+    b: &browser_common::RenderedFrame,
+    max_diff: u8,
+) {
+    assert_eq!((a.width, a.height), (b.width, b.height));
+    for (index, (&left, &right)) in a.pixels.iter().zip(b.pixels.iter()).enumerate() {
+        let diff = left.abs_diff(right);
+        assert!(
+            diff <= max_diff,
+            "pixel byte {index} differs: {left} vs {right}"
+        );
+    }
+}
+
+#[test]
+fn scaled_image_cache_eviction_and_replacement() {
+    let make_list = |id: u64| {
+        let mut list = DisplayList::new();
+        list.push(DisplayItem::DrawImage {
+            dest: Rect::new(0.0, 0.0, 16.0, 16.0),
+            image_id: ImageId(id),
+            sampling: ImageSampling::Nearest,
+        });
+        list
+    };
+    let mut raster = Rasterizer::new();
+    raster.insert_image(ImageId(1), solid_image(2, 2, [255, 0, 0, 255]));
+    raster.insert_image(ImageId(2), solid_image(2, 2, [0, 255, 0, 255]));
+    // Fits one 16x16 scaled entry (about 4.2 KiB).
+    raster.set_scaled_image_cache_budget(5000);
+
+    let frame1 = raster.render(
+        &make_list(1),
+        Size::new(16.0, 16.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    assert_eq!(pixel(&frame1, 8, 8), [255, 0, 0, 255]);
+    assert_eq!(raster.scaled_image_cache_len(), 1);
+
+    let frame2 = raster.render(
+        &make_list(2),
+        Size::new(16.0, 16.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    assert_eq!(pixel(&frame2, 8, 8), [0, 255, 0, 255]);
+    assert_eq!(raster.scaled_image_cache_len(), 1);
+    assert!(raster.stats().scaled_image_cache_misses >= 2);
+
+    // The evicted first image misses and renders correctly again.
+    let frame1_again = raster.render(
+        &make_list(1),
+        Size::new(16.0, 16.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    assert_eq!(pixel(&frame1_again, 8, 8), [255, 0, 0, 255]);
+    assert_eq!(raster.scaled_image_cache_len(), 1);
+
+    // Replacing an image with the same id invalidates derived pixels.
+    raster.insert_image(ImageId(1), solid_image(2, 2, [0, 0, 255, 255]));
+    assert_eq!(raster.scaled_image_cache_len(), 0);
+    let frame_replaced = raster.render(
+        &make_list(1),
+        Size::new(16.0, 16.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    assert_eq!(pixel(&frame_replaced, 8, 8), [0, 0, 255, 255]);
+
+    // A zero budget disables caching but keeps rendering correct.
+    raster.set_scaled_image_cache_budget(0);
+    assert_eq!(raster.scaled_image_cache_len(), 0);
+    let frame_uncached = raster.render(
+        &make_list(1),
+        Size::new(16.0, 16.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    assert_eq!(pixel(&frame_uncached, 8, 8), [0, 0, 255, 255]);
+    assert_eq!(raster.scaled_image_cache_len(), 0);
+}
+
+#[test]
+fn scaled_image_cache_handles_sampling_and_non_axis_transforms() {
+    let viewport = Size::new(48.0, 48.0);
+    let mut cached = Rasterizer::new();
+    cached.insert_image(ImageId(1), patterned_image());
+    let mut uncached = Rasterizer::new();
+    uncached.set_scaled_image_cache_budget(0);
+    uncached.insert_image(ImageId(1), patterned_image());
+
+    for sampling in [ImageSampling::Nearest, ImageSampling::Linear] {
+        let mut list = DisplayList::new();
+        list.push(DisplayItem::DrawImage {
+            dest: Rect::new(4.5, 3.25, 20.0, 16.0),
+            image_id: ImageId(1),
+            sampling,
+        });
+        let frame = cached.render(&list, viewport, Point::ZERO, 1.0, Color::WHITE);
+        let reference = uncached.render(&list, viewport, Point::ZERO, 1.0, Color::WHITE);
+        assert_frames_close(&frame, &reference, 1);
+    }
+    assert_eq!(cached.scaled_image_cache_len(), 2);
+
+    // Rotated transforms bypass the cache and match direct sampling.
+    let mut rotated = DisplayList::new();
+    rotated.push(DisplayItem::PushTransform {
+        matrix: Affine2D::rotate(0.35),
+    });
+    rotated.push(DisplayItem::DrawImage {
+        dest: Rect::new(8.0, 6.0, 20.0, 12.0),
+        image_id: ImageId(1),
+        sampling: ImageSampling::Nearest,
+    });
+    rotated.push(DisplayItem::PopTransform);
+    let frame = cached.render(&rotated, viewport, Point::ZERO, 1.0, Color::WHITE);
+    let reference = uncached.render(&rotated, viewport, Point::ZERO, 1.0, Color::WHITE);
+    assert_eq!(frame.pixels, reference.pixels);
+    assert_eq!(cached.scaled_image_cache_len(), 2);
+}
+
+#[test]
 fn performance_sanity_800x600_many_items() {
     let mut list = DisplayList::with_capacity(160);
     for i in 0..100u32 {

@@ -243,6 +243,7 @@ pub fn decode_svg(
 struct CacheEntry {
     data: ImageData,
     generation: u64,
+    content_version: u64,
     bytes: usize,
 }
 
@@ -257,6 +258,7 @@ pub struct ImageCache {
     entries: FxHashMap<ImageId, CacheEntry>,
     order: VecDeque<(ImageId, u64)>,
     next_generation: u64,
+    next_content_version: u64,
 }
 
 impl ImageCache {
@@ -268,6 +270,7 @@ impl ImageCache {
             entries: FxHashMap::default(),
             order: VecDeque::new(),
             next_generation: 1,
+            next_content_version: 1,
         }
     }
 
@@ -308,12 +311,15 @@ impl ImageCache {
         self.evict_until(self.max_bytes.saturating_sub(bytes));
         let generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        let content_version = self.next_content_version;
+        self.next_content_version = self.next_content_version.wrapping_add(1).max(1);
         self.current_bytes = self.current_bytes.saturating_add(bytes);
         self.entries.insert(
             id,
             CacheEntry {
                 data,
                 generation,
+                content_version,
                 bytes,
             },
         );
@@ -330,6 +336,15 @@ impl ImageCache {
 
     /// Look up an image, marking it most-recently-used.
     pub fn get(&mut self, id: ImageId) -> Option<&ImageData> {
+        self.get_with_version(id).map(|(data, _)| data)
+    }
+
+    /// Look up an image and its content version, marking it most-recently-used.
+    ///
+    /// The content version changes whenever the entry for `id` is inserted or
+    /// replaced, so callers can key derived caches (such as scaled images) on
+    /// it to avoid serving stale pixels.
+    pub(crate) fn get_with_version(&mut self, id: ImageId) -> Option<(&ImageData, u64)> {
         if !self.entries.contains_key(&id) {
             return None;
         }
@@ -338,9 +353,10 @@ impl ImageCache {
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         let entry = self.entries.get_mut(&id)?;
         entry.generation = generation;
+        let content_version = entry.content_version;
         let data = &entry.data;
         self.order.push_back((id, generation));
-        Some(data)
+        Some((data, content_version))
     }
 
     /// Look up an image without updating its recency.
