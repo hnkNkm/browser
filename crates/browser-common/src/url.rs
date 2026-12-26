@@ -48,6 +48,35 @@ pub fn normalize_user_input(input: &str, search_engine_url: &str) -> Url {
     search_fallback(trimmed, search_engine_url)
 }
 
+/// Whether raw CLI/omnibox input is explicitly path-like rather than free-form
+/// text or a host name.
+///
+/// Matches absolute Unix paths (`/...`), explicit relative paths (`.`, `..`,
+/// `./`, `../`, `.\`, `..\`), home paths (`~`, `~/`, `~\`), Windows UNC /
+/// backslash paths (`\...`), and Windows drive-prefixed paths (`C:`,
+/// `C:\...`, `C:/...`).
+pub fn looks_like_local_path(input: &str) -> bool {
+    if input == "."
+        || input == ".."
+        || input == "~"
+        || input.starts_with('/')
+        || input.starts_with("./")
+        || input.starts_with("../")
+        || input.starts_with("~/")
+        || input.starts_with("~\\")
+        || input.starts_with(".\\")
+        || input.starts_with("..\\")
+        || input.starts_with('\\')
+    {
+        return true;
+    }
+    let bytes = input.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || !bytes[2].is_ascii_whitespace())
+}
+
 /// Whether `host` (optionally with a port) is localhost, `*.localhost`, or a
 /// loopback IP literal (`127.0.0.0/8`, `::1`).
 pub fn is_local_host(host: &str) -> bool {
@@ -100,6 +129,26 @@ pub fn upgrade_to_https(url: &Url) -> Option<Url> {
         upgraded.set_port(None).ok()?;
     }
     Some(upgraded)
+}
+
+/// Stable site-settings key for `url`.
+///
+/// Host-based URLs use the lowercased host (matching the engine's
+/// normalization); opaque origins such as `file:` use a scheme-based key
+/// (`file://`) so per-site JavaScript settings work for local pages too.
+pub fn site_key(url: &Url) -> String {
+    if let Some(host) = url.host_str() {
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !host.is_empty() {
+            return host;
+        }
+    }
+    match url.scheme() {
+        "file" => "file://".to_string(),
+        "about" => "about:".to_string(),
+        "data" => "data:".to_string(),
+        scheme => format!("{scheme}:"),
+    }
 }
 
 /// Serialized origin `scheme://host[:port]` for tuple-origin URLs.
@@ -295,6 +344,39 @@ mod tests {
     }
 
     #[test]
+    fn local_path_detection() {
+        for input in [
+            "/",
+            "/tmp/page.html",
+            ".",
+            "..",
+            "./page.html",
+            "../page.html",
+            "~",
+            "~/page.html",
+            "~\\page.html",
+            ".\\page.html",
+            "..\\page.html",
+            "\\\\server\\share\\page.html",
+            "C:",
+            "C:\\page.html",
+            "D:/page.html",
+        ] {
+            assert!(looks_like_local_path(input), "expected local path: {input}");
+        }
+        for input in [
+            "example.com",
+            "localhost:8080",
+            "https://example.com/",
+            "rust browser",
+            "C: search text",
+            "",
+        ] {
+            assert!(!looks_like_local_path(input), "expected non-path: {input}");
+        }
+    }
+
+    #[test]
     fn local_host_detection() {
         assert!(is_local_host("localhost"));
         assert!(is_local_host("LOCALHOST"));
@@ -353,6 +435,23 @@ mod tests {
         assert!(upgrade_to_https(&Url::parse("http://localhost:3000/").unwrap()).is_none());
         assert!(upgrade_to_https(&Url::parse("http://192.168.1.5/").unwrap()).is_none());
         assert!(upgrade_to_https(&Url::parse("about:blank").unwrap()).is_none());
+    }
+
+    #[test]
+    fn site_keys_cover_hosts_and_file_urls() {
+        assert_eq!(
+            site_key(&Url::parse("https://Example.COM./a").unwrap()),
+            "example.com"
+        );
+        assert_eq!(
+            site_key(&Url::parse("http://127.0.0.1:8080/x").unwrap()),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            site_key(&Url::parse("file:///tmp/page.html").unwrap()),
+            "file://"
+        );
+        assert_eq!(site_key(&Url::parse("about:blank").unwrap()), "about:");
     }
 
     #[test]

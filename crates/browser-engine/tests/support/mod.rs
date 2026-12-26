@@ -48,6 +48,7 @@ impl RecordedRequest {
 pub struct TestResponse {
     pub status: u16,
     pub content_type: String,
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 
@@ -56,6 +57,7 @@ impl TestResponse {
         Self {
             status: 200,
             content_type: "text/html; charset=utf-8".to_string(),
+            headers: Vec::new(),
             body: body.into().into_bytes(),
         }
     }
@@ -64,6 +66,7 @@ impl TestResponse {
         Self {
             status: 200,
             content_type: content_type.to_string(),
+            headers: Vec::new(),
             body,
         }
     }
@@ -72,8 +75,14 @@ impl TestResponse {
         Self {
             status: 404,
             content_type: "text/html; charset=utf-8".to_string(),
+            headers: Vec::new(),
             body: b"<h1>Not found</h1>".to_vec(),
         }
+    }
+
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
     }
 }
 
@@ -227,13 +236,17 @@ fn handle_connection(
         _ => "OK",
     };
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         response.status,
         reason,
         response.content_type,
         response.body.len()
     );
     let _ = stream.write_all(head.as_bytes());
+    for (name, value) in &response.headers {
+        let _ = stream.write_all(format!("{name}: {value}\r\n").as_bytes());
+    }
+    let _ = stream.write_all(b"\r\n");
     let _ = stream.write_all(&response.body);
     let _ = stream.flush();
 }

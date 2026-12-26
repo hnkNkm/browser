@@ -19,7 +19,7 @@ use browser_gfx::{
 };
 use browser_js::JsEngine;
 use browser_layout::{FindHighlight, FindMatch, LayoutContext, LayoutTree};
-use browser_net::{CspPolicy, NetClient};
+use browser_net::{CancellationToken, CspPolicy, NetClient};
 use browser_storage::Storage;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -228,6 +228,9 @@ pub struct PageEngine {
     // Navigation / history
     pub(crate) loading: bool,
     pub(crate) cancellation: Option<browser_net::CancellationToken>,
+    /// Optional shared cancellation slot owned by the worker thread so the UI
+    /// can abort an in-flight fetch without waiting for command dispatch.
+    pub(crate) cancel_handle: Option<Arc<Mutex<Option<CancellationToken>>>>,
     pub(crate) history: Vec<browser_common::SessionHistoryEntry>,
     pub(crate) history_index: usize,
 
@@ -238,6 +241,8 @@ pub struct PageEngine {
     pub(crate) focused: Option<NodeId>,
     pub(crate) pressed: Option<NodeId>,
     pub(crate) swallow_pointer_up: bool,
+    /// File input awaiting a picker result from the UI.
+    pub(crate) pending_file_input: Option<NodeId>,
 
     // Find in page
     pub(crate) find_query: String,
@@ -337,6 +342,7 @@ impl PageEngine {
             last_frame: None,
             loading: false,
             cancellation: None,
+            cancel_handle: None,
             history: Vec::new(),
             history_index: 0,
             hover_chain: Vec::new(),
@@ -345,6 +351,7 @@ impl PageEngine {
             focused: None,
             pressed: None,
             swallow_pointer_up: false,
+            pending_file_input: None,
             find_query: String::new(),
             find_case_sensitive: false,
             find_matches: Vec::new(),
@@ -536,6 +543,29 @@ impl PageEngine {
         }
     }
 
+    /// Share a cancellation slot with the owning worker so the UI can cancel
+    /// the active fetch immediately.
+    pub(crate) fn set_cancel_handle(&mut self, handle: Arc<Mutex<Option<CancellationToken>>>) {
+        self.cancel_handle = Some(handle);
+    }
+
+    /// Install (or clear) the current navigation cancellation token in both
+    /// the engine and the shared worker slot.
+    pub(crate) fn set_cancellation(&mut self, token: Option<CancellationToken>) {
+        if let Some(handle) = &self.cancel_handle {
+            *handle.lock().unwrap_or_else(|poison| poison.into_inner()) = token.clone();
+        }
+        self.cancellation = token;
+    }
+
+    /// Take and clear the current cancellation token from both places.
+    pub(crate) fn take_cancellation(&mut self) -> Option<CancellationToken> {
+        if let Some(handle) = &self.cancel_handle {
+            *handle.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+        }
+        self.cancellation.take()
+    }
+
     /// Take events buffered by helpers that cannot return a vector
     /// (`set_host_js_enabled` / `set_host_blocker_enabled`). `handle_command`
     /// and `tick` drain this automatically.
@@ -660,6 +690,19 @@ impl PageEngine {
         Some(FindHighlight {
             matches: self.find_matches.clone(),
             current: self.find_current,
+        })
+    }
+
+    /// `FindResults` event for an active find query, if any.
+    pub(crate) fn find_results_event(&self) -> Option<browser_common::EngineToUi> {
+        if self.find_query.is_empty() {
+            return None;
+        }
+        let (current, total) = self.find_counts();
+        Some(browser_common::EngineToUi::FindResults {
+            tab_id: self.tab_id,
+            current,
+            total,
         })
     }
 
@@ -1040,10 +1083,6 @@ impl PageEngine {
         true
     }
 
-    pub(crate) fn current_host(&self) -> String {
-        crate::util::normalize_host(self.url.host_str().unwrap_or(""))
-    }
-
     pub(crate) fn persist_site_blocker(&self, host: &str, override_value: Option<bool>) {
         if let Some(storage) = &self.storage {
             let guard = storage.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -1063,7 +1102,7 @@ impl PageEngine {
     }
 
     pub(crate) fn record_visit(&self, url: &Url, title: &str) {
-        if !matches!(url.scheme(), "http" | "https") {
+        if !matches!(url.scheme(), "http" | "https" | "file") {
             return;
         }
         if let Some(storage) = &self.storage {

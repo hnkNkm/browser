@@ -2,13 +2,14 @@
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use browser_common::{EngineToUi, TabId, UiToEngine, Url};
-use browser_net::NetClient;
+use browser_common::{EngineToUi, Size, TabId, TabSnapshot, UiToEngine, Url};
+use browser_net::{CancellationToken, NetClient};
 use browser_storage::Storage;
 
 use crate::config::EngineConfig;
@@ -16,6 +17,9 @@ use crate::page::PageEngine;
 use crate::util::{about_blank_url, unix_now_ms};
 
 const TICK_INTERVAL: Duration = Duration::from_millis(50);
+/// Maximum time `shutdown` waits for the worker thread to exit before
+/// detaching it. Keeps UI-thread shutdown bounded even if a worker is busy.
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Callback invoked after the worker sends events so the UI event loop can
 /// wake immediately instead of waiting for its polling timer.
@@ -34,6 +38,9 @@ pub struct TabWorker {
     /// Channel receiving engine notifications.
     pub events: Receiver<EngineToUi>,
     wake: Arc<Mutex<Option<WakeCallback>>>,
+    cancel: Arc<Mutex<Option<CancellationToken>>>,
+    snapshot: Arc<Mutex<Option<(u64, TabSnapshot)>>>,
+    next_snapshot_id: AtomicU64,
     join: Option<JoinHandle<()>>,
 }
 
@@ -55,6 +62,10 @@ impl TabWorker {
         let spawn_storage = storage.clone();
         let wake: Arc<Mutex<Option<WakeCallback>>> = Arc::new(Mutex::new(None));
         let thread_wake = Arc::clone(&wake);
+        let cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
+        let thread_cancel = Arc::clone(&cancel);
+        let snapshot: Arc<Mutex<Option<(u64, TabSnapshot)>>> = Arc::new(Mutex::new(None));
+        let thread_snapshot = Arc::clone(&snapshot);
         let join = std::thread::Builder::new()
             .name(format!("tab-engine-{}", tab_id.raw()))
             .spawn(move || {
@@ -66,6 +77,8 @@ impl TabWorker {
                     cmd_rx,
                     evt_tx,
                     thread_wake,
+                    thread_cancel,
+                    thread_snapshot,
                 );
             })
             .ok();
@@ -74,6 +87,9 @@ impl TabWorker {
             commands: cmd_tx,
             events: evt_rx,
             wake,
+            cancel,
+            snapshot,
+            next_snapshot_id: AtomicU64::new(1),
             join,
         }
     }
@@ -87,21 +103,92 @@ impl TabWorker {
             .unwrap_or_else(|poison| poison.into_inner()) = Some(callback);
     }
 
-    /// Close the command channel, wait for the worker thread to exit and
-    /// release resources.
-    pub fn shutdown(self) {
-        let Self {
-            tab_id: _,
-            commands,
-            events,
-            wake: _,
-            join,
-        } = self;
-        drop(commands);
-        if let Some(handle) = join {
-            let _ = handle.join();
+    /// Cancel the in-flight navigation fetch immediately, if any.
+    pub fn cancel_active(&self) -> bool {
+        let token = self
+            .cancel
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        if let Some(token) = token {
+            token.cancel();
+            true
+        } else {
+            false
         }
-        drop(events);
+    }
+
+    /// Ask the engine thread for a live snapshot, waiting at most `timeout`.
+    ///
+    /// Returns `None` when the worker is busy/unresponsive or disconnected.
+    pub fn capture_snapshot(&self, timeout: Duration) -> Option<TabSnapshot> {
+        let request_id = self.next_snapshot_id.fetch_add(1, Ordering::Relaxed);
+        *self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = None;
+        if self
+            .commands
+            .send(UiToEngine::CaptureSnapshot {
+                tab_id: self.tab_id,
+                request_id,
+            })
+            .is_err()
+        {
+            return None;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let mut slot = self
+                .snapshot
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some((got_id, snapshot)) = slot.take() {
+                if got_id == request_id {
+                    return Some(snapshot);
+                }
+                continue;
+            }
+            drop(slot);
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn signal_close(&self) {
+        self.cancel_active();
+        let _ = self.commands.send(UiToEngine::CloseTab {
+            tab_id: self.tab_id,
+        });
+    }
+
+    /// Close the worker and wait a bounded time for the thread to exit.
+    ///
+    /// The active fetch is cancelled first and `CloseTab` is queued so the
+    /// worker normally exits immediately; if it is still busy after the
+    /// timeout the thread is detached instead of stalling the UI thread.
+    pub fn shutdown(mut self) {
+        self.signal_close();
+        if let Some(handle) = self.join.take() {
+            let (done_tx, done_rx) = mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("tab-engine-reaper".to_string())
+                .spawn(move || {
+                    let _ = handle.join();
+                    let _ = done_tx.send(());
+                });
+            if spawned.is_ok() {
+                let _ = done_rx.recv_timeout(SHUTDOWN_JOIN_TIMEOUT);
+            }
+        }
+    }
+}
+
+impl Drop for TabWorker {
+    fn drop(&mut self) {
+        self.signal_close();
     }
 }
 
@@ -140,14 +227,37 @@ fn recover_page(
     cfg: &EngineConfig,
     net: &NetClient,
     storage: &Option<Arc<Mutex<Storage>>>,
+    cancel: &Arc<Mutex<Option<CancellationToken>>>,
     page: &mut PageEngine,
     sender: &Sender<EngineToUi>,
 ) -> bool {
     let last_url: Url =
         catch_unwind(AssertUnwindSafe(|| page.url().clone())).unwrap_or_else(|_| about_blank_url());
     *page = PageEngine::new(tab_id, cfg.clone(), net.clone(), storage.clone());
+    page.set_cancel_handle(Arc::clone(cancel));
+    page.set_cancellation(None);
     let events = page.crash_page(&last_url, "The tab crashed while rendering this page.");
     send_events(sender, events)
+}
+
+/// Track the latest viewport/scale from `Resize` commands so crash recovery
+/// recreates the engine with the current geometry instead of spawn defaults.
+fn record_resize_config(cfg: &mut EngineConfig, command: &UiToEngine) {
+    if let UiToEngine::Resize {
+        width,
+        height,
+        scale_factor,
+        ..
+    } = command
+    {
+        cfg.viewport = Size::new(
+            (*width).clamp(1, 16_384) as f32,
+            (*height).clamp(1, 16_384) as f32,
+        );
+        if scale_factor.is_finite() && *scale_factor > 0.0 {
+            cfg.scale_factor = scale_factor.clamp(0.25, 8.0);
+        }
+    }
 }
 
 fn is_scroll_command(command: &UiToEngine) -> bool {
@@ -194,11 +304,13 @@ fn merge_queued_scrolls(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tick_page(
     tab_id: TabId,
     cfg: &EngineConfig,
     net: &NetClient,
     storage: &Option<Arc<Mutex<Storage>>>,
+    cancel: &Arc<Mutex<Option<CancellationToken>>>,
     page: &mut PageEngine,
     tx: &Sender<EngineToUi>,
     wake: &Mutex<Option<WakeCallback>>,
@@ -207,10 +319,11 @@ fn tick_page(
     let result = catch_unwind(AssertUnwindSafe(|| page.tick(now_ms)));
     match result {
         Ok(events) => send_events_and_wake(tx, wake, events),
-        Err(_) => recover_page(tab_id, cfg, net, storage, page, tx),
+        Err(_) => recover_page(tab_id, cfg, net, storage, cancel, page, tx),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_worker_loop(
     tab_id: TabId,
     cfg: EngineConfig,
@@ -219,13 +332,19 @@ fn run_worker_loop(
     rx: Receiver<UiToEngine>,
     tx: Sender<EngineToUi>,
     wake: Arc<Mutex<Option<WakeCallback>>>,
+    cancel: Arc<Mutex<Option<CancellationToken>>>,
+    snapshot: Arc<Mutex<Option<(u64, TabSnapshot)>>>,
 ) {
-    let mut page = PageEngine::new(tab_id, cfg.clone(), net.clone(), storage.clone());
+    let mut live_cfg = cfg;
+    let mut page = PageEngine::new(tab_id, live_cfg.clone(), net.clone(), storage.clone());
+    page.set_cancel_handle(Arc::clone(&cancel));
     let mut pending: VecDeque<UiToEngine> = VecDeque::new();
     let mut next_tick = Instant::now() + TICK_INTERVAL;
     loop {
         if Instant::now() >= next_tick {
-            if !tick_page(tab_id, &cfg, &net, &storage, &mut page, &tx, &wake) {
+            if !tick_page(
+                tab_id, &live_cfg, &net, &storage, &cancel, &mut page, &tx, &wake,
+            ) {
                 break;
             }
             next_tick = Instant::now() + TICK_INTERVAL;
@@ -253,6 +372,30 @@ fn run_worker_loop(
         } else {
             command
         };
+        if let UiToEngine::CaptureSnapshot { request_id, .. } = &command {
+            let request_id = *request_id;
+            let captured = catch_unwind(AssertUnwindSafe(|| page.snapshot())).ok();
+            match captured {
+                Some(captured) => {
+                    *snapshot.lock().unwrap_or_else(|poison| poison.into_inner()) =
+                        Some((request_id, captured));
+                    let callback = wake
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .clone();
+                    if let Some(callback) = callback {
+                        callback();
+                    }
+                }
+                None => {
+                    if !recover_page(tab_id, &live_cfg, &net, &storage, &cancel, &mut page, &tx) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        record_resize_config(&mut live_cfg, &command);
         let result = catch_unwind(AssertUnwindSafe(|| page.handle_command(command)));
         match result {
             Ok(events) => {
@@ -261,7 +404,7 @@ fn run_worker_loop(
                 }
             }
             Err(_) => {
-                if !recover_page(tab_id, &cfg, &net, &storage, &mut page, &tx) {
+                if !recover_page(tab_id, &live_cfg, &net, &storage, &cancel, &mut page, &tx) {
                     break;
                 }
             }
@@ -320,6 +463,46 @@ mod tests {
             Ok(UiToEngine::Scroll { delta_x, delta_y, .. })
                 if delta_x == 5.0 && delta_y == 6.0
         ));
+    }
+
+    #[test]
+    fn recover_page_preserves_latest_viewport_and_scale() {
+        let config = browser_storage::Config::default();
+        let net =
+            NetClient::new(browser_net::NetConfig::from_config(&config).with_caches_disabled())
+                .unwrap();
+        let mut cfg = EngineConfig::from_config(config);
+        let mut page = PageEngine::new(TabId(1), cfg.clone(), net.clone(), None);
+        record_resize_config(
+            &mut cfg,
+            &UiToEngine::Resize {
+                tab_id: TabId(1),
+                width: 640,
+                height: 480,
+                scale_factor: 2.0,
+            },
+        );
+        let cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
+        page.set_cancel_handle(Arc::clone(&cancel));
+        let (tx, rx) = mpsc::channel();
+        assert!(recover_page(
+            TabId(1),
+            &cfg,
+            &net,
+            &None,
+            &cancel,
+            &mut page,
+            &tx,
+        ));
+        assert_eq!(page.viewport(), Size::new(640.0, 480.0));
+        assert!((page.scale_factor() - 2.0).abs() < f32::EPSILON);
+        let events: Vec<EngineToUi> = rx.try_iter().collect();
+        let frame = events.iter().find_map(|event| match event {
+            EngineToUi::FrameReady { frame, .. } => Some(frame),
+            _ => None,
+        });
+        let frame = frame.expect("crash page frame");
+        assert_eq!((frame.width, frame.height), (1280, 960));
     }
 
     #[test]

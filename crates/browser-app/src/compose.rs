@@ -62,8 +62,8 @@ pub fn physical_size(window_logical: Size, scale: f32) -> Option<(u32, u32)> {
     if window_logical.width <= 0.0 || window_logical.height <= 0.0 {
         return None;
     }
-    let w = (window_logical.width * scale).ceil();
-    let h = (window_logical.height * scale).ceil();
+    let w = (window_logical.width * scale).round();
+    let h = (window_logical.height * scale).round();
     if !w.is_finite() || !h.is_finite() || w < 1.0 || h < 1.0 {
         return None;
     }
@@ -80,7 +80,7 @@ pub fn physical_size(window_logical: Size, scale: f32) -> Option<(u32, u32)> {
 }
 
 /// Composite the page frame and the chrome overlay into a straight RGBA8
-/// window frame of `ceil(window_logical * scale)` physical pixels.
+/// window frame of `round(window_logical * scale)` physical pixels.
 ///
 /// * The buffer starts filled with opaque `base_bg`.
 /// * `page_frame` (straight RGBA8) is blitted at
@@ -132,7 +132,7 @@ pub fn compose_frame(
 /// Composite the page frame and cached chrome overlay regions directly into
 /// softbuffer's `0RGB` `u32` buffer.
 ///
-/// `out` must have exactly `ceil(window_logical * scale)` physical pixels.
+/// `out` must have exactly `round(window_logical * scale)` physical pixels.
 /// The buffer starts filled with opaque `base_bg` only where the page frame
 /// does not cover it; opaque page pixels are copied with a fast row path and
 /// only non-transparent overlay pixels are alpha-blended. Returns `false`
@@ -481,9 +481,12 @@ mod tests {
     }
 
     #[test]
-    fn physical_size_rounds_up_and_rejects_bad_input() {
+    fn physical_size_rounds_like_winit_and_rejects_bad_input() {
         assert_eq!(physical_size(Size::new(10.0, 20.0), 1.0), Some((10, 20)));
-        assert_eq!(physical_size(Size::new(10.2, 20.1), 1.5), Some((16, 31)));
+        // winit uses `round` for X11 physical sizes: 15.3 -> 15, 30.15 -> 30.
+        assert_eq!(physical_size(Size::new(10.2, 20.1), 1.5), Some((15, 30)));
+        // Fractional scale 1.6667: ceil would produce 6, round produces 5.
+        assert_eq!(physical_size(Size::new(3.0, 6.0), 1.6667), Some((5, 10)));
         assert_eq!(physical_size(Size::new(0.0, 10.0), 1.0), None);
         assert_eq!(physical_size(Size::new(10.0, 10.0), 0.0), None);
         assert_eq!(physical_size(Size::new(10.0, 10.0), f32::NAN), None);
@@ -585,6 +588,34 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn compose_clips_page_frame_at_rounded_window_size() {
+        let page = solid_frame(10, 10, Color::rgb(9, 8, 7));
+        // 3 * 1.6667 = 5.0001 -> 5 physical pixels with winit's rounding.
+        let logical = Size::new(3.0, 3.0);
+        let out = compose_frame(
+            logical,
+            1.6667,
+            Rect::new(0.0, 0.0, 3.0, 3.0),
+            Some(&page),
+            None,
+            Color::BLACK,
+        );
+        assert_eq!(out.len(), 5 * 5 * 4);
+        assert_eq!(pixel(&out, 5, 4, 4), [9, 8, 7, 255]);
+        let mut out_u32 = vec![0u32; 25];
+        assert!(compose_into_u32(
+            &mut out_u32,
+            logical,
+            1.6667,
+            Rect::new(0.0, 0.0, 3.0, 3.0),
+            Some(&page),
+            &[],
+            Color::BLACK,
+        ));
+        assert_eq!(out_u32[24], rgba_to_u32(9, 8, 7));
     }
 
     #[test]

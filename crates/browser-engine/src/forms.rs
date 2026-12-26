@@ -127,6 +127,17 @@ pub(crate) fn form_controls_in_order(dom: &DomTree) -> Vec<NodeId> {
         .collect()
 }
 
+fn is_file_input(dom: &DomTree, node: NodeId) -> bool {
+    dom.form_state(node).is_some_and(|state| {
+        matches!(
+            state,
+            FormControlState::Text { input_type, .. } if input_type == "file"
+        )
+    }) || dom
+        .get_attribute(node, "type")
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("file"))
+}
+
 fn is_password_input(dom: &DomTree, node: NodeId) -> bool {
     dom.form_state(node).is_some_and(|state| {
         matches!(
@@ -167,7 +178,7 @@ fn draft_value(state: &FormControlState) -> Option<String> {
 pub(crate) fn collect_form_drafts(dom: &DomTree) -> Vec<FormDraftEntry> {
     let mut out = Vec::new();
     for (index, node) in form_controls_in_order(dom).into_iter().enumerate() {
-        if is_password_input(dom, node) {
+        if is_password_input(dom, node) || is_file_input(dom, node) {
             continue;
         }
         let Some(state) = dom.form_state(node) else {
@@ -202,7 +213,7 @@ pub(crate) fn apply_form_drafts(dom: &mut DomTree, drafts: &[FormDraftEntry]) {
         }
     }
     for (index, node) in form_controls_in_order(dom).into_iter().enumerate() {
-        if is_password_input(dom, node) {
+        if is_password_input(dom, node) || is_file_input(dom, node) {
             continue;
         }
         let key = index.to_string();
@@ -600,6 +611,79 @@ fn sanitize_multipart_name(name: &str) -> String {
         .collect()
 }
 
+fn file_input_path(dom: &DomTree, node: NodeId) -> Option<String> {
+    match dom.form_state(node) {
+        Some(FormControlState::Text {
+            value, input_type, ..
+        }) if input_type == "file" && !value.is_empty() => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn collect_file_parts(dom: &DomTree, form: NodeId) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (node, tag) in form_associated_elements(dom, form) {
+        if dom.has_attribute(node, "disabled") || tag != "input" {
+            continue;
+        }
+        if input_type(dom, node) != "file" {
+            continue;
+        }
+        let name = dom.get_attribute(node, "name").unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(path) = file_input_path(dom, node) {
+            out.push((name.to_string(), path));
+        }
+    }
+    out
+}
+
+fn guess_content_type(filename: &str) -> &'static str {
+    let extension = filename
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "txt" => "text/plain",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" => "text/javascript",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+fn multipart_file_part(boundary: &str, name: &str, path: &str) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(path).ok()?;
+    let filename = std::path::Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("file");
+    let content_type = guess_content_type(filename);
+    let mut part = Vec::with_capacity(bytes.len() + 256);
+    part.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {content_type}\r\n\r\n",
+            sanitize_multipart_name(name),
+            sanitize_multipart_name(filename)
+        )
+        .as_bytes(),
+    );
+    part.extend_from_slice(&bytes);
+    part.extend_from_slice(b"\r\n");
+    Some(part)
+}
+
 /// Prepare a form submission from `form`, optionally using `submitter`
 /// (`<input type=submit>` / `<button>`) to override action/method/enctype.
 pub(crate) fn prepare_form_submission(
@@ -676,23 +760,28 @@ pub(crate) fn prepare_form_submission(
                     std::process::id(),
                     counter.wrapping_add(unix_millis())
                 );
-                let mut body = String::new();
+                let mut body: Vec<u8> = Vec::new();
                 for (name, value) in &pairs {
-                    body.push_str("--");
-                    body.push_str(&boundary);
-                    body.push_str("\r\nContent-Disposition: form-data; name=\"");
-                    body.push_str(&sanitize_multipart_name(name));
-                    body.push_str("\"\r\n\r\n");
-                    body.push_str(value);
-                    body.push_str("\r\n");
+                    body.extend_from_slice(
+                        format!(
+                            "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n",
+                            sanitize_multipart_name(name)
+                        )
+                        .as_bytes(),
+                    );
+                    body.extend_from_slice(value.as_bytes());
+                    body.extend_from_slice(b"\r\n");
                 }
-                body.push_str("--");
-                body.push_str(&boundary);
-                body.push_str("--\r\n");
+                for (name, path) in collect_file_parts(dom, form) {
+                    if let Some(part) = multipart_file_part(&boundary, &name, &path) {
+                        body.extend_from_slice(&part);
+                    }
+                }
+                body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
                 Some(FormSubmission {
                     url,
                     method,
-                    body: Some(body.into_bytes()),
+                    body: Some(body),
                     content_type: Some(format!("multipart/form-data; boundary={boundary}")),
                 })
             } else if enctype_attr.starts_with("text/plain") {

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::anyhow;
 use browser_blocker::BlockerEngine;
 use browser_common::app_info::APP_NAME;
-use browser_common::url::normalize_user_input;
+use browser_common::url::{looks_like_local_path, normalize_user_input, site_key};
 use browser_common::{
     Color, CursorIcon, EngineToUi, ImageId, KeyEvent, LoadError, MemoryTrimLevel, Modifiers,
     MouseButton, Point, Rect, SecurityState, Size, TabId, UiToEngine, Url,
@@ -20,12 +20,13 @@ use browser_common::{
 use browser_gfx::{DisplayList, ImageData, Rasterizer};
 use browser_net::{DownloadId, DownloadManager, NetClient, NetConfig};
 use browser_platform::dirs;
+use browser_platform::file_dialog::{self, FileDialogOptions};
 use browser_platform::open::{open_path, reveal_dir};
 use browser_platform::theme::{self as platform_theme, Theme};
 use browser_storage::{Config, DownloadStatus, JsMode, Storage, ThemeMode};
 use browser_ui::{
     BrowserUi, DownloadAction, DownloadRow, FindUiState, Palette, Panel, PanelRow, PanelState,
-    SuggestionItem, TabInfo, UiAction, UiState, content_viewport,
+    SuggestionItem, TabInfo, UiAction, UiState, content_viewport, mod_pressed,
 };
 use softbuffer::{Context as SoftContext, Surface};
 use tracing::{debug, error, warn};
@@ -212,12 +213,12 @@ fn effective_js_enabled(config: &Config, storage: &Mutex<Storage>, url: &Url) ->
     if url.scheme() == "about" {
         return false;
     }
-    let host = url.host_str().unwrap_or("");
-    let override_value = if host.is_empty() {
+    let key = site_key(url);
+    let override_value = if key.is_empty() {
         None
     } else {
         lock_storage(storage)
-            .site_settings(host)
+            .site_settings(&key)
             .ok()
             .flatten()
             .and_then(|settings| settings.js_enabled)
@@ -227,6 +228,81 @@ fn effective_js_enabled(config: &Config, storage: &Mutex<Storage>, url: &Url) ->
         JsMode::Enabled => override_value != Some(false),
         JsMode::Allowlist => override_value == Some(true),
     }
+}
+
+/// Logical inner size derived from a monitor when a maximized/fullscreen
+/// configure reports a stale or zero inner size. `decoration` is the physical
+/// outer-minus-inner delta (e.g. client-side title bar/borders).
+fn maximized_logical_size(
+    monitor_physical: PhysicalSize<u32>,
+    monitor_scale: f64,
+    decoration: (u32, u32),
+) -> Option<(Size, f32)> {
+    let scale = sanitize_scale(monitor_scale as f32);
+    let inner_width = monitor_physical.width.saturating_sub(decoration.0);
+    let inner_height = monitor_physical.height.saturating_sub(decoration.1);
+    if inner_width == 0 || inner_height == 0 {
+        return None;
+    }
+    let logical_width = (f64::from(inner_width) / f64::from(scale)).max(1.0) as f32;
+    let logical_height = (f64::from(inner_height) / f64::from(scale)).max(1.0) as f32;
+    if !logical_width.is_finite() || !logical_height.is_finite() {
+        return None;
+    }
+    Some((Size::new(logical_width, logical_height), scale))
+}
+
+/// Whether a resize event should fall back to monitor-derived dimensions.
+///
+/// Wayland maximized configures may report `0x0` or repeat the pre-maximize
+/// size; in both cases winit's `Resized` payload is stale.
+fn resize_uses_maximized_fallback(
+    reported: PhysicalSize<u32>,
+    current_logical: Size,
+    scale: f32,
+    last_reported: Option<PhysicalSize<u32>>,
+    maximized_or_fullscreen: bool,
+) -> bool {
+    if !maximized_or_fullscreen {
+        return false;
+    }
+    if reported.width == 0 || reported.height == 0 {
+        return true;
+    }
+    if last_reported == Some(reported) {
+        return true;
+    }
+    let current = physical_size(current_logical, scale).unwrap_or((0, 0));
+    reported.width == current.0 && reported.height == current.1
+}
+
+/// Pixels scrolled per wheel line (matches the chrome UI's scroll step).
+const SCROLL_LINE_PIXELS: f32 = 40.0;
+
+/// Convert a wheel event into logical-pixel scroll deltas.
+fn scroll_delta_pixels(delta: MouseScrollDelta) -> (f32, f32) {
+    match delta {
+        MouseScrollDelta::LineDelta(x, y) => (x * SCROLL_LINE_PIXELS, y * SCROLL_LINE_PIXELS),
+        MouseScrollDelta::PixelDelta(position) => (position.x as f32, position.y as f32),
+    }
+}
+
+/// Progress value to display after a failed load. Cancelled loads keep the
+/// stopped 0% state instead of flashing 100%.
+fn load_failed_progress(error: &LoadError) -> f32 {
+    if matches!(error, LoadError::Cancelled) {
+        0.0
+    } else {
+        1.0
+    }
+}
+
+/// Whether a key event is the primary-modifier paste shortcut.
+fn is_paste_shortcut(key: &KeyEvent, had_text_focus: bool) -> bool {
+    if !had_text_focus || key.modifiers.alt || !mod_pressed(key.modifiers) {
+        return false;
+    }
+    key.key.eq_ignore_ascii_case("v") || key.code.eq_ignore_ascii_case("KeyV")
 }
 
 fn parse_url_input(raw: &str, search_engine_url: &str) -> Url {
@@ -239,6 +315,36 @@ fn parse_url_input(raw: &str, search_engine_url: &str) -> Url {
     normalize_user_input(trimmed, search_engine_url)
 }
 
+fn home_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+}
+
+fn expand_gui_path(trimmed: &str) -> PathBuf {
+    if trimmed == "~" {
+        if let Some(home) = home_path() {
+            return home;
+        }
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        if let Some(home) = home_path() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+fn path_to_file_url(path: &Path) -> Option<Url> {
+    let absolute = std::fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .ok()?;
+    Url::from_file_path(&absolute).ok()
+}
+
 fn resolve_gui_input(input: &str, search_engine_url: &str) -> Url {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -246,11 +352,17 @@ fn resolve_gui_input(input: &str, search_engine_url: &str) -> Url {
     }
     let path = Path::new(trimmed);
     if path.is_file() {
-        if let Ok(absolute) = std::fs::canonicalize(path) {
-            if let Ok(url) = Url::from_file_path(&absolute) {
-                return url;
-            }
+        if let Some(url) = path_to_file_url(path) {
+            return url;
         }
+    }
+    if looks_like_local_path(trimmed) {
+        let expanded = expand_gui_path(trimmed);
+        if let Some(url) = path_to_file_url(&expanded) {
+            return url;
+        }
+        // Explicit local paths must never fall back to a web search.
+        return about_blank_url();
     }
     parse_url_input(trimmed, search_engine_url)
 }
@@ -320,7 +432,10 @@ fn key_is_space(event: &KeyEvent) -> bool {
 
 fn event_tab_id(event: &EngineToUi) -> Option<TabId> {
     match event {
-        EngineToUi::OpenNewTab { .. } | EngineToUi::StartDownload { .. } => None,
+        EngineToUi::OpenNewTab { .. } => None,
+        EngineToUi::StartDownload { tab_id, .. } | EngineToUi::OpenFileDialog { tab_id } => {
+            Some(*tab_id)
+        }
         EngineToUi::LoadStarted { tab_id, .. }
         | EngineToUi::LoadProgress { tab_id, .. }
         | EngineToUi::LoadFinished { tab_id, .. }
@@ -440,10 +555,12 @@ struct App {
 
     cursor_pos: Option<Point>,
     cursor_in_chrome: bool,
+    page_hover: bool,
     modifiers: Modifiers,
     page_pointer_down: bool,
     page_cursor: CursorIcon,
     last_cursor_icon: Option<WinitCursorIcon>,
+    last_physical_size: Option<PhysicalSize<u32>>,
 
     download_owners: HashMap<DownloadId, TabId>,
     tab_downloads: HashMap<TabId, usize>,
@@ -572,10 +689,12 @@ impl App {
             page_rect: Rect::ZERO,
             cursor_pos: None,
             cursor_in_chrome: false,
+            page_hover: false,
             modifiers: Modifiers::NONE,
             page_pointer_down: false,
             page_cursor: CursorIcon::Default,
             last_cursor_icon: None,
+            last_physical_size: None,
             download_owners: HashMap::new(),
             tab_downloads: HashMap::new(),
             last_download_fingerprint: 0,
@@ -842,6 +961,27 @@ impl App {
         had_find
     }
 
+    /// Recompute or clear the open find bar after a document load.
+    fn refresh_find_after_navigation(&mut self) {
+        let Some(find) = self.ui_state.find.as_ref() else {
+            return;
+        };
+        let query = find.query.clone();
+        let case_sensitive = find.case_sensitive;
+        if query.is_empty() {
+            if let Some(find) = self.ui_state.find.as_mut() {
+                find.current = 0;
+                find.total = 0;
+            }
+        } else {
+            self.send_active(|tab_id| UiToEngine::FindInPage {
+                tab_id,
+                query,
+                case_sensitive,
+            });
+        }
+    }
+
     fn mark_session_dirty(&mut self) {
         self.session_dirty = true;
         self.session_changed_at = Instant::now();
@@ -952,6 +1092,10 @@ impl App {
         if let Some(slot) = self.tabs.slots.get(active) {
             if slot.worker.is_none() || slot.suspended {
                 self.tabs.restore_slot(active);
+            } else {
+                // Abort a slow in-flight fetch so the queued Navigate starts
+                // promptly instead of waiting for the old request to finish.
+                slot.cancel_active();
             }
         }
         if let Some(slot) = self.tabs.slots.get_mut(active) {
@@ -1200,22 +1344,20 @@ impl App {
                 return;
             }
             EngineToUi::StartDownload {
+                tab_id,
                 url,
                 suggested_filename,
             } => {
-                let active_id = self.tabs.slots.get(self.tabs.active).map(|slot| slot.id);
                 let source = self
                     .tabs
-                    .slots
-                    .get(self.tabs.active)
+                    .index_of(tab_id)
+                    .and_then(|idx| self.tabs.slots.get(idx))
                     .map(|slot| slot.url.clone());
                 match self.downloads.start(url, suggested_filename, source) {
                     Ok(download_id) => {
-                        if let Some(tab_id) = active_id {
-                            self.download_owners.insert(download_id, tab_id);
-                            let entry = self.tab_downloads.entry(tab_id).or_insert(0);
-                            *entry = entry.saturating_add(1);
-                        }
+                        self.download_owners.insert(download_id, tab_id);
+                        let entry = self.tab_downloads.entry(tab_id).or_insert(0);
+                        *entry = entry.saturating_add(1);
                         self.refresh_ui_from_active();
                         if self.ui_state.panel == Panel::Downloads {
                             self.refresh_panel_data();
@@ -1229,6 +1371,14 @@ impl App {
                         self.rebuild_chrome();
                         self.request_redraw();
                     }
+                }
+                return;
+            }
+            EngineToUi::OpenFileDialog { tab_id } => {
+                let path = file_dialog::open_file(&FileDialogOptions::default())
+                    .map(|path| path.to_string_lossy().into_owned());
+                if let Some(idx) = self.tabs.index_of(tab_id) {
+                    let _ = self.tabs.slots[idx].send(UiToEngine::FileInputResult { tab_id, path });
                 }
                 return;
             }
@@ -1283,6 +1433,7 @@ impl App {
             EngineToUi::LoadFinished {
                 final_url,
                 security,
+                same_document,
                 ..
             } => {
                 if let Some(slot) = self.tabs.slots.get_mut(idx) {
@@ -1292,18 +1443,31 @@ impl App {
                     slot.security = security;
                     slot.crashed = false;
                 }
+                if is_active && !same_document {
+                    self.refresh_find_after_navigation();
+                }
                 self.refresh_ui_from_active();
                 self.rebuild_chrome();
                 self.request_redraw();
                 self.mark_session_dirty();
             }
-            EngineToUi::LoadFailed { url, error, .. } => {
+            EngineToUi::LoadFailed {
+                url,
+                error,
+                security,
+                ..
+            } => {
                 let crashed = matches!(&error, LoadError::Other(message) if message.to_ascii_lowercase().contains("crash"));
+                let progress = load_failed_progress(&error);
                 if let Some(slot) = self.tabs.slots.get_mut(idx) {
                     slot.loading = false;
-                    slot.loading_progress = 1.0;
+                    slot.loading_progress = progress;
                     slot.url = url;
+                    slot.security = security;
                     slot.crashed = crashed;
+                }
+                if is_active {
+                    self.refresh_find_after_navigation();
                 }
                 self.refresh_ui_from_active();
                 self.rebuild_chrome();
@@ -1433,7 +1597,9 @@ impl App {
                     slot.last_memory = stats;
                 }
             }
-            EngineToUi::OpenNewTab { .. } | EngineToUi::StartDownload { .. } => {}
+            EngineToUi::OpenNewTab { .. }
+            | EngineToUi::StartDownload { .. }
+            | EngineToUi::OpenFileDialog { .. } => {}
         }
     }
 
@@ -1570,6 +1736,9 @@ impl App {
                 });
             }
             UiAction::Stop => {
+                if let Some(slot) = self.tabs.active_slot() {
+                    slot.cancel_active();
+                }
                 self.send_active(|tab_id| UiToEngine::Stop { tab_id });
                 if let Some(slot) = self.tabs.active_slot_mut() {
                     slot.loading = false;
@@ -1577,6 +1746,7 @@ impl App {
                 }
             }
             UiAction::FocusOmnibox => {
+                self.ui_state.status_url = None;
                 if self.ui_state.omnibox.text.is_empty() {
                     if let Some(slot) = self.tabs.slots.get(self.tabs.active) {
                         let url = slot.url.to_string();
@@ -1672,9 +1842,10 @@ impl App {
                 if slot.url.scheme() == "about" {
                     return;
                 }
-                let Some(host) = slot.url.host_str().map(str::to_string) else {
+                let key = site_key(&slot.url);
+                if key.is_empty() {
                     return;
-                };
+                }
                 let url = slot.url.clone();
                 let current = effective_js_enabled(&self.config, &self.storage, &url);
                 let new_value = !current;
@@ -1686,8 +1857,8 @@ impl App {
                 };
                 {
                     let guard = lock_storage(&self.storage);
-                    if let Err(error) = guard.set_js_enabled(&host, override_value) {
-                        warn!(%error, host, "failed to persist JavaScript override");
+                    if let Err(error) = guard.set_js_enabled(&key, override_value) {
+                        warn!(%error, key, "failed to persist JavaScript override");
                     }
                 }
                 if let Some(slot) = self.tabs.active_slot_mut() {
@@ -1769,6 +1940,7 @@ impl App {
                 if panel == Panel::None {
                     self.ui_state.panel = Panel::None;
                 } else {
+                    self.ui_state.status_url = None;
                     self.ui_state.panel = panel;
                     self.refresh_panel_data();
                 }
@@ -1841,6 +2013,7 @@ impl App {
                                         self.ui_state.panel = Panel::None;
                                     }
                                 } else {
+                                    self.ui_state.status_url = None;
                                     self.ui_state.panel = Panel::Suggestions;
                                 }
                             }
@@ -2118,12 +2291,58 @@ impl App {
     // ------------------------------------------------------------------
 
     fn handle_resize(&mut self, size: PhysicalSize<u32>) {
-        if size.width == 0 || size.height == 0 {
-            return;
-        }
         self.flush_pending_scroll();
-        let logical = size.to_logical::<f32>(f64::from(self.scale_factor));
-        self.logical_size = Size::new(logical.width.max(1.0), logical.height.max(1.0));
+        let (maximized_or_fullscreen, monitor, decoration) = match &self.window {
+            Some(window) => {
+                let maximized = window.is_maximized();
+                let fullscreen = window.fullscreen().is_some();
+                let monitor = window
+                    .current_monitor()
+                    .map(|monitor| (monitor.size(), monitor.scale_factor()));
+                let outer = window.outer_size();
+                let inner = window.inner_size();
+                let decoration = (
+                    outer.width.saturating_sub(inner.width),
+                    outer.height.saturating_sub(inner.height),
+                );
+                (maximized || fullscreen, monitor, decoration)
+            }
+            None => (false, None, (0, 0)),
+        };
+        let use_fallback = resize_uses_maximized_fallback(
+            size,
+            self.logical_size,
+            self.scale_factor,
+            self.last_physical_size,
+            maximized_or_fullscreen,
+        );
+        let logical = if use_fallback {
+            let derived = monitor.and_then(|(monitor_size, monitor_scale)| {
+                maximized_logical_size(monitor_size, monitor_scale, decoration)
+            });
+            match derived {
+                Some((logical, scale)) => {
+                    self.scale_factor = scale;
+                    logical
+                }
+                None => {
+                    if size.width == 0 || size.height == 0 {
+                        return;
+                    }
+                    self.last_physical_size = Some(size);
+                    let logical = size.to_logical::<f32>(f64::from(self.scale_factor));
+                    Size::new(logical.width.max(1.0), logical.height.max(1.0))
+                }
+            }
+        } else {
+            if size.width == 0 || size.height == 0 {
+                return;
+            }
+            self.last_physical_size = Some(size);
+            let logical = size.to_logical::<f32>(f64::from(self.scale_factor));
+            Size::new(logical.width.max(1.0), logical.height.max(1.0))
+        };
+        self.logical_size = logical;
         self.recompute_page_geometry(true);
         self.request_redraw();
     }
@@ -2131,13 +2350,9 @@ impl App {
     fn handle_scale_change(&mut self, new_scale: f64) {
         self.flush_pending_scroll();
         self.scale_factor = sanitize_scale(new_scale as f32);
-        if let Some(window) = &self.window {
-            let physical = window.inner_size();
-            if physical.width > 0 && physical.height > 0 {
-                let logical = physical.to_logical::<f32>(f64::from(self.scale_factor));
-                self.logical_size = Size::new(logical.width.max(1.0), logical.height.max(1.0));
-            }
-        }
+        // The `ScaleFactorChanged` payload is delivered before winit's
+        // `inner_size()` reflects the new scale on some platforms. Keep the
+        // previous logical size and let the following `Resized` reconcile it.
         self.recompute_page_geometry(true);
         self.request_redraw();
     }
@@ -2149,15 +2364,26 @@ impl App {
         let _ = self.ui.handle_pointer_move(point, &mut self.ui_state);
         let page_hit = self.page_rect.contains(point) && !self.overlay_blocking();
         let in_chrome = self.point_in_chrome(point);
+        let mut status_changed = false;
         if page_hit {
+            self.page_hover = true;
             let x = point.x - self.page_rect.x;
             let y = point.y - self.page_rect.y;
             self.send_active(|tab_id| UiToEngine::PointerMove { tab_id, x, y });
             self.set_cursor_icon(map_cursor(self.page_cursor));
         } else {
+            if self.page_hover {
+                self.page_hover = false;
+                self.send_active(|tab_id| UiToEngine::PointerMove {
+                    tab_id,
+                    x: -1.0,
+                    y: -1.0,
+                });
+                status_changed = self.ui_state.status_url.take().is_some();
+            }
             self.set_cursor_icon(WinitCursorIcon::Default);
         }
-        if in_chrome || self.cursor_in_chrome {
+        if in_chrome || self.cursor_in_chrome || status_changed {
             self.rebuild_chrome();
             self.request_redraw();
         }
@@ -2168,10 +2394,8 @@ impl App {
         let Some(point) = self.cursor_pos else {
             return;
         };
-        let lines_y = match delta {
-            MouseScrollDelta::LineDelta(_, y) => y,
-            MouseScrollDelta::PixelDelta(position) => (position.y / 40.0) as f32,
-        };
+        let (pixel_x, pixel_y) = scroll_delta_pixels(delta);
+        let lines_y = pixel_y / SCROLL_LINE_PIXELS;
         if self.ui.handle_scroll(lines_y, &mut self.ui_state) {
             self.rebuild_chrome();
             self.request_redraw();
@@ -2180,12 +2404,8 @@ impl App {
         if !self.page_rect.contains(point) {
             return;
         }
-        let (delta_x, delta_y) = match delta {
-            MouseScrollDelta::LineDelta(x, y) => (-x * 40.0, -y * 40.0),
-            MouseScrollDelta::PixelDelta(position) => (-position.x as f32, -position.y as f32),
-        };
         if let Some(slot) = self.tabs.slots.get(self.tabs.active) {
-            self.pending_scroll.push(slot.id, delta_x, delta_y);
+            self.pending_scroll.push(slot.id, -pixel_x, -pixel_y);
         }
     }
 
@@ -2237,6 +2457,18 @@ impl App {
                 }
             }
             ElementState::Released => {
+                let ui_actions = self.ui.handle_pointer_up(
+                    point,
+                    button_common,
+                    self.modifiers,
+                    &mut self.ui_state,
+                );
+                if !ui_actions.is_empty() {
+                    self.handle_actions(event_loop, ui_actions);
+                    if self.quit {
+                        return;
+                    }
+                }
                 if self.page_pointer_down {
                     self.page_pointer_down = false;
                     let x = point.x - page_rect.x;
@@ -2266,9 +2498,16 @@ impl App {
             .as_ref()
             .map(ToString::to_string)
             .filter(|value| !value.is_empty());
+        let is_escape = key.eq_ignore_ascii_case("Escape") || code.eq_ignore_ascii_case("Escape");
         let key_event = KeyEvent::new(code, key, text.clone(), self.modifiers);
+        if is_escape {
+            self.ui.handle_pointer_cancel();
+            self.rebuild_chrome();
+            self.request_redraw();
+        }
         let had_text_focus = self.ui_state.omnibox.focused
             || self.ui_state.find.as_ref().is_some_and(|find| find.focused);
+        let paste_shortcut = is_paste_shortcut(&key_event, had_text_focus);
         let actions = self.ui.handle_key(&key_event, &mut self.ui_state);
         let had_actions = !actions.is_empty();
 
@@ -2276,6 +2515,19 @@ impl App {
             // Editing keys (Backspace, arrows, Enter, ...) are handled by the
             // chrome UI; printable text is inserted via `handle_text`.
             let mut changed = false;
+            if paste_shortcut && !had_actions {
+                match browser_platform::clipboard::get_text() {
+                    Ok(clipboard) if !clipboard.is_empty() => {
+                        let text_actions = self.ui.handle_text(&clipboard, &mut self.ui_state);
+                        if !text_actions.is_empty() {
+                            self.handle_actions(event_loop, text_actions);
+                            changed = true;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => debug!(%error, "clipboard paste unavailable"),
+                }
+            }
             if let Some(text) = text.as_deref() {
                 if is_printable_text(text)
                     && !self.modifiers.ctrl
@@ -2466,6 +2718,7 @@ impl ApplicationHandler<AppEvent> for App {
         window.set_ime_allowed(true);
         self.scale_factor = sanitize_scale(window.scale_factor() as f32);
         let physical = window.inner_size();
+        self.last_physical_size = (physical.width > 0 && physical.height > 0).then_some(physical);
         self.logical_size = if physical.width > 0 && physical.height > 0 {
             let logical = physical.to_logical::<f32>(window.scale_factor());
             Size::new(logical.width.max(1.0), logical.height.max(1.0))
@@ -2519,14 +2772,27 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::CursorLeft { .. } => {
                 self.cursor_pos = None;
                 self.page_pointer_down = false;
-                if self.cursor_in_chrome {
-                    self.cursor_in_chrome = false;
-                    let _ = self
-                        .ui
-                        .handle_pointer_move(Point::new(-1.0, -1.0), &mut self.ui_state);
-                    self.rebuild_chrome();
-                    self.request_redraw();
+                self.ui.handle_pointer_cancel();
+                if self.page_hover {
+                    self.page_hover = false;
+                    self.send_active(|tab_id| UiToEngine::PointerMove {
+                        tab_id,
+                        x: -1.0,
+                        y: -1.0,
+                    });
                 }
+                self.ui_state.status_url = None;
+                self.cursor_in_chrome = false;
+                let _ = self
+                    .ui
+                    .handle_pointer_move(Point::new(-1.0, -1.0), &mut self.ui_state);
+                self.rebuild_chrome();
+                self.request_redraw();
+            }
+            WindowEvent::Focused(false) => {
+                self.ui.handle_pointer_cancel();
+                self.rebuild_chrome();
+                self.request_redraw();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if self.initialized {
@@ -2659,6 +2925,165 @@ mod tests {
         assert_eq!(accumulator.take(), None);
         accumulator.push(TabId(3), f32::NAN, 1.0);
         assert_eq!(accumulator.take(), None);
+    }
+
+    #[test]
+    fn maximized_fallback_uses_monitor_size_minus_decorations() {
+        let derived = maximized_logical_size(PhysicalSize::new(1920, 1080), 1.5, (0, 30)).unwrap();
+        assert!((derived.0.width - 1280.0).abs() < 0.01);
+        assert!((derived.0.height - 700.0).abs() < 0.01);
+        assert!((derived.1 - 1.5).abs() < f32::EPSILON);
+        assert!(maximized_logical_size(PhysicalSize::new(0, 1080), 1.0, (0, 0)).is_none());
+        assert!(maximized_logical_size(PhysicalSize::new(100, 100), 1.0, (200, 0)).is_none());
+    }
+
+    #[test]
+    fn resize_fallback_detects_zero_or_unchanged_maximized_sizes() {
+        let logical = Size::new(800.0, 600.0);
+        // Zero-sized configure while maximized/fullscreen uses the fallback.
+        assert!(resize_uses_maximized_fallback(
+            PhysicalSize::new(0, 0),
+            logical,
+            1.0,
+            None,
+            true,
+        ));
+        assert!(!resize_uses_maximized_fallback(
+            PhysicalSize::new(0, 0),
+            logical,
+            1.0,
+            None,
+            false,
+        ));
+        // Unchanged reported size while maximized is stale.
+        assert!(resize_uses_maximized_fallback(
+            PhysicalSize::new(800, 600),
+            logical,
+            1.0,
+            Some(PhysicalSize::new(800, 600)),
+            true,
+        ));
+        // A genuine different resize is handled normally.
+        assert!(!resize_uses_maximized_fallback(
+            PhysicalSize::new(1024, 768),
+            logical,
+            1.0,
+            Some(PhysicalSize::new(800, 600)),
+            true,
+        ));
+        assert!(!resize_uses_maximized_fallback(
+            PhysicalSize::new(1024, 768),
+            logical,
+            1.0,
+            Some(PhysicalSize::new(800, 600)),
+            false,
+        ));
+    }
+
+    #[test]
+    fn scroll_delta_pixels_matches_line_and_pixel_units() {
+        assert_eq!(
+            scroll_delta_pixels(MouseScrollDelta::LineDelta(1.0, -2.0)),
+            (40.0, -80.0)
+        );
+        let pixel = PhysicalPosition::new(12.5, -30.0);
+        assert_eq!(
+            scroll_delta_pixels(MouseScrollDelta::PixelDelta(pixel)),
+            (12.5, -30.0)
+        );
+    }
+
+    #[test]
+    fn resolve_gui_input_keeps_missing_path_like_inputs_local() {
+        let search = "https://search.example/?q={query}";
+        let missing = "/tmp/browser-gui-definitely-missing-12345.html";
+        let url = resolve_gui_input(missing, search);
+        assert_eq!(url.scheme(), "file");
+        assert_eq!(
+            url.to_file_path().unwrap(),
+            PathBuf::from(missing),
+            "missing absolute path must become a file URL, not a search"
+        );
+
+        let relative = resolve_gui_input("./browser-gui-missing-xyz.html", search);
+        assert_eq!(relative.scheme(), "file");
+        assert!(relative.path().ends_with("browser-gui-missing-xyz.html"));
+
+        let tilde = resolve_gui_input("~/browser-gui-missing-xyz.html", search);
+        assert_eq!(tilde.scheme(), "file");
+        assert!(tilde.path().ends_with("browser-gui-missing-xyz.html"));
+
+        let drive = resolve_gui_input("C:\\browser-gui-missing-xyz.html", search);
+        assert_eq!(drive.scheme(), "file");
+
+        let existing =
+            std::env::temp_dir().join(format!("browser-gui-existing-{}.html", std::process::id()));
+        std::fs::write(&existing, "<title>existing</title>").unwrap();
+        let url = resolve_gui_input(&existing.to_string_lossy(), search);
+        assert_eq!(url.scheme(), "file");
+        assert_eq!(
+            url.to_file_path().unwrap(),
+            std::fs::canonicalize(&existing).unwrap()
+        );
+        let _ = std::fs::remove_file(&existing);
+
+        let searched = resolve_gui_input("rust browser", search);
+        assert_eq!(searched.host_str(), Some("search.example"));
+        let direct = resolve_gui_input("https://example.com/x", search);
+        assert_eq!(direct.as_str(), "https://example.com/x");
+    }
+
+    #[test]
+    fn cancelled_load_failure_keeps_zero_progress() {
+        assert_eq!(load_failed_progress(&LoadError::Cancelled), 0.0);
+        assert_eq!(load_failed_progress(&LoadError::Blocked), 1.0);
+        assert_eq!(load_failed_progress(&LoadError::Timeout), 1.0);
+        assert_eq!(load_failed_progress(&LoadError::Other("x".into())), 1.0);
+    }
+
+    #[test]
+    fn paste_shortcut_requires_text_focus_and_primary_modifier() {
+        let primary = browser_ui::primary_modifiers();
+        let primary_v = KeyEvent::new("KeyV", "v", None, primary);
+        assert!(is_paste_shortcut(&primary_v, true));
+        assert!(!is_paste_shortcut(&primary_v, false));
+        let plain_v = KeyEvent::new("KeyV", "v", Some("v".into()), Modifiers::NONE);
+        assert!(!is_paste_shortcut(&plain_v, true));
+        let primary_alt_v = KeyEvent::new(
+            "KeyV",
+            "v",
+            None,
+            Modifiers {
+                alt: true,
+                ..primary
+            },
+        );
+        assert!(!is_paste_shortcut(&primary_alt_v, true));
+        let primary_c = KeyEvent::new("KeyC", "c", None, primary);
+        assert!(!is_paste_shortcut(&primary_c, true));
+    }
+
+    #[test]
+    fn effective_js_enabled_supports_file_pages() {
+        let mut config = Config::default();
+        config.javascript.mode = JsMode::Allowlist;
+        let storage = Mutex::new(Storage::open_in_memory().unwrap());
+        let file_url = Url::parse("file:///tmp/local.html").unwrap();
+        assert!(!effective_js_enabled(&config, &storage, &file_url));
+        storage
+            .lock()
+            .unwrap()
+            .set_js_enabled("file://", Some(true))
+            .unwrap();
+        assert!(effective_js_enabled(&config, &storage, &file_url));
+
+        config.javascript.mode = JsMode::Enabled;
+        storage
+            .lock()
+            .unwrap()
+            .set_js_enabled("file://", Some(false))
+            .unwrap();
+        assert!(!effective_js_enabled(&config, &storage, &file_url));
     }
 
     #[test]

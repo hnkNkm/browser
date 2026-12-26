@@ -104,6 +104,16 @@ pub(crate) fn parse_content_type(value: &str) -> (Option<String>, Option<String>
     (mime, charset)
 }
 
+/// Extract the disposition type (`attachment`, `inline`, ...) from a
+/// `Content-Disposition` header value, lowercased.
+pub(crate) fn parse_content_disposition_type(value: &str) -> Option<String> {
+    split_parameters(value)
+        .into_iter()
+        .next()
+        .map(|kind| kind.trim().to_ascii_lowercase())
+        .filter(|kind| !kind.is_empty())
+}
+
 /// Extract the filename from a `Content-Disposition` header value.
 ///
 /// Supports RFC 5987 `filename*=UTF-8''...` (preferred) and plain
@@ -344,6 +354,15 @@ mod tests {
 
     #[test]
     fn content_disposition_parsing() {
+        assert_eq!(
+            parse_content_disposition_type("Attachment; filename=\"report.pdf\"").as_deref(),
+            Some("attachment")
+        );
+        assert_eq!(
+            parse_content_disposition_type("inline; filename=plain.txt").as_deref(),
+            Some("inline")
+        );
+        assert_eq!(parse_content_disposition_type(""), None);
         assert_eq!(
             parse_content_disposition_filename("attachment; filename=\"report.pdf\"").as_deref(),
             Some("report.pdf")

@@ -1,7 +1,7 @@
 //! Navigation and document loading pipeline: fetch, parse, stylesheets,
 //! scripts, images, layout, paint, history and site-policy helpers.
 
-use browser_common::url::{is_local_host, is_private_ipv4};
+use browser_common::url::{is_local_host, is_private_ipv4, origin_of, site_key};
 use browser_common::{
     EngineToUi, LoadError, NodeId, Point, ResourceType, SecurityState, SessionHistoryEntry, Size,
     Url,
@@ -18,7 +18,7 @@ use crate::forms;
 use crate::js_host::{JsHost, NavRequest, local_storage_key};
 use crate::page::{LoadMode, PageEngine, PostRequest};
 use crate::util::{
-    decode_text_bytes, escape_html, media_query_to_css, normalize_host, unix_now_ms,
+    decode_text_bytes, escape_html, media_query_to_css, normalize_host, percent_decode, unix_now_ms,
 };
 
 const MAX_STYLESHEET_BYTES: usize = 10 * 1024 * 1024;
@@ -71,7 +71,7 @@ impl PageEngine {
             Some(enabled)
         };
         self.persist_site_js(&key, override_value);
-        if self.current_host() == key && self.url.scheme() != "about" {
+        if site_key(&self.url) == key && self.url.scheme() != "about" {
             let events = self.reload(false);
             self.pending_events.extend(events);
         }
@@ -80,11 +80,14 @@ impl PageEngine {
     /// Whether JavaScript should run for `host` under the configured mode and
     /// per-site override (in-memory map first, then storage).
     pub fn js_enabled_for_host(&self, host: &str) -> bool {
-        let key = normalize_host(host);
-        let override_value = if let Some(value) = self.site_js.get(&key) {
+        self.js_enabled_for_site_key(&normalize_host(host))
+    }
+
+    fn js_enabled_for_site_key(&self, key: &str) -> bool {
+        let override_value = if let Some(value) = self.site_js.get(key) {
             Some(*value)
         } else {
-            self.storage_site_js(&key)
+            self.storage_site_js(key)
         };
         match self.cfg.config.javascript.mode {
             JsMode::Disabled => false,
@@ -111,8 +114,7 @@ impl PageEngine {
         if url.scheme() == "about" {
             return false;
         }
-        let host = url.host_str().unwrap_or("");
-        self.js_enabled_for_host(host)
+        self.js_enabled_for_site_key(&site_key(url))
     }
 
     fn sync_blocker_override(&mut self, host: &str) {
@@ -182,7 +184,10 @@ impl PageEngine {
         let mut events = Vec::new();
         for request in requests {
             let mut produced = match request {
-                NavRequest::Navigate(url) => self.navigate(url, None),
+                NavRequest::Navigate(url) => {
+                    let referrer = Some(self.url.clone());
+                    self.navigate(url, referrer)
+                }
                 NavRequest::Back => self.go_back(),
                 NavRequest::Forward => self.go_forward(),
                 NavRequest::PushState(url) => self.apply_state_url(url, true),
@@ -194,6 +199,9 @@ impl PageEngine {
     }
 
     fn apply_state_url(&mut self, url: Url, push: bool) -> Vec<EngineToUi> {
+        if !same_origin(&self.url, &url) {
+            return Vec::new();
+        }
         self.url = url.clone();
         if !self.has_base_element {
             self.base_url = url.clone();
@@ -244,14 +252,15 @@ impl PageEngine {
         post: Option<PostRequest>,
         mode: LoadMode,
     ) -> Vec<EngineToUi> {
-        if let Some(old) = self.cancellation.take() {
+        if let Some(old) = self.take_cancellation() {
             old.cancel();
         }
         let token = CancellationToken::new();
-        self.cancellation = Some(token.clone());
+        self.set_cancellation(Some(token.clone()));
         self.loading = true;
         self.suspended = false;
         self.blocked_count = 0;
+        self.pending_file_input = None;
 
         let mut events = Vec::new();
         events.push(EngineToUi::LoadStarted {
@@ -264,9 +273,7 @@ impl PageEngine {
         });
 
         if let Some(referrer) = &referrer {
-            if matches!(referrer.scheme(), "http" | "https")
-                && matches!(url.scheme(), "file" | "about")
-            {
+            if web_to_local_blocked(referrer, &url) {
                 self.show_error_page(
                     "Error",
                     "Navigation from a web page to a local or internal page was blocked.",
@@ -274,6 +281,7 @@ impl PageEngine {
                     LoadError::Security(
                         "web content may not navigate to file: or about: URLs".to_string(),
                     ),
+                    &mode,
                     &mut events,
                 );
                 return events;
@@ -323,9 +331,29 @@ impl PageEngine {
         };
 
         let response = match response {
-            Ok(response) => response,
+            Ok(response) => {
+                if token.is_cancelled() {
+                    self.loading = false;
+                    self.set_cancellation(None);
+                    events.push(EngineToUi::LoadFailed {
+                        tab_id: self.tab_id,
+                        url: self.url.clone(),
+                        error: LoadError::Cancelled,
+                        security: self.security,
+                    });
+                    return events;
+                }
+                response
+            }
             Err(NetError::Cancelled) => {
                 self.loading = false;
+                self.set_cancellation(None);
+                events.push(EngineToUi::LoadFailed {
+                    tab_id: self.tab_id,
+                    url: self.url.clone(),
+                    error: LoadError::Cancelled,
+                    security: self.security,
+                });
                 return events;
             }
             Err(NetError::Blocked { .. }) => {
@@ -335,6 +363,7 @@ impl PageEngine {
                     "This page was blocked by the content blocker.",
                     &url,
                     LoadError::Blocked,
+                    &mode,
                     &mut events,
                 );
                 return events;
@@ -342,10 +371,34 @@ impl PageEngine {
             Err(error) => {
                 let load_error: LoadError = error.clone().into();
                 let message = error.to_string();
-                self.show_error_page("Error", &message, &url, load_error, &mut events);
+                self.show_error_page("Error", &message, &url, load_error, &mode, &mut events);
                 return events;
             }
         };
+
+        if response.content_disposition_is_attachment() {
+            let final_url = response.url.clone();
+            let suggested_filename = response.content_disposition_filename();
+            self.loading = false;
+            self.set_cancellation(None);
+            events.push(EngineToUi::StartDownload {
+                tab_id: self.tab_id,
+                url: final_url,
+                suggested_filename,
+            });
+            events.push(EngineToUi::LoadProgress {
+                tab_id: self.tab_id,
+                progress: 1.0,
+            });
+            events.push(EngineToUi::LoadFinished {
+                tab_id: self.tab_id,
+                final_url: self.url.clone(),
+                security: self.security,
+                same_document: true,
+            });
+            events.push(self.memory_event());
+            return events;
+        }
 
         if response.body.len() > self.cfg.max_html_bytes {
             self.show_error_page(
@@ -353,6 +406,7 @@ impl PageEngine {
                 "The document exceeded the maximum allowed size.",
                 &url,
                 LoadError::TooLarge,
+                &mode,
                 &mut events,
             );
             return events;
@@ -366,6 +420,7 @@ impl PageEngine {
         });
 
         // Reset the per-document state.
+        let had_find = !self.find_query.is_empty();
         self.url = final_url.clone();
         self.base_url = final_url.clone();
         self.has_base_element = false;
@@ -384,10 +439,18 @@ impl PageEngine {
         self.cursor = browser_common::CursorIcon::Default;
         self.focused = None;
         self.pressed = None;
+        self.pending_file_input = None;
         self.find_query.clear();
         self.find_case_sensitive = false;
         self.find_matches.clear();
         self.find_current = None;
+        if had_find {
+            events.push(EngineToUi::FindResults {
+                tab_id: self.tab_id,
+                current: 0,
+                total: 0,
+            });
+        }
 
         let js_allowed = self.js_allowed_for_url(&final_url);
         self.js_enabled = js_allowed;
@@ -458,6 +521,7 @@ impl PageEngine {
         self.title = parsed_title;
 
         // Session history and scroll restoration.
+        let fragment_scroll = self.fragment_scroll(&final_url);
         let target_scroll = match &mode {
             LoadMode::Normal => {
                 if self.history.is_empty() {
@@ -479,7 +543,7 @@ impl PageEngine {
                     ));
                     self.history_index = self.history.len().saturating_sub(1);
                 }
-                Point::ZERO
+                fragment_scroll.unwrap_or(Point::ZERO)
             }
             LoadMode::Reload => {
                 if self.history.is_empty() {
@@ -496,7 +560,7 @@ impl PageEngine {
                     entry.scroll_x = 0.0;
                     entry.scroll_y = 0.0;
                 }
-                Point::ZERO
+                fragment_scroll.unwrap_or(Point::ZERO)
             }
             LoadMode::History { index, scroll } => {
                 let bounded = (*index).min(self.history.len().saturating_sub(1));
@@ -515,6 +579,7 @@ impl PageEngine {
 
         let frame = self.paint_frame();
         self.loading = false;
+        self.set_cancellation(None);
         self.last_built_generation = self.dom.generation();
         self.record_visit(&final_url, &self.title);
 
@@ -539,6 +604,7 @@ impl PageEngine {
             tab_id: self.tab_id,
             final_url: final_url.clone(),
             security,
+            same_document: false,
         });
         if !matches!(mode, LoadMode::Restore) {
             events.push(self.history_event());
@@ -596,6 +662,9 @@ impl PageEngine {
         let mut visited = rustc_hash::FxHashSet::default();
         let mut total_bytes = 0usize;
         for node in link_nodes {
+            if token.is_cancelled() {
+                break;
+            }
             let rel = self
                 .dom
                 .get_attribute(node, "rel")
@@ -676,6 +745,9 @@ impl PageEngine {
             }
             Err(_) => return None,
         };
+        if token.is_cancelled() {
+            return None;
+        }
         let css = decode_text_bytes(&response.body, response.charset.as_deref());
         if css.len() > MAX_STYLESHEET_BYTES.saturating_sub(*total_bytes) {
             return None;
@@ -737,7 +809,7 @@ impl PageEngine {
             .collect();
         let mut count = 0usize;
         for node in nodes {
-            if count >= MAX_IMAGES {
+            if count >= MAX_IMAGES || token.is_cancelled() {
                 break;
             }
             let src = self
@@ -812,6 +884,9 @@ impl PageEngine {
             })
             .collect();
         for node in candidates {
+            if token.is_cancelled() {
+                return None;
+            }
             let rel = self
                 .dom
                 .get_attribute(node, "rel")
@@ -869,6 +944,93 @@ impl PageEngine {
     }
 
     // ------------------------------------------------------------------
+    // Fragment navigation
+    // ------------------------------------------------------------------
+
+    /// Same-document `#fragment` navigation: update URL/history and scroll to
+    /// the anchor without reloading the document.
+    pub(crate) fn navigate_fragment(&mut self, url: Url) -> Vec<EngineToUi> {
+        if let Some(old) = self.take_cancellation() {
+            old.cancel();
+        }
+        self.loading = false;
+        self.pending_file_input = None;
+        self.url = url.clone();
+        if !self.has_base_element {
+            self.base_url = url.clone();
+        }
+        let target = self.fragment_scroll(&url);
+        if let Some(target) = target {
+            let max = self.max_scroll();
+            self.scroll = Point::new(target.x.clamp(0.0, max.x), target.y.clamp(0.0, max.y));
+        }
+        let entry = SessionHistoryEntry::new(
+            url.clone(),
+            self.title.clone(),
+            self.scroll.x,
+            self.scroll.y,
+        );
+        if self.history.is_empty() {
+            self.history.push(entry);
+            self.history_index = 0;
+        } else {
+            let keep = (self.history_index + 1).min(self.history.len());
+            self.history.truncate(keep);
+            self.history.push(entry);
+            self.history_index = self.history.len().saturating_sub(1);
+        }
+        self.rebuild_display_list();
+        let frame = self.paint_frame();
+        self.last_built_generation = self.dom.generation();
+        let mut events = vec![self.history_event()];
+        if let Some(find) = self.find_results_event() {
+            events.push(find);
+        }
+        events.push(EngineToUi::LoadFinished {
+            tab_id: self.tab_id,
+            final_url: url,
+            security: self.security,
+            same_document: true,
+        });
+        events.push(self.memory_event());
+        events.push(EngineToUi::FrameReady {
+            tab_id: self.tab_id,
+            frame,
+        });
+        events
+    }
+
+    /// Scroll offset for the fragment of `url`, when it names an anchor.
+    fn fragment_scroll(&self, url: &Url) -> Option<Point> {
+        let fragment = url.fragment()?;
+        if fragment.is_empty() {
+            return Some(Point::ZERO);
+        }
+        self.anchor_scroll(fragment)
+    }
+
+    fn anchor_scroll(&self, fragment: &str) -> Option<Point> {
+        let decoded = percent_decode(fragment);
+        let node = self
+            .dom
+            .get_element_by_id(fragment)
+            .or_else(|| self.dom.get_element_by_id(&decoded))
+            .or_else(|| {
+                self.dom.descendants(NodeId::ROOT).into_iter().find(|node| {
+                    self.dom
+                        .tag_name(*node)
+                        .is_some_and(|tag| tag.eq_ignore_ascii_case("a"))
+                        && self
+                            .dom
+                            .get_attribute(*node, "name")
+                            .is_some_and(|name| name == fragment || name == decoded)
+                })
+            })?;
+        let rect = self.layout.node_rect(node)?;
+        Some(Point::new(0.0, rect.y.max(0.0)))
+    }
+
+    // ------------------------------------------------------------------
     // Internal error / crash pages
     // ------------------------------------------------------------------
 
@@ -878,12 +1040,15 @@ impl PageEngine {
         message: &str,
         url: &Url,
         error: LoadError,
+        mode: &LoadMode,
         events: &mut Vec<EngineToUi>,
     ) {
         self.js = None;
         self.js_enabled = false;
         self.js_disabled_for_load = false;
         self.loading = false;
+        self.set_cancellation(None);
+        self.pending_file_input = None;
         self.url = url.clone();
         self.base_url = url.clone();
         self.has_base_element = false;
@@ -901,10 +1066,63 @@ impl PageEngine {
         self.cursor = browser_common::CursorIcon::Default;
         self.focused = None;
         self.pressed = None;
+        let had_find = !self.find_query.is_empty();
         self.find_query.clear();
         self.find_case_sensitive = false;
         self.find_matches.clear();
         self.find_current = None;
+
+        match mode {
+            LoadMode::Normal => {
+                let entry = SessionHistoryEntry::new(url.clone(), self.title.clone(), 0.0, 0.0);
+                if self.history.is_empty() {
+                    self.history.push(entry);
+                    self.history_index = 0;
+                } else {
+                    let keep = (self.history_index + 1).min(self.history.len());
+                    self.history.truncate(keep);
+                    self.history.push(entry);
+                    self.history_index = self.history.len().saturating_sub(1);
+                }
+            }
+            LoadMode::Reload => {
+                if self.history.is_empty() {
+                    self.history.push(SessionHistoryEntry::new(
+                        url.clone(),
+                        self.title.clone(),
+                        0.0,
+                        0.0,
+                    ));
+                    self.history_index = 0;
+                } else if let Some(entry) = self.history.get_mut(self.history_index) {
+                    entry.url = url.clone();
+                    entry.title = self.title.clone();
+                    entry.scroll_x = 0.0;
+                    entry.scroll_y = 0.0;
+                }
+            }
+            LoadMode::History { index, .. } => {
+                if self.history.is_empty() {
+                    self.history.push(SessionHistoryEntry::new(
+                        url.clone(),
+                        self.title.clone(),
+                        0.0,
+                        0.0,
+                    ));
+                    self.history_index = 0;
+                } else {
+                    let bounded = (*index).min(self.history.len() - 1);
+                    self.history_index = bounded;
+                    if let Some(entry) = self.history.get_mut(bounded) {
+                        entry.url = url.clone();
+                        entry.title = self.title.clone();
+                        entry.scroll_x = 0.0;
+                        entry.scroll_y = 0.0;
+                    }
+                }
+            }
+            LoadMode::Restore => {}
+        }
 
         let html = error_html(title, message, url);
         let parsed = parse_document_with_options(&html, &ParseOptions::default());
@@ -920,11 +1138,20 @@ impl PageEngine {
             tab_id: self.tab_id,
             title: self.title.clone(),
         });
+        if had_find {
+            events.push(EngineToUi::FindResults {
+                tab_id: self.tab_id,
+                current: 0,
+                total: 0,
+            });
+        }
+        events.push(self.history_event());
         self.blocked_event_if_changed(events);
         events.push(EngineToUi::LoadFailed {
             tab_id: self.tab_id,
             url: url.clone(),
             error,
+            security: self.security,
         });
         events.push(self.memory_event());
         events.push(EngineToUi::FrameReady {
@@ -941,6 +1168,7 @@ impl PageEngine {
             message,
             url,
             LoadError::Other("tab crashed".to_string()),
+            &LoadMode::Reload,
             &mut events,
         );
         events
@@ -1001,7 +1229,7 @@ impl PageEngine {
             })
             .collect();
         for (index, node) in script_nodes.into_iter().enumerate() {
-            if self.js_disabled_for_load || self.js.is_none() {
+            if self.js_disabled_for_load || self.js.is_none() || token.is_cancelled() {
                 break;
             }
             let script_type = self
@@ -1160,6 +1388,31 @@ impl PageEngine {
     }
 }
 
+/// Whether a web page is forbidden from navigating to a local/internal URL.
+pub(crate) fn web_to_local_blocked(from: &Url, to: &Url) -> bool {
+    matches!(from.scheme(), "http" | "https") && matches!(to.scheme(), "file" | "about")
+}
+
+fn same_origin(a: &Url, b: &Url) -> bool {
+    match (origin_of(a), origin_of(b)) {
+        (Some(left), Some(right)) => left == right,
+        (None, None) => a.scheme() == b.scheme(),
+        _ => false,
+    }
+}
+
+/// Whether two URLs identify the same document (ignoring the fragment).
+pub(crate) fn same_document_url(a: &Url, b: &Url) -> bool {
+    if a == b {
+        return true;
+    }
+    let mut a = a.clone();
+    let mut b = b.clone();
+    a.set_fragment(None);
+    b.set_fragment(None);
+    a == b
+}
+
 fn resolve_url(base: &Url, raw: &str) -> Option<Url> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -1218,6 +1471,87 @@ fn security_for_url(url: &Url, https_fallback: bool) -> SecurityState {
         "about" => SecurityState::Internal,
         "data" => SecurityState::Internal,
         _ => SecurityState::Insecure,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::config::EngineConfig;
+    use crate::js_host::NavRequest;
+    use browser_common::{TabId, Url};
+    use browser_net::{NetClient, NetConfig};
+    use browser_storage::Config;
+
+    fn http_page_engine() -> PageEngine {
+        let config = Config::default();
+        let net = NetClient::new(NetConfig::from_config(&config).with_caches_disabled()).unwrap();
+        let cfg = EngineConfig::from_config(config);
+        let mut engine = PageEngine::new(TabId(1), cfg, net, None);
+        engine.url = Url::parse("http://example.com/page").unwrap();
+        engine.base_url = engine.url.clone();
+        engine.security = SecurityState::Insecure;
+        engine
+    }
+
+    #[test]
+    fn js_navigate_from_web_page_to_file_or_about_is_blocked() {
+        for target in ["file:///etc/hostname", "about:blank"] {
+            let mut engine = http_page_engine();
+            let target = Url::parse(target).unwrap();
+            let events = engine.process_nav_requests(vec![NavRequest::Navigate(target.clone())]);
+            let failed = events
+                .iter()
+                .find_map(|event| match event {
+                    EngineToUi::LoadFailed {
+                        error, security, ..
+                    } => Some((error.clone(), *security)),
+                    _ => None,
+                })
+                .expect("blocked JS navigation should emit LoadFailed");
+            assert!(matches!(failed.0, LoadError::Security(_)), "{failed:?}");
+            assert_eq!(failed.1, SecurityState::Internal);
+            assert_eq!(engine.security(), SecurityState::Internal);
+            assert_eq!(engine.url(), &target);
+            assert!(engine.dump_dom().contains("blocked"));
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, EngineToUi::LoadFinished { .. }))
+            );
+        }
+    }
+
+    #[test]
+    fn js_state_url_requests_must_keep_origin() {
+        let mut engine = http_page_engine();
+        let before = engine.url.clone();
+        let events = engine.process_nav_requests(vec![
+            NavRequest::PushState(Url::parse("file:///tmp/evil.html").unwrap()),
+            NavRequest::ReplaceState(Url::parse("about:blank").unwrap()),
+        ]);
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(engine.url(), &before);
+        assert!(engine.snapshot().history_stack.is_empty());
+
+        let same = Url::parse("http://example.com/other?x=1#frag").unwrap();
+        let events = engine.process_nav_requests(vec![NavRequest::PushState(same.clone())]);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, EngineToUi::HistoryStateChanged { .. }))
+        );
+        assert_eq!(engine.url(), &same);
+        let replaced = Url::parse("http://example.com/replaced").unwrap();
+        let events = engine.process_nav_requests(vec![NavRequest::ReplaceState(replaced.clone())]);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, EngineToUi::HistoryStateChanged { .. }))
+        );
+        assert_eq!(engine.url(), &replaced);
+        assert_eq!(engine.snapshot().history_stack.len(), 1);
     }
 }
 

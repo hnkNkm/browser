@@ -1176,6 +1176,7 @@ fn favicon_and_download_link_events() {
         EngineToUi::StartDownload {
             url,
             suggested_filename,
+            ..
         } => Some((url.clone(), suggested_filename.clone())),
         _ => None,
     })
@@ -1183,4 +1184,540 @@ fn favicon_and_download_link_events() {
     assert_eq!(download.0, server.url("/file.bin"));
     assert_eq!(download.1.as_deref(), Some("report.bin"));
     assert_eq!(engine.url(), &server.url("/page"));
+}
+
+#[test]
+fn web_new_tab_open_to_file_is_blocked_and_failed_history_can_go_back() {
+    let html = "<!doctype html><title>Web</title><a id='fl' href='file:///tmp/secret.html' style='display:block;width:120px;height:30px'>FL</a>";
+    let server = TestServer::start(move |request| match request.path() {
+        "/web" => TestResponse::html(html),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let web = server.url("/web");
+    let _ = engine.navigate(web.clone(), None);
+    let link = engine.dom().get_element_by_id("fl").unwrap();
+    let (x, y) = node_center(&engine, link);
+    let ctrl = Modifiers::new(false, true, false, false);
+    let events = click_at(&mut engine, x, y, MouseButton::Left, ctrl);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, EngineToUi::OpenNewTab { .. }))
+    );
+    let failed = has_event(&events, |event| match event {
+        EngineToUi::LoadFailed {
+            error, security, ..
+        } => Some((error.clone(), *security)),
+        _ => None,
+    })
+    .unwrap();
+    assert!(matches!(failed.0, LoadError::Security(_)), "{failed:?}");
+    assert_eq!(failed.1, SecurityState::Internal);
+    assert_eq!(engine.security(), SecurityState::Internal);
+    let history = has_event(&events, |event| match event {
+        EngineToUi::HistoryStateChanged { can_go_back, .. } => Some(*can_go_back),
+        _ => None,
+    })
+    .unwrap();
+    assert!(history, "failed navigation should be back-navigable");
+    let snapshot = engine.snapshot();
+    assert_eq!(snapshot.history_stack.len(), 2);
+    assert_eq!(snapshot.history_index, 1);
+
+    // Middle-click has the same restriction and still replaces forward history.
+    let back = engine.handle_command(UiToEngine::GoBack { tab_id: tab() });
+    assert!(
+        back.iter()
+            .any(|event| matches!(event, EngineToUi::LoadFinished { .. }))
+    );
+    assert_eq!(engine.url(), &web);
+    assert_eq!(engine.security(), SecurityState::Local);
+    let link = engine.dom().get_element_by_id("fl").unwrap();
+    let (x, y) = node_center(&engine, link);
+    let middle = click_at(&mut engine, x, y, MouseButton::Middle, Modifiers::NONE);
+    assert!(
+        !middle
+            .iter()
+            .any(|event| matches!(event, EngineToUi::OpenNewTab { .. }))
+    );
+    assert!(middle.iter().any(|event| matches!(
+        event,
+        EngineToUi::LoadFailed {
+            error: LoadError::Security(_),
+            security: SecurityState::Internal,
+            ..
+        }
+    )));
+    let snapshot = engine.snapshot();
+    assert_eq!(snapshot.history_stack.len(), 2);
+    assert_eq!(snapshot.history_index, 1);
+    let back = engine.handle_command(UiToEngine::GoBack { tab_id: tab() });
+    assert!(
+        back.iter()
+            .any(|event| matches!(event, EngineToUi::LoadFinished { .. }))
+    );
+    assert_eq!(engine.url(), &web);
+}
+
+#[test]
+fn fragment_links_update_history_and_scroll_without_reloading() {
+    let mut engine = make_engine(Config::default());
+    let mut direct = fixture_url("fragments.html");
+    direct.set_fragment(Some("second"));
+    let events = engine.navigate(direct, None);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, EngineToUi::LoadFinished { .. }))
+    );
+    assert!(
+        engine.scroll().y > 1000.0,
+        "direct fragment navigation did not scroll: {}",
+        engine.scroll().y
+    );
+
+    let mut engine = make_engine(Config::default());
+    let plain = fixture_url("fragments.html");
+    let _ = engine.navigate(plain.clone(), None);
+    assert_eq!(engine.scroll().y, 0.0);
+    let link = engine.dom().get_element_by_id("to_second").unwrap();
+    let events = click_node(&mut engine, link);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, EngineToUi::LoadStarted { .. })),
+        "fragment navigation must not reload the document"
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        EngineToUi::LoadFinished { final_url, .. } if final_url.fragment() == Some("second")
+    )));
+    assert_eq!(engine.url().fragment(), Some("second"));
+    assert!(
+        engine.scroll().y > 1000.0,
+        "anchor scroll {}",
+        engine.scroll().y
+    );
+    let snapshot = engine.snapshot();
+    assert_eq!(snapshot.history_stack.len(), 2);
+    assert_eq!(snapshot.history_index, 1);
+
+    let back = engine.handle_command(UiToEngine::GoBack { tab_id: tab() });
+    assert!(
+        back.iter()
+            .any(|event| matches!(event, EngineToUi::LoadFinished { .. }))
+    );
+    assert_eq!(engine.scroll().y, 0.0);
+    let missing = engine.dom().get_element_by_id("to_missing").unwrap();
+    let events = click_node(&mut engine, missing);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, EngineToUi::LoadStarted { .. }))
+    );
+    assert_eq!(engine.url().fragment(), Some("missing"));
+    assert_eq!(
+        engine.scroll().y,
+        0.0,
+        "missing anchor keeps scroll position"
+    );
+
+    let mut named = fixture_url("fragments.html");
+    named.set_fragment(Some("named"));
+    let _ = engine.navigate(named, None);
+    assert!(
+        engine.scroll().y > 1000.0,
+        "named anchor scroll {}",
+        engine.scroll().y
+    );
+}
+
+#[test]
+fn blank_click_blurs_focus_and_label_focuses_control() {
+    let html = "<!doctype html><title>Focus</title><style>body{margin:0} input{display:block;width:120px;height:24px} #blank{width:200px;height:200px}</style><label id='lbl' for='inp'>Label</label><input id='inp'><div id='blank'>blank</div>";
+    let server = TestServer::start(move |request| match request.path() {
+        "/f" => TestResponse::html(html),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(server.url("/f"), None);
+    let inp = engine.dom().get_element_by_id("inp").unwrap();
+    let blank = engine.dom().get_element_by_id("blank").unwrap();
+    let label = engine.dom().get_element_by_id("lbl").unwrap();
+
+    let _ = click_node(&mut engine, inp);
+    assert!(engine.dom().flags(inp).unwrap().focused());
+    let _ = click_node(&mut engine, blank);
+    assert!(!engine.dom().flags(inp).unwrap().focused());
+    let _ = click_node(&mut engine, label);
+    assert!(
+        engine.dom().flags(inp).unwrap().focused(),
+        "label click should focus its control"
+    );
+    let _ = click_node(&mut engine, blank);
+    assert!(!engine.dom().flags(inp).unwrap().focused());
+}
+
+#[test]
+fn find_state_recomputes_after_navigation_and_resize() {
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(fixture_url("find.html"), None);
+    let events = engine.handle_command(UiToEngine::FindInPage {
+        tab_id: tab(),
+        query: "hello".to_string(),
+        case_sensitive: false,
+    });
+    assert_eq!(find_results(&events), Some((1, 3)));
+    let resized = engine.handle_command(UiToEngine::Resize {
+        tab_id: tab(),
+        width: 500,
+        height: 400,
+        scale_factor: 1.0,
+    });
+    assert!(
+        find_results(&resized).is_some(),
+        "resize should emit FindResults"
+    );
+
+    let nav = engine.navigate(fixture_url("second.html"), None);
+    assert_eq!(
+        find_results(&nav),
+        Some((0, 0)),
+        "navigation must clear stale find results"
+    );
+    let none = engine.handle_command(UiToEngine::FindInPage {
+        tab_id: tab(),
+        query: "hello".to_string(),
+        case_sensitive: false,
+    });
+    assert_eq!(find_results(&none), Some((0, 0)));
+}
+
+#[test]
+fn content_disposition_attachment_starts_download_instead_of_rendering() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html("<!doctype html><title>Page</title><p>page</p>"),
+        "/attach" => {
+            TestResponse::html("<!doctype html><title>Should Not Render</title><p>body</p>")
+                .with_header(
+                    "Content-Disposition",
+                    "attachment; filename=\"report.html\"",
+                )
+        }
+        "/inline" => TestResponse::html("<!doctype html><title>Inline</title><p>inline</p>")
+            .with_header("Content-Disposition", "inline; filename=\"page.html\""),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let page = server.url("/page");
+    let _ = engine.navigate(page.clone(), None);
+
+    let attach_url = server.url("/attach");
+    let events = engine.navigate(attach_url.clone(), None);
+    let download = has_event(&events, |event| match event {
+        EngineToUi::StartDownload {
+            tab_id,
+            url,
+            suggested_filename,
+        } => Some((*tab_id, url.clone(), suggested_filename.clone())),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(download.0, tab());
+    assert_eq!(download.1, attach_url);
+    assert_eq!(download.2.as_deref(), Some("report.html"));
+    assert_eq!(engine.url(), &page, "attachment keeps the previous page");
+    assert!(!engine.title().contains("Should Not Render"));
+    assert!(!engine.is_loading());
+    let finished = has_event(&events, |event| match event {
+        EngineToUi::LoadFinished { final_url, .. } => Some(final_url.clone()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(finished, page);
+    assert_eq!(engine.snapshot().history_stack.len(), 1);
+
+    let inline_events = engine.navigate(server.url("/inline"), None);
+    assert!(
+        inline_events
+            .iter()
+            .any(|event| matches!(event, EngineToUi::LoadFinished { .. }))
+    );
+    assert_eq!(engine.title(), "Inline");
+    assert!(
+        !inline_events
+            .iter()
+            .any(|event| matches!(event, EngineToUi::StartDownload { .. }))
+    );
+}
+
+#[test]
+fn file_input_dialog_round_trip_multipart_and_reset() {
+    let html = r#"<!doctype html><title>Upload</title><form id="f" action="/upload" method="post" enctype="multipart/form-data"><input id="file" type="file" name="upload"><input name="title" value="doc"><input id="reset" type="reset" value="Reset"><button id="go" type="submit" style="width:80px;height:24px">Go</button></form>"#;
+    let server = TestServer::start(move |request| match request.path() {
+        "/upload" => TestResponse::html("<!doctype html><title>Uploaded</title><p>ok</p>"),
+        _ => TestResponse::html(html),
+    });
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(server.url("/form"), None);
+    let file = engine.dom().get_element_by_id("file").unwrap();
+    let events = click_node(&mut engine, file);
+    assert_eq!(
+        has_event(&events, |event| match event {
+            EngineToUi::OpenFileDialog { tab_id } => Some(*tab_id),
+            _ => None,
+        }),
+        Some(tab())
+    );
+    assert!(matches!(
+        engine.dom().form_state(file),
+        Some(FormControlState::Text {
+            value,
+            input_type,
+            ..
+        }) if value.is_empty() && input_type == "file"
+    ));
+
+    let path =
+        std::env::temp_dir().join(format!("browser-engine-upload-{}.txt", std::process::id()));
+    std::fs::write(&path, b"hello upload").unwrap();
+    let path_string = path.to_string_lossy().into_owned();
+    let result = engine.handle_command(UiToEngine::FileInputResult {
+        tab_id: tab(),
+        path: Some(path_string.clone()),
+    });
+    assert!(!result.is_empty());
+    assert!(matches!(
+        engine.dom().form_state(file),
+        Some(FormControlState::Text {
+            value,
+            input_type,
+            ..
+        }) if value == &path_string && input_type == "file"
+    ));
+    // File inputs are not text-editable.
+    let _ = text_input(&mut engine, "xyz");
+    assert!(matches!(
+        engine.dom().form_state(file),
+        Some(FormControlState::Text { value, .. }) if value == &path_string
+    ));
+
+    let go = engine.dom().get_element_by_id("go").unwrap();
+    let submit_events = click_node(&mut engine, go);
+    assert!(
+        submit_events
+            .iter()
+            .any(|event| matches!(event, EngineToUi::LoadFinished { .. }))
+    );
+    assert_eq!(engine.title(), "Uploaded");
+    let request = server.requests_for("/upload").pop().unwrap();
+    let content_type = request.header("content-type").unwrap().to_string();
+    let boundary = content_type.split("boundary=").nth(1).unwrap();
+    let body = String::from_utf8_lossy(&request.body).into_owned();
+    assert!(body.contains(&format!("--{boundary}\r\n")), "{body}");
+    assert!(body.contains("Content-Disposition: form-data; name=\"title\"\r\n\r\ndoc\r\n"));
+    let filename = path.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        body.contains(&format!(
+            "Content-Disposition: form-data; name=\"upload\"; filename=\"{filename}\""
+        )),
+        "{body}"
+    );
+    assert!(
+        body.contains("Content-Type: text/plain\r\n\r\nhello upload\r\n"),
+        "{body}"
+    );
+    assert!(body.ends_with(&format!("--{boundary}--\r\n")), "{body}");
+
+    // Reset clears the selected file.
+    let _ = engine.navigate(server.url("/form"), None);
+    let file = engine.dom().get_element_by_id("file").unwrap();
+    let _ = click_node(&mut engine, file);
+    let _ = engine.handle_command(UiToEngine::FileInputResult {
+        tab_id: tab(),
+        path: Some(path_string),
+    });
+    assert!(engine.dom().form_state(file).is_some());
+    let reset = engine.dom().get_element_by_id("reset").unwrap();
+    let _ = click_node(&mut engine, reset);
+    match engine.dom().form_state(file) {
+        None => {}
+        Some(FormControlState::Text { value, .. }) => assert!(value.is_empty()),
+        other => panic!("unexpected reset file state: {other:?}"),
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn file_visits_are_recorded_in_history_and_suggestions() {
+    let config = Config::default();
+    let storage = Arc::new(std::sync::Mutex::new(
+        browser_storage::Storage::open_in_memory().unwrap(),
+    ));
+    let net = make_net(&config);
+    let cfg = EngineConfig::from_config(config);
+    let mut engine = PageEngine::new(TabId(1), cfg, net, Some(Arc::clone(&storage)));
+    let url = fixture_url("basic.html");
+    let _ = engine.navigate(url.clone(), None);
+    let guard = storage.lock().unwrap();
+    let entries = guard.list_recent_history(10).unwrap();
+    assert!(entries.iter().any(|entry| entry.url == url.as_str()));
+    let suggestions = guard.suggest("basic", 10).unwrap();
+    assert!(suggestions.iter().any(|item| item.url == url.as_str()));
+}
+
+#[test]
+fn file_page_js_allowlist_uses_file_site_key() {
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Allowlist;
+    let storage = Arc::new(std::sync::Mutex::new(
+        browser_storage::Storage::open_in_memory().unwrap(),
+    ));
+    storage
+        .lock()
+        .unwrap()
+        .set_js_enabled("file://", Some(true))
+        .unwrap();
+    let net = make_net(&config);
+    let cfg = EngineConfig::from_config(config);
+    let mut engine = PageEngine::new(TabId(1), cfg, net, Some(storage));
+    let _ = engine.navigate(fixture_url("basic.html"), None);
+    assert!(engine.js_enabled_for_current());
+    engine.set_host_js_enabled("file://", false);
+    assert!(!engine.js_enabled_for_current());
+}
+
+#[test]
+fn pointer_move_off_page_clears_hover_url() {
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(fixture_url("basic.html"), None);
+    let link = engine.dom().get_element_by_id("link").unwrap();
+    let (x, y) = node_center(&engine, link);
+    let hover = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x,
+        y,
+    });
+    assert_eq!(
+        has_event(&hover, |event| match event {
+            EngineToUi::HoverUrlChanged { url, .. } => Some(url.is_some()),
+            _ => None,
+        }),
+        Some(true)
+    );
+    let clear = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: -1.0,
+        y: -1.0,
+    });
+    assert_eq!(
+        has_event(&clear, |event| match event {
+            EngineToUi::HoverUrlChanged { url, .. } => Some(url.clone()),
+            _ => None,
+        }),
+        Some(None)
+    );
+}
+
+#[test]
+fn worker_stop_cancels_slow_fetch_and_shutdown_is_bounded() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buffer = [0u8; 1024];
+            let _ = std::io::Read::read(&mut stream, &mut buffer);
+            let _ = started_tx.send(());
+            std::thread::sleep(Duration::from_secs(2));
+            let _ = std::io::Write::write_all(
+                &mut stream,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            );
+        }
+    });
+    let config = Config::default();
+    let net = make_net(&config);
+    let cfg = EngineConfig::from_config(config);
+    let worker = TabWorker::spawn(TabId(5), cfg, net, None);
+    let slow = Url::parse(&format!("http://{addr}/slow")).unwrap();
+    worker
+        .commands
+        .send(UiToEngine::Navigate {
+            tab_id: TabId(5),
+            url: slow,
+            referrer: None,
+        })
+        .unwrap();
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(worker.cancel_active());
+    worker
+        .commands
+        .send(UiToEngine::Stop { tab_id: TabId(5) })
+        .unwrap();
+    let fast = fixture_url("basic.html");
+    let nav_start = Instant::now();
+    worker
+        .commands
+        .send(UiToEngine::Navigate {
+            tab_id: TabId(5),
+            url: fast,
+            referrer: None,
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut finished_fast = false;
+    while Instant::now() < deadline && !finished_fast {
+        if let Ok(EngineToUi::LoadFinished { final_url, .. }) =
+            worker.events.recv_timeout(Duration::from_millis(200))
+        {
+            if final_url.scheme() == "file" {
+                finished_fast = true;
+            }
+        }
+    }
+    assert!(finished_fast, "subsequent navigation did not complete");
+    assert!(
+        nav_start.elapsed() < Duration::from_secs(1),
+        "stop did not abort promptly: {:?}",
+        nav_start.elapsed()
+    );
+    worker.shutdown();
+
+    let listener2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let (started2_tx, started2_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener2.accept() {
+            let mut buffer = [0u8; 1024];
+            let _ = std::io::Read::read(&mut stream, &mut buffer);
+            let _ = started2_tx.send(());
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+    let config2 = Config::default();
+    let worker2 = TabWorker::spawn(
+        TabId(6),
+        EngineConfig::from_config(config2.clone()),
+        make_net(&config2),
+        None,
+    );
+    let slow2 = Url::parse(&format!("http://{addr2}/slow")).unwrap();
+    worker2
+        .commands
+        .send(UiToEngine::Navigate {
+            tab_id: TabId(6),
+            url: slow2,
+            referrer: None,
+        })
+        .unwrap();
+    started2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let shutdown_start = Instant::now();
+    worker2.shutdown();
+    assert!(
+        shutdown_start.elapsed() < Duration::from_millis(600),
+        "shutdown stalled: {:?}",
+        shutdown_start.elapsed()
+    );
 }

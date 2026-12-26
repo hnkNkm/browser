@@ -10,6 +10,7 @@ use browser_dom::FormControlState;
 use browser_js::{DomEvent, MouseEventData};
 
 use crate::forms;
+use crate::load::{same_document_url, web_to_local_blocked};
 use crate::page::{LoadMode, PageEngine, PostRequest};
 
 fn has_navigation(events: &[EngineToUi]) -> bool {
@@ -22,11 +23,12 @@ impl PageEngine {
     /// Single dispatch entry for every UI command.
     pub fn handle_command(&mut self, cmd: UiToEngine) -> Vec<EngineToUi> {
         let mut events = std::mem::take(&mut self.pending_events);
+        let is_scroll = matches!(cmd, UiToEngine::Scroll { .. });
         let mut produced = match cmd {
             UiToEngine::Navigate { url, referrer, .. } => self.navigate(url, referrer),
             UiToEngine::Reload { bypass_cache, .. } => self.reload(bypass_cache),
             UiToEngine::Stop { .. } => {
-                if let Some(token) = self.cancellation.take() {
+                if let Some(token) = self.take_cancellation() {
                     token.cancel();
                 }
                 self.loading = false;
@@ -80,7 +82,7 @@ impl PageEngine {
             }
             UiToEngine::RestoreTab { snapshot, .. } => self.restore_from_snapshot(&snapshot),
             UiToEngine::CloseTab { .. } => {
-                if let Some(token) = self.cancellation.take() {
+                if let Some(token) = self.take_cancellation() {
                     token.cancel();
                 }
                 self.js = None;
@@ -90,8 +92,22 @@ impl PageEngine {
                 self.scroll_tiles.reset();
                 Vec::new()
             }
+            UiToEngine::CaptureSnapshot { .. } => Vec::new(),
+            UiToEngine::FileInputResult { path, .. } => self.apply_file_input_result(path),
         };
         events.append(&mut produced);
+        if !is_scroll
+            && events
+                .iter()
+                .any(|event| matches!(event, EngineToUi::FrameReady { .. }))
+            && !events
+                .iter()
+                .any(|event| matches!(event, EngineToUi::FindResults { .. }))
+        {
+            if let Some(find) = self.find_results_event() {
+                events.push(find);
+            }
+        }
         events
     }
 
@@ -122,6 +138,9 @@ impl PageEngine {
                 tab_id: self.tab_id,
                 frame,
             });
+            if let Some(find) = self.find_results_event() {
+                events.push(find);
+            }
         }
         events
     }
@@ -168,13 +187,17 @@ impl PageEngine {
             self.scale_factor = scale_factor.clamp(0.25, 8.0);
         }
         let frame = self.relayout_and_paint();
-        vec![
+        let mut events = vec![
             EngineToUi::FrameReady {
                 tab_id: self.tab_id,
                 frame,
             },
             self.memory_event(),
-        ]
+        ];
+        if let Some(find) = self.find_results_event() {
+            events.push(find);
+        }
+        events
     }
 
     pub(crate) fn set_zoom(&mut self, zoom: f32) -> Vec<EngineToUi> {
@@ -381,9 +404,13 @@ impl PageEngine {
         if href.is_empty() || href.to_ascii_lowercase().starts_with("javascript:") {
             return None;
         }
-        let target = browser_common::Url::parse(href)
-            .or_else(|_| self.base_url.join(href))
-            .ok()?;
+        let target = if href.starts_with('#') {
+            self.url.join(href).ok()?
+        } else {
+            browser_common::Url::parse(href)
+                .or_else(|_| self.base_url.join(href))
+                .ok()?
+        };
         Some((anchor, target))
     }
 
@@ -520,16 +547,14 @@ impl PageEngine {
         let hit = self.hit_element(x, y);
         self.pressed = hit;
         if button == MouseButton::Left {
-            if let Some(node) = hit {
-                let target = if forms::is_focusable(&self.dom, node) {
+            let target = hit.and_then(|node| {
+                if forms::is_focusable(&self.dom, node) {
                     Some(node)
                 } else {
                     forms::nearest_ancestor(&self.dom, node, forms::is_focusable)
-                };
-                if let Some(target) = target {
-                    self.set_focused_node(Some(target));
                 }
-            }
+            });
+            self.set_focused_node(target);
         }
         if let Some(target) = hit {
             let mut event = DomEvent::new("mousedown");
@@ -619,18 +644,25 @@ impl PageEngine {
                     Some(download.trim().to_string())
                 };
                 return vec![EngineToUi::StartDownload {
+                    tab_id: self.tab_id,
                     url,
                     suggested_filename: suggested,
                 }];
             }
             let new_tab = button == MouseButton::Middle || modifiers.ctrl || modifiers.meta;
             if new_tab {
+                if web_to_local_blocked(&self.url, &url) {
+                    return self.navigate(url, Some(self.url.clone()));
+                }
                 return vec![EngineToUi::OpenNewTab {
                     url,
                     background: true,
                 }];
             }
             if button == MouseButton::Left {
+                if url.fragment().is_some() && same_document_url(&self.url, &url) {
+                    return self.navigate_fragment(url);
+                }
                 let referrer = Some(self.url.clone());
                 return self.navigate(url, referrer);
             }
@@ -767,7 +799,14 @@ impl PageEngine {
                             });
                         }
                     }
-                    "button" | "hidden" | "file" => {}
+                    "file" => {
+                        self.set_focused_node(Some(target));
+                        self.pending_file_input = Some(target);
+                        events.push(EngineToUi::OpenFileDialog {
+                            tab_id: self.tab_id,
+                        });
+                    }
+                    "button" | "hidden" => {}
                     _ => {
                         self.set_focused_node(Some(target));
                         self.set_text_cursor_from_click(target, coords);
@@ -839,7 +878,55 @@ impl PageEngine {
         events
     }
 
+    /// Apply a file picker result to the pending `<input type="file">`.
+    pub(crate) fn apply_file_input_result(&mut self, path: Option<String>) -> Vec<EngineToUi> {
+        let Some(node) = self.pending_file_input.take() else {
+            return Vec::new();
+        };
+        let Some(path) = path.filter(|path| !path.is_empty()) else {
+            return Vec::new();
+        };
+        let is_file_input = self
+            .dom
+            .tag_name(node)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("input"))
+            && self
+                .dom
+                .get_attribute(node, "type")
+                .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("file"));
+        if !is_file_input {
+            return Vec::new();
+        }
+        self.dom.set_form_state(
+            node,
+            FormControlState::Text {
+                value: path,
+                cursor: 0,
+                selection: None,
+                placeholder: String::new(),
+                input_type: "file".to_string(),
+            },
+        );
+        let mut events = Vec::new();
+        let mut side = self.dispatch_value_change_events(node);
+        events.append(&mut side);
+        if !has_navigation(&events) {
+            let frame = self.relayout_and_paint();
+            events.push(EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            });
+        }
+        events
+    }
+
     fn set_text_cursor_from_click(&mut self, node: NodeId, coords: Option<(f32, f32)>) {
+        if matches!(
+            self.dom.form_state(node),
+            Some(FormControlState::Text { input_type, .. }) if input_type == "file"
+        ) {
+            return;
+        }
         let Some((x, _)) = coords else {
             return;
         };
@@ -975,10 +1062,11 @@ impl PageEngine {
     // ------------------------------------------------------------------
 
     fn is_text_edit_control(&self, node: NodeId) -> bool {
-        matches!(
-            self.dom.form_state(node),
-            Some(FormControlState::Text { .. }) | Some(FormControlState::TextArea { .. })
-        )
+        match self.dom.form_state(node) {
+            Some(FormControlState::Text { input_type, .. }) => input_type != "file",
+            Some(FormControlState::TextArea { .. }) => true,
+            _ => false,
+        }
     }
 
     fn is_activatable(&self, node: NodeId) -> bool {
@@ -1195,6 +1283,9 @@ impl PageEngine {
         let Some(focus) = self.focused else {
             return events;
         };
+        if !self.is_text_edit_control(focus) {
+            return events;
+        }
         let Some(state) = self.dom.form_state(focus).cloned() else {
             return events;
         };

@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use browser_common::url::normalize_user_input;
+use browser_common::url::{looks_like_local_path, normalize_user_input};
 use browser_common::{Size, TabId, Url};
 use browser_net::{NetClient, NetConfig};
 use browser_storage::Config;
@@ -74,31 +74,6 @@ pub fn resolve_input(input: &str) -> Result<Url, String> {
         trimmed,
         &Config::default().general.search_engine_url,
     ))
-}
-
-/// Whether `input` is explicitly path-like (absolute Unix paths, `./`, `../`,
-/// `~/`, Windows drive-prefixed or UNC/backslash paths) rather than free-form
-/// text or a host name.
-fn looks_like_local_path(input: &str) -> bool {
-    if input == "."
-        || input == ".."
-        || input == "~"
-        || input.starts_with('/')
-        || input.starts_with("./")
-        || input.starts_with("../")
-        || input.starts_with("~/")
-        || input.starts_with("~\\")
-        || input.starts_with(".\\")
-        || input.starts_with("..\\")
-        || input.starts_with('\\')
-    {
-        return true;
-    }
-    let bytes = input.as_bytes();
-    bytes.len() >= 2
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes.len() == 2 || !bytes[2].is_ascii_whitespace())
 }
 
 /// Build a headless engine and synchronously load `input`.

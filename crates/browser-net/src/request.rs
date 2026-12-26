@@ -8,7 +8,9 @@ use browser_common::{ResourceType, SecurityState, Url};
 use tokio::sync::watch;
 
 use crate::error::NetError;
-use crate::util::{parse_content_disposition_filename, parse_content_type};
+use crate::util::{
+    parse_content_disposition_filename, parse_content_disposition_type, parse_content_type,
+};
 
 /// HTTP method supported by the fetcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -280,6 +282,14 @@ impl ResourceResponse {
             .and_then(parse_content_disposition_filename)
     }
 
+    /// Whether `Content-Disposition` marks this response as an attachment
+    /// (rather than `inline` or absent).
+    pub fn content_disposition_is_attachment(&self) -> bool {
+        self.header("content-disposition")
+            .and_then(parse_content_disposition_type)
+            .is_some_and(|kind| kind == "attachment")
+    }
+
     /// Parse `content_type` / `charset` helpers from headers.
     pub(crate) fn apply_content_type(&mut self) {
         let (mime, charset) = self
@@ -366,11 +376,23 @@ mod tests {
             response.content_disposition_filename().as_deref(),
             Some("report.pdf")
         );
+        assert!(response.content_disposition_is_attachment());
+
+        let inline = ResourceResponse {
+            headers: vec![(
+                "Content-Disposition".into(),
+                "inline; filename=\"page.html\"".into(),
+            )],
+            ..response.clone()
+        };
+        assert!(!inline.content_disposition_is_attachment());
 
         let empty = ResourceResponse {
             content_type: None,
+            headers: Vec::new(),
             ..response
         };
+        assert!(!empty.content_disposition_is_attachment());
         assert_eq!(empty.mime(), "application/octet-stream");
     }
 

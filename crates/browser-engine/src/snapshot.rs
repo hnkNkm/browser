@@ -92,7 +92,7 @@ impl PageEngine {
 
     /// Release heavy document state after a suspend snapshot has been taken.
     pub(crate) fn clear_for_suspend(&mut self) {
-        if let Some(token) = self.cancellation.take() {
+        if let Some(token) = self.take_cancellation() {
             token.cancel();
         }
         self.js = None;

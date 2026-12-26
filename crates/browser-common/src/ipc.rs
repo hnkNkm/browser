@@ -113,6 +113,16 @@ pub enum UiToEngine {
     CloseTab {
         tab_id: TabId,
     },
+    /// Capture a live snapshot from the tab engine without suspending it.
+    CaptureSnapshot {
+        tab_id: TabId,
+        request_id: u64,
+    },
+    /// Result of a `<input type="file">` file picker round-trip.
+    FileInputResult {
+        tab_id: TabId,
+        path: Option<String>,
+    },
 }
 
 /// Notifications emitted by a tab engine worker to the UI.
@@ -131,11 +141,15 @@ pub enum EngineToUi {
         tab_id: TabId,
         final_url: Url,
         security: SecurityState,
+        /// True when the event reports a same-document navigation (fragment
+        /// link) or a navigation that kept the current document (attachment).
+        same_document: bool,
     },
     LoadFailed {
         tab_id: TabId,
         url: Url,
         error: LoadError,
+        security: SecurityState,
     },
 
     // Metadata updates
@@ -173,8 +187,13 @@ pub enum EngineToUi {
         background: bool,
     },
     StartDownload {
+        tab_id: TabId,
         url: Url,
         suggested_filename: Option<String>,
+    },
+    /// Request the UI to open a native file picker for a file input.
+    OpenFileDialog {
+        tab_id: TabId,
     },
     FindResults {
         tab_id: TabId,
@@ -206,6 +225,36 @@ mod tests {
 
     #[test]
     fn ipc_messages_are_serializable() {
+        let capture = UiToEngine::CaptureSnapshot {
+            tab_id: TabId(7),
+            request_id: 42,
+        };
+        let json = serde_json::to_string(&capture).unwrap();
+        assert_eq!(serde_json::from_str::<UiToEngine>(&json).unwrap(), capture);
+        let result = UiToEngine::FileInputResult {
+            tab_id: TabId(7),
+            path: Some("/tmp/a.txt".to_string()),
+        };
+        let json = serde_json::to_string(&result).unwrap();
+        assert_eq!(serde_json::from_str::<UiToEngine>(&json).unwrap(), result);
+        let download = EngineToUi::StartDownload {
+            tab_id: TabId(7),
+            url: Url::parse("https://example.com/file.bin").unwrap(),
+            suggested_filename: Some("file.bin".to_string()),
+        };
+        let json = serde_json::to_string(&download).unwrap();
+        assert_eq!(serde_json::from_str::<EngineToUi>(&json).unwrap(), download);
+        let failed = EngineToUi::LoadFailed {
+            tab_id: TabId(7),
+            url: Url::parse("https://example.com/").unwrap(),
+            error: LoadError::Blocked,
+            security: SecurityState::Internal,
+        };
+        let json = serde_json::to_string(&failed).unwrap();
+        assert_eq!(serde_json::from_str::<EngineToUi>(&json).unwrap(), failed);
+        let dialog = EngineToUi::OpenFileDialog { tab_id: TabId(7) };
+        let json = serde_json::to_string(&dialog).unwrap();
+        assert_eq!(serde_json::from_str::<EngineToUi>(&json).unwrap(), dialog);
         let msg = UiToEngine::Resize {
             tab_id: TabId(7),
             width: 1280,

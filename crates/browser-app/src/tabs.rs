@@ -5,7 +5,7 @@
 //! dropped) and `Restoring` (worker re-created from the snapshot).
 
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use browser_common::url::normalize_user_input;
 use browser_common::{
@@ -23,6 +23,10 @@ use crate::session::{
 
 /// Maximum number of closed tabs kept for Undo (`Mod+Shift+T`).
 pub const MAX_CLOSED_TABS: usize = 10;
+
+/// Upper bound on waiting for a live engine snapshot on session persist /
+/// close. Keeps the UI thread responsive if a worker is busy.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Discrete page zoom steps (0.25x .. 5.0x).
 pub const ZOOM_STEPS: [f32; 16] = [
@@ -101,6 +105,8 @@ pub struct TabSlot {
     pub last_memory: TabMemoryStats,
     /// Lightweight snapshot for suspended tabs (and pending restore).
     pub snapshot: Option<TabSnapshot>,
+    /// Last live snapshot captured from this tab's worker (fallback cache).
+    pub cached_snapshot: Option<TabSnapshot>,
     /// Last time this tab was active or backgrounded.
     pub last_active: Instant,
     /// Warm resources (tiles/rasters) already trimmed after backgrounding.
@@ -143,6 +149,11 @@ impl TabSlot {
             Some(worker) => worker.commands.send(command).is_ok(),
             None => false,
         }
+    }
+
+    /// Cancel any in-flight navigation fetch immediately.
+    pub fn cancel_active(&self) -> bool {
+        self.worker.as_ref().is_some_and(TabWorker::cancel_active)
     }
 }
 
@@ -395,6 +406,7 @@ impl TabManager {
         let now = Instant::now();
         let loading = snapshot.is_none();
         let progress = if loading { 0.05 } else { 1.0 };
+        let cached_snapshot = snapshot.clone();
 
         let slot = TabSlot {
             id,
@@ -412,6 +424,7 @@ impl TabManager {
             favicon: None,
             last_memory: TabMemoryStats::default(),
             snapshot: None,
+            cached_snapshot,
             last_active: now,
             warm_trimmed: false,
             suspending: false,
@@ -533,6 +546,7 @@ impl TabManager {
         slot.frame = None;
         slot.crashed = false;
         slot.last_memory = TabMemoryStats::default();
+        slot.cached_snapshot = snapshot.clone();
         slot.viewport = viewport;
         slot.scale_factor = scale;
         slot.last_active = now;
@@ -570,13 +584,13 @@ impl TabManager {
         }
         let was_active = idx == self.active;
         let closed = {
-            let slot = &self.slots[idx];
-            let snapshot = slot.snapshot.clone().unwrap_or_else(|| {
-                minimal_snapshot(slot.id, &slot.url, &slot.title, slot.zoom, unix_now_ms())
-            });
+            let slot = &mut self.slots[idx];
+            let pinned = slot.pinned;
+            let url = slot.url.clone();
+            let snapshot = Self::snapshot_for_slot(slot, SNAPSHOT_TIMEOUT);
             ClosedTab {
-                url: slot.url.clone(),
-                pinned: slot.pinned,
+                url,
+                pinned,
                 snapshot,
             }
         };
@@ -621,31 +635,58 @@ impl TabManager {
     pub fn undo_close(&mut self) -> Option<SpawnResult> {
         let closed = self.closed.pop()?;
         let result = self.spawn_tab(Some(closed.url), Some(closed.snapshot), false);
-        if let Some(slot) = self.slots.get_mut(result.index) {
-            slot.pinned = closed.pinned;
+        let id = self.slots.get(result.index)?.id;
+        if closed.pinned {
+            self.set_pinned(id, true);
         }
-        Some(result)
+        let index = self.index_of(id).unwrap_or(result.index);
+        Some(SpawnResult {
+            index,
+            became_active: result.became_active,
+        })
     }
 
     /// Pin/unpin the tab with `id`.
+    ///
+    /// Pinning moves the tab to the left end after existing pinned tabs;
+    /// unpinning moves it to the start of the unpinned region.
     pub fn set_pinned(&mut self, id: TabId, pinned: bool) -> bool {
-        let Some(slot) = self.slots.iter_mut().find(|slot| slot.id == id) else {
+        let Some(idx) = self.index_of(id) else {
             return false;
         };
-        if slot.pinned == pinned {
+        if self.slots[idx].pinned == pinned {
             return false;
         }
+        let active_id = self.slots.get(self.active).map(|slot| slot.id);
+        let mut slot = self.slots.remove(idx);
         slot.pinned = pinned;
+        let target = self.slots.iter().take_while(|slot| slot.pinned).count();
+        let target = target.min(self.slots.len());
+        self.slots.insert(target, slot);
+        if let Some(active_id) = active_id {
+            if let Some(position) = self.slots.iter().position(|slot| slot.id == active_id) {
+                self.active = position;
+            }
+        }
         true
     }
 
     /// Move the active tab to zero-based position `pos`.
+    ///
+    /// Pinned tabs only reorder within the pinned prefix; unpinned tabs only
+    /// reorder within the unpinned suffix after the pinned tabs.
     pub fn move_active_to(&mut self, pos: usize) -> bool {
-        if self.slots.is_empty() {
+        if self.slots.is_empty() || self.active >= self.slots.len() {
             return false;
         }
         let from = self.active;
-        let to = pos.min(self.slots.len() - 1);
+        let last = self.slots.len() - 1;
+        let pinned_prefix = self.slots.iter().take_while(|slot| slot.pinned).count();
+        let to = if self.slots[from].pinned {
+            pos.min(pinned_prefix.saturating_sub(1))
+        } else {
+            pos.max(pinned_prefix).min(last)
+        };
         if from == to {
             return false;
         }
@@ -667,7 +708,12 @@ impl TabManager {
         }
         let id = slot.id;
         slot.suspending = true;
-        slot.send(UiToEngine::SuspendTab { tab_id: id })
+        if slot.send(UiToEngine::SuspendTab { tab_id: id }) {
+            true
+        } else {
+            slot.suspending = false;
+            false
+        }
     }
 
     /// Apply a `TabSuspended` notification: keep the snapshot and drop the
@@ -682,6 +728,7 @@ impl TabManager {
         }
         slot.zoom = sanitize_zoom(snapshot.zoom);
         slot.snapshot = Some(snapshot);
+        slot.cached_snapshot = None;
         slot.suspended = true;
         slot.suspending = false;
         slot.loading = false;
@@ -691,34 +738,49 @@ impl TabManager {
         Self::shutdown_slot(slot);
     }
 
-    /// Build persisted session rows in tab-bar order.
-    pub fn session_rows(&self) -> Vec<SessionTabRecord> {
+    /// Capture a live snapshot for a slot, falling back to the cached snapshot
+    /// or a minimal single-entry snapshot when the worker cannot respond in
+    /// time.
+    fn snapshot_for_slot(slot: &mut TabSlot, timeout: Duration) -> TabSnapshot {
+        if let Some(snapshot) = &slot.snapshot {
+            return snapshot.clone();
+        }
+        if let Some(worker) = &slot.worker {
+            if let Some(snapshot) = worker.capture_snapshot(timeout) {
+                slot.cached_snapshot = Some(snapshot.clone());
+                return snapshot;
+            }
+        }
+        if let Some(mut snapshot) = slot.cached_snapshot.clone() {
+            snapshot.tab_id = slot.id;
+            snapshot.url = slot.url.clone();
+            snapshot.title = slot.title.clone();
+            snapshot.zoom = slot.zoom;
+            snapshot.suspended_at = unix_now_ms();
+            return snapshot;
+        }
+        minimal_snapshot(slot.id, &slot.url, &slot.title, slot.zoom, unix_now_ms())
+    }
+
+    /// Build persisted session rows in tab-bar order, capturing live engine
+    /// snapshots (scroll, history, form drafts, zoom) for non-suspended tabs.
+    pub fn session_rows(&mut self) -> Vec<SessionTabRecord> {
         let now = unix_now();
-        self.slots
-            .iter()
-            .enumerate()
-            .map(|(position, slot)| {
-                let is_active = position == self.active;
-                match &slot.snapshot {
-                    Some(snapshot) => {
-                        record_from_snapshot(position as i32, snapshot, slot.pinned, is_active, now)
-                    }
-                    None => SessionTabRecord {
-                        position: position as i32,
-                        url: slot.url.to_string(),
-                        title: slot.title.clone(),
-                        pinned: slot.pinned,
-                        is_active,
-                        scroll_x: 0.0,
-                        scroll_y: 0.0,
-                        zoom_level: f64::from(slot.zoom),
-                        history_json: crate::session::history_to_json(&[], 0),
-                        form_drafts_json: "[]".to_string(),
-                        updated_at: now,
-                    },
-                }
-            })
-            .collect()
+        let mut rows = Vec::with_capacity(self.slots.len());
+        for position in 0..self.slots.len() {
+            let is_active = position == self.active;
+            let slot = &mut self.slots[position];
+            let pinned = slot.pinned;
+            let snapshot = Self::snapshot_for_slot(slot, SNAPSHOT_TIMEOUT);
+            rows.push(record_from_snapshot(
+                position as i32,
+                &snapshot,
+                pinned,
+                is_active,
+                now,
+            ));
+        }
+        rows
     }
 
     /// Restore a saved session lazily: all tabs are created suspended, then
@@ -757,6 +819,7 @@ impl TabManager {
                 favicon: None,
                 last_memory: TabMemoryStats::default(),
                 snapshot: Some(snapshot),
+                cached_snapshot: None,
                 last_active: now,
                 warm_trimmed: false,
                 suspending: false,
@@ -1034,5 +1097,337 @@ mod tests {
         }
         assert_eq!(ZOOM_STEPS[0], MIN_ZOOM);
         assert_eq!(ZOOM_STEPS[ZOOM_STEPS.len() - 1], MAX_ZOOM);
+    }
+
+    #[test]
+    fn session_and_undo_capture_live_snapshots() {
+        use browser_common::{KeyEvent, Modifiers};
+
+        let dir = TempDir::new("live-snapshots");
+        let file_a = dir.write("a.html", "<title>Page A</title><p>a</p>");
+        let file_b = dir.write(
+            "b.html",
+            "<title>Form B</title><input id='name' name='n'><div style='height:2400px'></div>",
+        );
+        let url_a = Url::from_file_path(&file_a).unwrap();
+        let url_b = Url::from_file_path(&file_b).unwrap();
+
+        let config = Config::default();
+        let storage = Arc::new(Mutex::new(Storage::open_in_memory().unwrap()));
+        let net = NetClient::new(NetConfig::default().with_caches_disabled()).unwrap();
+        let mut manager = TabManager::new(
+            config,
+            net,
+            storage,
+            Size::new(800.0, 600.0),
+            1.0,
+            false,
+            1.0,
+        );
+        manager.spawn_tab(Some(url_a.clone()), None, false);
+        manager.spawn_tab(Some(url_a.clone()), None, false);
+        let tab_id = manager.slots[1].id;
+        manager.slots[1].send(UiToEngine::Navigate {
+            tab_id,
+            url: url_b.clone(),
+            referrer: None,
+        });
+        let events = wait_events(&manager, 1, |event| match event {
+            EngineToUi::LoadFinished { final_url, .. } => *final_url == url_b,
+            _ => false,
+        });
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                EngineToUi::LoadFinished { final_url, .. } if *final_url == url_b
+            )),
+            "form page did not load"
+        );
+
+        manager.slots[1].send(UiToEngine::KeyInput {
+            tab_id,
+            key: KeyEvent::new("Tab", "Tab", None, Modifiers::NONE),
+        });
+        manager.slots[1].send(UiToEngine::TextInput {
+            tab_id,
+            text: "saved".to_string(),
+        });
+        manager.slots[1].send(UiToEngine::Scroll {
+            tab_id,
+            delta_x: 0.0,
+            delta_y: 450.0,
+        });
+        manager.slots[1].send(UiToEngine::SetZoom { tab_id, zoom: 1.25 });
+        let live = manager.slots[1]
+            .worker
+            .as_ref()
+            .unwrap()
+            .capture_snapshot(Duration::from_secs(5))
+            .expect("live snapshot");
+        assert!(live.scroll_y > 400.0, "scroll {}", live.scroll_y);
+        assert!((live.zoom - 1.25).abs() < 1.0e-4);
+        assert_eq!(live.history_stack.len(), 2);
+        assert_eq!(live.history_index, 1);
+        assert!(
+            live.form_drafts.iter().any(|draft| draft.value == "saved"),
+            "drafts {:?}",
+            live.form_drafts
+        );
+
+        let rows = manager.session_rows();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].scroll_y > 400.0, "row scroll {}", rows[1].scroll_y);
+        assert!((rows[1].zoom_level - 1.25).abs() < 1.0e-4);
+        assert!(
+            rows[1].history_json.contains("\"index\":1"),
+            "{}",
+            rows[1].history_json
+        );
+        assert!(rows[1].form_drafts_json.contains("saved"));
+
+        let outcome = manager.close_slot(1);
+        assert!(outcome.was_active);
+        assert_eq!(manager.closed.len(), 1);
+        let closed_snapshot = manager.closed[0].snapshot.clone();
+        assert!(closed_snapshot.scroll_y > 400.0);
+        assert_eq!(closed_snapshot.history_stack.len(), 2);
+        assert_eq!(closed_snapshot.history_index, 1);
+        assert!((closed_snapshot.zoom - 1.25).abs() < 1.0e-4);
+        assert!(
+            closed_snapshot
+                .form_drafts
+                .iter()
+                .any(|draft| draft.value == "saved")
+        );
+
+        let reopened = manager.undo_close().expect("undo restores tab");
+        assert_eq!(reopened.index, 1);
+        let restored = manager.slots[1]
+            .worker
+            .as_ref()
+            .unwrap()
+            .capture_snapshot(Duration::from_secs(5))
+            .expect("restored snapshot");
+        assert!(
+            restored.scroll_y > 400.0,
+            "restored scroll {}",
+            restored.scroll_y
+        );
+        assert_eq!(restored.history_stack.len(), 2);
+        assert_eq!(restored.history_index, 1);
+        assert!((restored.zoom - 1.25).abs() < 1.0e-4);
+        assert!(
+            restored
+                .form_drafts
+                .iter()
+                .any(|draft| draft.value == "saved"),
+            "restored drafts {:?}",
+            restored.form_drafts
+        );
+        manager.shutdown_all();
+    }
+
+    #[test]
+    fn pinned_tabs_move_after_existing_pinned_and_persist_order() {
+        let dir = TempDir::new("pinned-order");
+        let file_a = dir.write("a.html", "<title>A</title>");
+        let file_b = dir.write("b.html", "<title>B</title>");
+        let file_c = dir.write("c.html", "<title>C</title>");
+        let url_a = Url::from_file_path(&file_a).unwrap();
+        let url_b = Url::from_file_path(&file_b).unwrap();
+        let url_c = Url::from_file_path(&file_c).unwrap();
+
+        let config = Config::default();
+        let storage = Arc::new(Mutex::new(Storage::open_in_memory().unwrap()));
+        let net = NetClient::new(NetConfig::default().with_caches_disabled()).unwrap();
+        let mut manager = TabManager::new(
+            config,
+            net,
+            storage,
+            Size::new(800.0, 600.0),
+            1.0,
+            false,
+            1.0,
+        );
+        manager.spawn_tab(Some(url_a.clone()), None, false);
+        manager.spawn_tab(Some(url_b.clone()), None, true);
+        manager.spawn_tab(Some(url_c.clone()), None, true);
+        let ids: Vec<TabId> = manager.slots.iter().map(|slot| slot.id).collect();
+        assert_eq!(ids, vec![TabId(1), TabId(2), TabId(3)]);
+        assert_eq!(manager.active, 0);
+
+        assert!(manager.set_pinned(ids[2], true));
+        assert_eq!(
+            manager.slots.iter().map(|slot| slot.id).collect::<Vec<_>>(),
+            vec![TabId(3), TabId(1), TabId(2)]
+        );
+        assert_eq!(manager.slots[manager.active].id, TabId(1));
+
+        assert!(manager.set_pinned(ids[1], true));
+        assert_eq!(
+            manager.slots.iter().map(|slot| slot.id).collect::<Vec<_>>(),
+            vec![TabId(3), TabId(2), TabId(1)]
+        );
+        assert_eq!(manager.slots[manager.active].id, TabId(1));
+        assert!(!manager.set_pinned(ids[1], true), "already pinned");
+
+        assert!(manager.set_pinned(ids[2], false));
+        assert_eq!(
+            manager.slots.iter().map(|slot| slot.id).collect::<Vec<_>>(),
+            vec![TabId(2), TabId(3), TabId(1)]
+        );
+        assert_eq!(manager.slots[manager.active].id, TabId(1));
+
+        let rows = manager.session_rows();
+        assert_eq!(
+            rows.iter().map(|row| row.url.clone()).collect::<Vec<_>>(),
+            vec![url_b.to_string(), url_c.to_string(), url_a.to_string()]
+        );
+        assert!(rows[0].pinned);
+        assert!(!rows[1].pinned);
+        assert!(!rows[2].pinned);
+
+        // Undo-close of a pinned tab restores it at the left end.
+        let pinned_id = manager.slots[0].id;
+        let _ = manager.close_slot(0);
+        let reopened = manager.undo_close().expect("pinned tab restored");
+        assert_eq!(reopened.index, 0);
+        assert!(manager.slots[0].pinned);
+        assert_ne!(manager.slots[0].id, pinned_id);
+        assert_eq!(manager.slots[manager.active].id, manager.slots[0].id);
+        manager.shutdown_all();
+    }
+
+    #[test]
+    fn move_active_to_respects_pinned_sections() {
+        let dir = TempDir::new("move-pinned");
+        let mut urls = Vec::new();
+        for name in ["a", "b", "c", "d"] {
+            let path = dir.write(&format!("{name}.html"), &format!("<title>{name}</title>"));
+            urls.push(Url::from_file_path(&path).unwrap());
+        }
+        let config = Config::default();
+        let storage = Arc::new(Mutex::new(Storage::open_in_memory().unwrap()));
+        let net = NetClient::new(NetConfig::default().with_caches_disabled()).unwrap();
+        let mut manager = TabManager::new(
+            config,
+            net,
+            storage,
+            Size::new(800.0, 600.0),
+            1.0,
+            false,
+            1.0,
+        );
+        for (index, url) in urls.into_iter().enumerate() {
+            manager.spawn_tab(Some(url), None, index != 0);
+        }
+        let order = |manager: &TabManager| -> Vec<TabId> {
+            manager.slots.iter().map(|slot| slot.id).collect()
+        };
+        assert_eq!(
+            order(&manager),
+            vec![TabId(1), TabId(2), TabId(3), TabId(4)]
+        );
+        assert_eq!(manager.active, 0);
+
+        // Pin tab 2 then tab 1: order stays [2,1,3,4], active follows tab 1.
+        assert!(manager.set_pinned(TabId(2), true));
+        assert!(manager.set_pinned(TabId(1), true));
+        assert_eq!(
+            order(&manager),
+            vec![TabId(2), TabId(1), TabId(3), TabId(4)]
+        );
+        assert_eq!(manager.slots[manager.active].id, TabId(1));
+
+        // A pinned tab cannot be dragged into the unpinned region.
+        assert!(!manager.move_active_to(3));
+        assert_eq!(
+            order(&manager),
+            vec![TabId(2), TabId(1), TabId(3), TabId(4)]
+        );
+        assert_eq!(manager.active, 1);
+
+        // Pinned tabs reorder within the pinned prefix.
+        assert!(manager.move_active_to(0));
+        assert_eq!(
+            order(&manager),
+            vec![TabId(1), TabId(2), TabId(3), TabId(4)]
+        );
+        assert_eq!(manager.active, 0);
+
+        // Select unpinned tab 3; it cannot be dragged into the pinned prefix.
+        manager.select_tab(2);
+        assert_eq!(manager.slots[manager.active].id, TabId(3));
+        assert!(!manager.move_active_to(0));
+        assert_eq!(
+            order(&manager),
+            vec![TabId(1), TabId(2), TabId(3), TabId(4)]
+        );
+        assert_eq!(manager.active, 2);
+
+        // Unpinned tabs reorder within the unpinned suffix.
+        assert!(manager.move_active_to(3));
+        assert_eq!(
+            order(&manager),
+            vec![TabId(1), TabId(2), TabId(4), TabId(3)]
+        );
+        assert_eq!(manager.active, 3);
+        assert!(manager.move_active_to(2));
+        assert_eq!(
+            order(&manager),
+            vec![TabId(1), TabId(2), TabId(3), TabId(4)]
+        );
+        assert_eq!(manager.active, 2);
+        manager.shutdown_all();
+    }
+
+    #[test]
+    fn suspend_slot_resets_suspending_when_send_fails() {
+        let dir = TempDir::new("suspend-send-fail");
+        let file_a = dir.write("a.html", "<title>A</title>");
+        let file_b = dir.write("b.html", "<title>B</title>");
+        let url_a = Url::from_file_path(&file_a).unwrap();
+        let url_b = Url::from_file_path(&file_b).unwrap();
+        let config = Config::default();
+        let storage = Arc::new(Mutex::new(Storage::open_in_memory().unwrap()));
+        let net = NetClient::new(NetConfig::default().with_caches_disabled()).unwrap();
+        let mut manager = TabManager::new(
+            config,
+            net,
+            storage,
+            Size::new(800.0, 600.0),
+            1.0,
+            false,
+            1.0,
+        );
+        manager.spawn_tab(Some(url_a), None, false);
+        manager.spawn_tab(Some(url_b), None, true);
+        let id = manager.slots[1].id;
+        let _ = manager.slots[1].send(UiToEngine::CloseTab { tab_id: id });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let disconnected = matches!(
+                manager.slots[1]
+                    .worker
+                    .as_ref()
+                    .map(|worker| worker.events.recv_timeout(Duration::from_millis(10))),
+                Some(Err(std::sync::mpsc::RecvTimeoutError::Disconnected))
+            );
+            if disconnected
+                && !manager.slots[1].send(UiToEngine::SetVisibility {
+                    tab_id: id,
+                    visible: false,
+                })
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "worker command channel did not close"
+            );
+        }
+        assert!(!manager.suspend_slot(1), "worker channel is closed");
+        assert!(!manager.slots[1].suspending);
+        manager.shutdown_all();
     }
 }
