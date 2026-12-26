@@ -72,6 +72,11 @@ impl<'a> LayoutState<'a> {
         let style = self.style(id);
         let display = self.boxes[id as usize].display;
         let leaf = self.leaf_size_for_cb(id, &style, cb.height);
+        let ratio = style
+            .box_model
+            .aspect_ratio
+            .filter(|r| r.is_finite() && *r > 0.0);
+        let spec_h = self.specified_content_height(&style, cb.height);
         let is_table = matches!(display, Display::Table | Display::InlineTable);
         let wants_shrink = cb.shrink_to_fit
             || (is_table
@@ -135,9 +140,15 @@ impl<'a> LayoutState<'a> {
             self.boxes[id as usize].rect.y + width_res.border.top + width_res.padding.top;
         let content_w = width_res.content_w;
 
-        // Determine the definite content height for percentage children.
-        let spec_h = self.specified_content_height(&style, cb.height);
-        let known_h: Option<f32> = cb.height_override.or(spec_h);
+        // Determine the definite content height for percentage children. A
+        // preferred `aspect-ratio` with auto height derives the height from the
+        // resolved width.
+        let mut known_h: Option<f32> = cb.height_override.or(spec_h);
+        if known_h.is_none() {
+            if let Some(r) = ratio {
+                known_h = Some((width_res.content_w / r).max(0.0));
+            }
+        }
 
         // Abs descendants drained by this box when it is a containing block.
         let abs_mark = self.pending_abs.len();
@@ -153,7 +164,7 @@ impl<'a> LayoutState<'a> {
                 .dom
                 .tag_name(self.boxes[id as usize].node)
                 .is_some_and(|t| t.eq_ignore_ascii_case("img"));
-            if spec_h.is_none() {
+            if spec_h.is_none() && content_h.is_none() {
                 let h = if is_img && style.width().is_definite() && iw > 0.0 && ih > 0.0 {
                     content_w * ih / iw
                 } else {
@@ -164,7 +175,7 @@ impl<'a> LayoutState<'a> {
         } else if has_children || leaf.is_none() {
             if self.is_leaf(id) {
                 // Form widgets with children are still leaves.
-                if spec_h.is_none() {
+                if content_h.is_none() {
                     content_h = leaf.map(|(_, ih)| ih);
                 }
             } else {
@@ -200,7 +211,7 @@ impl<'a> LayoutState<'a> {
                         ignore_last,
                     )
                 };
-                if spec_h.is_none() && cb.height_override.is_none() {
+                if content_h.is_none() {
                     content_h = Some(h);
                 }
                 baseline_abs = base;
@@ -927,6 +938,7 @@ fn resolve_vertical_inset(value: &LengthValue, cb_height: Option<f32>) -> Option
         LengthValue::Px(px) if px.is_finite() => Some(*px),
         LengthValue::Percent(p) => cb_height.map(|h| p * h / 100.0).filter(|v| v.is_finite()),
         LengthValue::Calc(c) => cb_height.map(|h| c.resolve(h)).filter(|v| v.is_finite()),
+        LengthValue::Math(e) => cb_height.map(|h| e.resolve(h)).filter(|v| v.is_finite()),
         _ => None,
     }
 }

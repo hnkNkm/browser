@@ -9,8 +9,8 @@ use browser_gfx::TextStyle;
 use crate::boxtree::{BoxId, BoxKind};
 use crate::state::{BlockCb, FloatCtx, LayoutState};
 use crate::util::{
-    apply_text_transform, edges_px, gfx_text_style, is_out_of_flow, line_height_px,
-    preserves_newlines, preserves_whitespace, used_border,
+    apply_text_transform, edges_px, gfx_text_style, is_block_level_display, is_out_of_flow,
+    line_height_px, preserves_newlines, preserves_whitespace, used_border,
 };
 
 /// One measured text atom (word, space run, or CJK character cluster).
@@ -142,8 +142,15 @@ impl<'a> LayoutState<'a> {
             return;
         }
 
-        // Atomic inline-level box: lay it out at the origin first.
-        let info = self.layout_atomic(id, avail_w);
+        // Atomic inline-level box: lay it out at the origin first. A
+        // block-level box inside an inline (e.g. a `<div>` inside an unknown
+        // inline wrapper element) behaves like an anonymous-block split: it
+        // takes the containing block width rather than shrink-to-fit.
+        let info = if is_block_level_display(display) {
+            self.layout_block_in_inline(id, avail_w)
+        } else {
+            self.layout_atomic(id, avail_w)
+        };
         out.push(Token::Atomic(info));
     }
 
@@ -194,6 +201,37 @@ impl<'a> LayoutState<'a> {
             margin_left: b.margin.left,
             margin_top: b.margin.top,
             valign,
+        }
+    }
+
+    /// Lay out a block-level box encountered inside an inline formatting
+    /// context at the containing block width (no shrink-to-fit).
+    pub(crate) fn layout_block_in_inline(&mut self, id: BoxId, avail_w: f32) -> AtomicInfo {
+        let cb = BlockCb {
+            x: 0.0,
+            y: 0.0,
+            width: avail_w.max(0.0),
+            height: None,
+            x_override: Some(0.0),
+            width_override: None,
+            height_override: None,
+            shrink_to_fit: false,
+            collapse_top: false,
+            collapse_bottom: false,
+        };
+        let mut local = FloatCtx::default();
+        self.layout_box(id, cb, &mut local);
+        let b = &self.boxes[id as usize];
+        AtomicInfo {
+            box_id: id,
+            width: b.rect.width + b.margin.left + b.margin.right,
+            height: b.rect.height + b.margin.top + b.margin.bottom,
+            ascent: b.margin.top,
+            margin_left: b.margin.left,
+            margin_top: b.margin.top,
+            // Block-in-inline boxes sit at the top of their line rather than
+            // aligning to the baseline of sibling inline content.
+            valign: VerticalAlign::Top,
         }
     }
 

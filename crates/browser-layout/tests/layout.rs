@@ -1532,3 +1532,312 @@ fn transform_paints_visually_without_changing_layout_geometry() {
     approx(mc.e, 130.0);
     approx(mc.f, 30.0);
 }
+
+#[test]
+fn empty_pseudo_content_generates_painted_boxes() {
+    let f = html_doc(
+        r#"<div id="host"></div><div id="none"></div><div id="normal"></div>"#,
+        r#"
+        #host { position: relative; width: 100px; height: 50px; }
+        #host::before {
+            content: ""; display: block; width: 40px; height: 20px;
+            padding: 3px; border: 2px solid rgb(4, 5, 6);
+            background: rgb(1, 2, 3);
+        }
+        #host::after {
+            content: ""; display: inline-block; width: 10px; height: 10px;
+            background: rgb(7, 8, 9);
+        }
+        #none::before { content: none; display: block; width: 20px; height: 20px; background: rgb(10, 11, 12); }
+        #normal::before { content: normal; display: block; width: 20px; height: 20px; background: rgb(13, 14, 15); }
+        "#,
+        400.0,
+        300.0,
+    );
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let fills: Vec<(Rect, browser_common::Color)> = dl
+        .items()
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::FillRect { rect, color, .. } => Some((*rect, *color)),
+            _ => None,
+        })
+        .collect();
+    let before = fills
+        .iter()
+        .find(|(_, c)| *c == browser_common::Color::rgb(1, 2, 3))
+        .expect("empty block ::before background must paint");
+    approx(before.0.width, 50.0);
+    approx(before.0.height, 30.0);
+    let after = fills
+        .iter()
+        .find(|(_, c)| *c == browser_common::Color::rgb(7, 8, 9))
+        .expect("empty inline-block ::after background must paint");
+    approx(after.0.width, 10.0);
+    approx(after.0.height, 10.0);
+    assert!(
+        !fills
+            .iter()
+            .any(|(_, c)| *c == browser_common::Color::rgb(10, 11, 12))
+    );
+    assert!(
+        !fills
+            .iter()
+            .any(|(_, c)| *c == browser_common::Color::rgb(13, 14, 15))
+    );
+    let has_border = dl.items().iter().any(|it| match it {
+        DisplayItem::StrokeBorder { colors, rect, .. } => {
+            colors.top == browser_common::Color::rgb(4, 5, 6) && (rect.width - 50.0).abs() < 0.6
+        }
+        _ => false,
+    });
+    assert!(has_border, "empty pseudo border must paint");
+}
+
+#[test]
+fn transparent_button_keeps_author_background() {
+    let f = html_doc(
+        r#"<button id="t" style="background: 0 0">T</button><button id="u" style="background: transparent">U</button><button id="d">D</button>"#,
+        r#"button { border: 0; }"#,
+        400.0,
+        200.0,
+    );
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let default_fills = dl
+        .items()
+        .iter()
+        .filter(|it| matches!(it, DisplayItem::FillRect { color, .. } if *color == browser_common::Color::rgb(0xef, 0xef, 0xef)))
+        .count();
+    assert_eq!(
+        default_fills, 1,
+        "only the UA-styled default button should paint the fallback grey"
+    );
+}
+
+#[test]
+fn grid_minmax_fixed_max_grows_with_free_space() {
+    let f = html_doc(
+        r#"<div id="g"><div id="a"></div><div id="b"></div></div><div id="h"><div id="c"></div></div>"#,
+        r#"
+        #g { display: grid; width: 1000px; grid-template-columns: minmax(0, 200px) minmax(100px, 150px); gap: 10px; }
+        #a, #b { height: 20px; }
+        #h { display: grid; width: 1000px; grid-template-columns: minmax(0, 60ch); }
+        #c { height: 10px; }
+        "#,
+        1200.0,
+        400.0,
+    );
+    let a = rect_of(&f, "a");
+    let b = rect_of(&f, "b");
+    let c = rect_of(&f, "c");
+    approx(a.width, 200.0);
+    approx(a.x, 0.0);
+    approx(b.width, 150.0);
+    approx(b.x, 210.0);
+    approx(c.width, 480.0); // 60ch at 16px = 60 * 8px
+}
+
+#[test]
+fn aspect_ratio_sizes_blocks_and_replaced_elements() {
+    let f = html_doc(
+        r#"<div id="a"></div><div id="b"></div><div id="c"></div><img id="i" src="x"><img id="j" src="x">"#,
+        r#"
+        #a { aspect-ratio: 16 / 9; width: 320px; }
+        #b { aspect-ratio: 2 / 1; height: 100px; display: inline-block; }
+        #c { --w: 500; aspect-ratio: var(--w, 500) / 352; width: 500px; }
+        #i { width: 100px; aspect-ratio: 2 / 1; }
+        #j { height: 60px; aspect-ratio: 2 / 1; }
+        "#,
+        800.0,
+        400.0,
+    );
+    let a = rect_of(&f, "a");
+    approx(a.width, 320.0);
+    approx(a.height, 180.0);
+    let b = rect_of(&f, "b");
+    approx(b.width, 200.0);
+    approx(b.height, 100.0);
+    let c = rect_of(&f, "c");
+    approx(c.width, 500.0);
+    approx(c.height, 352.0);
+    let i = rect_of(&f, "i");
+    approx(i.width, 100.0);
+    approx(i.height, 50.0);
+    let j = rect_of(&f, "j");
+    approx(j.width, 120.0);
+    approx(j.height, 60.0);
+}
+
+#[test]
+fn intrinsic_width_includes_flex_and_grid_gaps() {
+    let f = html_doc(
+        r#"<div id="f"><span id="fa"></span><span id="fb"></span></div><div id="g"><div id="ga"></div><div id="gb"></div></div>"#,
+        r#"
+        #f { display: inline-flex; gap: 10px; }
+        #fa, #fb { width: 50px; height: 10px; }
+        #g { display: inline-grid; grid-template-columns: 50px 50px; column-gap: 10px; }
+        #ga, #gb { width: 50px; height: 10px; }
+        "#,
+        600.0,
+        200.0,
+    );
+    approx(rect_of(&f, "f").width, 110.0);
+    approx(rect_of(&f, "g").width, 110.0);
+}
+
+#[test]
+fn flex_auto_min_content_prevents_item_wrapping() {
+    let f = html_doc(
+        r#"<div id="f1"><span id="a">HelloWorld</span></div><div id="f2"><span id="b" style="min-width:0">HelloWorld</span></div>"#,
+        r#"
+        #f1, #f2 { display: flex; width: 60px; }
+        #a, #b { font-size: 16px; }
+        "#,
+        400.0,
+        200.0,
+    );
+    let a = rect_of(&f, "a");
+    let b = rect_of(&f, "b");
+    assert!(
+        a.width > 60.5,
+        "automatic min-content minimum should keep item wider than container: {}",
+        a.width
+    );
+    assert!(
+        a.height < b.height - 5.0,
+        "auto-min item should stay on one line ({}), min-width:0 item wraps ({})",
+        a.height,
+        b.height
+    );
+}
+
+#[test]
+fn blockified_inline_flex_item_keeps_mixed_inline_text() {
+    let f = html_doc(
+        r#"<div id="f"><span id="t" class="t">Hello</span></div>"#,
+        r#"
+        #f { display: flex; align-items: center; height: 32px; }
+        .t { display: inline; white-space: nowrap; }
+        .t::before { content: "Hi"; display: block; height: 0; visibility: hidden; }
+        "#,
+        400.0,
+        200.0,
+    );
+    let t = rect_of(&f, "t");
+    assert!(
+        t.height > 10.0,
+        "blockified flex item with block ::before + text must keep its text: {t:?}"
+    );
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let texts: Vec<String> = dl
+        .items()
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::DrawText { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        texts.iter().filter(|t| t.as_str() == "Hello").count(),
+        1,
+        "text inside blockified flex item should paint once: {texts:?}"
+    );
+}
+
+#[test]
+fn block_inside_inline_uses_containing_block_width() {
+    let f = html_doc(
+        r#"<div class="wrap"><react-partial><div><header id="h">Header inside react-partial</header></div></react-partial></div><div id="outer" style="width:1280px;background:#eee"><span><div id="inner" style="background:#f00">Block inside span</div></span></div>"#,
+        r#"
+        .wrap { width: 1280px; }
+        header { width: 100%; background: #000; color: #fff; }
+        "#,
+        1400.0,
+        400.0,
+    );
+    let h = rect_of(&f, "h");
+    approx(h.x, 0.0);
+    approx(h.width, 1280.0);
+    assert!(h.height > 5.0);
+    let inner = rect_of(&f, "inner");
+    approx(inner.x, 0.0);
+    approx(inner.width, 1280.0);
+}
+
+#[test]
+fn absolute_positioned_direct_text_has_nonzero_size() {
+    let f = html_doc(
+        r#"<div id="abs" style="position:absolute;left:30px;top:20px">Hello</div>"#,
+        "",
+        400.0,
+        200.0,
+    );
+    let a = rect_of(&f, "abs");
+    approx(a.x, 30.0);
+    approx(a.y, 20.0);
+    assert!(a.width > 20.0, "abs text width {}", a.width);
+    assert!(a.height > 5.0, "abs text height {}", a.height);
+    assert!(f.layout.text_fragments().iter().any(|t| t.text == "Hello"));
+}
+
+#[test]
+fn text_indent_indents_only_the_first_line() {
+    let f = html_doc(
+        r#"<div id="p">Hello<br>World</div><div id="q">Hi</div>"#,
+        r#"
+        #p { width: 200px; text-indent: 20px; }
+        #q { width: 200px; text-indent: 10%; }
+        "#,
+        400.0,
+        200.0,
+    );
+    let hello = f
+        .layout
+        .text_fragments()
+        .iter()
+        .find(|t| t.text == "Hello")
+        .expect("Hello fragment");
+    let world = f
+        .layout
+        .text_fragments()
+        .iter()
+        .find(|t| t.text == "World")
+        .expect("World fragment");
+    approx(hello.rect.x, 20.0);
+    approx(world.rect.x, 0.0);
+    let hi = f
+        .layout
+        .text_fragments()
+        .iter()
+        .find(|t| t.text == "Hi")
+        .expect("Hi fragment");
+    approx(hi.rect.x, 20.0);
+}
+
+#[test]
+fn math_functions_env_and_modern_units_in_layout() {
+    let f = html_doc(
+        r#"<div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div><div id="e"></div>"#,
+        r#"
+        body { line-height: 30px; }
+        #a { width: min(100%, 400px); height: 10px; }
+        #b { width: clamp(100px, 50%, 250px); height: 10px; }
+        #c { width: 100px; font-size: 20px; height: 2lh; }
+        #d { width: 10dvw; height: 10cqh; }
+        #e { margin-left: env(safe-area-inset-left, 12px); width: 20px; height: 5px; }
+        "#,
+        500.0,
+        400.0,
+    );
+    let a = rect_of(&f, "a");
+    approx(a.width, 400.0);
+    let b = rect_of(&f, "b");
+    approx(b.width, 250.0);
+    let c = rect_of(&f, "c");
+    approx(c.height, 60.0);
+    let d = rect_of(&f, "d");
+    approx(d.width, 50.0);
+    approx(d.height, 40.0);
+    let e = rect_of(&f, "e");
+    approx(e.x, 12.0);
+}

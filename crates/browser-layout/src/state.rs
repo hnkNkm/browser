@@ -294,6 +294,20 @@ impl<'a> LayoutState<'a> {
         cb_height: Option<f32>,
     ) -> Option<(f32, f32)> {
         let (iw, ih) = self.leaf_content_size(id)?;
+        let ratio = style
+            .box_model
+            .aspect_ratio
+            .filter(|r| r.is_finite() && *r > 0.0);
+        let height_spec = self.specified_content_height(style, cb_height);
+        if let Some(r) = ratio {
+            if !style.width().is_definite() {
+                if let Some(h) = height_spec {
+                    if h > 0.0 {
+                        return Some(((h * r).max(0.0), h));
+                    }
+                }
+            }
+        }
         if iw <= 0.0 || ih <= 0.0 || style.width().is_definite() {
             return Some((iw, ih));
         }
@@ -303,8 +317,13 @@ impl<'a> LayoutState<'a> {
             .tag_name(node)
             .is_some_and(|t| t.eq_ignore_ascii_case("img"));
         if is_img {
-            if let Some(h) = self.specified_content_height(style, cb_height) {
-                return Some(((h * iw / ih).max(0.0), h));
+            if let Some(h) = height_spec {
+                let w = if let Some(r) = ratio {
+                    h * r
+                } else {
+                    h * iw / ih
+                };
+                return Some((w.max(0.0), h));
             }
         }
         Some((iw, ih))
@@ -414,6 +433,7 @@ impl<'a> LayoutState<'a> {
             LengthValue::Px(px) => Some(*px),
             LengthValue::Percent(p) => cb_height.map(|cbh| p * cbh / 100.0),
             LengthValue::Calc(c) => cb_height.map(|cbh| c.resolve(cbh)),
+            LengthValue::Math(e) => cb_height.map(|cbh| e.resolve(cbh)),
             _ => None,
         }?;
         let pad_v = edge_px(&style.padding().top, 0.0) + edge_px(&style.padding().bottom, 0.0);
@@ -446,6 +466,7 @@ impl<'a> LayoutState<'a> {
                 LengthValue::Px(px) => Some(*px),
                 LengthValue::Percent(p) => cb_height.map(|cbh| p * cbh / 100.0),
                 LengthValue::Calc(c) => cb_height.map(|cbh| c.resolve(cbh)),
+                LengthValue::Math(e) => cb_height.map(|cbh| e.resolve(cbh)),
                 _ => None,
             }
         };
@@ -476,6 +497,10 @@ impl<'a> LayoutState<'a> {
         let style = Arc::clone(&self.boxes[id as usize].style);
         let display = self.boxes[id as usize].display;
         let text_opt = self.boxes[id as usize].text.clone();
+        let ratio = style
+            .box_model
+            .aspect_ratio
+            .filter(|r| r.is_finite() && *r > 0.0);
 
         if matches!(display, Display::Table | Display::InlineTable)
             && kind != BoxKind::Text
@@ -494,12 +519,16 @@ impl<'a> LayoutState<'a> {
         } else if self.is_leaf(id) {
             let pad_h = edges_px(style.padding(), 0.0).horizontal();
             let border_h = used_border(&style).horizontal();
+            let height_spec = self.specified_content_height(&style, None);
             if let LengthValue::Px(px) = style.width() {
                 let c = match style.box_sizing() {
                     BoxSizing::BorderBox => (px - pad_h - border_h).max(0.0),
                     BoxSizing::ContentBox => px.max(0.0),
                 };
                 (c, c)
+            } else if let (Some(r), Some(h)) = (ratio, height_spec) {
+                let w = (h * r).max(0.0);
+                (w, w)
             } else {
                 let (iw, ih) = self.leaf_content_size(id).unwrap_or((0.0, 0.0));
                 let node = self.boxes[id as usize].node;
@@ -508,7 +537,7 @@ impl<'a> LayoutState<'a> {
                     .tag_name(node)
                     .is_some_and(|t| t.eq_ignore_ascii_case("img"));
                 if is_img && iw > 0.0 && ih > 0.0 {
-                    if let Some(h) = self.specified_content_height(&style, None) {
+                    if let Some(h) = height_spec {
                         let w = (h * iw / ih).max(0.0);
                         (w, w)
                     } else {
@@ -524,6 +553,13 @@ impl<'a> LayoutState<'a> {
                 LengthValue::Px(px) => Some(*px),
                 _ => None,
             };
+            let ratio_w = if !style.width().is_definite() {
+                ratio
+                    .zip(self.specified_content_height(&style, None))
+                    .and_then(|(r, h)| (h > 0.0).then_some(h * r))
+            } else {
+                None
+            };
             if let Some(px) = w_spec {
                 let pad_h = edges_px(style.padding(), 0.0).horizontal();
                 let border_h = used_border(&style).horizontal();
@@ -532,6 +568,8 @@ impl<'a> LayoutState<'a> {
                     BoxSizing::ContentBox => px.max(0.0),
                 };
                 (c, c.max(0.0))
+            } else if let Some(w) = ratio_w {
+                (w.max(0.0), w.max(0.0))
             } else {
                 let children = self.children(id);
                 let is_flex_row = matches!(display, Display::Flex | Display::InlineFlex)
@@ -556,6 +594,7 @@ impl<'a> LayoutState<'a> {
                 let mut has_inline = false;
                 let mut row_max = 0.0f32;
                 let mut row_min = 0.0f32;
+                let mut row_count = 0usize;
                 for c in children {
                     let c_style = Arc::clone(&self.boxes[c as usize].style);
                     if is_out_of_flow(&c_style) {
@@ -580,6 +619,7 @@ impl<'a> LayoutState<'a> {
                     if is_flex_row || is_grid || is_table_part {
                         row_max += outer_max;
                         row_min = row_min.max(outer_min);
+                        row_count += 1;
                     } else if is_flex_col {
                         max_total = max_total.max(outer_max);
                         min_total = min_total.max(outer_min);
@@ -606,6 +646,14 @@ impl<'a> LayoutState<'a> {
                 if is_flex_row || is_grid || is_table_part {
                     max_total = row_max;
                     min_total = row_min;
+                    if is_flex_row || is_grid {
+                        let gap = resolve_len(&style.flex.column_gap, 0.0)
+                            .unwrap_or(0.0)
+                            .max(0.0);
+                        let gaps = gap * row_count.saturating_sub(1) as f32;
+                        max_total += gaps;
+                        min_total += gaps;
+                    }
                 }
                 if has_inline {
                     max_total = max_total.max(inline_max);

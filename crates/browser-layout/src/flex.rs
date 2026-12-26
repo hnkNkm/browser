@@ -5,7 +5,7 @@ use std::sync::Arc;
 use browser_common::EdgeSizes;
 use browser_css::{
     AlignContent, AlignItems, AlignSelf, BoxSizing, ComputedStyle, FlexDirection, FlexWrap,
-    JustifyContent, LengthValue,
+    JustifyContent, LengthValue, Overflow,
 };
 
 use crate::boxtree::BoxId;
@@ -80,6 +80,7 @@ fn resolve_axis_len(value: &LengthValue, cb: Option<f32>) -> Option<f32> {
         LengthValue::Px(px) => Some(*px),
         LengthValue::Percent(p) => cb.map(|c| p * c / 100.0),
         LengthValue::Calc(c) => cb.map(|v| c.resolve(v)),
+        LengthValue::Math(e) => cb.map(|v| e.resolve(v)),
         _ => None,
     }
 }
@@ -678,13 +679,6 @@ impl<'a> LayoutState<'a> {
                 let max_c = self.intrinsic_width(it.box_id).1.max(0.0);
                 (max_c, max_c + pad_h + border_h + margin_h)
             };
-            let min_outer = outer_constraint(
-                &cs.box_model.min_width,
-                Some(cw),
-                bs,
-                pad_h + border_h,
-                margin_h,
-            );
             let max_outer = outer_constraint(
                 &cs.box_model.max_width,
                 Some(cw),
@@ -692,6 +686,34 @@ impl<'a> LayoutState<'a> {
                 pad_h + border_h,
                 margin_h,
             );
+            let mut min_outer = outer_constraint(
+                &cs.box_model.min_width,
+                Some(cw),
+                bs,
+                pad_h + border_h,
+                margin_h,
+            );
+            // CSS Flexbox automatic minimum size: `min-width: auto` uses the
+            // content-based minimum (min-content, capped by a definite width
+            // and max-width) for non-scrollable items.
+            if min_outer.is_none()
+                && matches!(cs.box_model.min_width, LengthValue::Auto)
+                && matches!(cs.box_model.overflow_x, Overflow::Visible)
+                && matches!(cs.box_model.overflow_y, Overflow::Visible)
+            {
+                let (min_c, _) = self.intrinsic_width(it.box_id);
+                let content_min = min_c.max(0.0) + pad_h + border_h + margin_h;
+                let mut m = match width_spec {
+                    Some(w) => content_min.min(
+                        content_from_len(w, bs, pad_h + border_h) + pad_h + border_h + margin_h,
+                    ),
+                    None => content_min,
+                };
+                if let Some(max) = max_outer {
+                    m = m.min(max);
+                }
+                min_outer = Some(m);
+            }
             it.base_inner = base_inner.max(0.0);
             it.base_outer = base_outer.max(0.0);
             it.hyp_outer = clamp_outer(it.base_outer, min_outer, max_outer);

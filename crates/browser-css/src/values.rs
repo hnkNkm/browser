@@ -15,6 +15,32 @@ pub enum LengthUnit {
     Vh,
     Vmin,
     Vmax,
+    /// Dynamic viewport height (`dvh`), resolved as the viewport height.
+    Dvh,
+    /// Small viewport height (`svh`), resolved as the viewport height.
+    Svh,
+    /// Large viewport height (`lvh`), resolved as the viewport height.
+    Lvh,
+    /// Dynamic viewport width (`dvw`), resolved as the viewport width.
+    Dvw,
+    /// Small viewport width (`svw`), resolved as the viewport width.
+    Svw,
+    /// Large viewport width (`lvw`), resolved as the viewport width.
+    Lvw,
+    /// Line-height unit (`lh`), resolved with the current line-height context.
+    Lh,
+    /// Container inline-size unit (`cqw`/`cqi`), falling back to the viewport width.
+    Cqw,
+    /// Container inline-size unit alias (`cqi`), falling back to the viewport width.
+    Cqi,
+    /// Container block-size unit (`cqh`/`cqb`), falling back to the viewport height.
+    Cqh,
+    /// Container block-size unit alias (`cqb`), falling back to the viewport height.
+    Cqb,
+    /// Smaller container unit (`cqmin`), falling back to the viewport minimum.
+    Cqmin,
+    /// Larger container unit (`cqmax`), falling back to the viewport maximum.
+    Cqmax,
     Ch,
     Ex,
     Pt,
@@ -37,6 +63,19 @@ impl LengthUnit {
             "vh" => Self::Vh,
             "vmin" => Self::Vmin,
             "vmax" => Self::Vmax,
+            "dvh" => Self::Dvh,
+            "svh" => Self::Svh,
+            "lvh" => Self::Lvh,
+            "dvw" => Self::Dvw,
+            "svw" => Self::Svw,
+            "lvw" => Self::Lvw,
+            "lh" => Self::Lh,
+            "cqw" => Self::Cqw,
+            "cqi" => Self::Cqi,
+            "cqh" => Self::Cqh,
+            "cqb" => Self::Cqb,
+            "cqmin" => Self::Cqmin,
+            "cqmax" => Self::Cqmax,
             "ch" => Self::Ch,
             "ex" => Self::Ex,
             "pt" => Self::Pt,
@@ -92,6 +131,19 @@ impl CssLength {
             LengthUnit::Vh => self.value * ctx.viewport_height / 100.0,
             LengthUnit::Vmin => self.value * ctx.viewport_width.min(ctx.viewport_height) / 100.0,
             LengthUnit::Vmax => self.value * ctx.viewport_width.max(ctx.viewport_height) / 100.0,
+            LengthUnit::Dvh | LengthUnit::Svh | LengthUnit::Lvh => {
+                self.value * ctx.viewport_height / 100.0
+            }
+            LengthUnit::Dvw | LengthUnit::Svw | LengthUnit::Lvw => {
+                self.value * ctx.viewport_width / 100.0
+            }
+            LengthUnit::Lh => self.value * ctx.line_height,
+            // No container context is threaded through computed styles yet, so
+            // container query units resolve against the viewport as a fallback.
+            LengthUnit::Cqw | LengthUnit::Cqi => self.value * ctx.viewport_width / 100.0,
+            LengthUnit::Cqh | LengthUnit::Cqb => self.value * ctx.viewport_height / 100.0,
+            LengthUnit::Cqmin => self.value * ctx.viewport_width.min(ctx.viewport_height) / 100.0,
+            LengthUnit::Cqmax => self.value * ctx.viewport_width.max(ctx.viewport_height) / 100.0,
             LengthUnit::Ch => self.value * ctx.font_size * 0.5,
             LengthUnit::Ex => self.value * ctx.font_size * 0.5,
             LengthUnit::Percent => return None,
@@ -107,6 +159,10 @@ pub struct ResolveContext {
     pub root_font_size: f32,
     pub viewport_width: f32,
     pub viewport_height: f32,
+    /// Resolved line-height in px used by the `lh` unit. Computed styles pass
+    /// the element's inherited line-height; standalone callers default to
+    /// `font_size * 1.2`.
+    pub line_height: f32,
 }
 
 impl Default for ResolveContext {
@@ -116,6 +172,7 @@ impl Default for ResolveContext {
             root_font_size: 16.0,
             viewport_width: 800.0,
             viewport_height: 600.0,
+            line_height: 16.0 * 1.2,
         }
     }
 }
@@ -156,6 +213,9 @@ pub enum LengthValue {
     Percent(f32),
     /// Mixed px + percentage, e.g. `calc(100% - 20px)`.
     Calc(CalcValue),
+    /// A nested CSS math function (`min()`, `max()`, `clamp()`, `calc()`
+    /// combining them) that must be resolved against a containing block.
+    Math(MathExpr),
     /// Keyword other than auto (e.g. `none`, `max-content`, `fit-content`).
     Keyword(String),
 }
@@ -163,7 +223,10 @@ pub enum LengthValue {
 impl LengthValue {
     /// Whether this value is definite (not `auto`/keyword).
     pub fn is_definite(&self) -> bool {
-        matches!(self, Self::Px(_) | Self::Percent(_) | Self::Calc(_))
+        matches!(
+            self,
+            Self::Px(_) | Self::Percent(_) | Self::Calc(_) | Self::Math(_)
+        )
     }
 
     /// Resolve to px against a containing block, if definite.
@@ -172,8 +235,80 @@ impl LengthValue {
             Self::Px(px) => *px,
             Self::Percent(p) => *p * containing_block / 100.0,
             Self::Calc(c) => c.resolve(containing_block),
+            Self::Math(e) => {
+                let v = e.resolve(containing_block);
+                if v.is_finite() {
+                    v
+                } else {
+                    return None;
+                }
+            }
             _ => return None,
         })
+    }
+}
+
+/// A CSS math expression resolved against a containing-block size.
+///
+/// `min()`, `max()` and `clamp()` arguments may mix px and percentages, so
+/// they cannot always be folded into a single [`CalcValue`] at
+/// computed-value time. Expressions whose operands are all px or all
+/// percentages are folded into [`MathExpr::Linear`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum MathExpr {
+    /// A linear combination `px + percent%` of the containing block.
+    Linear(CalcValue),
+    /// `min(a, b, ...)`.
+    Min(Vec<MathExpr>),
+    /// `max(a, b, ...)`.
+    Max(Vec<MathExpr>),
+    /// `clamp(min, val, max)`.
+    Clamp(Box<MathExpr>, Box<MathExpr>, Box<MathExpr>),
+    /// Addition of two sub-expressions.
+    Add(Box<MathExpr>, Box<MathExpr>),
+    /// Subtraction of two sub-expressions.
+    Sub(Box<MathExpr>, Box<MathExpr>),
+    /// Multiplication by a unitless scalar.
+    Scale(Box<MathExpr>, f32),
+}
+
+impl MathExpr {
+    /// Resolve against a containing-block size in CSS px.
+    pub fn resolve(&self, containing_block: f32) -> f32 {
+        match self {
+            Self::Linear(c) => c.resolve(containing_block),
+            Self::Min(items) => items
+                .iter()
+                .map(|e| e.resolve(containing_block))
+                .fold(f32::INFINITY, f32::min),
+            Self::Max(items) => items
+                .iter()
+                .map(|e| e.resolve(containing_block))
+                .fold(f32::NEG_INFINITY, f32::max),
+            Self::Clamp(lo, val, hi) => {
+                let lo = lo.resolve(containing_block);
+                let val = val.resolve(containing_block);
+                let hi = hi.resolve(containing_block);
+                val.min(hi).max(lo)
+            }
+            Self::Add(a, b) => a.resolve(containing_block) + b.resolve(containing_block),
+            Self::Sub(a, b) => a.resolve(containing_block) - b.resolve(containing_block),
+            Self::Scale(a, k) => a.resolve(containing_block) * k,
+        }
+    }
+
+    fn linear_px(&self) -> Option<f32> {
+        match self {
+            Self::Linear(c) if c.percent == 0.0 => Some(c.px),
+            _ => None,
+        }
+    }
+
+    fn linear_percent(&self) -> Option<f32> {
+        match self {
+            Self::Linear(c) if c.px == 0.0 => Some(c.percent),
+            _ => None,
+        }
     }
 }
 
@@ -338,39 +473,20 @@ pub fn parse_absolute_length_token(tok: &Token) -> Option<CssLength> {
 }
 
 /// Parse a token slice into a [`LengthValue`], resolving `em`/`rem`/`vw`/`vh`
-/// and `calc()` at computed-value time with `ctx`. Percentages are preserved.
+/// and `calc()`/`min()`/`max()`/`clamp()`/`env()` at computed-value time with
+/// `ctx`. Percentages are preserved.
 ///
 /// Returns `None` if the tokens are not a length or a recognized keyword.
 pub fn parse_length_value(toks: &[Token], ctx: &ResolveCtx) -> Option<LengthValue> {
-    let toks = trim_ws(toks);
-    if toks.is_empty() {
-        return None;
-    }
-    if toks.len() == 1 {
-        if let Some(lv) = parse_single_length(&toks[0], ctx) {
-            return Some(lv);
-        }
-    }
-    if let Token::Function(name) = &toks[0] {
-        if name.eq_ignore_ascii_case("calc") && matches!(toks.last(), Some(Token::RParen)) {
-            let inner = &toks[1..toks.len() - 1];
-            let cv = evaluate_calc(inner, ctx)?;
-            return Some(length_from_calc(cv));
-        }
-    }
-    None
+    let expr = parse_length_expr(toks, ctx)?;
+    Some(match expr {
+        MathExpr::Linear(cv) => length_from_calc(cv),
+        other => LengthValue::Math(other),
+    })
 }
 
 /// Length resolution context shared by value parsing.
 pub type ResolveCtx = ResolveContext;
-
-fn parse_single_length(tok: &Token, ctx: &ResolveContext) -> Option<LengthValue> {
-    let l = parse_length_token(tok)?;
-    if l.unit == LengthUnit::Percent {
-        return Some(LengthValue::Percent(l.value));
-    }
-    l.to_px(ctx).map(LengthValue::Px)
-}
 
 fn length_from_calc(cv: CalcValue) -> LengthValue {
     if cv.percent == 0.0 {
@@ -382,10 +498,242 @@ fn length_from_calc(cv: CalcValue) -> LengthValue {
     }
 }
 
+fn parse_length_expr(toks: &[Token], ctx: &ResolveContext) -> Option<MathExpr> {
+    let toks = trim_ws(toks);
+    if toks.is_empty() {
+        return None;
+    }
+    if toks.len() == 1 {
+        if let Token::Number(n) = &toks[0] {
+            return if *n == 0.0 {
+                Some(MathExpr::Linear(CalcValue::ZERO))
+            } else {
+                None
+            };
+        }
+        let l = parse_length_token(&toks[0])?;
+        return length_token_expr(l, ctx);
+    }
+    if let Token::Function(name) = &toks[0] {
+        if !matches!(toks.last(), Some(Token::RParen)) {
+            return None;
+        }
+        let end = find_matching_rparen(toks, 1)?;
+        if end != toks.len() - 1 {
+            return None;
+        }
+        let inner = &toks[1..end];
+        return parse_math_function(name, inner, ctx);
+    }
+    None
+}
+
+fn length_token_expr(l: CssLength, ctx: &ResolveContext) -> Option<MathExpr> {
+    if l.unit == LengthUnit::Percent {
+        Some(MathExpr::Linear(CalcValue {
+            px: 0.0,
+            percent: l.value,
+        }))
+    } else {
+        let px = l.to_px(ctx)?;
+        Some(MathExpr::Linear(CalcValue::px(px)))
+    }
+}
+
+fn parse_math_function(name: &str, inner: &[Token], ctx: &ResolveContext) -> Option<MathExpr> {
+    let lname = name.to_ascii_lowercase();
+    match lname.as_str() {
+        "calc" => parse_math_tokens(inner, ctx),
+        "min" | "max" => {
+            let args = split_commas(inner);
+            if args.is_empty() || args.iter().any(|a| trim_ws(a).is_empty()) {
+                return None;
+            }
+            let mut exprs = Vec::with_capacity(args.len());
+            for a in args {
+                exprs.push(parse_length_expr(a, ctx)?);
+            }
+            Some(fold_min_max(lname == "min", exprs))
+        }
+        "clamp" => {
+            let args = split_commas(inner);
+            if args.len() != 3 || args.iter().any(|a| trim_ws(a).is_empty()) {
+                return None;
+            }
+            let lo = parse_length_expr(args[0], ctx)?;
+            let val = parse_length_expr(args[1], ctx)?;
+            let hi = parse_length_expr(args[2], ctx)?;
+            Some(fold_clamp(lo, val, hi))
+        }
+        "env" => parse_env(inner, ctx),
+        _ => None,
+    }
+}
+
+fn parse_env(inner: &[Token], ctx: &ResolveContext) -> Option<MathExpr> {
+    let (name_toks, fallback) = split_first_comma(inner);
+    let name_toks = trim_ws(name_toks);
+    match name_toks {
+        [Token::Ident(s)] if !s.is_empty() => {}
+        _ => return None,
+    }
+    match fallback {
+        Some(fb) => {
+            let fb = trim_ws(fb);
+            if fb.is_empty() {
+                return None;
+            }
+            parse_length_expr(fb, ctx)
+        }
+        // Safe-area insets and unknown environment variables resolve to 0 when
+        // no fallback is supplied.
+        None => Some(MathExpr::Linear(CalcValue::ZERO)),
+    }
+}
+
+fn fold_min_max(is_min: bool, args: Vec<MathExpr>) -> MathExpr {
+    if args.iter().all(|a| a.linear_px().is_some()) {
+        let mut best = if is_min {
+            f32::INFINITY
+        } else {
+            f32::NEG_INFINITY
+        };
+        for a in &args {
+            if let Some(v) = a.linear_px() {
+                best = if is_min { best.min(v) } else { best.max(v) };
+            }
+        }
+        return MathExpr::Linear(CalcValue::px(best));
+    }
+    if args.iter().all(|a| a.linear_percent().is_some()) {
+        let mut best = if is_min {
+            f32::INFINITY
+        } else {
+            f32::NEG_INFINITY
+        };
+        for a in &args {
+            if let Some(v) = a.linear_percent() {
+                best = if is_min { best.min(v) } else { best.max(v) };
+            }
+        }
+        return MathExpr::Linear(CalcValue {
+            px: 0.0,
+            percent: best,
+        });
+    }
+    if is_min {
+        MathExpr::Min(args)
+    } else {
+        MathExpr::Max(args)
+    }
+}
+
+fn fold_clamp(lo: MathExpr, val: MathExpr, hi: MathExpr) -> MathExpr {
+    if let (Some(a), Some(v), Some(b)) = (lo.linear_px(), val.linear_px(), hi.linear_px()) {
+        return MathExpr::Linear(CalcValue::px(v.min(b).max(a)));
+    }
+    if let (Some(a), Some(v), Some(b)) = (
+        lo.linear_percent(),
+        val.linear_percent(),
+        hi.linear_percent(),
+    ) {
+        return MathExpr::Linear(CalcValue {
+            px: 0.0,
+            percent: v.min(b).max(a),
+        });
+    }
+    MathExpr::Clamp(Box::new(lo), Box::new(val), Box::new(hi))
+}
+
+fn add_expr(a: MathExpr, b: MathExpr, subtract: bool) -> MathExpr {
+    if let (MathExpr::Linear(x), MathExpr::Linear(y)) = (&a, &b) {
+        let (px, percent) = if subtract {
+            (x.px - y.px, x.percent - y.percent)
+        } else {
+            (x.px + y.px, x.percent + y.percent)
+        };
+        return MathExpr::Linear(CalcValue { px, percent });
+    }
+    if subtract {
+        MathExpr::Sub(Box::new(a), Box::new(b))
+    } else {
+        MathExpr::Add(Box::new(a), Box::new(b))
+    }
+}
+
+fn mul_linear(lhs: &CalcValue, rhs: &CalcValue) -> Option<CalcValue> {
+    if rhs.percent == 0.0 {
+        Some(CalcValue {
+            px: lhs.px * rhs.px,
+            percent: lhs.percent * rhs.px,
+        })
+    } else if lhs.percent == 0.0 && lhs.px == 0.0 {
+        Some(CalcValue {
+            px: 0.0,
+            percent: rhs.percent,
+        })
+    } else if lhs.percent == 0.0 {
+        Some(CalcValue {
+            px: rhs.percent * lhs.px,
+            percent: 0.0,
+        })
+    } else {
+        None
+    }
+}
+
+fn scalar_factor(e: &MathExpr) -> Option<f32> {
+    match e {
+        MathExpr::Linear(c) if c.percent == 0.0 && c.px.is_finite() => Some(c.px),
+        _ => None,
+    }
+}
+
+fn mul_expr(a: MathExpr, b: MathExpr) -> Option<MathExpr> {
+    match (&a, &b) {
+        (MathExpr::Linear(x), MathExpr::Linear(y)) => mul_linear(x, y).map(MathExpr::Linear),
+        _ => {
+            if let Some(s) = scalar_factor(&b) {
+                Some(MathExpr::Scale(Box::new(a), s))
+            } else {
+                scalar_factor(&a).map(|s| MathExpr::Scale(Box::new(b), s))
+            }
+        }
+    }
+}
+
+fn div_expr(a: MathExpr, b: MathExpr) -> Option<MathExpr> {
+    match (&a, &b) {
+        (MathExpr::Linear(x), MathExpr::Linear(y)) => {
+            if y.percent != 0.0 || y.px == 0.0 {
+                return None;
+            }
+            Some(MathExpr::Linear(CalcValue {
+                px: x.px / y.px,
+                percent: x.percent / y.px,
+            }))
+        }
+        _ => {
+            let s = scalar_factor(&b)?;
+            if s == 0.0 {
+                return None;
+            }
+            Some(MathExpr::Scale(Box::new(a), 1.0 / s))
+        }
+    }
+}
+
 /// Evaluate a `calc()` expression (tokens between the parentheses) into
 /// `px + percent%`. Supports `+`, `-`, `*`, `/`, parentheses and nested calc.
 pub fn evaluate_calc(toks: &[Token], ctx: &ResolveContext) -> Option<CalcValue> {
-    let mut p = CalcParser {
+    match parse_math_tokens(toks, ctx)? {
+        MathExpr::Linear(cv) if cv.px.is_finite() && cv.percent.is_finite() => Some(cv),
+        _ => None,
+    }
+}
+
+fn parse_math_tokens(toks: &[Token], ctx: &ResolveContext) -> Option<MathExpr> {
+    let mut p = MathParser {
         toks: trim_ws(toks),
         pos: 0,
         ctx,
@@ -395,19 +743,16 @@ pub fn evaluate_calc(toks: &[Token], ctx: &ResolveContext) -> Option<CalcValue> 
     if p.pos != p.toks.len() {
         return None;
     }
-    if !v.px.is_finite() || !v.percent.is_finite() {
-        return None;
-    }
     Some(v)
 }
 
-struct CalcParser<'a> {
+struct MathParser<'a> {
     toks: &'a [Token],
     pos: usize,
     ctx: &'a ResolveContext,
 }
 
-impl<'a> CalcParser<'a> {
+impl MathParser<'_> {
     fn skip_ws(&mut self) {
         while matches!(self.toks.get(self.pos), Some(Token::Whitespace)) {
             self.pos += 1;
@@ -418,76 +763,43 @@ impl<'a> CalcParser<'a> {
         self.toks.get(self.pos)
     }
 
-    fn parse_expr(&mut self) -> Option<CalcValue> {
+    fn parse_expr(&mut self) -> Option<MathExpr> {
         let mut lhs = self.parse_term()?;
         loop {
             self.skip_ws();
-            let negate = match self.peek() {
+            let subtract = match self.peek() {
                 Some(Token::Delim('+')) => false,
                 Some(Token::Delim('-')) => true,
                 _ => break,
             };
             self.pos += 1;
             let rhs = self.parse_term()?;
-            if negate {
-                lhs = CalcValue {
-                    px: lhs.px - rhs.px,
-                    percent: lhs.percent - rhs.percent,
-                };
-            } else {
-                lhs = CalcValue {
-                    px: lhs.px + rhs.px,
-                    percent: lhs.percent + rhs.percent,
-                };
-            }
+            lhs = add_expr(lhs, rhs, subtract);
         }
         Some(lhs)
     }
 
-    fn parse_term(&mut self) -> Option<CalcValue> {
+    fn parse_term(&mut self) -> Option<MathExpr> {
         let mut lhs = self.parse_factor()?;
         loop {
             self.skip_ws();
-            let op = match self.peek() {
-                Some(Token::Delim('*')) => '*',
-                Some(Token::Delim('/')) => '/',
+            let multiply = match self.peek() {
+                Some(Token::Delim('*')) => true,
+                Some(Token::Delim('/')) => false,
                 _ => break,
             };
             self.pos += 1;
             let rhs = self.parse_factor()?;
-            if op == '*' {
-                if rhs.percent == 0.0 {
-                    lhs = CalcValue {
-                        px: lhs.px * rhs.px,
-                        percent: lhs.percent * rhs.px,
-                    };
-                } else if lhs.percent == 0.0 && lhs.px == 0.0 {
-                    lhs = CalcValue {
-                        px: 0.0,
-                        percent: rhs.percent,
-                    };
-                } else if lhs.percent == 0.0 {
-                    lhs = CalcValue {
-                        px: rhs.percent * lhs.px,
-                        percent: 0.0,
-                    };
-                } else {
-                    return None;
-                }
+            lhs = if multiply {
+                mul_expr(lhs, rhs)?
             } else {
-                if rhs.percent != 0.0 || rhs.px == 0.0 {
-                    return None;
-                }
-                lhs = CalcValue {
-                    px: lhs.px / rhs.px,
-                    percent: lhs.percent / rhs.px,
-                };
-            }
+                div_expr(lhs, rhs)?
+            };
         }
         Some(lhs)
     }
 
-    fn parse_factor(&mut self) -> Option<CalcValue> {
+    fn parse_factor(&mut self) -> Option<MathExpr> {
         self.skip_ws();
         let tok = self.peek()?.clone();
         match tok {
@@ -501,40 +813,60 @@ impl<'a> CalcParser<'a> {
                 self.pos += 1;
                 Some(v)
             }
-            Token::Function(name) if name.eq_ignore_ascii_case("calc") => {
-                self.pos += 1;
-                let v = self.parse_expr()?;
-                self.skip_ws();
-                if !matches!(self.peek(), Some(Token::RParen)) {
-                    return None;
-                }
-                self.pos += 1;
-                Some(v)
+            Token::Function(name) => {
+                let end = find_matching_rparen(self.toks, self.pos + 1)?;
+                let inner = &self.toks[self.pos + 1..end];
+                let expr = parse_math_function(&name, inner, self.ctx)?;
+                self.pos = end + 1;
+                Some(expr)
             }
             Token::Number(n) => {
                 self.pos += 1;
-                Some(CalcValue {
+                Some(MathExpr::Linear(CalcValue {
                     px: n,
                     percent: 0.0,
-                })
+                }))
             }
             other => {
                 let l = parse_length_token(&other)?;
                 self.pos += 1;
-                if l.unit == LengthUnit::Percent {
-                    Some(CalcValue {
-                        px: 0.0,
-                        percent: l.value,
-                    })
-                } else {
-                    Some(CalcValue {
-                        px: l.to_px(self.ctx)?,
-                        percent: 0.0,
-                    })
-                }
+                length_token_expr(l, self.ctx)
             }
         }
     }
+}
+
+fn find_matching_rparen(toks: &[Token], start: usize) -> Option<usize> {
+    let mut depth = 1i32;
+    let mut i = start;
+    while i < toks.len() {
+        match &toks[i] {
+            Token::Function(_) | Token::LParen => depth += 1,
+            Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            Token::Eof => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_first_comma(toks: &[Token]) -> (&[Token], Option<&[Token]>) {
+    let mut depth = 0i32;
+    for (i, t) in toks.iter().enumerate() {
+        match t {
+            Token::Function(_) | Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+            Token::RParen | Token::RBracket | Token::RBrace => depth -= 1,
+            Token::Comma if depth <= 0 => return (&toks[..i], Some(&toks[i + 1..])),
+            _ => {}
+        }
+    }
+    (toks, None)
 }
 
 /// Parse a CSS color from a token slice (supports hex, named colors, rgb/rgba,
@@ -998,5 +1330,122 @@ mod tests {
         assert_eq!(tokens_to_string(parts[1]), "b(c, d)");
         let t = toks("1px 2px");
         assert_eq!(split_whitespace(&t).len(), 2);
+    }
+
+    fn resolve(toks_str: &str, cb: f32) -> Option<f32> {
+        parse_length_value(&toks(toks_str), &ResolveContext::default())?.resolve_px(cb)
+    }
+
+    #[test]
+    fn min_max_clamp_math_functions() {
+        let ctx = ResolveContext::default();
+        assert_eq!(
+            parse_length_value(&toks("min(10px, 20px)"), &ctx),
+            Some(LengthValue::Px(10.0))
+        );
+        assert_eq!(
+            parse_length_value(&toks("max(10px, 2em)"), &ctx),
+            Some(LengthValue::Px(32.0))
+        );
+        // Mixed percentage/px math resolves against the containing block.
+        let min = parse_length_value(&toks("min(100%, 400px)"), &ctx).unwrap();
+        assert!(matches!(min, LengthValue::Math(_)));
+        assert!(min.is_definite());
+        assert_eq!(min.resolve_px(300.0), Some(300.0));
+        assert_eq!(min.resolve_px(500.0), Some(400.0));
+
+        let clamp = parse_length_value(&toks("clamp(10px, 50%, 20px)"), &ctx).unwrap();
+        assert_eq!(clamp.resolve_px(100.0), Some(20.0));
+        assert_eq!(clamp.resolve_px(20.0), Some(10.0));
+        assert_eq!(clamp.resolve_px(300.0), Some(20.0));
+        assert_eq!(
+            parse_length_value(&toks("clamp(1rem, 2vw, 3rem)"), &ctx),
+            Some(LengthValue::Px(16.0))
+        );
+        // Nested math functions and calc() arithmetic.
+        assert_eq!(
+            resolve("min(max(10px, 5%), clamp(15px, 100%, 40px))", 100.0),
+            Some(10.0)
+        );
+        assert_eq!(
+            resolve("min(max(10px, 5%), clamp(15px, 100%, 40px))", 1000.0),
+            Some(40.0)
+        );
+        assert_eq!(resolve("calc(100% - min(20px, 10%))", 100.0), Some(90.0));
+        assert_eq!(resolve("calc(100% - min(20px, 10%))", 400.0), Some(380.0));
+        assert_eq!(resolve("calc(min(10px, 20px) * 2 + 1px)", 0.0), Some(21.0));
+        assert_eq!(
+            parse_length_value(&toks("min(10px)"), &ctx),
+            Some(LengthValue::Px(10.0))
+        );
+        assert_eq!(parse_length_value(&toks("clamp(10px, 20px)"), &ctx), None);
+        assert_eq!(parse_length_value(&toks("min(10px, foo)"), &ctx), None);
+    }
+
+    #[test]
+    fn env_resolves_to_fallback_or_zero() {
+        let ctx = ResolveContext::default();
+        assert_eq!(
+            parse_length_value(&toks("env(safe-area-inset-top)"), &ctx),
+            Some(LengthValue::Px(0.0))
+        );
+        assert_eq!(
+            parse_length_value(&toks("env(safe-area-inset-top, 12px)"), &ctx),
+            Some(LengthValue::Px(12.0))
+        );
+        assert_eq!(
+            parse_length_value(&toks("env(unknown-env, calc(2px + 3px))"), &ctx),
+            Some(LengthValue::Px(5.0))
+        );
+        assert_eq!(
+            parse_length_value(&toks("env(unknown-env, min(10px, 20px))"), &ctx),
+            Some(LengthValue::Px(10.0))
+        );
+        assert_eq!(parse_length_value(&toks("env()"), &ctx), None);
+        assert_eq!(parse_length_value(&toks("env(x,)"), &ctx), None);
+    }
+
+    #[test]
+    fn modern_viewport_line_height_and_container_units() {
+        let ctx = ResolveContext::default();
+        // 800x600 viewport, 16px font, 19.2px default line-height.
+        let cases = [
+            ("10dvh", 60.0),
+            ("10svh", 60.0),
+            ("10lvh", 60.0),
+            ("10dvw", 80.0),
+            ("10svw", 80.0),
+            ("10lvw", 80.0),
+            ("1lh", 19.2),
+            ("10cqw", 80.0),
+            ("10cqi", 80.0),
+            ("10cqh", 60.0),
+            ("10cqb", 60.0),
+            ("10cqmin", 60.0),
+            ("10cqmax", 80.0),
+        ];
+        for (input, expected) in cases {
+            match parse_length_value(&toks(input), &ctx) {
+                Some(LengthValue::Px(px)) => {
+                    assert!(
+                        (px - expected).abs() < 0.01,
+                        "{input}: expected {expected}, got {px}"
+                    )
+                }
+                other => panic!("{input}: unexpected {other:?}"),
+            }
+        }
+        let lh_ctx = ResolveContext {
+            line_height: 30.0,
+            ..ctx
+        };
+        assert_eq!(
+            parse_length_value(&toks("2lh"), &lh_ctx),
+            Some(LengthValue::Px(60.0))
+        );
+        assert_eq!(
+            parse_length_value(&toks("min(10lh, 1dvh)"), &lh_ctx),
+            Some(LengthValue::Px(6.0))
+        );
     }
 }

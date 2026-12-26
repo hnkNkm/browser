@@ -5,7 +5,7 @@ use std::sync::Arc;
 use browser_common::{EdgeSizes, ImageId, NodeId, Size};
 use browser_css::{
     BorderStyle, BoxModelStyle, ComputedStyle, Content, ContentItem, Display, EdgeLengths,
-    ListStyleType, Overflow, Position, PseudoElement, StyleTree,
+    ListStyleType, Overflow, Position, PseudoElement, StyleTree, VerticalAlign,
 };
 use browser_dom::{DomTree, FormControlState, NodeData};
 use browser_gfx::StickyInsets;
@@ -307,7 +307,7 @@ impl<'a> BoxTreeBuilder<'a> {
         let Some(id) = self.alloc(
             node,
             BoxKind::Text,
-            Arc::clone(parent_style),
+            text_box_style(parent_style),
             Display::Inline,
         ) else {
             return Vec::new();
@@ -451,9 +451,6 @@ impl<'a> BoxTreeBuilder<'a> {
             return None;
         }
         let content_text = self.resolve_content(node, pstyle.content())?;
-        if content_text.is_empty() {
-            return None;
-        }
         let pseudo_id = self.alloc(node, BoxKind::Pseudo(pe), Arc::clone(&pstyle), display)?;
         let host_tag = self
             .dom
@@ -467,12 +464,21 @@ impl<'a> BoxTreeBuilder<'a> {
         if let Some(pb) = self.boxes.get_mut(pseudo_id as usize) {
             pb.tag = Some(format!("{host_tag}{suffix}"));
         }
-        let text_id = self.alloc(node, BoxKind::Text, Arc::clone(&pstyle), Display::Inline)?;
-        if let Some(tb) = self.boxes.get_mut(text_id as usize) {
-            tb.text = Some(content_text);
-            tb.parent = Some(pseudo_id);
+        // `content: ""` still generates the pseudo box (used for decorative
+        // backgrounds/borders), it just has no text child.
+        if !content_text.is_empty() {
+            let text_id = self.alloc(
+                node,
+                BoxKind::Text,
+                text_box_style(&pstyle),
+                Display::Inline,
+            )?;
+            if let Some(tb) = self.boxes.get_mut(text_id as usize) {
+                tb.text = Some(content_text);
+                tb.parent = Some(pseudo_id);
+            }
+            self.set_children(pseudo_id, vec![text_id]);
         }
-        self.set_children(pseudo_id, vec![text_id]);
         Some(pseudo_id)
     }
 
@@ -826,6 +832,25 @@ impl<'a> BoxTreeBuilder<'a> {
             } else {
                 flush(self, &mut run, &mut out);
                 self.blockify_item(c);
+                // Blockifying an inline element turns it into a block
+                // container, so mixed inline children (e.g. a block
+                // `::before` plus direct text) need anonymous block wrapping
+                // that was skipped when the element was still inline.
+                let new_display = self.boxes.get(c as usize).map(|b| b.display);
+                if matches!(
+                    new_display,
+                    Some(Display::Block | Display::ListItem | Display::FlowRoot)
+                ) {
+                    let style = self.boxes.get(c as usize).map(|b| Arc::clone(&b.style));
+                    let kids = self.boxes.get(c as usize).map(|b| b.children.clone());
+                    if let (Some(style), Some(kids)) = (style, kids) {
+                        if !kids.is_empty() {
+                            let wrapped = self.wrap_stray_table(kids, &style);
+                            let wrapped = self.wrap_mixed_inline(wrapped, &style);
+                            self.set_children(c, wrapped);
+                        }
+                    }
+                }
                 out.push(c);
             }
         }
@@ -1213,6 +1238,28 @@ impl crate::LayoutTree {
             Position::Static | Position::Relative | Position::Sticky => false,
         }
     }
+}
+
+/// Style for an anonymous text box: inherited properties from the parent,
+/// default (inline/static, zero-margin/border) box properties, and the
+/// parent's `vertical-align` so `<sub>`/`<sup>` text shifts still apply.
+/// Text boxes must not inherit non-inherited properties such as
+/// `position: absolute` or `float` from the parent element.
+fn text_box_style(parent: &Arc<ComputedStyle>) -> Arc<ComputedStyle> {
+    let box_model = if matches!(parent.box_model.vertical_align, VerticalAlign::Baseline) {
+        ComputedStyle::default_box()
+    } else {
+        let mut bm = (*ComputedStyle::default_box()).clone();
+        bm.vertical_align = parent.box_model.vertical_align;
+        Arc::new(bm)
+    };
+    Arc::new(ComputedStyle {
+        inherited: Arc::clone(&parent.inherited),
+        box_model,
+        flex: ComputedStyle::default_flex(),
+        grid: ComputedStyle::default_grid(),
+        pseudo: None,
+    })
 }
 
 /// Blockify inline-level elements that are floated or absolutely positioned.

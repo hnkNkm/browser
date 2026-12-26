@@ -1132,6 +1132,7 @@ fn supports_declaration(name: &str, value_toks: &[Token]) -> bool {
         | "right"
         | "bottom"
         | "left"
+        | "text-indent"
         | "font-size" => {
             let text = tokens_to_string(value_toks);
             let text = text.trim().to_ascii_lowercase();
@@ -1232,6 +1233,7 @@ pub fn is_supported_property(name: &str) -> bool {
             | "right"
             | "bottom"
             | "left"
+            | "inset"
             | "overflow"
             | "overflow-x"
             | "overflow-y"
@@ -1248,6 +1250,7 @@ pub fn is_supported_property(name: &str) -> bool {
             | "font-style"
             | "line-height"
             | "text-align"
+            | "text-indent"
             | "white-space"
             | "letter-spacing"
             | "word-spacing"

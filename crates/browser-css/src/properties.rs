@@ -45,6 +45,7 @@ pub(crate) fn is_inherited_property(name: &str) -> bool {
             | "font-style"
             | "line-height"
             | "text-align"
+            | "text-indent"
             | "white-space"
             | "letter-spacing"
             | "word-spacing"
@@ -75,6 +76,7 @@ pub(crate) fn reset_inherited(inherited: &mut InheritedStyle, name: &str) {
         "font-style" => inherited.font_style = d.font_style,
         "line-height" => inherited.line_height = d.line_height,
         "text-align" => inherited.text_align = d.text_align,
+        "text-indent" => inherited.text_indent = d.text_indent.clone(),
         "white-space" => inherited.white_space = d.white_space,
         "letter-spacing" => inherited.letter_spacing = d.letter_spacing,
         "word-spacing" => inherited.word_spacing = d.word_spacing,
@@ -113,6 +115,7 @@ pub(crate) fn inherit_inherited(
                 "font-style" => inherited.font_style = pi.font_style,
                 "line-height" => inherited.line_height = pi.line_height,
                 "text-align" => inherited.text_align = pi.text_align,
+                "text-indent" => inherited.text_indent = pi.text_indent.clone(),
                 "white-space" => inherited.white_space = pi.white_space,
                 "letter-spacing" => inherited.letter_spacing = pi.letter_spacing,
                 "word-spacing" => inherited.word_spacing = pi.word_spacing,
@@ -213,6 +216,13 @@ fn copy_from_parent(
         "right" => box_m.right = pb.right.clone(),
         "bottom" => box_m.bottom = pb.bottom.clone(),
         "left" => box_m.left = pb.left.clone(),
+        "inset" => {
+            box_m.top = pb.top.clone();
+            box_m.right = pb.right.clone();
+            box_m.bottom = pb.bottom.clone();
+            box_m.left = pb.left.clone();
+        }
+        "aspect-ratio" => box_m.aspect_ratio = pb.aspect_ratio,
         "overflow" => {
             box_m.overflow_x = pb.overflow_x;
             box_m.overflow_y = pb.overflow_y;
@@ -284,14 +294,9 @@ pub(crate) fn parse_color_value(toks: &[Token], current_color: Color) -> Option<
     parse_color_tokens(toks)
 }
 
-/// Parse a font-size value to px.
-pub(crate) fn parse_font_size(
-    toks: &[Token],
-    parent_font_size: f32,
-    rem_base: f32,
-    viewport_width: f32,
-    viewport_height: f32,
-) -> Option<f32> {
+/// Parse a font-size value to px. `ctx.font_size` is the parent font size.
+pub(crate) fn parse_font_size(toks: &[Token], ctx: &ResolveContext) -> Option<f32> {
+    let parent_font_size = ctx.font_size;
     let toks = trim_ws(toks);
     if let [Token::Ident(s)] = toks {
         let v = match s.to_ascii_lowercase().as_str() {
@@ -311,17 +316,15 @@ pub(crate) fn parse_font_size(
             return Some(v);
         }
     }
-    let ctx = ResolveContext {
-        font_size: parent_font_size,
-        root_font_size: rem_base,
-        viewport_width,
-        viewport_height,
-    };
-    match parse_length_value(toks, &ctx)? {
+    match parse_length_value(toks, ctx)? {
         LengthValue::Px(px) if px >= 0.0 => Some(px),
         LengthValue::Percent(p) if p >= 0.0 => Some(parent_font_size * p / 100.0),
         LengthValue::Calc(c) if c.px + c.percent * parent_font_size / 100.0 >= 0.0 => {
             Some(c.px + c.percent * parent_font_size / 100.0)
+        }
+        LengthValue::Math(e) => {
+            let px = e.resolve(parent_font_size);
+            (px.is_finite() && px >= 0.0).then_some(px)
         }
         _ => None,
     }
@@ -515,6 +518,10 @@ fn parse_line_height(toks: &[Token], font_size: f32, ctx: &ResolveContext) -> Op
         LengthValue::Px(px) => Some(LineHeight::Px(px)),
         LengthValue::Percent(p) => Some(LineHeight::Px(font_size * p / 100.0)),
         LengthValue::Calc(c) => Some(LineHeight::Px(c.px + c.percent * font_size / 100.0)),
+        LengthValue::Math(e) => {
+            let px = e.resolve(font_size);
+            px.is_finite().then_some(LineHeight::Px(px))
+        }
         _ => None,
     }
 }
@@ -570,6 +577,51 @@ fn parse_border_parts(
         return None;
     }
     Some((width, style, color))
+}
+
+/// Parse `aspect-ratio`: `auto`, `none`, `<number>`, or `<number> / <number>`.
+/// Returns `None` for invalid syntax and `Some(None)` for `auto`/`none`.
+fn parse_aspect_ratio(toks: &[Token]) -> Option<Option<f32>> {
+    let mut t = trim_ws(toks);
+    if t.is_empty() {
+        return None;
+    }
+    if let [Token::Ident(s)] = t {
+        let lower = s.to_ascii_lowercase();
+        if lower == "auto" || lower == "none" {
+            return Some(None);
+        }
+        return None;
+    }
+    if let Some(Token::Ident(s)) = t.first() {
+        if s.eq_ignore_ascii_case("auto") {
+            t = trim_ws(&t[1..]);
+            if t.is_empty() {
+                return Some(None);
+            }
+        }
+    }
+    let parse_num = |part: &[Token]| -> Option<f32> {
+        match trim_ws(part) {
+            [Token::Number(n)] if n.is_finite() && *n > 0.0 => Some(*n),
+            _ => None,
+        }
+    };
+    let parts = split_on_slash(t);
+    match parts.as_slice() {
+        [one] => Some(Some(parse_num(one)?)),
+        [num, den] => {
+            let a = parse_num(num)?;
+            let b = parse_num(den)?;
+            let r = a / b;
+            if r.is_finite() && r > 0.0 {
+                Some(Some(r))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 fn parse_content(toks: &[Token]) -> Option<Content> {
@@ -804,6 +856,22 @@ fn parse_one_track(toks: &[Token], pos: usize, ctx: &ResolveContext) -> Option<(
         Token::Function(name) if name.eq_ignore_ascii_case("fit-content") => {
             let end = find_rparen(toks, pos + 1)?;
             Some((GridTrack::Auto, end + 1))
+        }
+        Token::Function(name)
+            if name.eq_ignore_ascii_case("min")
+                || name.eq_ignore_ascii_case("max")
+                || name.eq_ignore_ascii_case("clamp") =>
+        {
+            let end = find_rparen(toks, pos + 1)?;
+            match parse_length_value(&toks[pos..=end], ctx)? {
+                LengthValue::Px(px) => Some((GridTrack::Px(px), end + 1)),
+                LengthValue::Percent(p) => Some((GridTrack::Percent(p), end + 1)),
+                LengthValue::Calc(c) if c.percent == 0.0 => Some((GridTrack::Px(c.px), end + 1)),
+                LengthValue::Calc(c) if c.px == 0.0 => {
+                    Some((GridTrack::Percent(c.percent), end + 1))
+                }
+                _ => None,
+            }
         }
         Token::Dimension(n, u) if u.eq_ignore_ascii_case("fr") => {
             Some((GridTrack::Fr(n.max(0.0)), pos + 1))
@@ -1240,6 +1308,14 @@ pub(crate) fn apply_property(
                 box_m.left = v;
             }
         }
+        "inset" => {
+            if let Some([t, r, b, l]) = parse_four(value, |p| parse_len_auto(p, ctx)) {
+                box_m.top = t;
+                box_m.right = r;
+                box_m.bottom = b;
+                box_m.left = l;
+            }
+        }
         // ---- overflow / stacking / opacity ----
         "overflow" => {
             let parts = split_whitespace(value);
@@ -1381,6 +1457,11 @@ pub(crate) fn apply_property(
                 };
             }
         }
+        "text-indent" => {
+            if let Some(v) = parse_length_value(value, ctx).filter(|v| v.is_definite()) {
+                inherited.text_indent = v;
+            }
+        }
         "white-space" => {
             if let [Token::Ident(s)] = trim_ws(value) {
                 inherited.white_space = match s.to_ascii_lowercase().as_str() {
@@ -1490,6 +1571,11 @@ pub(crate) fn apply_property(
         "content" => {
             if let Some(c) = parse_content(value) {
                 box_m.content = c;
+            }
+        }
+        "aspect-ratio" => {
+            if let Some(ratio) = parse_aspect_ratio(value) {
+                box_m.aspect_ratio = ratio;
             }
         }
         "border-collapse" => {
@@ -2242,13 +2328,7 @@ pub(crate) fn apply_font_shorthand(
         None => return,
     };
     let size_toks = &toks[size_start..size_end];
-    let Some(size) = parse_font_size(
-        size_toks,
-        ctx.font_size,
-        ctx.root_font_size,
-        ctx.viewport_width,
-        ctx.viewport_height,
-    ) else {
+    let Some(size) = parse_font_size(size_toks, ctx) else {
         return;
     };
     pos = skip_ws(toks, size_end);
@@ -2281,6 +2361,7 @@ pub(crate) fn apply_font_shorthand(
         };
         let lh_ctx = ResolveContext {
             font_size: size,
+            line_height: size * 1.2,
             ..*ctx
         };
         if let Some(lh) = parse_line_height(&toks[lh_start..lh_end], size, &lh_ctx) {

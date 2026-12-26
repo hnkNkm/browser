@@ -7,9 +7,10 @@
 //! (including defaults and unchanged inherited values) share allocations.
 //!
 //! - [`InheritedStyle`]: `color`, `font_family`, `font_size`, `font_weight`,
-//!   `font_style`, `line_height`, `text_align`, `white_space`, `letter_spacing`,
-//!   `word_spacing`, `text_decoration`, `text_transform`, `visibility`,
-//!   `list_style_type`, `cursor`, and `custom_props` (`--*` declarations).
+//!   `font_style`, `line_height`, `text_align`, `text_indent`, `white_space`,
+//!   `letter_spacing`, `word_spacing`, `text_decoration`, `text_transform`,
+//!   `visibility`, `list_style_type`, `cursor`, and `custom_props` (`--*`
+//!   declarations, stored in a copy-on-write `Arc` shared across descendants).
 //! - [`BoxModelStyle`]: `display`, `position`, `float`, `clear`, sizing,
 //!   margins/paddings/borders/radius, insets, `box_sizing`, `overflow_x/y`,
 //!   `z_index`, `opacity`, `background_color`, `background_image`,
@@ -531,7 +532,7 @@ impl Default for EdgeStyles {
 }
 
 /// Inherited style group (shared via `Arc` whenever unchanged from parent).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct InheritedStyle {
     pub color: Color,
     pub font_family: Vec<String>,
@@ -540,6 +541,8 @@ pub struct InheritedStyle {
     pub font_style: FontStyle,
     pub line_height: LineHeight,
     pub text_align: TextAlign,
+    /// First-line indentation (inherited; resolved against the containing block width).
+    pub text_indent: LengthValue,
     pub white_space: WhiteSpace,
     pub letter_spacing: f32,
     pub word_spacing: f32,
@@ -549,7 +552,38 @@ pub struct InheritedStyle {
     pub list_style_type: ListStyleType,
     pub cursor: Cursor,
     /// Raw (unexpanded) custom property values, inherited down the tree.
-    pub custom_props: FxHashMap<String, Vec<Token>>,
+    ///
+    /// Shared immutably via `Arc` and copied on write only by elements that
+    /// declare or remove custom properties. This avoids cloning the entire
+    /// map (often thousands of entries) for every descendant element.
+    pub custom_props: Arc<FxHashMap<String, Vec<Token>>>,
+}
+
+static EMPTY_CUSTOM_PROPS: LazyLock<Arc<FxHashMap<String, Vec<Token>>>> =
+    LazyLock::new(|| Arc::new(FxHashMap::default()));
+
+impl PartialEq for InheritedStyle {
+    fn eq(&self, other: &Self) -> bool {
+        let custom_eq = Arc::ptr_eq(&self.custom_props, &other.custom_props)
+            || self.custom_props == other.custom_props;
+        custom_eq
+            && self.color == other.color
+            && self.font_family == other.font_family
+            && self.font_size == other.font_size
+            && self.font_weight == other.font_weight
+            && self.font_style == other.font_style
+            && self.line_height == other.line_height
+            && self.text_align == other.text_align
+            && self.text_indent == other.text_indent
+            && self.white_space == other.white_space
+            && self.letter_spacing == other.letter_spacing
+            && self.word_spacing == other.word_spacing
+            && self.text_decoration == other.text_decoration
+            && self.text_transform == other.text_transform
+            && self.visibility == other.visibility
+            && self.list_style_type == other.list_style_type
+            && self.cursor == other.cursor
+    }
 }
 
 impl Default for InheritedStyle {
@@ -568,6 +602,7 @@ impl Default for InheritedStyle {
             font_style: FontStyle::Normal,
             line_height: LineHeight::Normal,
             text_align: TextAlign::Start,
+            text_indent: LengthValue::Px(0.0),
             white_space: WhiteSpace::Normal,
             letter_spacing: 0.0,
             word_spacing: 0.0,
@@ -576,7 +611,7 @@ impl Default for InheritedStyle {
             visibility: Visibility::Visible,
             list_style_type: ListStyleType::Disc,
             cursor: Cursor::Auto,
-            custom_props: FxHashMap::default(),
+            custom_props: Arc::clone(&EMPTY_CUSTOM_PROPS),
         }
     }
 }
@@ -622,6 +657,8 @@ pub struct BoxModelStyle {
     /// CSS `transform` function list (applied visually only).
     pub transform: Vec<TransformFunction>,
     pub transform_origin: TransformOrigin,
+    /// Parsed `aspect-ratio` as width / height (`None` for `auto`/`none`).
+    pub aspect_ratio: Option<f32>,
 }
 
 impl Default for BoxModelStyle {
@@ -662,6 +699,7 @@ impl Default for BoxModelStyle {
             table_layout: TableLayout::Auto,
             transform: Vec::new(),
             transform_origin: TransformOrigin::default(),
+            aspect_ratio: None,
         }
     }
 }
@@ -839,6 +877,12 @@ impl ComputedStyle {
     }
     pub fn text_align(&self) -> TextAlign {
         self.inherited.text_align
+    }
+    pub fn text_indent(&self) -> &LengthValue {
+        &self.inherited.text_indent
+    }
+    pub fn aspect_ratio(&self) -> Option<f32> {
+        self.box_model.aspect_ratio
     }
     pub fn white_space(&self) -> WhiteSpace {
         self.inherited.white_space
@@ -1300,35 +1344,55 @@ fn compute_style_from_decls(
     let mut flex = FlexStyle::default();
     let mut grid = GridStyle::default();
 
-    // --- Custom properties ---
-    for (name, (_prio, raw)) in prop_map {
-        if !name.starts_with("--") {
-            continue;
-        }
-        let raw = trim_ws(raw);
-        let wide = match raw {
-            [Token::Ident(s)] if s.eq_ignore_ascii_case("initial") => Some(0u8),
-            [Token::Ident(s)]
-                if s.eq_ignore_ascii_case("inherit") || s.eq_ignore_ascii_case("unset") =>
-            {
-                Some(1u8)
+    // --- Custom properties (copy-on-write) ---
+    let custom_decls: Vec<(&String, &(Priority, Vec<Token>))> = prop_map
+        .iter()
+        .filter(|(name, _)| name.starts_with("--"))
+        .collect();
+    if !custom_decls.is_empty() {
+        let needs_mutation = custom_decls.iter().any(|(name, (_, raw))| {
+            let raw = trim_ws(raw);
+            match raw {
+                [Token::Ident(s)] if s.eq_ignore_ascii_case("initial") => {
+                    inherited.custom_props.contains_key(*name)
+                }
+                [Token::Ident(s)]
+                    if s.eq_ignore_ascii_case("inherit") || s.eq_ignore_ascii_case("unset") =>
+                {
+                    false
+                }
+                _ => inherited.custom_props.get(*name).map(Vec::as_slice) != Some(raw),
             }
-            _ => None,
-        };
-        match wide {
-            Some(0) => {
-                inherited.custom_props.remove(name);
-            }
-            Some(1) => {} // inherit/unset: keep inherited value
-            _ => {
-                inherited.custom_props.insert(name.clone(), raw.to_vec());
+        });
+        if needs_mutation {
+            let map = Arc::make_mut(&mut inherited.custom_props);
+            for (name, (_, raw)) in custom_decls {
+                let raw = trim_ws(raw);
+                let wide = match raw {
+                    [Token::Ident(s)] if s.eq_ignore_ascii_case("initial") => Some(0u8),
+                    [Token::Ident(s)]
+                        if s.eq_ignore_ascii_case("inherit") || s.eq_ignore_ascii_case("unset") =>
+                    {
+                        Some(1u8)
+                    }
+                    _ => None,
+                };
+                match wide {
+                    Some(0) => {
+                        map.remove(name);
+                    }
+                    Some(1) => {} // inherit/unset: keep inherited value
+                    _ => {
+                        map.insert((*name).clone(), raw.to_vec());
+                    }
+                }
             }
         }
     }
-    let custom = inherited.custom_props.clone();
 
     // Expand var() for every non-custom declaration; invalid values are dropped.
-    // Keep priorities so shorthands/longhands apply in cascade order.
+    // Keep priorities so shorthands/longhands apply in cascade order. Borrow the
+    // shared custom property map directly (no second clone).
     let mut resolved: Vec<(Priority, &str, Vec<Token>)> = Vec::new();
     for (name, (priority, raw)) in prop_map {
         if name.starts_with("--") {
@@ -1341,7 +1405,7 @@ fn compute_style_from_decls(
             resolved.push((*priority, name.as_str(), raw.to_vec()));
             continue;
         }
-        match expand_vars(raw, &custom, &mut Vec::new(), 0) {
+        match expand_vars(raw, inherited.custom_props.as_ref(), &mut Vec::new(), 0) {
             Some(v) => {
                 let v = trim_ws(&v).to_vec();
                 if !v.is_empty() {
@@ -1367,11 +1431,16 @@ fn compute_style_from_decls(
     };
 
     // --- Pass 1: color, font-size and the `font` shorthand ---
+    let parent_line_height = env
+        .parent
+        .map(|p| resolved_line_height(p.inherited.font_size, p.inherited.line_height))
+        .unwrap_or(parent_font_size * 1.2);
     let font_ctx = ResolveContext {
         font_size: parent_font_size,
         root_font_size: rem_base,
         viewport_width: env.viewport_width,
         viewport_height: env.viewport_height,
+        line_height: parent_line_height,
     };
     for (_prio, name, value) in &resolved {
         match *name {
@@ -1397,13 +1466,7 @@ fn compute_style_from_decls(
                         inherited.font_size = parent_font_size;
                     }
                     None => {
-                        if let Some(sz) = crate::properties::parse_font_size(
-                            value,
-                            parent_font_size,
-                            rem_base,
-                            env.viewport_width,
-                            env.viewport_height,
-                        ) {
+                        if let Some(sz) = crate::properties::parse_font_size(value, &font_ctx) {
                             inherited.font_size = sz;
                         }
                     }
@@ -1442,6 +1505,7 @@ fn compute_style_from_decls(
         },
         viewport_width: env.viewport_width,
         viewport_height: env.viewport_height,
+        line_height: resolved_line_height(inherited.font_size, inherited.line_height),
     };
     let current_color = inherited.color;
     // Initial border-color is currentColor.
@@ -1630,12 +1694,14 @@ impl StyleTree {
         let mut seen_box: FxHashSet<usize> = FxHashSet::default();
         let mut seen_flex: FxHashSet<usize> = FxHashSet::default();
         let mut seen_grid: FxHashSet<usize> = FxHashSet::default();
+        let mut seen_custom: FxHashSet<usize> = FxHashSet::default();
         let visit = |style: &Arc<ComputedStyle>,
                      bytes: &mut usize,
                      si: &mut FxHashSet<usize>,
                      sb: &mut FxHashSet<usize>,
                      sf: &mut FxHashSet<usize>,
-                     sg: &mut FxHashSet<usize>| {
+                     sg: &mut FxHashSet<usize>,
+                     sc: &mut FxHashSet<usize>| {
             let mut n = std::mem::size_of::<ComputedStyle>();
             if si.insert(Arc::as_ptr(&style.inherited) as usize) {
                 n += std::mem::size_of::<InheritedStyle>();
@@ -1645,12 +1711,14 @@ impl StyleTree {
                     .iter()
                     .map(|s| s.len() + std::mem::size_of::<String>())
                     .sum::<usize>();
-                n += style
-                    .inherited
-                    .custom_props
-                    .iter()
-                    .map(|(k, v)| k.len() + v.len() * std::mem::size_of::<Token>())
-                    .sum::<usize>();
+                if sc.insert(Arc::as_ptr(&style.inherited.custom_props) as usize) {
+                    n += style
+                        .inherited
+                        .custom_props
+                        .iter()
+                        .map(|(k, v)| k.len() + v.len() * std::mem::size_of::<Token>())
+                        .sum::<usize>();
+                }
             }
             if sb.insert(Arc::as_ptr(&style.box_model) as usize) {
                 n += std::mem::size_of::<BoxModelStyle>();
@@ -1671,6 +1739,7 @@ impl StyleTree {
                 &mut seen_box,
                 &mut seen_flex,
                 &mut seen_grid,
+                &mut seen_custom,
             );
         }
         for s in self.pseudo_styles.values() {
@@ -1681,6 +1750,7 @@ impl StyleTree {
                 &mut seen_box,
                 &mut seen_flex,
                 &mut seen_grid,
+                &mut seen_custom,
             );
         }
         bytes
@@ -1690,6 +1760,16 @@ impl StyleTree {
 impl MemoryUsage for StyleTree {
     fn estimated_bytes(&self) -> usize {
         StyleTree::estimated_bytes(self)
+    }
+}
+
+fn resolved_line_height(font_size: f32, lh: LineHeight) -> f32 {
+    match lh {
+        LineHeight::Normal => font_size * 1.2,
+        LineHeight::Number(n) if n.is_finite() && n > 0.0 => font_size * n,
+        LineHeight::Number(_) => font_size * 1.2,
+        LineHeight::Px(v) if v.is_finite() && v >= 0.0 => v,
+        LineHeight::Px(_) => 0.0,
     }
 }
 

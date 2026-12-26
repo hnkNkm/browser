@@ -286,7 +286,9 @@ impl<'a> Painter<'a> {
             || b.border.right > 0.0
             || b.border.bottom > 0.0
             || b.border.left > 0.0;
-        let fragments: &[Rect] = if b.kind == BoxKind::Element && !b.inline_fragments.is_empty() {
+        let fragments: &[Rect] = if matches!(b.kind, BoxKind::Element | BoxKind::Pseudo(_))
+            && !b.inline_fragments.is_empty()
+        {
             &b.inline_fragments
         } else {
             std::slice::from_ref(&b.rect)
@@ -303,23 +305,6 @@ impl<'a> Painter<'a> {
                     color: bg,
                     border_radius: r,
                 });
-            }
-            // Fallback button background when the UA style was overridden to transparent.
-            if bg.a == 0 {
-                if let Some(form) = &b.form {
-                    if matches!(form.widget, FormWidget::Button { .. }) {
-                        let color = if b.disabled {
-                            Color::rgb(0xdd, 0xdd, 0xdd)
-                        } else {
-                            Color::rgb(0xef, 0xef, 0xef)
-                        };
-                        self.list.push(DisplayItem::FillRect {
-                            rect: *rect,
-                            color,
-                            border_radius: r,
-                        });
-                    }
-                }
             }
             if has_border {
                 let widths = if multi {

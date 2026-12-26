@@ -48,6 +48,6 @@ pub use style::{
 };
 pub use tokenizer::{MAX_INPUT_BYTES, Token, tokenize};
 pub use values::{
-    CalcValue, CssLength, LengthUnit, LengthValue, ResolveContext, parse_color_tokens,
+    CalcValue, CssLength, LengthUnit, LengthValue, MathExpr, ResolveContext, parse_color_tokens,
     parse_length_value, parse_named_color,
 };

@@ -991,3 +991,167 @@ fn transform_and_origin_parsing() {
 
     assert!(is_supported_property("transform-origin"));
 }
+
+#[test]
+fn custom_properties_are_copy_on_write_shared() {
+    let (mut dom, _, body) = make_dom();
+    let root = add(&mut dom, body, "div", &[("id", "root")]);
+    let child = add(&mut dom, root, "div", &[("id", "child")]);
+    let grandchild = add(&mut dom, child, "div", &[("id", "grandchild")]);
+    let sibling = add(&mut dom, root, "div", &[("id", "sibling")]);
+    let plain = add(&mut dom, sibling, "div", &[("id", "plain")]);
+    let mut css = String::from("#root {");
+    for i in 0..200 {
+        css.push_str(&format!("--p{i}: {i}px;"));
+    }
+    css.push_str(
+        "} #child { --p0: 99px; --own: 3px; --p2: inherit; --p3: unset; --p4: initial; } \
+         #grandchild { color: red; } #sibling { }",
+    );
+    let tree = compute(&dom, &css);
+    let rs = tree.get(root).unwrap();
+    let cs = tree.get(child).unwrap();
+    let gs = tree.get(grandchild).unwrap();
+    let ss = tree.get(sibling).unwrap();
+    let ps = tree.get(plain).unwrap();
+
+    assert!(Arc::ptr_eq(
+        &rs.inherited.custom_props,
+        &ss.inherited.custom_props
+    ));
+    assert!(Arc::ptr_eq(
+        &rs.inherited.custom_props,
+        &ps.inherited.custom_props
+    ));
+    assert!(!Arc::ptr_eq(
+        &rs.inherited.custom_props,
+        &cs.inherited.custom_props
+    ));
+    assert!(Arc::ptr_eq(
+        &cs.inherited.custom_props,
+        &gs.inherited.custom_props
+    ));
+
+    assert_eq!(rs.custom_property("--p0").as_deref(), Some("0px"));
+    assert_eq!(cs.custom_property("--p0").as_deref(), Some("99px"));
+    assert_eq!(cs.custom_property("--own").as_deref(), Some("3px"));
+    assert_eq!(ss.custom_property("--p0").as_deref(), Some("0px"));
+    assert_eq!(gs.custom_property("--p0").as_deref(), Some("99px"));
+    // initial/inherit/unset semantics on custom properties.
+    assert_eq!(cs.custom_property("--p2").as_deref(), Some("2px"));
+    assert_eq!(cs.custom_property("--p3").as_deref(), Some("3px"));
+    assert_eq!(cs.custom_property("--p4"), None);
+    assert_eq!(rs.custom_property("--p4").as_deref(), Some("4px"));
+    // Sharing preserves equality without deep map comparison.
+    assert_eq!(*ps.inherited, *ss.inherited);
+}
+
+#[test]
+fn many_elements_share_custom_property_map() {
+    let (mut dom, _, body) = make_dom();
+    let mut css = String::from("body {");
+    for i in 0..300 {
+        css.push_str(&format!("--v{i}: {i}px;"));
+    }
+    css.push('}');
+    let mut nodes = Vec::new();
+    for _ in 0..1200 {
+        nodes.push(add(&mut dom, body, "div", &[]));
+    }
+    let tree = compute(&dom, &css);
+    let body_style = tree.get(body).unwrap();
+    let root_map = body_style.inherited.custom_props.clone();
+    for n in &nodes {
+        let st = tree.get(*n).unwrap();
+        assert!(Arc::ptr_eq(&st.inherited.custom_props, &root_map));
+        assert!(Arc::ptr_eq(&st.inherited, &body_style.inherited));
+    }
+    let bytes = tree.estimated_bytes();
+    // The map is counted once rather than cloned per element.
+    assert!(
+        bytes < 1_500_000,
+        "unexpected custom-property cloning: {bytes} bytes"
+    );
+}
+
+#[test]
+fn inset_aspect_ratio_text_indent_and_math_properties() {
+    let (mut dom, _, body) = make_dom();
+    let a = add(&mut dom, body, "div", &[("id", "a")]);
+    let b = add(&mut dom, body, "div", &[("id", "b")]);
+    let c = add(&mut dom, body, "div", &[("id", "c")]);
+    let d = add(&mut dom, body, "div", &[("id", "d")]);
+    let child = add(&mut dom, c, "div", &[]);
+    let css = "\
+        #a { font-size: 16px; inset: 1px 2px 3px; } \
+        #b { aspect-ratio: 16 / 9; } \
+        #c { --w: 800; aspect-ratio: var(--w, 500) / 352; text-indent: 10%; } \
+        #d { aspect-ratio: 2; width: min(100%, 400px); padding: clamp(1px, 2vw, 3px); }";
+    let tree = compute(&dom, css);
+    let sa = tree.get(a).unwrap();
+    assert_eq!(sa.box_model.top, LengthValue::Px(1.0));
+    assert_eq!(sa.box_model.right, LengthValue::Px(2.0));
+    assert_eq!(sa.box_model.bottom, LengthValue::Px(3.0));
+    assert_eq!(sa.box_model.left, LengthValue::Px(2.0));
+
+    let sb = tree.get(b).unwrap();
+    assert!((sb.box_model.aspect_ratio.unwrap() - 16.0 / 9.0).abs() < 1e-5);
+    let sc = tree.get(c).unwrap();
+    assert!((sc.box_model.aspect_ratio.unwrap() - 800.0 / 352.0).abs() < 1e-5);
+    assert_eq!(sc.text_indent(), &LengthValue::Percent(10.0));
+    assert_eq!(
+        tree.get(child).unwrap().text_indent(),
+        &LengthValue::Percent(10.0)
+    );
+    let sd = tree.get(d).unwrap();
+    assert_eq!(sd.box_model.aspect_ratio, Some(2.0));
+    assert_eq!(sd.width().resolve_px(300.0), Some(300.0));
+    assert_eq!(sd.width().resolve_px(500.0), Some(400.0));
+    assert_eq!(sd.padding().top.resolve_px(0.0), Some(3.0));
+
+    let tree2 = compute(
+        &dom,
+        "#a { inset: 1px 2px 3px 4px; } #b { inset: auto 5px; aspect-ratio: auto; }",
+    );
+    let sa2 = tree2.get(a).unwrap();
+    assert_eq!(sa2.box_model.top, LengthValue::Px(1.0));
+    assert_eq!(sa2.box_model.right, LengthValue::Px(2.0));
+    assert_eq!(sa2.box_model.bottom, LengthValue::Px(3.0));
+    assert_eq!(sa2.box_model.left, LengthValue::Px(4.0));
+    let sb2 = tree2.get(b).unwrap();
+    assert_eq!(sb2.box_model.top, LengthValue::Auto);
+    assert_eq!(sb2.box_model.right, LengthValue::Px(5.0));
+    assert_eq!(sb2.box_model.bottom, LengthValue::Auto);
+    assert_eq!(sb2.box_model.left, LengthValue::Px(5.0));
+    assert_eq!(sb2.box_model.aspect_ratio, None);
+    assert!(is_supported_property("inset"));
+    assert!(is_supported_property("text-indent"));
+}
+
+#[test]
+fn media_range_queries_cascade() {
+    let (mut dom, _, body) = make_dom();
+    let b = add(&mut dom, body, "div", &[("id", "b")]);
+    let css = "\
+        #b { color: red; } \
+        @media (width>=768px) { #b { color: green; } } \
+        @media (width <= 500px) { #b { color: blue; } } \
+        @media (height<=500px) { #b { color: purple; } }";
+    let media = MediaContext {
+        viewport_width: 800.0,
+        viewport_height: 600.0,
+        prefers_dark: false,
+        prefers_reduced_motion: false,
+    };
+    let tree = compute_ctx(&dom, css, &media);
+    assert_eq!(tree.get(b).unwrap().color(), Color::rgb(0, 128, 0));
+
+    let narrow = MediaContext {
+        viewport_width: 400.0,
+        viewport_height: 400.0,
+        ..media
+    };
+    let tree = compute_ctx(&dom, css, &narrow);
+    // The later matching rule wins.
+    assert_eq!(tree.get(b).unwrap().color(), Color::rgb(128, 0, 128));
+}

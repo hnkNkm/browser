@@ -588,39 +588,26 @@ impl<'a> LayoutState<'a> {
             }
         }
 
-        // Distribute remaining width: fr tracks first, then auto tracks stretch.
+        // Maximize tracks with fixed growth limits (`minmax(min, fixed-max)`)
+        // and stretch auto tracks; flexible tracks then take the remainder.
         let gaps_total = col_gap * num_cols.saturating_sub(1) as f32;
         let base_total: f32 = col_sizes.iter().map(|t| t.base).sum::<f32>() + gaps_total;
-        let free = cw - base_total;
+        let free = (cw - base_total).max(0.0);
         let fr_sum: f32 = col_sizes.iter().filter_map(|t| t.fr).sum();
         let mut col_widths: Vec<f32> = col_sizes.iter().map(|t| t.base).collect();
+        if free > 0.0 {
+            grow_tracks(&col_sizes, &mut col_widths, free, fr_sum == 0.0);
+        }
         if fr_sum > 0.0 {
             let non_fr_total: f32 = col_sizes
                 .iter()
-                .filter(|t| t.fr.is_none())
-                .map(|t| t.base)
+                .enumerate()
+                .filter(|(_, t)| t.fr.is_none())
+                .map(|(i, _)| col_widths[i])
                 .sum::<f32>()
                 + gaps_total;
             let available = (cw - non_fr_total).max(0.0);
             resolve_fr_tracks(&col_sizes, &mut col_widths, available);
-        } else if free > 0.0 {
-            let auto_indices: Vec<usize> = col_sizes
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.auto)
-                .map(|(i, _)| i)
-                .collect();
-            if !auto_indices.is_empty() {
-                let share = free / auto_indices.len() as f32;
-                for i in auto_indices {
-                    let ts = &col_sizes[i];
-                    let mut w = ts.base + share;
-                    if let Some(max) = ts.max {
-                        w = w.min(max);
-                    }
-                    col_widths[i] = w.max(0.0);
-                }
-            }
         }
         col_widths = col_widths.into_iter().map(|w| w.max(0.0)).collect();
 
@@ -740,16 +727,23 @@ impl<'a> LayoutState<'a> {
             }
         }
 
-        // Row heights: distribute fr rows if container height definite.
+        // Row heights: maximize fixed-max rows, then distribute fr rows if
+        // the container height is definite.
         let mut row_heights: Vec<f32> = row_sizes.iter().map(|t| t.base).collect();
         let row_fr_sum: f32 = row_sizes.iter().filter_map(|t| t.fr).sum();
         if let Some(ch) = ch_def {
+            let row_gaps_total = row_gap * num_rows.saturating_sub(1) as f32;
+            let row_base_total = row_heights.iter().sum::<f32>() + row_gaps_total;
+            let row_free = (ch - row_base_total).max(0.0);
+            if row_free > 0.0 {
+                grow_tracks(&row_sizes, &mut row_heights, row_free, false);
+            }
             if row_fr_sum > 0.0 {
-                let row_gaps_total = row_gap * num_rows.saturating_sub(1) as f32;
                 let non_fr_total: f32 = row_sizes
                     .iter()
-                    .filter(|t| t.fr.is_none())
-                    .map(|t| t.base)
+                    .enumerate()
+                    .filter(|(_, t)| t.fr.is_none())
+                    .map(|(i, _)| row_heights[i])
                     .sum::<f32>()
                     + row_gaps_total;
                 let available = (ch - non_fr_total).max(0.0);
@@ -868,6 +862,54 @@ fn find_grid_area(
         }
     }
     found
+}
+
+/// Maximize track base sizes with free space, freezing tracks at their max.
+/// Auto tracks are included (uncapped unless they carry a max) when
+/// `include_auto` is true; flexible tracks are resolved separately.
+fn grow_tracks(tracks: &[TrackSize], widths: &mut [f32], free: f32, include_auto: bool) {
+    let mut remaining = free.max(0.0);
+    if remaining <= 0.0 {
+        return;
+    }
+    let mut active: Vec<usize> = Vec::new();
+    for (i, t) in tracks.iter().enumerate() {
+        if t.fr.is_some() || i >= widths.len() {
+            continue;
+        }
+        let growable = t.max.is_some() || (include_auto && t.auto);
+        if !growable {
+            continue;
+        }
+        if let Some(max) = t.max {
+            if widths[i] >= max - 0.001 {
+                continue;
+            }
+        }
+        active.push(i);
+    }
+    while remaining > 0.001 && !active.is_empty() {
+        let share = remaining / active.len() as f32;
+        let mut consumed = 0.0f32;
+        let mut next = Vec::new();
+        for &i in &active {
+            let cap = tracks[i].max.unwrap_or(f32::INFINITY);
+            let room = (cap - widths[i]).max(0.0);
+            let add = share.min(room);
+            if add > 0.0 {
+                widths[i] += add;
+                consumed += add;
+            }
+            if widths[i] < cap - 0.001 {
+                next.push(i);
+            }
+        }
+        if consumed <= 0.001 {
+            break;
+        }
+        remaining -= consumed;
+        active = next;
+    }
 }
 
 /// CSS grid flexible track resolution (`fr` units) with min/max clamping.

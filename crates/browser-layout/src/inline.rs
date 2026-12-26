@@ -10,7 +10,7 @@ use crate::TextFragment;
 use crate::boxtree::BoxId;
 use crate::inline_tokens::{Atom, AtomicInfo, Token};
 use crate::state::{FloatCtx, LayoutState, PendingAbs};
-use crate::util::{effective_text_align, line_height_px};
+use crate::util::{effective_text_align, line_height_px, resolve_len};
 
 enum ItemKind {
     Text(Atom),
@@ -107,7 +107,8 @@ impl<'a> LayoutState<'a> {
         let tokens = self.collect_inline_tokens(parent_id, cw);
 
         let (left, right) = floats.available(cy, strut_lh, cx, cw);
-        let mut ls = LineState::new(cy, left, right, strut_ascent, strut_descent);
+        let indent = resolve_len(&style.inherited.text_indent, cw).unwrap_or(0.0);
+        let mut ls = LineState::new(cy, left + indent, right, strut_ascent, strut_descent);
         let mut last_baseline: Option<f32> = None;
 
         for tok in tokens {
