@@ -255,13 +255,14 @@ fn maximized_logical_size(
 /// Whether a resize event should fall back to monitor-derived dimensions.
 ///
 /// Wayland maximized configures may report `0x0` or repeat the pre-maximize
-/// size; in both cases winit's `Resized` payload is stale.
+/// size when transitioning into maximized/fullscreen; in those cases winit's
+/// `Resized` payload is stale. An explicit nonzero configure received while
+/// already maximized/fullscreen must be honored as-is.
 fn resize_uses_maximized_fallback(
     reported: PhysicalSize<u32>,
-    current_logical: Size,
-    scale: f32,
     last_reported: Option<PhysicalSize<u32>>,
     maximized_or_fullscreen: bool,
+    last_maximized_or_fullscreen: bool,
 ) -> bool {
     if !maximized_or_fullscreen {
         return false;
@@ -269,11 +270,7 @@ fn resize_uses_maximized_fallback(
     if reported.width == 0 || reported.height == 0 {
         return true;
     }
-    if last_reported == Some(reported) {
-        return true;
-    }
-    let current = physical_size(current_logical, scale).unwrap_or((0, 0));
-    reported.width == current.0 && reported.height == current.1
+    !last_maximized_or_fullscreen && last_reported == Some(reported)
 }
 
 /// Pixels scrolled per wheel line (matches the chrome UI's scroll step).
@@ -350,15 +347,30 @@ fn resolve_gui_input(input: &str, search_engine_url: &str) -> Url {
     if trimmed.is_empty() {
         return normalize_user_input("", search_engine_url);
     }
-    let path = Path::new(trimmed);
-    if path.is_file() {
-        if let Some(url) = path_to_file_url(path) {
+    if let Ok(url) = Url::parse(trimmed) {
+        if matches!(url.scheme(), "http" | "https" | "file" | "about" | "data") {
             return url;
         }
     }
-    if looks_like_local_path(trimmed) {
-        let expanded = expand_gui_path(trimmed);
-        if let Some(url) = path_to_file_url(&expanded) {
+    let (path_part, fragment) = match trimmed.split_once('#') {
+        Some((path, fragment)) => (path, Some(fragment)),
+        None => (trimmed, None),
+    };
+    let path = Path::new(path_part);
+    if path.is_file() {
+        if let Some(mut url) = path_to_file_url(path) {
+            if let Some(fragment) = fragment {
+                url.set_fragment(Some(fragment));
+            }
+            return url;
+        }
+    }
+    if looks_like_local_path(path_part) {
+        let expanded = expand_gui_path(path_part);
+        if let Some(mut url) = path_to_file_url(&expanded) {
+            if let Some(fragment) = fragment {
+                url.set_fragment(Some(fragment));
+            }
             return url;
         }
         // Explicit local paths must never fall back to a web search.
@@ -561,6 +573,7 @@ struct App {
     page_cursor: CursorIcon,
     last_cursor_icon: Option<WinitCursorIcon>,
     last_physical_size: Option<PhysicalSize<u32>>,
+    last_maximized_or_fullscreen: bool,
 
     download_owners: HashMap<DownloadId, TabId>,
     tab_downloads: HashMap<TabId, usize>,
@@ -695,6 +708,7 @@ impl App {
             page_cursor: CursorIcon::Default,
             last_cursor_icon: None,
             last_physical_size: None,
+            last_maximized_or_fullscreen: false,
             download_owners: HashMap::new(),
             tab_downloads: HashMap::new(),
             last_download_fingerprint: 0,
@@ -2311,11 +2325,11 @@ impl App {
         };
         let use_fallback = resize_uses_maximized_fallback(
             size,
-            self.logical_size,
-            self.scale_factor,
             self.last_physical_size,
             maximized_or_fullscreen,
+            self.last_maximized_or_fullscreen,
         );
+        self.last_maximized_or_fullscreen = maximized_or_fullscreen;
         let logical = if use_fallback {
             let derived = monitor.and_then(|(monitor_size, monitor_scale)| {
                 maximized_logical_size(monitor_size, monitor_scale, decoration)
@@ -2716,6 +2730,7 @@ impl ApplicationHandler<AppEvent> for App {
             }
         };
         window.set_ime_allowed(true);
+        self.last_maximized_or_fullscreen = window.is_maximized() || window.fullscreen().is_some();
         self.scale_factor = sanitize_scale(window.scale_factor() as f32);
         let physical = window.inner_size();
         self.last_physical_size = (physical.width > 0 && physical.height > 0).then_some(physical);
@@ -2939,44 +2954,56 @@ mod tests {
 
     #[test]
     fn resize_fallback_detects_zero_or_unchanged_maximized_sizes() {
-        let logical = Size::new(800.0, 600.0);
         // Zero-sized configure while maximized/fullscreen uses the fallback.
         assert!(resize_uses_maximized_fallback(
             PhysicalSize::new(0, 0),
-            logical,
-            1.0,
             None,
+            true,
+            false,
+        ));
+        assert!(resize_uses_maximized_fallback(
+            PhysicalSize::new(0, 0),
+            Some(PhysicalSize::new(800, 600)),
+            true,
             true,
         ));
         assert!(!resize_uses_maximized_fallback(
             PhysicalSize::new(0, 0),
-            logical,
-            1.0,
             None,
             false,
+            false,
         ));
-        // Unchanged reported size while maximized is stale.
+        // Unchanged reported size is stale only on transition into maximize.
         assert!(resize_uses_maximized_fallback(
             PhysicalSize::new(800, 600),
-            logical,
-            1.0,
             Some(PhysicalSize::new(800, 600)),
             true,
+            false,
         ));
-        // A genuine different resize is handled normally.
         assert!(!resize_uses_maximized_fallback(
-            PhysicalSize::new(1024, 768),
-            logical,
-            1.0,
+            PhysicalSize::new(800, 600),
             Some(PhysicalSize::new(800, 600)),
+            true,
             true,
         ));
         assert!(!resize_uses_maximized_fallback(
-            PhysicalSize::new(1024, 768),
-            logical,
-            1.0,
+            PhysicalSize::new(800, 600),
             Some(PhysicalSize::new(800, 600)),
             false,
+            false,
+        ));
+        // An explicit nonzero maximized configure is honored, not overridden.
+        assert!(!resize_uses_maximized_fallback(
+            PhysicalSize::new(1920, 997),
+            Some(PhysicalSize::new(800, 600)),
+            true,
+            false,
+        ));
+        assert!(!resize_uses_maximized_fallback(
+            PhysicalSize::new(1920, 997),
+            Some(PhysicalSize::new(1920, 997)),
+            true,
+            true,
         ));
     }
 
@@ -3031,6 +3058,40 @@ mod tests {
         assert_eq!(searched.host_str(), Some("search.example"));
         let direct = resolve_gui_input("https://example.com/x", search);
         assert_eq!(direct.as_str(), "https://example.com/x");
+    }
+
+    #[test]
+    fn resolve_gui_input_preserves_file_fragments() {
+        let search = "https://search.example/?q={query}";
+        let existing =
+            std::env::temp_dir().join(format!("browser-gui-fragment-{}.html", std::process::id()));
+        std::fs::write(&existing, "<title>existing</title>").unwrap();
+        let url = resolve_gui_input(&format!("{}#second", existing.to_string_lossy()), search);
+        assert_eq!(url.scheme(), "file");
+        assert_eq!(url.fragment(), Some("second"));
+        assert_eq!(
+            url.to_file_path().unwrap(),
+            std::fs::canonicalize(&existing).unwrap()
+        );
+        let _ = std::fs::remove_file(&existing);
+
+        // Missing path-like input with a fragment must stay local, not search.
+        let missing = "/tmp/browser-gui-definitely-missing-12345.html#second";
+        let url = resolve_gui_input(missing, search);
+        assert_eq!(url.scheme(), "file");
+        assert_eq!(url.host_str(), None);
+        assert_eq!(url.path(), "/tmp/browser-gui-definitely-missing-12345.html");
+        assert_eq!(url.fragment(), Some("second"));
+        let relative = resolve_gui_input("./browser-gui-missing-xyz.html#frag", search);
+        assert_eq!(relative.scheme(), "file");
+        assert!(relative.path().ends_with("browser-gui-missing-xyz.html"));
+        assert_eq!(relative.fragment(), Some("frag"));
+
+        let file_url = resolve_gui_input("file:///tmp/other.html#third", search);
+        assert_eq!(file_url.as_str(), "file:///tmp/other.html#third");
+        assert_eq!(file_url.fragment(), Some("third"));
+        let searched = resolve_gui_input("rust browser", search);
+        assert_eq!(searched.host_str(), Some("search.example"));
     }
 
     #[test]
