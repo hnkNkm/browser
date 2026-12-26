@@ -26,7 +26,9 @@ use crate::data_url::load_data_url;
 use crate::decompress::decompress_response;
 use crate::error::NetError;
 use crate::file_loader::load_file;
-use crate::request::{CancellationToken, FetchRequest, HttpMethod, ResourceResponse};
+use crate::request::{
+    CancellationToken, FetchRequest, HttpMethod, ResourceResponse, cancellable, check_cancelled,
+};
 use crate::transport::{ConnLease, Transport};
 use crate::util::{header_value, now_epoch_secs, parse_http_date, timeout_from_ms};
 
@@ -406,7 +408,13 @@ impl NetClient {
         // 304 Not Modified revalidation of a stale cache entry.
         if status == 304 && !redirected && !conditional.is_empty() {
             if let Some(entry) = stale_entry {
-                let _ = read_raw_body(body_stream, config.max_response_bytes, None).await?;
+                let _ = read_raw_body(
+                    body_stream,
+                    config.max_response_bytes,
+                    None,
+                    req.cancellation.as_ref(),
+                )
+                .await?;
                 lease.finish(keep_alive);
                 let merged = merge_304_headers(&entry.headers, &headers);
                 let etag = header_value(&merged, "etag")
@@ -464,10 +472,21 @@ impl NetClient {
         }
         let hint = header_value(&headers, "content-length")
             .and_then(|value| value.trim().parse::<usize>().ok());
-        let raw = read_raw_body(body_stream, config.max_response_bytes, hint).await?;
+        let raw = read_raw_body(
+            body_stream,
+            config.max_response_bytes,
+            hint,
+            req.cancellation.as_ref(),
+        )
+        .await?;
         lease.finish(keep_alive);
 
-        let (headers, body) = decompress_response(headers, raw, config.max_decompressed_bytes)?;
+        let (headers, body) = decompress_response(
+            headers,
+            raw,
+            config.max_decompressed_bytes,
+            req.cancellation.as_ref(),
+        )?;
         let security = security_for_url(&final_url);
         let is_third_party = is_third_party_url(&final_url, document_source);
         let mut response = ResourceResponse {
@@ -537,6 +556,7 @@ impl NetClient {
         self.check_blocked(&current_url, blocker_source, req.resource_type)?;
 
         loop {
+            check_cancelled(req.cancellation.as_ref())?;
             let upgraded = if req.upgrade_https
                 && config.https_first
                 && current_url.scheme() == "http"
@@ -594,6 +614,7 @@ impl NetClient {
             if hop_fallback {
                 https_fallback = true;
             }
+            check_cancelled(req.cancellation.as_ref())?;
 
             let status = response.status().as_u16();
             let headers = collect_headers(response.headers());
@@ -692,6 +713,7 @@ impl NetClient {
                 &header_map,
                 bytes,
                 timeout_from_ms(self.inner.config.connect_timeout_ms),
+                req.cancellation.as_ref(),
             )
             .await
     }
@@ -1137,11 +1159,16 @@ pub(crate) async fn read_raw_body(
     mut body: Incoming,
     max_bytes: usize,
     size_hint: Option<usize>,
+    cancellation: Option<&CancellationToken>,
 ) -> Result<Vec<u8>, NetError> {
     // Do not trust a server-provided Content-Length for large reservations.
     let reserve = size_hint.unwrap_or(0).min(max_bytes).min(1024 * 1024);
     let mut out = Vec::with_capacity(reserve);
-    while let Some(frame) = body.frame().await {
+    loop {
+        check_cancelled(cancellation)?;
+        let Some(frame) = cancellable(cancellation, body.frame()).await? else {
+            break;
+        };
         let frame =
             frame.map_err(|error| NetError::Network(format!("response body error: {error}")))?;
         if let Ok(data) = frame.into_data() {

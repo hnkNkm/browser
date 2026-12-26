@@ -3,6 +3,7 @@
 
 mod support;
 
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use browser_common::{EngineToUi, KeyEvent, Modifiers, MouseButton, NodeId, TabId, UiToEngine};
@@ -406,11 +407,13 @@ fn js_worker_runs_scripts_on_worker_thread() {
     let mut title = None;
     let mut finished = false;
     while Instant::now() < deadline && !(finished && title.as_deref() == Some("Changed")) {
-        match worker.events.recv_timeout(Duration::from_millis(500)) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match worker.events.recv_timeout(remaining) {
             Ok(EngineToUi::TitleChanged { title: t, .. }) => title = Some(t),
             Ok(EngineToUi::LoadFinished { .. }) => finished = true,
             Ok(_) => {}
-            Err(_) => break,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     assert!(finished);

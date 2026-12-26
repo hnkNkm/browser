@@ -21,7 +21,7 @@ use tokio_rustls::TlsConnector;
 use browser_common::Url;
 
 use crate::error::NetError;
-use crate::request::HttpMethod;
+use crate::request::{CancellationToken, HttpMethod, cancellable, check_cancelled};
 
 /// Maximum number of idle pooled connections.
 const MAX_POOLED_CONNECTIONS: usize = 64;
@@ -142,7 +142,9 @@ impl Transport {
         headers: &HeaderMap,
         body: Option<Bytes>,
         connect_timeout: Option<Duration>,
+        cancellation: Option<&CancellationToken>,
     ) -> Result<(Response<Incoming>, ConnLease), NetError> {
+        check_cancelled(cancellation)?;
         let scheme = url.scheme();
         let tls = match scheme {
             "https" => true,
@@ -189,25 +191,27 @@ impl Transport {
 
         let mut tried_pooled = false;
         for _attempt in 0..2 {
+            check_cancelled(cancellation)?;
             let (mut conn, from_pool) = if !tried_pooled {
                 tried_pooled = true;
                 match self.take_pooled(&key) {
                     Some(conn) => (conn, true),
                     None => {
                         let conn = self
-                            .connect(url, &host_for_key, port, tls, connect_timeout)
+                            .connect(url, &host_for_key, port, tls, connect_timeout, cancellation)
                             .await?;
                         (conn, false)
                     }
                 }
             } else {
                 let conn = self
-                    .connect(url, &host_for_key, port, tls, connect_timeout)
+                    .connect(url, &host_for_key, port, tls, connect_timeout, cancellation)
                     .await?;
                 (conn, false)
             };
 
-            if let Err(error) = conn.ready().await {
+            let ready = cancellable(cancellation, conn.ready()).await?;
+            if let Err(error) = ready {
                 if from_pool {
                     tracing::debug!(%error, "discarding stale pooled connection");
                     continue;
@@ -233,7 +237,8 @@ impl Transport {
                 }
             };
 
-            match conn.send(request).await {
+            let sent = cancellable(cancellation, conn.send(request)).await?;
+            match sent {
                 Ok(response) => {
                     let lease = ConnLease {
                         transport: Arc::clone(self),
@@ -313,12 +318,15 @@ impl Transport {
         port: u16,
         tls: bool,
         connect_timeout: Option<Duration>,
+        cancellation: Option<&CancellationToken>,
     ) -> Result<Conn, NetError> {
+        check_cancelled(cancellation)?;
         let address = if let Ok(ip) = host.parse::<IpAddr>() {
             SocketAddr::new(ip, port)
         } else {
             let lookup = tokio::net::lookup_host((host, port));
-            let lookup = maybe_timeout(connect_timeout, lookup).await?;
+            let lookup =
+                cancellable(cancellation, maybe_timeout(connect_timeout, lookup)).await??;
             let mut addresses = lookup
                 .map_err(|error| {
                     NetError::Network(format!("DNS lookup failed for {host}: {error}"))
@@ -341,14 +349,14 @@ impl Transport {
                 Err(error) => Err(error),
             }
         };
-        let stream = maybe_timeout(connect_timeout, connect)
-            .await?
+        let stream = cancellable(cancellation, maybe_timeout(connect_timeout, connect))
+            .await??
             .map_err(|error| {
                 NetError::Network(format!("connect to {host}:{port} failed: {error}"))
             })?;
 
         if !tls {
-            return handshake_io(stream, false).await;
+            return cancellable(cancellation, handshake_io(stream, false)).await?;
         }
 
         let server_name: ServerName<'static> = if let Ok(ip) = host.parse::<IpAddr>() {
@@ -358,27 +366,30 @@ impl Transport {
                 NetError::InvalidUrl(format!("invalid TLS server name {host}: {error}"))
             })?
         };
-        let tls_stream = maybe_timeout(connect_timeout, self.tls.connect(server_name, stream))
-            .await?
-            .map_err(|error| {
-                let certificate_error = error
-                    .get_ref()
-                    .and_then(|inner| inner.downcast_ref::<rustls::Error>())
-                    .is_some_and(|rustls_error| {
-                        matches!(rustls_error, rustls::Error::InvalidCertificate(_))
-                    });
-                if certificate_error {
-                    NetError::Security(format!("TLS certificate error for {url}: {error}"))
-                } else {
-                    NetError::Network(format!("TLS handshake failed for {url}: {error}"))
-                }
-            })?;
+        let tls_stream = cancellable(
+            cancellation,
+            maybe_timeout(connect_timeout, self.tls.connect(server_name, stream)),
+        )
+        .await??
+        .map_err(|error| {
+            let certificate_error = error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+                .is_some_and(|rustls_error| {
+                    matches!(rustls_error, rustls::Error::InvalidCertificate(_))
+                });
+            if certificate_error {
+                NetError::Security(format!("TLS certificate error for {url}: {error}"))
+            } else {
+                NetError::Network(format!("TLS handshake failed for {url}: {error}"))
+            }
+        })?;
         let use_h2 = tls_stream
             .get_ref()
             .1
             .alpn_protocol()
             .is_some_and(|protocol| protocol == b"h2");
-        handshake_io(tls_stream, use_h2).await
+        cancellable(cancellation, handshake_io(tls_stream, use_h2)).await?
     }
 }
 

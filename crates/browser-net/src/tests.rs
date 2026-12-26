@@ -23,6 +23,7 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::download::{DownloadEvent, DownloadManager, DownloadState, DownloadStatusSnapshot};
@@ -202,6 +203,119 @@ impl TestServer {
 }
 
 impl Drop for TestServer {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Minimal local server that sends response headers and then either stalls
+/// forever (`/stall`) or drips a chunked body (`/drip`).
+struct DripServer {
+    addr: SocketAddr,
+    started: std::sync::mpsc::Receiver<()>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DripServer {
+    fn start() -> Self {
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel::<SocketAddr>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async move {
+                let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+                    return;
+                };
+                let Ok(addr) = listener.local_addr() else {
+                    return;
+                };
+                let _ = addr_tx.send(addr);
+                let mut shutdown_rx = shutdown_rx;
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((mut stream, _)) = accepted else { break; };
+                            let started_tx = started_tx.clone();
+                            tokio::spawn(async move {
+                                let mut request = Vec::new();
+                                let mut buffer = [0u8; 1024];
+                                loop {
+                                    match stream.read(&mut buffer).await {
+                                        Ok(0) => return,
+                                        Ok(read) => {
+                                            request.extend_from_slice(&buffer[..read]);
+                                            if request
+                                                .windows(4)
+                                                .any(|window| window == b"\r\n\r\n")
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Err(_) => return,
+                                    }
+                                }
+                                let stalled = request.starts_with(b"GET /stall");
+                                let headers = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                                if stream.write_all(headers).await.is_err() {
+                                    return;
+                                }
+                                if stalled {
+                                    let _ = started_tx.send(());
+                                    tokio::time::sleep(Duration::from_secs(30)).await;
+                                    return;
+                                }
+                                if stream.write_all(b"5\r\nhello\r\n").await.is_err() {
+                                    return;
+                                }
+                                let _ = stream.flush().await;
+                                let _ = started_tx.send(());
+                                for _ in 0..200 {
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                    if stream.write_all(b"5\r\nhello\r\n").await.is_err() {
+                                        return;
+                                    }
+                                    let _ = stream.flush().await;
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+        });
+        let addr = addr_rx.recv().unwrap();
+        Self {
+            addr,
+            started: started_rx,
+            shutdown: Some(shutdown_tx),
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self, path: &str) -> Url {
+        Url::parse(&format!("http://{}{}", self.addr, path)).unwrap()
+    }
+
+    fn wait_for_response(&self) {
+        self.started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server did not start its response");
+    }
+}
+
+impl Drop for DripServer {
     fn drop(&mut self) {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
@@ -1004,6 +1118,64 @@ fn cancellation_and_request_timeout() {
         .unwrap_err();
     assert!(matches!(error, NetError::Timeout));
     assert!(started.elapsed() < Duration::from_millis(1_200));
+}
+
+#[test]
+fn cancellation_aborts_stalled_and_dripping_responses() {
+    let server = DripServer::start();
+    let client = NetClient::new(client_config(None)).unwrap();
+
+    // Async fetch while the server drips a chunked body.
+    let token = CancellationToken::new();
+    let fetch_token = token.clone();
+    let url = server.url("/drip");
+    let fetch_client = client.clone();
+    let fetch_thread = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(fetch_client.fetch(FetchRequest::get(url).with_cancellation(fetch_token)))
+    });
+    server.wait_for_response();
+    let cancelled_at = Instant::now();
+    token.cancel();
+    let error = fetch_thread.join().unwrap().unwrap_err();
+    assert!(matches!(error, NetError::Cancelled), "{error:?}");
+    assert!(
+        cancelled_at.elapsed() < Duration::from_millis(1_500),
+        "async fetch took {:?} after cancellation",
+        cancelled_at.elapsed()
+    );
+
+    // fetch_blocking inside a Tokio runtime while the server stalls after
+    // sending response headers.
+    let token = CancellationToken::new();
+    let fetch_token = token.clone();
+    let url = server.url("/stall");
+    let fetch_client = client.clone();
+    let fetch_thread = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let task = tokio::spawn(async move {
+                fetch_client.fetch_blocking(FetchRequest::get(url).with_cancellation(fetch_token))
+            });
+            task.await.unwrap()
+        })
+    });
+    server.wait_for_response();
+    let cancelled_at = Instant::now();
+    token.cancel();
+    let error = fetch_thread.join().unwrap().unwrap_err();
+    assert!(matches!(error, NetError::Cancelled), "{error:?}");
+    assert!(
+        cancelled_at.elapsed() < Duration::from_millis(1_500),
+        "fetch_blocking took {:?} after cancellation",
+        cancelled_at.elapsed()
+    );
 }
 
 // ---------------------------------------------------------------------------

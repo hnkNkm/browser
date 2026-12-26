@@ -5,6 +5,7 @@ use std::io::{Cursor, Read, Write};
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 
 use crate::error::NetError;
+use crate::request::{CancellationToken, check_cancelled};
 
 type Headers = Vec<(String, String)>;
 type DecodedResponse = (Headers, Vec<u8>);
@@ -19,7 +20,9 @@ pub(crate) fn decompress_response(
     headers: Headers,
     raw: Vec<u8>,
     max_decompressed_bytes: usize,
+    cancellation: Option<&CancellationToken>,
 ) -> Result<DecodedResponse, NetError> {
+    check_cancelled(cancellation)?;
     let encoding_header = headers
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
@@ -40,20 +43,29 @@ pub(crate) fn decompress_response(
 
     let mut data = raw;
     for encoding in encodings.iter().rev() {
+        check_cancelled(cancellation)?;
         data = match encoding.as_str() {
-            "gzip" | "x-gzip" => {
-                decode_with(GzDecoder::new(Cursor::new(&data)), max_decompressed_bytes)
-                    .map_err(|failure| failure.into_net_error("gzip"))?
-            }
+            "gzip" | "x-gzip" => decode_with(
+                GzDecoder::new(Cursor::new(&data)),
+                max_decompressed_bytes,
+                cancellation,
+            )
+            .map_err(|failure| failure.into_net_error("gzip"))?,
             "deflate" => {
-                match decode_with(ZlibDecoder::new(Cursor::new(&data)), max_decompressed_bytes) {
+                match decode_with(
+                    ZlibDecoder::new(Cursor::new(&data)),
+                    max_decompressed_bytes,
+                    cancellation,
+                ) {
                     Ok(decoded) => decoded,
                     Err(DecodeFailure::TooLarge) => return Err(NetError::TooLarge),
+                    Err(DecodeFailure::Cancelled) => return Err(NetError::Cancelled),
                     Err(DecodeFailure::Io(_)) => {
                         // Some servers send raw deflate without the zlib wrapper.
                         decode_with(
                             DeflateDecoder::new(Cursor::new(&data)),
                             max_decompressed_bytes,
+                            cancellation,
                         )
                         .map_err(|failure| failure.into_net_error("deflate"))?
                     }
@@ -62,6 +74,7 @@ pub(crate) fn decompress_response(
             "br" => decode_with(
                 brotli::Decompressor::new(Cursor::new(&data), 4096),
                 max_decompressed_bytes,
+                cancellation,
             )
             .map_err(|failure| failure.into_net_error("brotli"))?,
             other => {
@@ -72,6 +85,7 @@ pub(crate) fn decompress_response(
         };
     }
 
+    check_cancelled(cancellation)?;
     Ok((strip_encoding_headers(headers), data))
 }
 
@@ -88,6 +102,7 @@ fn strip_encoding_headers(headers: Headers) -> Headers {
 
 enum DecodeFailure {
     TooLarge,
+    Cancelled,
     Io(String),
 }
 
@@ -95,6 +110,7 @@ impl DecodeFailure {
     fn into_net_error(self, encoding: &str) -> NetError {
         match self {
             Self::TooLarge => NetError::TooLarge,
+            Self::Cancelled => NetError::Cancelled,
             Self::Io(message) => {
                 NetError::Network(format!("failed to decode {encoding} response: {message}"))
             }
@@ -123,20 +139,39 @@ impl Write for LimitedWriter {
     }
 }
 
-fn decode_with<R: Read>(mut reader: R, limit: usize) -> Result<Vec<u8>, DecodeFailure> {
+fn decode_with<R: Read>(
+    mut reader: R,
+    limit: usize,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Vec<u8>, DecodeFailure> {
     let mut writer = LimitedWriter {
         buf: Vec::new(),
         limit,
         exceeded: false,
     };
-    let result = std::io::copy(&mut reader, &mut writer);
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DecodeFailure::Cancelled);
+        }
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                if let Err(error) = writer.write_all(&buffer[..read]) {
+                    if writer.exceeded {
+                        return Err(DecodeFailure::TooLarge);
+                    }
+                    return Err(DecodeFailure::Io(error.to_string()));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(DecodeFailure::Io(error.to_string())),
+        }
+    }
     if writer.exceeded {
         return Err(DecodeFailure::TooLarge);
     }
-    match result {
-        Ok(_) => Ok(writer.buf),
-        Err(error) => Err(DecodeFailure::Io(error.to_string())),
-    }
+    Ok(writer.buf)
 }
 
 #[cfg(test)]
@@ -186,10 +221,10 @@ mod tests {
     fn identity_passthrough() {
         let original = headers("identity");
         let (out_headers, body) =
-            decompress_response(original.clone(), b"raw".to_vec(), 100).unwrap();
+            decompress_response(original.clone(), b"raw".to_vec(), 100, None).unwrap();
         assert_eq!(out_headers, original);
         assert_eq!(body, b"raw");
-        let (no_headers, body) = decompress_response(vec![], b"raw".to_vec(), 100).unwrap();
+        let (no_headers, body) = decompress_response(vec![], b"raw".to_vec(), 100, None).unwrap();
         assert!(no_headers.is_empty());
         assert_eq!(body, b"raw");
     }
@@ -199,7 +234,7 @@ mod tests {
         let payload = b"hello compressed world ".repeat(100);
 
         let (out_headers, body) =
-            decompress_response(headers("gzip"), gzip(&payload), 100_000).unwrap();
+            decompress_response(headers("gzip"), gzip(&payload), 100_000, None).unwrap();
         assert_eq!(body, payload);
         assert!(
             out_headers
@@ -213,14 +248,16 @@ mod tests {
                 .any(|(name, value)| name == "x-keep" && value == "1")
         );
 
-        let (_, body) = decompress_response(headers("deflate"), zlib(&payload), 100_000).unwrap();
+        let (_, body) =
+            decompress_response(headers("deflate"), zlib(&payload), 100_000, None).unwrap();
         assert_eq!(body, payload);
 
         let (_, body) =
-            decompress_response(headers("deflate"), raw_deflate(&payload), 100_000).unwrap();
+            decompress_response(headers("deflate"), raw_deflate(&payload), 100_000, None).unwrap();
         assert_eq!(body, payload);
 
-        let (_, body) = decompress_response(headers("br"), brotli(&payload), 100_000).unwrap();
+        let (_, body) =
+            decompress_response(headers("br"), brotli(&payload), 100_000, None).unwrap();
         assert_eq!(body, payload);
     }
 
@@ -228,12 +265,12 @@ mod tests {
     fn enforces_decompression_limit() {
         let bomb = gzip(&vec![b'a'; 50_000]);
         assert!(matches!(
-            decompress_response(headers("gzip"), bomb.clone(), 1000),
+            decompress_response(headers("gzip"), bomb.clone(), 1000, None),
             Err(NetError::TooLarge)
         ));
         let bomb = brotli(&vec![b'a'; 50_000]);
         assert!(matches!(
-            decompress_response(headers("br"), bomb, 1000),
+            decompress_response(headers("br"), bomb, 1000, None),
             Err(NetError::TooLarge)
         ));
     }
@@ -241,11 +278,11 @@ mod tests {
     #[test]
     fn rejects_corrupt_and_unknown_encodings() {
         assert!(matches!(
-            decompress_response(headers("gzip"), b"not gzip".to_vec(), 1000),
+            decompress_response(headers("gzip"), b"not gzip".to_vec(), 1000, None),
             Err(NetError::Network(_))
         ));
         assert!(matches!(
-            decompress_response(headers("zstd"), b"raw".to_vec(), 1000),
+            decompress_response(headers("zstd"), b"raw".to_vec(), 1000, None),
             Err(NetError::Network(_))
         ));
     }
@@ -255,7 +292,7 @@ mod tests {
         // Applied gzip first, then brotli.
         let payload = b"chained encoding payload".repeat(20);
         let encoded = brotli(&gzip(&payload));
-        let (_, body) = decompress_response(headers("gzip, br"), encoded, 100_000).unwrap();
+        let (_, body) = decompress_response(headers("gzip, br"), encoded, 100_000, None).unwrap();
         assert_eq!(body, payload);
     }
 }

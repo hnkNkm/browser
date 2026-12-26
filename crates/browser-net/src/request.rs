@@ -1,11 +1,13 @@
 //! Fetch request/response types and cooperative cancellation.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use browser_common::{ResourceType, SecurityState, Url};
 use tokio::sync::watch;
 
+use crate::error::NetError;
 use crate::util::{parse_content_disposition_filename, parse_content_type};
 
 /// HTTP method supported by the fetcher.
@@ -87,6 +89,29 @@ impl std::fmt::Debug for CancellationToken {
         f.debug_struct("CancellationToken")
             .field("cancelled", &self.is_cancelled())
             .finish()
+    }
+}
+
+/// Return [`NetError::Cancelled`] when an optional token is already cancelled.
+pub(crate) fn check_cancelled(token: Option<&CancellationToken>) -> Result<(), NetError> {
+    match token {
+        Some(token) if token.is_cancelled() => Err(NetError::Cancelled),
+        _ => Ok(()),
+    }
+}
+
+/// Poll `future` unless `token` is cancelled first.
+pub(crate) async fn cancellable<T>(
+    token: Option<&CancellationToken>,
+    future: impl Future<Output = T>,
+) -> Result<T, NetError> {
+    match token {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.wait() => Err(NetError::Cancelled),
+            output = future => Ok(output),
+        },
+        None => Ok(future.await),
     }
 }
 
