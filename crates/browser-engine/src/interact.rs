@@ -87,6 +87,7 @@ impl PageEngine {
                 self.loading = false;
                 self.visible = false;
                 self.last_frame = None;
+                self.scroll_tiles.reset();
                 Vec::new()
             }
         };
@@ -136,9 +137,14 @@ impl PageEngine {
         let max = self.max_scroll();
         let x = (self.scroll.x + delta_x).clamp(0.0, max.x);
         let y = (self.scroll.y + delta_y).clamp(0.0, max.y);
-        self.scroll = Point::new(x, y);
+        let next = Point::new(x, y);
+        let unchanged = next.x == self.scroll.x && next.y == self.scroll.y;
+        self.scroll = next;
         self.update_history_scroll();
-        let frame = self.paint_frame();
+        if unchanged {
+            return Vec::new();
+        }
+        let frame = self.paint_scroll_frame();
         vec![EngineToUi::FrameReady {
             tab_id: self.tab_id,
             frame,
@@ -308,6 +314,7 @@ impl PageEngine {
         } else {
             self.rasterizer.trim_memory();
             self.last_frame = None;
+            self.scroll_tiles.reset();
             vec![self.memory_event()]
         }
     }
@@ -323,6 +330,7 @@ impl PageEngine {
                 self.display_list = browser_gfx::DisplayList::new();
                 self.display_list_valid = false;
                 self.last_frame = None;
+                self.scroll_tiles.reset();
             }
         }
         vec![self.memory_event()]
@@ -1152,9 +1160,11 @@ impl PageEngine {
                 self.scroll_by(0.0, page_height)
             }
         } else if key_name.eq_ignore_ascii_case("Home") {
-            let y = 0.0;
-            self.scroll_to(self.scroll.x, y);
-            let frame = self.paint_frame();
+            self.scroll_to(self.scroll.x, 0.0);
+            if self.scroll.y == 0.0 {
+                return false;
+            }
+            let frame = self.paint_scroll_frame();
             vec![EngineToUi::FrameReady {
                 tab_id: self.tab_id,
                 frame,
@@ -1162,7 +1172,7 @@ impl PageEngine {
         } else if key_name.eq_ignore_ascii_case("End") {
             let y = self.max_scroll().y;
             self.scroll_to(self.scroll.x, y);
-            let frame = self.paint_frame();
+            let frame = self.paint_scroll_frame();
             vec![EngineToUi::FrameReady {
                 tab_id: self.tab_id,
                 frame,

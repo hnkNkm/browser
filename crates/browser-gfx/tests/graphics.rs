@@ -1520,6 +1520,104 @@ fn scaled_image_cache_handles_sampling_and_non_axis_transforms() {
 }
 
 #[test]
+fn render_region_pixels_matches_full_render_crop() {
+    let mut list = DisplayList::new();
+    list.push(fill(
+        Rect::new(0.0, 0.0, 128.0, 96.0),
+        Color::rgb(240, 240, 240),
+    ));
+    list.push(DisplayItem::PushClip {
+        rect: Rect::new(10.5, 12.25, 70.0, 60.0),
+        border_radius: BorderRadii::uniform(8.0),
+    });
+    list.push(fill(
+        Rect::new(0.0, 0.0, 100.0, 100.0),
+        Color::rgba(200, 30, 40, 180),
+    ));
+    list.push(DisplayItem::PopClip);
+    list.push(DisplayItem::FillRect {
+        rect: Rect::new(20.0, 20.0, 200.0, 150.0),
+        color: Color::rgba(20, 120, 200, 220),
+        border_radius: BorderRadii::uniform(16.0),
+    });
+    list.push(DisplayItem::FillRect {
+        rect: Rect::new(42.0, 28.0, 56.0, 38.0),
+        color: Color::rgba(30, 180, 90, 200),
+        border_radius: BorderRadii::uniform(10.0),
+    });
+    list.push(fill(
+        Rect::new(5.25, 5.75, 140.0, 100.0),
+        Color::rgba(90, 40, 160, 120),
+    ));
+    list.push(DisplayItem::StrokeBorder {
+        rect: Rect::new(30.5, 25.25, 80.0, 50.0),
+        widths: EdgeSizes::uniform(3.0),
+        colors: BorderColors::uniform(Color::rgba(250, 200, 20, 230)),
+        styles: BorderStyles::uniform(BorderLineStyle::Solid),
+        radii: BorderRadii::uniform(12.0),
+    });
+    list.push(DisplayItem::PushTransform {
+        matrix: Affine2D::rotate(0.25),
+    });
+    list.push(DisplayItem::FillRect {
+        rect: Rect::new(60.0, 50.0, 40.0, 24.0),
+        color: Color::rgba(10, 220, 220, 200),
+        border_radius: BorderRadii::uniform(8.0),
+    });
+    list.push(DisplayItem::PopTransform);
+    list.push(DisplayItem::BoxShadow {
+        rect: Rect::new(40.0, 40.0, 30.0, 30.0),
+        offset: Point::new(2.0, 3.0),
+        blur: 8.0,
+        spread: 0.0,
+        color: Color::rgba(0, 0, 0, 90),
+        inset: false,
+    });
+    let mut style = TextStyle::default();
+    style.font_size = 16.0;
+    style.color = Color::BLACK;
+    list.push(DisplayItem::DrawText {
+        origin: Point::new(18.0, 70.0),
+        text: "Region crop".into(),
+        style,
+    });
+    let viewport = Size::new(128.0, 96.0);
+    let mut raster = Rasterizer::new();
+    for scale in [1.0f32, 2.0] {
+        for scroll in [Point::ZERO, Point::new(3.0, 2.0)] {
+            for clear in [Color::WHITE, Color::TRANSPARENT] {
+                let full = raster.render(&list, viewport, scroll, scale, clear);
+                let (fw, fh) = (full.width, full.height);
+                let regions = [
+                    ((0, 0), (fw, fh)),
+                    ((fw / 4, fh / 5), (fw / 2, fh / 2)),
+                    ((fw - 10, fh - 8), (10, 8)),
+                    ((3, 7), (17, 13)),
+                ];
+                for (origin, size) in regions {
+                    let region =
+                        raster.render_region_pixels(&list, origin, size, scroll, scale, clear);
+                    assert_eq!((region.width, region.height), size);
+                    assert!(region.is_valid());
+                    for row in 0..size.1 {
+                        for col in 0..size.0 {
+                            let full_px = pixel(&full, origin.0 + col, origin.1 + row);
+                            let region_px = pixel(&region, col, row);
+                            assert_eq!(
+                                region_px, full_px,
+                                "scale {scale} scroll {scroll:?} clear {clear:?} origin {origin:?} at ({col},{row})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let empty = raster.render_region_pixels(&list, (0, 0), (0, 10), Point::ZERO, 1.0, Color::WHITE);
+    assert_eq!((empty.width, empty.height), (0, 0));
+}
+
+#[test]
 fn performance_sanity_800x600_many_items() {
     let mut list = DisplayList::with_capacity(160);
     for i in 0..100u32 {

@@ -4,6 +4,7 @@
 //! QuickJS backend is single-threaded. Each tab lives on its own worker thread
 //! ([`crate::TabWorker`]) or on the caller's thread (headless helpers/tests).
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use browser_common::{
@@ -13,7 +14,8 @@ use browser_common::{
 use browser_css::{MediaContext, Origin, StyleTree};
 use browser_dom::{DomTree, NodeFlags};
 use browser_gfx::{
-    BorderColors, BorderLineStyle, BorderStyles, DisplayItem, DisplayList, Rasterizer, TextStyle,
+    BorderColors, BorderLineStyle, BorderStyles, DisplayItem, DisplayList, MAX_FRAME_DIMENSION,
+    MAX_FRAME_PIXELS, Rasterizer, TextStyle,
 };
 use browser_js::JsEngine;
 use browser_layout::{FindHighlight, FindMatch, LayoutContext, LayoutTree};
@@ -50,6 +52,141 @@ pub(crate) struct PostRequest {
     pub content_type: String,
 }
 
+/// Physical pixel width of one content-anchored scroll tile.
+const SCROLL_TILE_WIDTH: u32 = 256;
+/// Physical pixel height of one content-anchored scroll tile.
+const SCROLL_TILE_HEIGHT: u32 = 128;
+/// Bytes retained by one fully cached scroll tile.
+const SCROLL_TILE_BYTES: usize = (SCROLL_TILE_WIDTH as usize) * (SCROLL_TILE_HEIGHT as usize) * 4;
+/// Upper bound for retained scroll tile pixels (32 MiB).
+const SCROLL_TILE_CACHE_BUDGET: usize = 32 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TileCacheKey {
+    generation: u64,
+    viewport_width: u32,
+    viewport_height: u32,
+    scale_bits: u32,
+    zoom_bits: u32,
+}
+
+struct TileEntry {
+    frame: RenderedFrame,
+    generation: u64,
+}
+
+/// Content-anchored physical-pixel tile cache used for incremental scroll
+/// frames. Tiles are rendered with translation `-tile_origin`, so a frame at
+/// any integer physical scroll translation can be assembled by copying tiles
+/// without re-rasterizing visible content.
+#[derive(Default)]
+pub(crate) struct ScrollTileCache {
+    key: Option<TileCacheKey>,
+    tiles: FxHashMap<(i32, i32), TileEntry>,
+    order: VecDeque<((i32, i32), u64)>,
+    next_generation: u64,
+    bytes: usize,
+}
+
+impl ScrollTileCache {
+    pub(crate) fn reset(&mut self) {
+        self.tiles.clear();
+        self.order.clear();
+        self.bytes = 0;
+        self.key = None;
+    }
+
+    fn prepare(&mut self, key: TileCacheKey) {
+        if self.key != Some(key) {
+            self.reset();
+            self.key = Some(key);
+        }
+    }
+
+    fn touch(&mut self, coord: (i32, i32)) -> bool {
+        if !self.tiles.contains_key(&coord) {
+            return false;
+        }
+        self.compact_order_if_needed();
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        let Some(entry) = self.tiles.get_mut(&coord) else {
+            return false;
+        };
+        entry.generation = generation;
+        self.order.push_back((coord, generation));
+        true
+    }
+
+    fn peek(&self, coord: (i32, i32)) -> Option<&RenderedFrame> {
+        self.tiles.get(&coord).map(|entry| &entry.frame)
+    }
+
+    fn insert(&mut self, coord: (i32, i32), frame: RenderedFrame) {
+        let bytes = frame.byte_len();
+        if bytes == 0 || bytes > SCROLL_TILE_CACHE_BUDGET {
+            return;
+        }
+        if let Some(old) = self.tiles.remove(&coord) {
+            self.bytes = self.bytes.saturating_sub(old.frame.byte_len());
+        }
+        self.evict_until(SCROLL_TILE_CACHE_BUDGET.saturating_sub(bytes));
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.tiles.insert(coord, TileEntry { frame, generation });
+        self.order.push_back((coord, generation));
+        self.compact_order_if_needed();
+    }
+
+    fn evict_until(&mut self, target_bytes: usize) {
+        while self.bytes > target_bytes {
+            let Some((coord, generation)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .tiles
+                .get(&coord)
+                .is_some_and(|entry| entry.generation == generation)
+            {
+                if let Some(removed) = self.tiles.remove(&coord) {
+                    self.bytes = self.bytes.saturating_sub(removed.frame.byte_len());
+                }
+            }
+        }
+    }
+
+    fn compact_order_if_needed(&mut self) {
+        let limit = self.tiles.len().saturating_mul(4).saturating_add(64);
+        if self.order.len() <= limit {
+            return;
+        }
+        let mut live: Vec<((i32, i32), u64)> = self
+            .tiles
+            .iter()
+            .map(|(coord, entry)| (*coord, entry.generation))
+            .collect();
+        live.sort_unstable_by_key(|&(_, generation)| generation);
+        self.order.clear();
+        self.order.extend(live);
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.bytes)
+            .saturating_add(
+                self.tiles
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<((i32, i32), TileEntry)>()),
+            )
+            .saturating_add(
+                self.order
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<((i32, i32), u64)>()),
+            )
+    }
+}
+
 /// Per-tab page lifecycle orchestrator.
 pub struct PageEngine {
     pub(crate) tab_id: TabId,
@@ -70,6 +207,8 @@ pub struct PageEngine {
     pub(crate) layout: LayoutTree,
     pub(crate) display_list: DisplayList,
     pub(crate) display_list_valid: bool,
+    pub(crate) display_list_generation: u64,
+    pub(crate) scroll_tiles: ScrollTileCache,
     pub(crate) images: FxHashMap<NodeId, (browser_common::ImageId, Size)>,
     pub(crate) next_image_id: u64,
     pub(crate) csp: Option<CspPolicy>,
@@ -181,6 +320,8 @@ impl PageEngine {
             layout,
             display_list: DisplayList::new(),
             display_list_valid: false,
+            display_list_generation: 0,
+            scroll_tiles: ScrollTileCache::default(),
             images: FxHashMap::default(),
             next_image_id: 1,
             csp: None,
@@ -310,7 +451,12 @@ impl PageEngine {
         self.loading
     }
 
-    /// Last rendered frame, if any.
+    /// Last frame retained from a non-scroll paint (navigation, relayout,
+    /// resize, zoom, find, input), if any.
+    ///
+    /// Scroll frames are streamed through [`PageEngine::paint_scroll_frame`]
+    /// and intentionally not copied into this slot, so scrolling never retains
+    /// a duplicate full-frame buffer.
     pub fn last_frame(&self) -> Option<&RenderedFrame> {
         self.last_frame.as_ref()
     }
@@ -361,6 +507,7 @@ impl PageEngine {
             .last_frame
             .as_ref()
             .map_or(0, MemoryUsage::estimated_bytes);
+        let tile_bytes = self.scroll_tiles.estimated_bytes();
         let css_bytes: usize = self
             .external_css
             .iter()
@@ -374,6 +521,7 @@ impl PageEngine {
             .map(|(key, value)| key.len() + value.len() + 48)
             .sum();
         let other_bytes = frame_bytes
+            .saturating_add(tile_bytes)
             .saturating_add(css_bytes)
             .saturating_add(local_storage_bytes)
             .saturating_add(self.rasterizer.stats().glyph_cache_bytes);
@@ -656,6 +804,7 @@ impl PageEngine {
         self.append_select_overlay(&mut list);
         self.display_list = list;
         self.display_list_valid = true;
+        self.display_list_generation = self.display_list_generation.wrapping_add(1);
     }
 
     pub(crate) fn ensure_display_list(&mut self) {
@@ -664,6 +813,8 @@ impl PageEngine {
         }
     }
 
+    /// Render the viewport for non-scroll paints (navigation, relayout,
+    /// resize, zoom, find, input) and retain a copy in `last_frame`.
     pub(crate) fn paint_frame(&mut self) -> RenderedFrame {
         self.ensure_display_list();
         let scroll = Point::new(self.scroll.x * self.zoom, self.scroll.y * self.zoom);
@@ -676,6 +827,140 @@ impl PageEngine {
         );
         self.last_frame = Some(frame.clone());
         frame
+    }
+
+    /// Render a scroll frame using the content-anchored tile cache.
+    ///
+    /// Does not copy the frame into `last_frame`. Falls back to a full
+    /// viewport render for fractional physical scroll translations or when the
+    /// viewport needs more tiles than the cache budget allows.
+    pub(crate) fn paint_scroll_frame(&mut self) -> RenderedFrame {
+        self.ensure_display_list();
+        let scroll = Point::new(self.scroll.x * self.zoom, self.scroll.y * self.zoom);
+        if let Some(frame) = self.render_scroll_tiles(scroll) {
+            return frame;
+        }
+        self.rasterizer.render(
+            &self.display_list,
+            self.viewport,
+            scroll,
+            self.scale_factor,
+            self.clear_color(),
+        )
+    }
+
+    fn render_scroll_tiles(&mut self, scroll: Point) -> Option<RenderedFrame> {
+        let scale = if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
+            self.scale_factor
+        } else {
+            1.0
+        };
+        let e_x = -(scroll.x * scale);
+        let e_y = -(scroll.y * scale);
+        if !e_x.is_finite() || !e_y.is_finite() {
+            return None;
+        }
+        let rounded_x = e_x.round();
+        let rounded_y = e_y.round();
+        if (e_x - rounded_x).abs() > 1.0e-3 || (e_y - rounded_y).abs() > 1.0e-3 {
+            return None;
+        }
+        let shift_x = -rounded_x as i64;
+        let shift_y = -rounded_y as i64;
+
+        let phys_w = self.viewport.width * scale;
+        let phys_h = self.viewport.height * scale;
+        if !phys_w.is_finite() || !phys_h.is_finite() {
+            return None;
+        }
+        let width_f = phys_w.ceil();
+        let height_f = phys_h.ceil();
+        if width_f < 1.0
+            || height_f < 1.0
+            || width_f > MAX_FRAME_DIMENSION as f32
+            || height_f > MAX_FRAME_DIMENSION as f32
+        {
+            return None;
+        }
+        let width = width_f as u32;
+        let height = height_f as u32;
+        let pixel_count = (width as usize).checked_mul(height as usize)?;
+        if pixel_count > MAX_FRAME_PIXELS {
+            return None;
+        }
+
+        let tile_w = i64::from(SCROLL_TILE_WIDTH);
+        let tile_h = i64::from(SCROLL_TILE_HEIGHT);
+        let tx0 = shift_x.div_euclid(tile_w) as i32;
+        let tx1 = (shift_x + i64::from(width) - 1).div_euclid(tile_w) as i32;
+        let ty0 = shift_y.div_euclid(tile_h) as i32;
+        let ty1 = (shift_y + i64::from(height) - 1).div_euclid(tile_h) as i32;
+        if tx0 < 0 || ty0 < 0 {
+            return None;
+        }
+        let cols = (tx1 - tx0 + 1) as usize;
+        let rows = (ty1 - ty0 + 1) as usize;
+        let needed = cols.checked_mul(rows)?.checked_mul(SCROLL_TILE_BYTES)?;
+        if needed > SCROLL_TILE_CACHE_BUDGET {
+            return None;
+        }
+
+        self.scroll_tiles.prepare(TileCacheKey {
+            generation: self.display_list_generation,
+            viewport_width: self.viewport.width.to_bits(),
+            viewport_height: self.viewport.height.to_bits(),
+            scale_bits: scale.to_bits(),
+            zoom_bits: self.zoom.to_bits(),
+        });
+        let clear = self.clear_color();
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                if self.scroll_tiles.touch((tx, ty)) {
+                    continue;
+                }
+                let origin_x = (i64::from(tx) * tile_w) as u32;
+                let origin_y = (i64::from(ty) * tile_h) as u32;
+                let frame = self.rasterizer.render_region_pixels(
+                    &self.display_list,
+                    (origin_x, origin_y),
+                    (SCROLL_TILE_WIDTH, SCROLL_TILE_HEIGHT),
+                    Point::ZERO,
+                    scale,
+                    clear,
+                );
+                if frame.width != SCROLL_TILE_WIDTH
+                    || frame.height != SCROLL_TILE_HEIGHT
+                    || !frame.is_valid()
+                {
+                    return None;
+                }
+                self.scroll_tiles.insert((tx, ty), frame);
+            }
+        }
+
+        let byte_len = pixel_count.checked_mul(4)?;
+        let mut pixels: Vec<u8> = Vec::with_capacity(byte_len);
+        let tile_row_bytes = SCROLL_TILE_WIDTH as usize * 4;
+        for y in 0..height {
+            let content_y = shift_y + i64::from(y);
+            let ty = content_y.div_euclid(tile_h) as i32;
+            let ly = (content_y - i64::from(ty) * tile_h) as usize;
+            let mut x = 0u32;
+            while x < width {
+                let content_x = shift_x + i64::from(x);
+                let tx = content_x.div_euclid(tile_w) as i32;
+                let lx = (content_x - i64::from(tx) * tile_w) as usize;
+                let run = (SCROLL_TILE_WIDTH as usize - lx).min((width - x) as usize);
+                let frame = self.scroll_tiles.peek((tx, ty))?;
+                let start = ly * tile_row_bytes + lx * 4;
+                pixels.extend_from_slice(&frame.pixels[start..start + run * 4]);
+                x += run as u32;
+            }
+        }
+        if pixels.len() != byte_len {
+            return None;
+        }
+        Some(RenderedFrame::new(width, height, scale, pixels))
     }
 
     pub(crate) fn relayout_and_paint(&mut self) -> RenderedFrame {

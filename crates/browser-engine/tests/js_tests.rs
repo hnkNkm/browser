@@ -159,13 +159,18 @@ fn js_timeout_watchdog_stops_infinite_loop() {
     assert!(!engine.js_enabled_for_current());
     let frame = last_frame(&events).unwrap();
     assert!(frame.is_valid());
-    // The tab remains usable after a script watchdog abort.
+    // The tab remains usable after a script watchdog abort. The short page
+    // clamps the scroll at zero, so no new frame is needed.
     let scroll = engine.handle_command(UiToEngine::Scroll {
         tab_id: tab(),
         delta_x: 0.0,
         delta_y: 5.0,
     });
-    assert!(last_frame(&scroll).is_some());
+    assert!(
+        scroll.is_empty(),
+        "no-op scroll at the boundary must not emit a frame"
+    );
+    assert_eq!(engine.scroll().y, 0.0);
 }
 
 #[test]

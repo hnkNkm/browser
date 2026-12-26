@@ -49,6 +49,12 @@ pub const DEFAULT_GLYPH_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PATH_COORD: f32 = 1_000_000.0;
 const MAX_TRANSLATION: f32 = 1.0e8;
 const MAX_GLYPH_FONT_SIZE: f32 = 4096.0;
+/// Maximum mask padding (physical pixels) used to keep rounded clip coverage
+/// identical when rendering subregions/tiles.
+const MAX_CLIP_MASK_PAD: u32 = 128;
+/// Maximum pixels for a temporary scratch pixmap used to rasterize rounded
+/// shapes independently of the target region bounds (32 MiB RGBA).
+const MAX_SHAPE_SCRATCH_PIXELS: usize = 8 * 1024 * 1024;
 const MAX_DASH_SEGMENTS: usize = 4096;
 
 /// Counters describing rasterizer work and cache pressure.
@@ -117,6 +123,7 @@ pub struct Rasterizer {
     glyph_check_len: usize,
     images: ImageCache,
     scaled_images: ScaledImageCache,
+    scratch: Scratch,
     stats: RasterStats,
 }
 
@@ -160,6 +167,7 @@ impl Rasterizer {
             // Keep the derived scaled-image cache bounded relative to the
             // decoded-image budget so total image memory stays proportional.
             scaled_images: ScaledImageCache::new(image_cache_bytes / 2),
+            scratch: Scratch::default(),
             stats: RasterStats::default(),
         }
     }
@@ -285,6 +293,7 @@ impl Rasterizer {
         self.images.set_budget(image_budget);
         self.scaled_images.trim();
         self.text.trim_memory();
+        self.scratch = Scratch::default();
         self.stats.last_frame_bytes = 0;
     }
 
@@ -416,6 +425,59 @@ impl Rasterizer {
         )
     }
 
+    /// Render a physical-pixel sub-rectangle of the viewport.
+    ///
+    /// `origin` and `size` are in physical pixels. The returned frame is
+    /// `size` pixels and corresponds to physical pixels
+    /// `[origin.0, origin.0 + size.0) x [origin.1, origin.1 + size.1)` of the
+    /// full viewport rendered at `scroll` and `scale_factor` with the same
+    /// clear color. Used to render chrome overlay regions and incremental
+    /// scroll exposed strips without rasterizing the whole window.
+    ///
+    /// Invalid sizes return a valid zero-sized blank frame; an origin outside
+    /// the representable translation range returns a valid `size` frame filled
+    /// with `clear_color`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_region_pixels(
+        &mut self,
+        list: &DisplayList,
+        origin: (u32, u32),
+        size: (u32, u32),
+        scroll: Point,
+        scale_factor: f32,
+        clear_color: Color,
+    ) -> RenderedFrame {
+        let scale = sanitize_scale(scale_factor);
+        let (width, height) = size;
+        if width == 0 || height == 0 || width > MAX_FRAME_DIMENSION || height > MAX_FRAME_DIMENSION
+        {
+            return self.empty_frame(scale);
+        }
+        if (width as usize).saturating_mul(height as usize) > MAX_FRAME_PIXELS {
+            return self.empty_frame(scale);
+        }
+        let offset_x = origin.0 as f32;
+        let offset_y = origin.1 as f32;
+        if !offset_x.is_finite()
+            || !offset_y.is_finite()
+            || offset_x.abs() > MAX_TRANSLATION
+            || offset_y.abs() > MAX_TRANSLATION
+        {
+            return self.clear_frame(width, height, scale, clear_color);
+        }
+        self.render_region(
+            list,
+            width,
+            height,
+            offset_x,
+            offset_y,
+            scroll,
+            scale,
+            clear_color,
+            false,
+        )
+    }
+
     /// Render `list` and encode the result as PNG bytes (used by
     /// `--headless-render`).
     ///
@@ -479,7 +541,7 @@ impl Rasterizer {
         scale: f32,
         tile: bool,
     ) -> RenderedFrame {
-        let pixels = pixmap.take_demultiplied();
+        let pixels = demultiply_pixels(pixmap.take());
         let capacity = pixels.capacity();
         let frame = RenderedFrame::new(width, height, scale, pixels);
         self.stats.frames_rendered = self.stats.frames_rendered.saturating_add(1);
@@ -530,7 +592,7 @@ impl Rasterizer {
         let mut opacity_stack: Vec<f32> = Vec::new();
         let mut current_clip = ClipState::full(width, height);
         let mut clip_stack: Vec<ClipState> = Vec::new();
-        let mut scratch = Scratch::default();
+        let mut scratch = std::mem::take(&mut self.scratch);
 
         let mut stats = std::mem::take(&mut self.stats);
         for item in list.items() {
@@ -716,6 +778,7 @@ impl Rasterizer {
         }
         self.stats = stats;
         self.enforce_glyph_budget();
+        self.scratch = scratch;
         self.finish_frame(pixmap, width, height, scale, tile)
     }
 
@@ -1094,6 +1157,8 @@ impl MemoryUsage for Rasterizer {
             .saturating_add(self.scaled_images.estimated_bytes())
             .saturating_add(self.glyph_cache_bytes())
             .saturating_add(self.stats.last_frame_bytes)
+            .saturating_add(self.scratch.data.capacity())
+            .saturating_add(self.scratch.mask.capacity())
     }
 }
 
@@ -1229,17 +1294,21 @@ fn rect_coverage(rect: PhysicalRect, x: u32, y: u32) -> f32 {
 }
 
 struct ClipMask {
-    bounds: PixelRect,
+    x0: i32,
+    y0: i32,
+    width: u32,
+    height: u32,
     data: Vec<u8>,
 }
 
 impl ClipMask {
     fn alpha_at(&self, x: u32, y: u32) -> u8 {
-        if x < self.bounds.x0 || x >= self.bounds.x1 || y < self.bounds.y0 || y >= self.bounds.y1 {
+        let ix = i64::from(x) - i64::from(self.x0);
+        let iy = i64::from(y) - i64::from(self.y0);
+        if ix < 0 || iy < 0 || ix >= i64::from(self.width) || iy >= i64::from(self.height) {
             return 0;
         }
-        let width = self.bounds.width() as usize;
-        let index = (y - self.bounds.y0) as usize * width + (x - self.bounds.x0) as usize;
+        let index = iy as usize * self.width as usize + ix as usize;
         self.data.get(index).copied().unwrap_or(0)
     }
 }
@@ -1356,24 +1425,82 @@ fn build_path_clip(
     if bounds.is_empty() {
         return (ClipState::empty(), 0);
     }
-    let mask_width = bounds.width();
-    let mask_height = bounds.height();
+
+    // tiny-skia clips path edges to the mask rectangle when the path extends
+    // beyond it, which changes antialiasing coverage for curves even away from
+    // the clipped side. Pad the mask by the corner radius on sides where the
+    // clip path is cut by the current viewport so subregion/tile rendering
+    // matches a full-viewport render.
+    let pad = clip_mask_pad(radii, transform).min(MAX_CLIP_MASK_PAD);
+    let mut pad_left = 0u32;
+    let mut pad_right = 0u32;
+    let mut pad_top = 0u32;
+    let mut pad_bottom = 0u32;
+    if transformed.x < current.rect.x0 {
+        pad_left = pad;
+    }
+    if transformed.right() > current.rect.x1 {
+        pad_right = pad;
+    }
+    if transformed.y < current.rect.y0 {
+        pad_top = pad;
+    }
+    if transformed.bottom() > current.rect.y1 {
+        pad_bottom = pad;
+    }
+    let padded_width = bounds
+        .width()
+        .checked_add(pad_left)
+        .and_then(|value| value.checked_add(pad_right));
+    let padded_height = bounds
+        .height()
+        .checked_add(pad_top)
+        .and_then(|value| value.checked_add(pad_bottom));
+    let (mask_x0, mask_y0, mask_width, mask_height) = match (padded_width, padded_height) {
+        (Some(pw), Some(ph))
+            if pw > 0
+                && ph > 0
+                && pw <= MAX_FRAME_DIMENSION
+                && ph <= MAX_FRAME_DIMENSION
+                && (pw as usize).saturating_mul(ph as usize) <= MAX_FRAME_PIXELS =>
+        {
+            (
+                i64::from(bounds.x0) - i64::from(pad_left),
+                i64::from(bounds.y0) - i64::from(pad_top),
+                pw,
+                ph,
+            )
+        }
+        _ => (
+            i64::from(bounds.x0),
+            i64::from(bounds.y0),
+            bounds.width(),
+            bounds.height(),
+        ),
+    };
     let Some(mut mask) = Mask::new(mask_width, mask_height) else {
         return (ClipState::empty(), 0);
     };
     if let Some(clamped) = clamp_rect(rect) {
         if let Some(path) = rounded_rect_path(clamped, radii) {
-            let combined =
-                Affine2D::translate(-(bounds.x0 as f32), -(bounds.y0 as f32)) * transform;
+            let combined = Affine2D::translate(-(mask_x0 as f32), -(mask_y0 as f32)) * transform;
             mask.fill_path(&path, FillRule::Winding, true, to_skia_transform(combined));
         }
     }
     if let Some(parent) = current.mask.as_deref() {
         let row_width = mask_width as usize;
         for y in bounds.y0..bounds.y1 {
-            let row = (y - bounds.y0) as usize * row_width;
+            let local_y = i64::from(y) - mask_y0;
+            if local_y < 0 || local_y >= i64::from(mask_height) {
+                continue;
+            }
+            let row = local_y as usize * row_width;
             for x in bounds.x0..bounds.x1 {
-                let index = row + (x - bounds.x0) as usize;
+                let local_x = i64::from(x) - mask_x0;
+                if local_x < 0 || local_x >= i64::from(mask_width) {
+                    continue;
+                }
+                let index = row + local_x as usize;
                 let alpha = mask.data()[index];
                 if alpha != 0 {
                     let parent_alpha = parent.alpha_at(x, y);
@@ -1387,7 +1514,10 @@ fn build_path_clip(
         rect: current.rect,
         bounds,
         mask: Some(Arc::new(ClipMask {
-            bounds,
+            x0: mask_x0 as i32,
+            y0: mask_y0 as i32,
+            width: mask_width,
+            height: mask_height,
             data: mask.take(),
         })),
         rect_aligned: current.rect_aligned,
@@ -1464,9 +1594,27 @@ fn push_clip_state(
 #[derive(Default)]
 struct Scratch {
     data: Vec<u8>,
+    mask: Vec<u8>,
 }
 
 impl Scratch {
+    fn render_mask<R>(
+        &mut self,
+        width: u32,
+        height: u32,
+        draw: impl FnOnce(&mut Mask) -> R,
+    ) -> Option<R> {
+        let size = IntSize::from_wh(width, height)?;
+        let len = (width as usize).checked_mul(height as usize)?;
+        self.mask.clear();
+        self.mask.resize(len, 0);
+        let data = std::mem::take(&mut self.mask);
+        let mut mask = Mask::from_vec(data, size)?;
+        let result = draw(&mut mask);
+        self.mask = mask.take();
+        Some(result)
+    }
+
     fn render<R>(
         &mut self,
         width: u32,
@@ -1489,26 +1637,38 @@ impl Scratch {
     fn composite_onto(
         &self,
         pixmap: &mut Pixmap,
-        origin_x: u32,
-        origin_y: u32,
+        origin_x: i64,
+        origin_y: i64,
         width: u32,
         height: u32,
         clip: &ClipState,
     ) {
         let src_width = width as usize;
-        let src_height = height as usize;
-        let dst_width = pixmap.width() as usize;
-        let dst_height = pixmap.height() as usize;
+        let dst_width = i64::from(pixmap.width());
+        let dst_height = i64::from(pixmap.height());
+        let x0 = origin_x.max(0).max(i64::from(clip.bounds.x0));
+        let y0 = origin_y.max(0).max(i64::from(clip.bounds.y0));
+        let x1 = (origin_x + i64::from(width))
+            .min(dst_width)
+            .min(i64::from(clip.bounds.x1));
+        let y1 = (origin_y + i64::from(height))
+            .min(dst_height)
+            .min(i64::from(clip.bounds.y1));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         let dst_data = pixmap.data_mut();
-        for sy in 0..src_height {
-            let y = origin_y as usize + sy;
-            if y >= dst_height {
-                break;
+        let dst_width = dst_width as usize;
+        let dst_height = dst_height as usize;
+        for y in y0..y1 {
+            let sy = (y - origin_y) as usize;
+            if sy >= height as usize {
+                continue;
             }
-            for sx in 0..src_width {
-                let x = origin_x as usize + sx;
-                if x >= dst_width {
-                    break;
+            for x in x0..x1 {
+                let sx = (x - origin_x) as usize;
+                if sx >= src_width {
+                    continue;
                 }
                 let index = (sy * src_width + sx) * 4;
                 let alpha = self.data[index + 3];
@@ -1720,6 +1880,28 @@ fn scaled_entry_bytes(width: u32, height: u32) -> Option<usize> {
     )
 }
 
+/// Convert premultiplied RGBA8 pixels to straight RGBA8.
+///
+/// Matches `tiny_skia::Pixmap::take_demultiplied` rounding while skipping the
+/// floating-point division for fully transparent and fully opaque pixels,
+/// which dominate chrome overlays and opaque page frames.
+fn demultiply_pixels(mut pixels: Vec<u8>) -> Vec<u8> {
+    for pixel in pixels.chunks_exact_mut(4) {
+        let alpha = pixel[3];
+        if alpha == 0 {
+            pixel[0] = 0;
+            pixel[1] = 0;
+            pixel[2] = 0;
+        } else if alpha != 255 {
+            let a = f64::from(alpha) / 255.0;
+            for channel in &mut pixel[..3] {
+                *channel = (f64::from(*channel) / a + 0.5) as u8;
+            }
+        }
+    }
+    pixels
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_scaled_pixels(
     image: &ImageData,
@@ -1849,6 +2031,32 @@ fn clamp_rect(rect: Rect) -> Option<Rect> {
         return None;
     }
     Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+}
+
+/// Maximum corner radius in physical pixels after applying `transform`,
+/// used to pad rounded clip masks rendered into subregions.
+fn clip_mask_pad(radii: BorderRadii, transform: Affine2D) -> u32 {
+    let corners = [
+        radii.top_left,
+        radii.top_right,
+        radii.bottom_right,
+        radii.bottom_left,
+    ];
+    let mut max_x = 0.0f32;
+    let mut max_y = 0.0f32;
+    for corner in corners {
+        let sanitized = sanitize_radius(corner);
+        max_x = max_x.max(sanitized.x);
+        max_y = max_y.max(sanitized.y);
+    }
+    let x_scale = (transform.a * transform.a + transform.b * transform.b).sqrt();
+    let y_scale = (transform.c * transform.c + transform.d * transform.d).sqrt();
+    let physical = (max_x * x_scale).max(max_y * y_scale);
+    if physical.is_finite() && physical > 0.0 {
+        (physical.ceil() + 2.0).min(MAX_CLIP_MASK_PAD as f32) as u32
+    } else {
+        0
+    }
 }
 
 fn sanitize_radius(corner: CornerRadii) -> CornerRadii {
@@ -2172,6 +2380,14 @@ fn fill_logical_rect(
         return;
     }
 
+    if !radii.is_zero()
+        && fill_rounded_mask(
+            pixmap, scratch, clamped, radii, color, opacity, transform, clip,
+        )
+    {
+        return;
+    }
+
     let shape_physical = transform.transform_rect(clamped);
     if !shape_physical.x.is_finite()
         || !shape_physical.y.is_finite()
@@ -2186,7 +2402,15 @@ fn fill_logical_rect(
         shape_physical.right(),
         shape_physical.bottom(),
     );
-    if clip.full || (clip.mask.is_none() && clip.contains_physical_rect(shape_rect)) {
+    let pixmap_w = pixmap.width() as f32;
+    let pixmap_h = pixmap.height() as f32;
+    let shape_in_pixmap = shape_rect.x0 >= 0.0
+        && shape_rect.y0 >= 0.0
+        && shape_rect.x1 <= pixmap_w
+        && shape_rect.y1 <= pixmap_h;
+    if shape_in_pixmap
+        && (clip.full || (clip.mask.is_none() && clip.contains_physical_rect(shape_rect)))
+    {
         draw_shape_direct(pixmap, clamped, radii, &paint, transform);
         return;
     }
@@ -2199,16 +2423,214 @@ fn fill_logical_rect(
     if bbox.is_empty() {
         return;
     }
-    let shifted = Affine2D::translate(-(bbox.x0 as f32), -(bbox.y0 as f32)) * transform;
+    let (origin_x, origin_y, bbox_w, bbox_h) = (
+        i64::from(bbox.x0),
+        i64::from(bbox.y0),
+        bbox.width(),
+        bbox.height(),
+    );
+    let shifted = Affine2D::translate(-(origin_x as f32), -(origin_y as f32)) * transform;
     if scratch
-        .render(bbox.width(), bbox.height(), |scratch_pixmap| {
+        .render(bbox_w, bbox_h, |scratch_pixmap| {
             draw_shape_direct(scratch_pixmap, clamped, radii, &paint, shifted);
         })
         .is_none()
     {
         return;
     }
-    scratch.composite_onto(pixmap, bbox.x0, bbox.y0, bbox.width(), bbox.height(), clip);
+    scratch.composite_onto(pixmap, origin_x, origin_y, bbox_w, bbox_h, clip);
+}
+
+/// Fill a rounded rectangle through a mask covering its full transformed path
+/// bounds. Both full-frame and subregion renders then use identical mask
+/// geometry and blending, independent of the target pixmap bounds.
+#[allow(clippy::too_many_arguments)]
+fn fill_rounded_mask(
+    pixmap: &mut Pixmap,
+    scratch: &mut Scratch,
+    rect: Rect,
+    radii: BorderRadii,
+    color: Color,
+    opacity: f32,
+    transform: Affine2D,
+    clip: &ClipState,
+) -> bool {
+    let shape_physical = transform.transform_rect(rect);
+    if !shape_physical.x.is_finite()
+        || !shape_physical.y.is_finite()
+        || !shape_physical.right().is_finite()
+        || !shape_physical.bottom().is_finite()
+    {
+        return false;
+    }
+    let shape_rect = PhysicalRect::new(
+        shape_physical.x,
+        shape_physical.y,
+        shape_physical.right(),
+        shape_physical.bottom(),
+    );
+    let visible_x0 = i64::from(clip.bounds.x0).max(0);
+    let visible_y0 = i64::from(clip.bounds.y0).max(0);
+    let visible_x1 = i64::from(clip.bounds.x1).min(i64::from(pixmap.width()));
+    let visible_y1 = i64::from(clip.bounds.y1).min(i64::from(pixmap.height()));
+    if visible_x0 >= visible_x1 || visible_y0 >= visible_y1 {
+        return true;
+    }
+    let Some((origin_x, origin_y, width, height)) = rounded_mask_bounds(
+        shape_rect,
+        radii,
+        transform,
+        clip,
+        pixmap.width(),
+        pixmap.height(),
+    ) else {
+        return false;
+    };
+    let Some(path) = rounded_rect_path(rect, radii) else {
+        return false;
+    };
+    let shifted = Affine2D::translate(-(origin_x as f32), -(origin_y as f32)) * transform;
+    if scratch
+        .render_mask(width, height, |mask| {
+            mask.fill_path(&path, FillRule::Winding, true, to_skia_transform(shifted));
+        })
+        .is_none()
+    {
+        return false;
+    }
+    let effective_alpha = (f32::from(color.a) * opacity).round().clamp(0.0, 255.0) as u8;
+    if effective_alpha == 0 {
+        return true;
+    }
+    let dst_w = i64::from(pixmap.width());
+    let dst_h = i64::from(pixmap.height());
+    let x0 = origin_x.max(0).max(i64::from(clip.bounds.x0));
+    let y0 = origin_y.max(0).max(i64::from(clip.bounds.y0));
+    let x1 = (origin_x + i64::from(width))
+        .min(dst_w)
+        .min(i64::from(clip.bounds.x1));
+    let y1 = (origin_y + i64::from(height))
+        .min(dst_h)
+        .min(i64::from(clip.bounds.y1));
+    if x0 >= x1 || y0 >= y1 {
+        return true;
+    }
+    let mask_w = width as usize;
+    let dst_w_us = dst_w as usize;
+    let dst_h_us = dst_h as usize;
+    let data = pixmap.data_mut();
+    if clip.full && effective_alpha == 255 {
+        let r = u32::from(color.r);
+        let g = u32::from(color.g);
+        let b = u32::from(color.b);
+        for y in y0..y1 {
+            let sy = (y - origin_y) as usize;
+            let mask_row = &scratch.mask
+                [sy * mask_w + (x0 - origin_x) as usize..sy * mask_w + (x1 - origin_x) as usize];
+            let dst_start = (y as usize * dst_w_us + x0 as usize) * 4;
+            let dst_row = &mut data[dst_start..dst_start + (x1 - x0) as usize * 4];
+            for (dst_px, &coverage) in dst_row.chunks_exact_mut(4).zip(mask_row.iter()) {
+                match coverage {
+                    0 => {}
+                    255 => {
+                        dst_px[0] = color.r;
+                        dst_px[1] = color.g;
+                        dst_px[2] = color.b;
+                        dst_px[3] = 255;
+                    }
+                    c => {
+                        let cf = u32::from(c);
+                        let inv = 255 - cf;
+                        dst_px[0] = ((r * cf + u32::from(dst_px[0]) * inv + 127) / 255) as u8;
+                        dst_px[1] = ((g * cf + u32::from(dst_px[1]) * inv + 127) / 255) as u8;
+                        dst_px[2] = ((b * cf + u32::from(dst_px[2]) * inv + 127) / 255) as u8;
+                        dst_px[3] = ((255 * cf + u32::from(dst_px[3]) * inv + 127) / 255) as u8;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    let alpha_factor = f32::from(effective_alpha) / 255.0;
+    let r_pre = f32::from(color.r) * alpha_factor;
+    let g_pre = f32::from(color.g) * alpha_factor;
+    let b_pre = f32::from(color.b) * alpha_factor;
+    let src_alpha = f32::from(effective_alpha);
+    for y in y0..y1 {
+        let sy = (y - origin_y) as usize;
+        let row = sy * mask_w;
+        for x in x0..x1 {
+            let sx = (x - origin_x) as usize;
+            let coverage = scratch.mask[row + sx];
+            if coverage == 0 {
+                continue;
+            }
+            let clip_coverage = clip.coverage_at(x as u32, y as u32);
+            if clip_coverage <= 0.0 {
+                continue;
+            }
+            let factor = f32::from(coverage) / 255.0 * clip_coverage;
+            composite_premultiplied(
+                data, dst_w_us, dst_h_us, x as u32, y as u32, r_pre, g_pre, b_pre, src_alpha,
+                factor,
+            );
+        }
+    }
+    true
+}
+
+/// Mask bounds for a rounded shape, limited to the visible target area plus
+/// corner-radius padding so tile renders do not allocate masks spanning the
+/// whole shape while still keeping corner curves unclipped.
+fn rounded_mask_bounds(
+    shape_rect: PhysicalRect,
+    radii: BorderRadii,
+    transform: Affine2D,
+    clip: &ClipState,
+    pixmap_w: u32,
+    pixmap_h: u32,
+) -> Option<(i64, i64, u32, u32)> {
+    let shape_x0 = shape_rect.x0.floor();
+    let shape_y0 = shape_rect.y0.floor();
+    let shape_x1 = shape_rect.x1.ceil();
+    let shape_y1 = shape_rect.y1.ceil();
+    if !shape_x0.is_finite()
+        || !shape_y0.is_finite()
+        || !shape_x1.is_finite()
+        || !shape_y1.is_finite()
+        || shape_x0.abs() > 1.0e7
+        || shape_y0.abs() > 1.0e7
+        || shape_x1.abs() > 1.0e7
+        || shape_y1.abs() > 1.0e7
+    {
+        return None;
+    }
+    let visible_x0 = i64::from(clip.bounds.x0).max(0);
+    let visible_y0 = i64::from(clip.bounds.y0).max(0);
+    let visible_x1 = i64::from(clip.bounds.x1).min(i64::from(pixmap_w));
+    let visible_y1 = i64::from(clip.bounds.y1).min(i64::from(pixmap_h));
+    if visible_x0 >= visible_x1 || visible_y0 >= visible_y1 {
+        return None;
+    }
+    let pad = i64::from(clip_mask_pad(radii, transform));
+    let x0 = (visible_x0 - pad).max(shape_x0 as i64);
+    let y0 = (visible_y0 - pad).max(shape_y0 as i64);
+    let x1 = (visible_x1 + pad).min(shape_x1 as i64);
+    let y1 = (visible_y1 + pad).min(shape_y1 as i64);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let width = x1 - x0;
+    let height = y1 - y0;
+    if width > i64::from(MAX_FRAME_DIMENSION) || height > i64::from(MAX_FRAME_DIMENSION) {
+        return None;
+    }
+    let width = width as u32;
+    let height = height as u32;
+    if (width as usize).saturating_mul(height as usize) > MAX_SHAPE_SCRATCH_PIXELS {
+        return None;
+    }
+    Some((x0, y0, width, height))
 }
 
 fn sanitize_width(width: f32) -> f32 {

@@ -1,5 +1,5 @@
 //! Software frame composition: page frame + chrome overlay into a straight
-//! RGBA8 window buffer, plus the softbuffer `0RGB` pixel conversion.
+//! RGBA8 window buffer or directly into softbuffer's `0RGB` `u32` buffer.
 
 use browser_common::{Color, Rect, RenderedFrame, Size};
 
@@ -12,6 +12,40 @@ const MAX_WINDOW_PIXELS: usize = 64 * 1024 * 1024;
 /// (bits 16-23 red, 8-15 green, 0-7 blue).
 pub fn rgba_to_u32(r: u8, g: u8, b: u8) -> u32 {
     (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+}
+
+/// A rendered chrome overlay region in physical pixels.
+///
+/// `pixels` holds straight RGBA8 pixels (`width * height * 4` bytes). The app
+/// renders only occupied chrome regions (top bars, panels, status) and caches
+/// them across page scrolls instead of rasterizing a full-window transparent
+/// overlay every frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayRegion {
+    /// Left edge in physical window pixels.
+    pub x: u32,
+    /// Top edge in physical window pixels.
+    pub y: u32,
+    /// Region width in physical pixels.
+    pub width: u32,
+    /// Region height in physical pixels.
+    pub height: u32,
+    /// Straight RGBA8 pixels, row-major.
+    pub pixels: Vec<u8>,
+}
+
+impl OverlayRegion {
+    /// Number of bytes a valid region of `width * height` pixels requires.
+    pub fn byte_len(width: u32, height: u32) -> usize {
+        (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4)
+    }
+
+    /// Whether `pixels` matches the region dimensions.
+    pub fn is_valid(&self) -> bool {
+        self.pixels.len() == Self::byte_len(self.width, self.height)
+    }
 }
 
 /// Physical frame dimensions for a logical window size and scale factor.
@@ -55,6 +89,7 @@ pub fn physical_size(window_logical: Size, scale: f32) -> Option<(u32, u32)> {
 ///   frame) is alpha-blended at `(0, 0)` over the result.
 ///
 /// Returns an empty vector for invalid sizes or scales.
+#[allow(dead_code)]
 pub fn compose_frame(
     window_logical: Size,
     scale: f32,
@@ -94,6 +129,160 @@ pub fn compose_frame(
     out
 }
 
+/// Composite the page frame and cached chrome overlay regions directly into
+/// softbuffer's `0RGB` `u32` buffer.
+///
+/// `out` must have exactly `ceil(window_logical * scale)` physical pixels.
+/// The buffer starts filled with opaque `base_bg` only where the page frame
+/// does not cover it; opaque page pixels are copied with a fast row path and
+/// only non-transparent overlay pixels are alpha-blended. Returns `false`
+/// when the window geometry is invalid or `out` has the wrong length.
+pub fn compose_into_u32(
+    out: &mut [u32],
+    window_logical: Size,
+    scale: f32,
+    page_rect: Rect,
+    page_frame: Option<&RenderedFrame>,
+    overlay: &[OverlayRegion],
+    base_bg: Color,
+) -> bool {
+    let Some((width, height)) = physical_size(window_logical, scale) else {
+        return false;
+    };
+    if (width as usize).checked_mul(height as usize) != Some(out.len()) {
+        return false;
+    }
+    let bg = rgba_to_u32(base_bg.r, base_bg.g, base_bg.b);
+    let stride = width as usize;
+
+    let page_blit = page_frame.and_then(|frame| {
+        if frame.width == 0 || frame.height == 0 || !frame.is_valid() {
+            return None;
+        }
+        let ox = scaled_offset(page_rect.x, scale);
+        let oy = scaled_offset(page_rect.y, scale);
+        clipped_blit(width, height, frame.width, frame.height, ox, oy).map(|blit| (blit, frame))
+    });
+
+    match page_blit {
+        Some((blit, frame)) => {
+            // Fill only the area the page frame does not overwrite.
+            for (row_index, row) in out.chunks_exact_mut(stride).enumerate() {
+                if row_index < blit.dst_y0 || row_index >= blit.dst_y1 {
+                    row.fill(bg);
+                } else {
+                    if blit.dst_x0 > 0 {
+                        row[..blit.dst_x0].fill(bg);
+                    }
+                    if blit.dst_x1 < stride {
+                        row[blit.dst_x1..].fill(bg);
+                    }
+                }
+            }
+            let src_stride = frame.width as usize;
+            let copy_w = blit.dst_x1 - blit.dst_x0;
+            for dst_y in blit.dst_y0..blit.dst_y1 {
+                let src_y = blit.src_y0 + (dst_y - blit.dst_y0);
+                let src_row = &frame.pixels[src_y * src_stride * 4..(src_y + 1) * src_stride * 4];
+                let src_start = blit.src_x0 * 4;
+                let src_span = &src_row[src_start..src_start + copy_w * 4];
+                let dst_row = &mut out[dst_y * stride + blit.dst_x0..dst_y * stride + blit.dst_x1];
+                for (dst_px, src) in dst_row.iter_mut().zip(src_span.chunks_exact(4)) {
+                    match src[3] {
+                        255 => *dst_px = rgba_to_u32(src[0], src[1], src[2]),
+                        0 => {}
+                        alpha => *dst_px = blend_u32(*dst_px, src[0], src[1], src[2], alpha),
+                    }
+                }
+            }
+        }
+        None => out.fill(bg),
+    }
+
+    for region in overlay {
+        blend_overlay_region(out, width, height, region);
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+struct Blit {
+    dst_x0: usize,
+    dst_y0: usize,
+    dst_x1: usize,
+    dst_y1: usize,
+    src_x0: usize,
+    src_y0: usize,
+}
+
+fn clipped_blit(dst_w: u32, dst_h: u32, src_w: u32, src_h: u32, ox: i64, oy: i64) -> Option<Blit> {
+    let dst_w_i = i64::from(dst_w);
+    let dst_h_i = i64::from(dst_h);
+    let src_w_i = i64::from(src_w);
+    let src_h_i = i64::from(src_h);
+    let src_x0 = if ox < 0 { -ox } else { 0 };
+    let src_x1 = (dst_w_i - ox).min(src_w_i).max(0);
+    let src_y0 = if oy < 0 { -oy } else { 0 };
+    let src_y1 = (dst_h_i - oy).min(src_h_i).max(0);
+    if src_x0 >= src_x1 || src_y0 >= src_y1 {
+        return None;
+    }
+    let dst_x0 = ox + src_x0;
+    let dst_y0 = oy + src_y0;
+    if dst_x0 < 0 || dst_y0 < 0 {
+        return None;
+    }
+    let width = src_x1 - src_x0;
+    let height = src_y1 - src_y0;
+    Some(Blit {
+        dst_x0: dst_x0 as usize,
+        dst_y0: dst_y0 as usize,
+        dst_x1: (dst_x0 + width) as usize,
+        dst_y1: (dst_y0 + height) as usize,
+        src_x0: src_x0 as usize,
+        src_y0: src_y0 as usize,
+    })
+}
+
+fn blend_overlay_region(out: &mut [u32], width: u32, height: u32, region: &OverlayRegion) {
+    if region.width == 0 || region.height == 0 || !region.is_valid() {
+        return;
+    }
+    let x0 = region.x as usize;
+    let y0 = region.y as usize;
+    let dst_w = width as usize;
+    let dst_h = height as usize;
+    if x0 >= dst_w || y0 >= dst_h {
+        return;
+    }
+    let region_w = region.width as usize;
+    let copy_w = region_w.min(dst_w - x0);
+    let copy_h = (region.height as usize).min(dst_h - y0);
+    for row in 0..copy_h {
+        let src_start = row * region_w * 4;
+        let dst_start = (y0 + row) * dst_w + x0;
+        let src_row = &region.pixels[src_start..src_start + copy_w * 4];
+        let dst_row = &mut out[dst_start..dst_start + copy_w];
+        for (dst_px, src) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+            match src[3] {
+                0 => {}
+                255 => *dst_px = rgba_to_u32(src[0], src[1], src[2]),
+                alpha => *dst_px = blend_u32(*dst_px, src[0], src[1], src[2], alpha),
+            }
+        }
+    }
+}
+
+fn blend_u32(dst: u32, r: u8, g: u8, b: u8, alpha: u8) -> u32 {
+    let sa = u32::from(alpha);
+    let inv = 255 - sa;
+    let blend = |src: u8, dst: u32| -> u32 { (u32::from(src) * sa + dst * inv + 127) / 255 };
+    let dr = (dst >> 16) & 0xff;
+    let dg = (dst >> 8) & 0xff;
+    let db = dst & 0xff;
+    (blend(r, dr) << 16) | (blend(g, dg) << 8) | blend(b, db)
+}
+
 fn scaled_offset(value: f32, scale: f32) -> i64 {
     let scaled = f64::from(value) * f64::from(scale);
     if !scaled.is_finite() {
@@ -102,6 +291,7 @@ fn scaled_offset(value: f32, scale: f32) -> i64 {
     scaled.round().clamp(-1.0e9, 1.0e9) as i64
 }
 
+#[allow(dead_code)]
 fn blit(dst: &mut [u8], dst_w: u32, dst_h: u32, src: &RenderedFrame, ox: i64, oy: i64) {
     let dst_w_i = i64::from(dst_w);
     let dst_h_i = i64::from(dst_h);
@@ -149,6 +339,7 @@ fn blit(dst: &mut [u8], dst_w: u32, dst_h: u32, src: &RenderedFrame, ox: i64, oy
 /// Straight-alpha source-over blend of an RGBA pixel onto an opaque RGBA
 /// destination. Uses integer rounding matching [`Color::blend_over`] on an
 /// opaque backdrop.
+#[allow(dead_code)]
 fn blend_pixel(dst: &mut [u8], src: &[u8]) {
     let alpha = src[3];
     if alpha == 0 {
@@ -188,6 +379,97 @@ mod tests {
     fn pixel(buf: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
         let idx = ((y * width + x) * 4) as usize;
         [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+    }
+
+    fn overlay_region_from_frame(frame: &RenderedFrame) -> OverlayRegion {
+        OverlayRegion {
+            x: 0,
+            y: 0,
+            width: frame.width,
+            height: frame.height,
+            pixels: frame.pixels.clone(),
+        }
+    }
+
+    #[test]
+    fn compose_into_u32_matches_compose_frame() {
+        let page = solid_frame(3, 3, Color::rgb(255, 0, 0));
+        let mut overlay = solid_frame(4, 4, Color::TRANSPARENT);
+        overlay.pixels[0..4].copy_from_slice(&[0, 0, 0, 128]);
+        overlay.pixels[15 * 4..16 * 4].copy_from_slice(&[0, 0, 255, 255]);
+        overlay.pixels[5 * 4..6 * 4].copy_from_slice(&[10, 200, 30, 64]);
+        let region = overlay_region_from_frame(&overlay);
+        let base = Color::rgb(20, 30, 40);
+        let logical = Size::new(4.0, 4.0);
+        let rect = Rect::new(1.0, 1.0, 3.0, 3.0);
+        let reference = compose_frame(logical, 1.0, rect, Some(&page), Some(&overlay), base);
+        let mut out = vec![0u32; 16];
+        assert!(compose_into_u32(
+            &mut out,
+            logical,
+            1.0,
+            rect,
+            Some(&page),
+            &[region],
+            base,
+        ));
+        for (index, px) in reference.chunks_exact(4).enumerate() {
+            let expected = rgba_to_u32(px[0], px[1], px[2]);
+            assert_eq!(out[index], expected, "pixel {index}");
+        }
+    }
+
+    #[test]
+    fn compose_into_u32_rejects_mismatched_buffers() {
+        let mut out = vec![0u32; 3];
+        assert!(!compose_into_u32(
+            &mut out,
+            Size::new(2.0, 2.0),
+            1.0,
+            Rect::ZERO,
+            None,
+            &[],
+            Color::WHITE,
+        ));
+        assert!(!compose_into_u32(
+            &mut out,
+            Size::ZERO,
+            1.0,
+            Rect::ZERO,
+            None,
+            &[],
+            Color::WHITE,
+        ));
+    }
+
+    #[test]
+    fn compose_into_u32_handles_overlay_regions_and_offsets() {
+        let page = solid_frame(2, 2, Color::rgb(10, 20, 30));
+        let patch = OverlayRegion {
+            x: 2,
+            y: 1,
+            width: 2,
+            height: 1,
+            pixels: vec![0, 0, 0, 0, 255, 0, 0, 255],
+        };
+        let mut out = vec![0u32; 4 * 4];
+        assert!(compose_into_u32(
+            &mut out,
+            Size::new(4.0, 4.0),
+            1.0,
+            Rect::new(-1.0, -1.0, 2.0, 2.0),
+            Some(&page),
+            &[patch],
+            Color::rgb(1, 2, 3),
+        ));
+        // Page offset (-1,-1) with a 2x2 frame: only (0,0) is visible.
+        assert_eq!(out[0], rgba_to_u32(10, 20, 30));
+        // Background elsewhere.
+        assert_eq!(out[1], rgba_to_u32(1, 2, 3));
+        // Transparent patch pixel leaves the background unchanged; opaque
+        // patch pixel replaces it.
+        assert_eq!(out[4 + 2], rgba_to_u32(1, 2, 3));
+        assert_eq!(out[4 + 3], rgba_to_u32(255, 0, 0));
     }
 
     #[test]

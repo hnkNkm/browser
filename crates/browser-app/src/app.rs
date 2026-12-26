@@ -35,12 +35,12 @@ use winit::event::{
     ElementState, Ime, KeyEvent as WinitKeyEvent, Modifiers as WinitModifiers,
     MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent,
 };
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, PhysicalKey};
 use winit::window::{CursorIcon as WinitCursorIcon, Theme as WinitTheme, Window, WindowId};
 
 use crate::cli::Cli;
-use crate::compose::{compose_frame, physical_size, rgba_to_u32};
+use crate::compose::{OverlayRegion, compose_into_u32, physical_size};
 use crate::session::about_blank_url;
 use crate::tabs::{TabManager, TabSlot, sanitize_zoom, zoom_in, zoom_out, zoom_reset};
 
@@ -61,13 +61,22 @@ const ACTIVE_POLL_MS: u64 = 16;
 /// Poll interval when only suspended tabs remain.
 const IDLE_POLL_MS: u64 = 100;
 
+/// Event sent from tab worker threads to wake the winit event loop when
+/// engine events are ready.
+#[derive(Debug, Clone, Copy)]
+enum AppEvent {
+    Wake,
+}
+
 /// Launch the GUI event loop. Errors (e.g. no display server) are returned
 /// instead of panicking.
 pub fn run(cli: Cli) -> anyhow::Result<()> {
-    let event_loop = EventLoop::new()
+    let event_loop = EventLoop::<AppEvent>::with_user_event()
+        .build()
         .map_err(|error| anyhow!("failed to initialize the windowing event loop: {error}"))?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App::new(cli)?;
+    app.wake_proxy = Arc::new(Mutex::new(Some(event_loop.create_proxy())));
     event_loop
         .run_app(&mut app)
         .map_err(|error| anyhow!("event loop error: {error}"))?;
@@ -91,6 +100,104 @@ fn page_viewport_size(page_rect: Rect) -> Size {
         page_rect.width.ceil().clamp(1.0, 16_384.0),
         page_rect.height.ceil().clamp(1.0, 16_384.0),
     )
+}
+
+fn expand_rect(rect: Rect, pad: f32) -> Rect {
+    Rect::new(
+        rect.x - pad,
+        rect.y - pad,
+        rect.width + pad * 2.0,
+        rect.height + pad * 2.0,
+    )
+}
+
+/// Logical rectangles of the chrome areas that can paint pixels. Overlapping
+/// candidates are partitioned into disjoint regions during cache build.
+fn chrome_candidate_rects(ui: &BrowserUi, logical: Size) -> Vec<Rect> {
+    let layout = ui.layout();
+    let mut rects = Vec::with_capacity(5);
+    let top_bottom = layout.tab_bar.bottom().max(layout.nav_bar.bottom());
+    if top_bottom > 0.0 && logical.width > 0.0 {
+        rects.push(Rect::new(
+            0.0,
+            0.0,
+            logical.width,
+            top_bottom.min(logical.height),
+        ));
+    }
+    if let Some(find_bar) = layout.find_bar {
+        rects.push(find_bar);
+    }
+    if let Some(suggestions) = &layout.suggestions {
+        rects.push(expand_rect(suggestions.rect, CHROME_PANEL_SHADOW_PAD));
+    }
+    if let Some(panel) = &layout.panel {
+        rects.push(expand_rect(panel.rect, CHROME_PANEL_SHADOW_PAD));
+    }
+    if let Some(status) = layout.status {
+        rects.push(expand_rect(status, 2.0));
+    }
+    rects
+}
+
+fn physical_rect(rect: Rect, scale: f32, width: u32, height: u32) -> Option<PhysicalRect> {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return None;
+    }
+    let x0 = (rect.x * scale).floor().clamp(0.0, width as f32) as u32;
+    let y0 = (rect.y * scale).floor().clamp(0.0, height as f32) as u32;
+    let x1 = (rect.right() * scale).ceil().clamp(0.0, width as f32) as u32;
+    let y1 = (rect.bottom() * scale).ceil().clamp(0.0, height as f32) as u32;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(PhysicalRect { x0, y0, x1, y1 })
+}
+
+fn subtract_rect(piece: PhysicalRect, cut: PhysicalRect) -> Vec<PhysicalRect> {
+    if piece.x1 <= cut.x0 || cut.x1 <= piece.x0 || piece.y1 <= cut.y0 || cut.y1 <= piece.y0 {
+        return vec![piece];
+    }
+    let mut out = Vec::with_capacity(4);
+    if piece.y0 < cut.y0 {
+        out.push(PhysicalRect {
+            y1: cut.y0,
+            ..piece
+        });
+    }
+    if piece.y1 > cut.y1 {
+        out.push(PhysicalRect {
+            y0: cut.y1,
+            ..piece
+        });
+    }
+    let mid_y0 = piece.y0.max(cut.y0);
+    let mid_y1 = piece.y1.min(cut.y1);
+    if mid_y0 < mid_y1 {
+        if piece.x0 < cut.x0 {
+            out.push(PhysicalRect {
+                x1: cut.x0,
+                y0: mid_y0,
+                y1: mid_y1,
+                ..piece
+            });
+        }
+        if piece.x1 > cut.x1 {
+            out.push(PhysicalRect {
+                x0: cut.x1,
+                y0: mid_y0,
+                y1: mid_y1,
+                ..piece
+            });
+        }
+    }
+    out
 }
 
 fn resolve_theme(config: &Config) -> Theme {
@@ -246,6 +353,65 @@ fn download_display_name(file_path: &Path, url: &Url) -> String {
         .unwrap_or_else(|| "download".to_string())
 }
 
+/// Padding around floating chrome panels to include their drop shadow.
+const CHROME_PANEL_SHADOW_PAD: f32 = 12.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PhysicalRect {
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+}
+
+/// Cached rasterized chrome overlay split into disjoint physical-pixel
+/// regions covering the top bars, find bar, panels and status overlay.
+#[derive(Default)]
+struct ChromeOverlayCache {
+    regions: Vec<OverlayRegion>,
+    dirty: bool,
+    logical_size: Size,
+    scale_factor: f32,
+    theme: Option<Theme>,
+}
+
+/// Accumulates wheel scroll deltas for the active tab so a burst of wheel
+/// events within one event-loop iteration produces a single engine command.
+#[derive(Default)]
+struct ScrollAccumulator {
+    tab_id: Option<TabId>,
+    delta_x: f32,
+    delta_y: f32,
+}
+
+impl ScrollAccumulator {
+    fn push(&mut self, tab_id: TabId, delta_x: f32, delta_y: f32) {
+        if !delta_x.is_finite() || !delta_y.is_finite() {
+            return;
+        }
+        if self.tab_id != Some(tab_id) {
+            self.tab_id = Some(tab_id);
+            self.delta_x = 0.0;
+            self.delta_y = 0.0;
+        }
+        self.delta_x += delta_x;
+        self.delta_y += delta_y;
+    }
+
+    fn take(&mut self) -> Option<(TabId, f32, f32)> {
+        let tab_id = self.tab_id.take()?;
+        let delta_x = std::mem::take(&mut self.delta_x);
+        let delta_y = std::mem::take(&mut self.delta_y);
+        if delta_x == 0.0 && delta_y == 0.0 {
+            return None;
+        }
+        if !delta_x.is_finite() || !delta_y.is_finite() {
+            return None;
+        }
+        Some((tab_id, delta_x, delta_y))
+    }
+}
+
 struct App {
     cli: Cli,
     config: Config,
@@ -258,12 +424,15 @@ struct App {
     ui_state: UiState,
     chrome_rasterizer: Rasterizer,
     chrome_dl: DisplayList,
+    chrome_cache: ChromeOverlayCache,
+    pending_scroll: ScrollAccumulator,
     tabs: TabManager,
     next_image_id: u64,
 
     window: Option<Arc<Window>>,
     context: Option<SoftContext<Arc<Window>>>,
     surface: Option<Surface<Arc<Window>, Arc<Window>>>,
+    surface_size: Option<(u32, u32)>,
     initialized: bool,
     logical_size: Size,
     scale_factor: f32,
@@ -286,6 +455,8 @@ struct App {
     session_dirty: bool,
     session_changed_at: Instant,
     quit: bool,
+    wake_proxy: Arc<Mutex<Option<EventLoopProxy<AppEvent>>>>,
+    registered_wakes: HashSet<TabId>,
 }
 
 impl App {
@@ -384,11 +555,17 @@ impl App {
             ui_state: UiState::new(),
             chrome_rasterizer,
             chrome_dl: DisplayList::new(),
+            chrome_cache: ChromeOverlayCache {
+                dirty: true,
+                ..ChromeOverlayCache::default()
+            },
+            pending_scroll: ScrollAccumulator::default(),
             tabs,
             next_image_id: 1,
             window: None,
             context: None,
             surface: None,
+            surface_size: None,
             initialized: false,
             logical_size: Size::ZERO,
             scale_factor: 1.0,
@@ -408,7 +585,42 @@ impl App {
             session_dirty: false,
             session_changed_at: now,
             quit: false,
+            wake_proxy: Arc::new(Mutex::new(None)),
+            registered_wakes: HashSet::new(),
         })
+    }
+
+    /// Register the event-loop wake callback on any worker that does not have
+    /// one yet, so completed frames are drained without waiting for the poll
+    /// timer.
+    fn register_worker_wakes(&mut self) {
+        self.registered_wakes.retain(|id| {
+            self.tabs
+                .slots
+                .iter()
+                .any(|slot| slot.id == *id && slot.worker.is_some())
+        });
+        let proxy = self
+            .wake_proxy
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        let Some(proxy) = proxy else {
+            return;
+        };
+        for slot in &self.tabs.slots {
+            let Some(worker) = &slot.worker else {
+                continue;
+            };
+            if self.registered_wakes.contains(&slot.id) {
+                continue;
+            }
+            let proxy = proxy.clone();
+            worker.set_wake(move || {
+                let _ = proxy.send_event(AppEvent::Wake);
+            });
+            self.registered_wakes.insert(slot.id);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -423,6 +635,93 @@ impl App {
             self.chrome_rasterizer.text_engine_mut(),
         );
         self.chrome_dl = display_list;
+        self.chrome_cache.dirty = true;
+    }
+
+    /// Rasterize occupied chrome regions if the chrome display list, window
+    /// size, scale or theme changed since the cached overlay was built.
+    fn ensure_chrome_cache(&mut self, logical: Size, scale: f32) {
+        let theme = self.ui.theme();
+        let cache = &self.chrome_cache;
+        if !cache.dirty
+            && cache.logical_size == logical
+            && (cache.scale_factor - scale).abs() <= 1.0e-6
+            && cache.theme == Some(theme)
+            && cache.regions.iter().all(OverlayRegion::is_valid)
+        {
+            return;
+        }
+        let Some((window_w, window_h)) = physical_size(logical, scale) else {
+            self.chrome_cache.regions.clear();
+            self.chrome_cache.dirty = false;
+            self.chrome_cache.logical_size = logical;
+            self.chrome_cache.scale_factor = scale;
+            self.chrome_cache.theme = Some(theme);
+            return;
+        };
+        let mut regions = Vec::new();
+        let mut covered: Vec<PhysicalRect> = Vec::new();
+        for candidate in chrome_candidate_rects(&self.ui, logical) {
+            let Some(candidate) = physical_rect(candidate, scale, window_w, window_h) else {
+                continue;
+            };
+            let mut pieces = vec![candidate];
+            for cut in &covered {
+                let mut next = Vec::new();
+                for piece in pieces {
+                    next.extend(subtract_rect(piece, *cut));
+                }
+                pieces = next;
+                if pieces.is_empty() {
+                    break;
+                }
+            }
+            for piece in pieces {
+                let width = piece.x1 - piece.x0;
+                let height = piece.y1 - piece.y0;
+                let frame = self.chrome_rasterizer.render_region_pixels(
+                    &self.chrome_dl,
+                    (piece.x0, piece.y0),
+                    (width, height),
+                    Point::ZERO,
+                    scale,
+                    Color::TRANSPARENT,
+                );
+                if frame.width == 0 || frame.height == 0 || !frame.is_valid() {
+                    continue;
+                }
+                regions.push(OverlayRegion {
+                    x: piece.x0,
+                    y: piece.y0,
+                    width: frame.width,
+                    height: frame.height,
+                    pixels: frame.pixels,
+                });
+            }
+            covered.push(candidate);
+        }
+        self.chrome_cache = ChromeOverlayCache {
+            regions,
+            dirty: false,
+            logical_size: logical,
+            scale_factor: scale,
+            theme: Some(theme),
+        };
+    }
+
+    fn flush_pending_scroll(&mut self) {
+        let Some((tab_id, delta_x, delta_y)) = self.pending_scroll.take() else {
+            return;
+        };
+        if let Some(idx) = self.tabs.index_of(tab_id) {
+            if let Some(slot) = self.tabs.slots.get(idx) {
+                let _ = slot.send(UiToEngine::Scroll {
+                    tab_id,
+                    delta_x,
+                    delta_y,
+                });
+            }
+        }
     }
 
     fn request_redraw(&self) {
@@ -1146,6 +1445,7 @@ impl App {
         if actions.is_empty() {
             return;
         }
+        self.flush_pending_scroll();
         for action in actions {
             self.handle_action(event_loop, action);
             if self.quit {
@@ -1774,6 +2074,8 @@ impl App {
 
     fn drain_worker_events(&mut self) {
         let mut events: Vec<EngineToUi> = Vec::new();
+        let mut frame_slots: HashMap<TabId, usize> = HashMap::new();
+        let mut full = false;
         for slot in &self.tabs.slots {
             let Some(worker) = &slot.worker else {
                 continue;
@@ -1781,21 +2083,34 @@ impl App {
             for _ in 0..64 {
                 match worker.events.try_recv() {
                     Ok(event) => {
-                        events.push(event);
+                        if let EngineToUi::FrameReady { tab_id, .. } = &event {
+                            let tab_id = *tab_id;
+                            if let Some(&index) = frame_slots.get(&tab_id) {
+                                // Retain only the newest queued frame per tab.
+                                events[index] = event;
+                            } else {
+                                frame_slots.insert(tab_id, events.len());
+                                events.push(event);
+                            }
+                        } else {
+                            events.push(event);
+                        }
                         if events.len() >= 1024 {
+                            full = true;
                             break;
                         }
                     }
                     Err(_) => break,
                 }
             }
-            if events.len() >= 1024 {
+            if full {
                 break;
             }
         }
         for event in events {
             self.handle_engine_event(event);
         }
+        self.register_worker_wakes();
     }
 
     // ------------------------------------------------------------------
@@ -1806,6 +2121,7 @@ impl App {
         if size.width == 0 || size.height == 0 {
             return;
         }
+        self.flush_pending_scroll();
         let logical = size.to_logical::<f32>(f64::from(self.scale_factor));
         self.logical_size = Size::new(logical.width.max(1.0), logical.height.max(1.0));
         self.recompute_page_geometry(true);
@@ -1813,6 +2129,7 @@ impl App {
     }
 
     fn handle_scale_change(&mut self, new_scale: f64) {
+        self.flush_pending_scroll();
         self.scale_factor = sanitize_scale(new_scale as f32);
         if let Some(window) = &self.window {
             let physical = window.inner_size();
@@ -1867,11 +2184,9 @@ impl App {
             MouseScrollDelta::LineDelta(x, y) => (-x * 40.0, -y * 40.0),
             MouseScrollDelta::PixelDelta(position) => (-position.x as f32, -position.y as f32),
         };
-        self.send_active(|tab_id| UiToEngine::Scroll {
-            tab_id,
-            delta_x,
-            delta_y,
-        });
+        if let Some(slot) = self.tabs.slots.get(self.tabs.active) {
+            self.pending_scroll.push(slot.id, delta_x, delta_y);
+        }
     }
 
     fn handle_mouse_input(
@@ -1883,6 +2198,7 @@ impl App {
         let Some(point) = self.cursor_pos else {
             return;
         };
+        self.flush_pending_scroll();
         let button_common = map_mouse_button(button);
         let page_rect = self.page_rect;
         let page_hit = page_rect.contains(point) && !self.overlay_blocking();
@@ -1942,6 +2258,7 @@ impl App {
         if event.state != ElementState::Pressed {
             return;
         }
+        self.flush_pending_scroll();
         let code = physical_code_string(&event.physical_key);
         let key = logical_key_string(&event.logical_key);
         let text = event
@@ -2064,41 +2381,20 @@ impl App {
         let Some((pw, ph)) = physical_size(logical, scale) else {
             return;
         };
-        let overlay = self.chrome_rasterizer.render(
-            &self.chrome_dl,
-            logical,
-            Point::ZERO,
-            scale,
-            Color::TRANSPARENT,
-        );
+        self.ensure_chrome_cache(logical, scale);
         let base_bg = Palette::for_theme(self.ui.theme()).nav_bg;
-        let composed = {
-            let page_frame = self
-                .tabs
-                .slots
-                .get(self.tabs.active)
-                .and_then(|slot| slot.frame.as_ref());
-            compose_frame(
-                logical,
-                scale,
-                self.page_rect,
-                page_frame,
-                Some(&overlay),
-                base_bg,
-            )
-        };
-        if composed.len() != pw as usize * ph as usize * 4 {
-            return;
-        }
         let (Some(nw), Some(nh)) = (NonZeroU32::new(pw), NonZeroU32::new(ph)) else {
             return;
         };
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
-        if let Err(error) = surface.resize(nw, nh) {
-            debug!(%error, "softbuffer surface resize failed");
-            return;
+        if self.surface_size != Some((pw, ph)) {
+            if let Err(error) = surface.resize(nw, nh) {
+                debug!(%error, "softbuffer surface resize failed");
+                return;
+            }
+            self.surface_size = Some((pw, ph));
         }
         let mut buffer = match surface.buffer_mut() {
             Ok(buffer) => buffer,
@@ -2107,11 +2403,21 @@ impl App {
                 return;
             }
         };
-        {
-            let pixels: &mut [u32] = &mut buffer;
-            for (out, px) in pixels.iter_mut().zip(composed.chunks_exact(4)) {
-                *out = rgba_to_u32(px[0], px[1], px[2]);
-            }
+        let page_frame = self
+            .tabs
+            .slots
+            .get(self.tabs.active)
+            .and_then(|slot| slot.frame.as_ref());
+        if !compose_into_u32(
+            &mut buffer,
+            logical,
+            scale,
+            self.page_rect,
+            page_frame,
+            &self.chrome_cache.regions,
+            base_bg,
+        ) {
+            return;
         }
         window.pre_present_notify();
         if let Err(error) = buffer.present() {
@@ -2120,7 +2426,7 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<AppEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.initialized {
             return;
@@ -2169,12 +2475,15 @@ impl ApplicationHandler for App {
         self.window = Some(window);
         self.context = Some(context);
         self.surface = Some(surface);
+        self.surface_size = None;
+        self.chrome_cache.dirty = true;
         self.initialized = true;
         self.page_rect = content_viewport(self.logical_size, false);
         let viewport = page_viewport_size(self.page_rect);
         self.tabs.set_viewport(viewport, self.scale_factor);
         self.init_tabs();
         self.refresh_ui();
+        self.register_worker_wakes();
         self.request_redraw();
     }
 
@@ -2259,6 +2568,8 @@ impl ApplicationHandler for App {
             return;
         }
         let now = Instant::now();
+        self.register_worker_wakes();
+        self.flush_pending_scroll();
         self.drain_worker_events();
         self.poll_downloads(now);
         self.run_lifecycle(now);
@@ -2274,6 +2585,10 @@ impl ApplicationHandler for App {
         event_loop.set_control_flow(ControlFlow::WaitUntil(
             now + Duration::from_millis(interval),
         ));
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: AppEvent) {
+        // Waking the loop is sufficient; `about_to_wait` drains worker events.
     }
 }
 
@@ -2317,5 +2632,70 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.tabs.shutdown_all();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scroll_accumulator_combines_fractional_deltas() {
+        let mut accumulator = ScrollAccumulator::default();
+        accumulator.push(TabId(1), 1.25, -0.5);
+        accumulator.push(TabId(1), 2.5, -1.75);
+        assert_eq!(accumulator.take(), Some((TabId(1), 3.75, -2.25)));
+        assert_eq!(accumulator.take(), None);
+    }
+
+    #[test]
+    fn scroll_accumulator_resets_on_tab_change_and_ignores_zero() {
+        let mut accumulator = ScrollAccumulator::default();
+        accumulator.push(TabId(1), 10.0, 20.0);
+        accumulator.push(TabId(2), 1.0, 2.0);
+        assert_eq!(accumulator.take(), Some((TabId(2), 1.0, 2.0)));
+        accumulator.push(TabId(3), 0.0, 0.0);
+        assert_eq!(accumulator.take(), None);
+        accumulator.push(TabId(3), f32::NAN, 1.0);
+        assert_eq!(accumulator.take(), None);
+    }
+
+    #[test]
+    fn subtract_rect_partitions_without_overlap() {
+        let piece = PhysicalRect {
+            x0: 0,
+            y0: 0,
+            x1: 10,
+            y1: 10,
+        };
+        let cut = PhysicalRect {
+            x0: 3,
+            y0: 4,
+            x1: 7,
+            y1: 8,
+        };
+        let pieces = subtract_rect(piece, cut);
+        assert!(!pieces.is_empty());
+        let area: u32 = pieces.iter().map(|r| (r.x1 - r.x0) * (r.y1 - r.y0)).sum();
+        assert_eq!(area, 100 - 16);
+        for a in &pieces {
+            for b in &pieces {
+                if a != b {
+                    let disjoint = a.x1 <= b.x0 || b.x1 <= a.x0 || a.y1 <= b.y0 || b.y1 <= a.y0;
+                    assert!(disjoint, "pieces overlap: {a:?} {b:?}");
+                }
+            }
+            let overlaps_cut = a.x1 > cut.x0 && cut.x1 > a.x0 && a.y1 > cut.y0 && cut.y1 > a.y0;
+            assert!(!overlaps_cut, "piece intersects cut: {a:?}");
+        }
+        assert_eq!(subtract_rect(piece, cut), pieces);
+        let outside = PhysicalRect {
+            x0: 20,
+            y0: 20,
+            x1: 30,
+            y1: 30,
+        };
+        assert_eq!(subtract_rect(piece, outside), vec![piece]);
     }
 }
