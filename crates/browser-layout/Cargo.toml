@@ -1,0 +1,15 @@
+[package]
+name = "browser-layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Scratch layout engine"
+
+[dependencies]
+browser-dom.workspace = true
+browser-css.workspace = true
+browser-gfx.workspace = true
+
+[lints]
+workspace = true

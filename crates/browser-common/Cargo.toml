@@ -1,0 +1,18 @@
+[package]
+name = "browser-common"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared types, geometry, URL helpers, errors, session snapshots and IPC contract"
+
+[dependencies]
+url.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

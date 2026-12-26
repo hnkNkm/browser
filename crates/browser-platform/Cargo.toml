@@ -1,0 +1,16 @@
+[package]
+name = "browser-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "OS abstraction layer: directories, clipboard, file dialogs, theme, memory reporting, openers"
+
+[dependencies]
+browser-common.workspace = true
+arboard.workspace = true
+rfd.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

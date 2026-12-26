@@ -1,0 +1,104 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/browser-common",
+    "crates/browser-platform",
+    "crates/browser-dom",
+    "crates/browser-html",
+    "crates/browser-css",
+    "crates/browser-layout",
+    "crates/browser-gfx",
+    "crates/browser-blocker",
+    "crates/browser-net",
+    "crates/browser-js",
+    "crates/browser-storage",
+    "crates/browser-engine",
+    "crates/browser-ui",
+    "crates/browser-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+
+[workspace.dependencies]
+# Workspace crates (strict docs/02 dependency DAG)
+browser-common = { path = "crates/browser-common" }
+browser-platform = { path = "crates/browser-platform" }
+browser-dom = { path = "crates/browser-dom" }
+browser-html = { path = "crates/browser-html" }
+browser-css = { path = "crates/browser-css" }
+browser-layout = { path = "crates/browser-layout" }
+browser-gfx = { path = "crates/browser-gfx" }
+browser-blocker = { path = "crates/browser-blocker" }
+browser-net = { path = "crates/browser-net" }
+browser-js = { path = "crates/browser-js" }
+browser-storage = { path = "crates/browser-storage" }
+browser-engine = { path = "crates/browser-engine" }
+browser-ui = { path = "crates/browser-ui" }
+
+# Shared primitives
+url = { version = "=2.5.9", features = ["serde"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+thiserror = "=2.0.24"
+tracing = "=0.1.45"
+smallvec = "=1.16.7"
+rustc-hash = "=2.1.5"
+encoding_rs = "=0.8.44"
+bitflags = "=2.13.2"
+
+# Platform
+directories = "=6.0.0"
+arboard = { version = "=3.7.0", default-features = false }
+rfd = { version = "=0.18.0", default-features = false, features = ["xdg-portal"] }
+
+# Graphics
+tiny-skia = { version = "=0.12.0", default-features = false, features = ["std", "simd"] }
+cosmic-text = { version = "=0.19.0", default-features = false, features = ["std", "swash", "fontconfig"] }
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+resvg = { version = "=0.51.0", default-features = false }
+
+# Network
+tokio = { version = "=1.55.0", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "fs", "macros"] }
+hyper = { version = "=1.13.1", default-features = false, features = ["http1", "http2", "client"] }
+hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio", "client-legacy", "http1", "http2"] }
+http-body-util = "=0.1.5"
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls-native-certs = "=0.8.5"
+webpki-roots = "=1.0.12"
+rustls-pki-types = "=1.16.0"
+flate2 = "=1.1.11"
+brotli = "=9.1.6"
+http = "=1.6.0"
+bytes = "=1.12.2"
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+
+# Storage
+rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled", "cache"] }
+toml = { version = "=1.2.3", default-features = false, features = ["std", "serde", "parse", "display"] }
+
+# JavaScript (optional)
+rquickjs = "=0.15.0"
+
+# Application
+winit = { version = "=0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
+softbuffer = { version = "=0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+mimalloc = { version = "=3.7.3", default-features = false }
+tracing-subscriber = { version = "=0.3.24", default-features = false, features = ["fmt", "ansi", "env-filter", "std"] }
+anyhow = "=1.0.105"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

@@ -1,0 +1,19 @@
+# Build artifacts
+/target/
+*.rs.bk~
+*.pdb
+
+# Partial downloads
+*.part
+*.part.*
+*.crdownload
+
+# Nix / direnv
+/.direnv/
+/result
+/result-*
+
+# OS / editor noise
+.DS_Store
+*.swp
+*~

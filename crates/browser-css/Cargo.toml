@@ -1,0 +1,13 @@
+[package]
+name = "browser-css"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Scratch CSS3 parser, selector matcher, cascade and computed style"
+
+[dependencies]
+browser-dom.workspace = true
+
+[lints]
+workspace = true

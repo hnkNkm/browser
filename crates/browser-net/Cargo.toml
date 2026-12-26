@@ -1,0 +1,32 @@
+[package]
+name = "browser-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "HTTP/HTTPS/file/about fetcher, cookies, HTTP cache and downloads"
+
+[dependencies]
+browser-common.workspace = true
+browser-blocker.workspace = true
+browser-storage.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-native-certs.workspace = true
+webpki-roots.workspace = true
+rustls-pki-types.workspace = true
+flate2.workspace = true
+brotli.workspace = true
+http.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+encoding_rs.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

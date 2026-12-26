@@ -1,0 +1,22 @@
+[package]
+name = "browser-gfx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Display list, rasterizer, font shaping and image decode caches"
+
+[features]
+default = ["svg"]
+svg = ["dep:resvg"]
+
+[dependencies]
+browser-common.workspace = true
+browser-platform.workspace = true
+tiny-skia.workspace = true
+cosmic-text.workspace = true
+image.workspace = true
+resvg = { workspace = true, optional = true }
+
+[lints]
+workspace = true

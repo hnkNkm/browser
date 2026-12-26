@@ -1,0 +1,16 @@
+[package]
+name = "browser-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Minimal browser chrome: tab bar, omnibox, find bar, panels"
+
+[dependencies]
+browser-common.workspace = true
+browser-gfx.workspace = true
+browser-storage.workspace = true
+browser-platform.workspace = true
+
+[lints]
+workspace = true

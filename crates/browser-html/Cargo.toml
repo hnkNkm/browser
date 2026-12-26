@@ -1,0 +1,13 @@
+[package]
+name = "browser-html"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Scratch HTML5 tokenizer and tree builder"
+
+[dependencies]
+browser-dom.workspace = true
+
+[lints]
+workspace = true

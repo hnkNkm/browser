@@ -1,0 +1,19 @@
+[package]
+name = "browser-js"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pluggable JavaScript engine abstraction and optional QuickJS-ng backend"
+
+[features]
+default = []
+js-engine = ["dep:rquickjs"]
+
+[dependencies]
+browser-common.workspace = true
+browser-dom.workspace = true
+rquickjs = { workspace = true, optional = true }
+
+[lints]
+workspace = true

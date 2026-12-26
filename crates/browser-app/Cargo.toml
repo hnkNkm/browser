@@ -1,0 +1,28 @@
+[package]
+name = "browser-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Browser binary entry point: window event loop, thread startup, tab suspend orchestration"
+
+[[bin]]
+name = "browser"
+path = "src/main.rs"
+
+[dependencies]
+browser-common.workspace = true
+browser-ui.workspace = true
+browser-engine.workspace = true
+browser-net.workspace = true
+browser-storage.workspace = true
+browser-platform.workspace = true
+browser-gfx.workspace = true
+winit.workspace = true
+softbuffer.workspace = true
+mimalloc.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true
