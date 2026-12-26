@@ -9,10 +9,10 @@ Rust でフルスクラッチ実装する軽量・省メモリなデスクトッ
 - **省メモリファースト**: Arena ベース DOM（`Vec<Node>` + `NodeId(u32)`）と `Arc` 共有の `ComputedStyle` を採用。非アクティブタブは `BackgroundWarm` を経て `Suspended` になり、スナップショットだけを残してエンジンを解放します（ピン留めタブは除外）。画像キャッシュ・グリフキャッシュ・HTTP キャッシュには上限を設けています。
 - **フルスクラッチ・モジュラーエンジン**: HTML トークナイザ / ツリービルダー、CSS パーサ・セレクタ・カスケード、レイアウト、DisplayList、ラスタライザを Rust クレートとして自作しています。外部依存はプラットフォーム・ネットワーク・画像デコード・フォントシェーピングなどの基盤に限定し、禁止クレートの方針を [ADR-0001](docs/adr/0001-full-scratch-rust-engine.md) で定めています。
 - **通信前ブロッカー**: 広告・トラッカーブロッカーをリクエスト送信前（DNS / TLS 確立前）に評価し、不要な通信とパース・描画を遮断します。組み込みルールに加え、ホスト単位の許可リストとコスメティックルールに対応します。
-- **No-JS ファースト + 任意の QuickJS**: JavaScript なしでも静的 HTML / CSS とフォームを閲覧できることを基本とし、`JsEngine` トレイト越しに QuickJS-ng（`rquickjs`）をオプションで組み込みます。`browser-app` のデフォルト機能 `js-engine` は有効ですが、実行ポリシーのデフォルトはサイト単位の許可制（`allowlist`）です。
+- **No-JS ファースト + 任意の QuickJS**: JavaScript なしでも静的 HTML / CSS とフォームを閲覧できることを基本とし、`JsEngine` トレイト越しに QuickJS-ng（`rquickjs`）をオプションで組み込みます。`browser-app` のデフォルト機能 `js-engine` は有効ですが、実行ポリシーのデフォルトはサイト単位の許可制（`allowlist`）です。ES modules / importmap、`DOMContentLoaded` / `load`、主要 Web API、Observer、Canvas 2D ピクセルバッファまで段階的に実装しています。
 - **安全性と予測可能な劣化**: コアクレートは `#![forbid(unsafe_code)]` を原則とし、壊れた HTML / CSS や未対応機能でもパニックせずフォールバック表示を維持します。タブワーカー境界の `catch_unwind` により、特定タブのクラッシュをタブ単位のエラー画面に隔離します。
 - **CPU レンダリング**: `winit` でウィンドウと入力、`softbuffer` でフレーム提示、`tiny-skia` と `cosmic-text` でラスタライズとテキスト描画を行います。スクロールはコンテンツ固定のタイルキャッシュ（ビューポートに応じた 64–256 MiB の適応予算）で差分描画し、`position: sticky` / `fixed` はキャッシュしたオーバーレイ層としてタイル上に合成します。Chrome はキャッシュした領域から `softbuffer` の `u32` バッファへ直接合成し、不透明ページ向けの高速パスを持ちます。
-- **実ページ最適化**: Flex / Grid レイアウトの書き直しやタイル・オーバーレイ合成の改善により、FreeBSD ドキュメントポータルでのレイアウト時間は約 986 ms から約 7 ms に短縮しました（ターゲットページ計測）。同ページでヘッダー / サイドバー / TOC の sticky 表示、Inter / FontAwesome の Web フォント描画、JS 有効時のサイドバー検索が機能します。
+- **実ページ最適化**: Flex / Grid レイアウトの書き直し、持続チェーンのカスタムプロパティストレージ、ルールバケット最適化、タイル・オーバーレイ合成の改善により、FreeBSD ドキュメントポータルでのレイアウト時間は約 986 ms から約 7 ms に短縮しました（ターゲットページ計測）。同ページでヘッダー / サイドバー / TOC の sticky 表示、Inter / FontAwesome の Web フォント描画、JS 有効時のサイドバー検索が機能します。
 
 ## 現在の実装範囲
 
@@ -24,15 +24,15 @@ Rust でフルスクラッチ実装する軽量・省メモリなデスクトッ
 | --- | --- |
 | アプリ / GUI | 単一ウィンドウ・複数タブ（新規 / 閉じる / 閉じたタブの Undo / ピン留め（左端のピン領域へ移動）/ ドラッグ並べ替え（ピン留め / 通常の領域内）/ 切替）、タブのサスペンドと復元、セッションの遅延復元（スクロール位置・履歴・フォーム下書き・ズームを含むライブスナップショット）、オムニボックス（URL・ローカルファイル・検索クエリ、ブックマーク / 履歴候補）、ページ内検索（ナビゲーション後に状態を再計算）、ズーム（0.25x–5.0x）、戻る / 進む / 再読み込み / 停止（進行中の取得を即時キャンセルし直前のページを維持）、ステータス表示（ホバー URL を離脱時にクリア）、テーマ切替（system / light / dark）、IME 入力を含むテキスト入力（オムニボックス / 検索欄への Ctrl+V ペースト対応） |
 | ブラウザ機能 | ブックマーク、閲覧履歴（`file:` の閲覧も記録）、ダウンロード管理（進捗表示・キャンセル・ファイルを開く / フォルダ表示、`Content-Disposition: attachment` によるナビゲーション時の自動ダウンロード）、サイト単位のブロッカー許可リストと JS トグル（`file:` ページの JS トグルに対応）、内部ページ（`about:blank` / `about:newtab` / `about:settings` / `about:memory`）。失敗したナビゲーションはエラーページをセッション履歴に追加し、履歴 / インデックスとセキュリティバッジを更新します |
-| レンダリング | HTML パース（エラー回復・`<noscript>` 対応）、Arena DOM、CSS パース / セレクタ / カスケード（`@media`・`@supports`・`@layer`・`@import`・`var()`・`calc()`・トップレベル誤宣言からの回復）、`@font-face` Web フォント（WOFF1・生 TTF/OTF、8 MiB 上限、WOFF2 は次の候補へフォールバック）、CSS 論理 margin/padding・`content: attr()`・基本 `transform` / `transform-origin`（translate / scale / rotate、ペイント / ヒットテスト対応）、Block / Inline / Inline-Block / Float / 位置指定（スクロール追従 `sticky` / `fixed`）/ Flexbox（実測クロスサイズ、grow/shrink/min/max freeze、auto margin、max-width clamp）/ Table / Grid（`grid-template-areas`・auto rows を含む）、`<button>` の子要素レイアウト / ペイント、CJK 改行、DisplayList 生成とタイルラスタライズ、矩形クリップのシザー / 有界マスク、有界のテキストシェーピング / スケール画像キャッシュ、PNG / JPEG / WebP / GIF 画像と SVG（`browser-gfx` の `svg` 機能はデフォルト有効） |
+| レンダリング | HTML パース（エラー回復・`<noscript>` 対応）、Arena DOM、CSS パース / セレクタ / カスケード（`@media` 範囲構文・`@supports`・`@layer`・`@import`・`@property` initial/inherits・`:has()`・`@container` サイズクエリ・`var()`・`min/max/clamp/env`・`calc()`・`color-mix()` srgb/srgb-linear・トップレベル誤宣言からの回復）、モダン単位（`dvh/svh/lvh/dvw/svw/lvw/lh/cqw/cqi/cqh/cqb/cqmin/cqmax`）、`inset`・`aspect-ratio`・`text-indent`・空擬似要素 `content:""`、持続チェーンのカスタムプロパティ（`Arc<CustomProps>`）、論理 margin/padding、`content: attr()`、`transform` / `transform-origin` と個別 `translate` / `rotate` / `scale`、`flex-flow`、`grid-template` / 数値・負値・span の `grid-area` / `grid-row` / `grid-column`、`box-shadow`（近似ブラー・角丸インセット）・`outline`・`object-fit`（`object-position` 未対応）・`text-overflow: ellipsis`、Block / Inline / Inline-Block / Float / 位置指定（`sticky` / `fixed`、インライン配置の包含ブロック）/ Flexbox（実測クロスサイズ、grow/shrink/min/max freeze、auto margin、自動 min-content 最小値）/ Table / Grid（auto トラックの min-content ベースと max-content 伸長、auto stretch）、`<button>` の子要素レイアウト / ペイント、CJK 改行、DisplayList 生成とタイルラスタライズ、矩形クリップのシザー / 有界マスク、PNG / JPEG / WebP / GIF 画像、背景グラデーション（linear/radial/repeating）と URL 背景画像（repeat/size/position。レイヤー間で単一の repeat/size/position を共有）、インライン `<svg>` の resvg 描画（置換リーフ、`<text>` はシステムフォント、ルート `currentColor` 対応）、`@font-face` Web フォント（WOFF1・WOFF2・生 TTF/OTF、`local()` エイリアス、8 MiB 上限、WOFF2 は `wuff` で純 Rust デコード） |
 | スクロール / 描画 | コンテンツ固定タイルキャッシュ（256×128 物理ピクセル、64–256 MiB 適応 LRU 上限 = 可視タイルグリッド最大 + 予備 2 行をクランプ、欠落タイルの矩形 / ストリップ描画、フルペイントからのシード、小数スクロールの物理ピクセルスナップ、`ScrollTileStats` テレメトリ）、sticky / fixed の表示リストマーカー（`PushSticky` / `PushFixed`）とキャッシュ付きオーバーレイ層合成、アンカースクロールの sticky ヘッダー分オフセット、Chrome オーバーレイ領域キャッシュ、softbuffer の `u32` バッファへの直接合成と不透明ページ高速パス、非表示タブのレイアウト / ラスタライズ遅延、リサイズ合流と古いジオメトリのフレーム破棄、ホバー変更のティック合流と計算スタイル不変時のスキップ |
 | フォーム / 操作 | リンク遷移と新規タブオープン（Ctrl / 中クリック、`file:` / `about:` への制限付き）、同一ドキュメント内のフラグメントリンクスクロール（sticky ヘッダー分を補正）、戻る / 進むでのアンカースクロール位置復元、スクロール、ヒットテスト（sticky / fixed / transform を考慮）、`<input>` 各種（`type="file"` のネイティブファイルピッカーと multipart ファイルパート送信を含む）・`<textarea>`・`<select>`・`<button>`（フォームコントロールのまま子要素をレイアウト / ペイント）、GET / POST（`application/x-www-form-urlencoded` / `multipart/form-data`）、サスペンド時のフォーム入力ドラフト保存、空白クリックによる入力フォーカス解除 |
 | ネットワーク | `http` / `https` / `file` / `about` / `data` の読み込み、`hyper` + `rustls`（HTTP/1.1・HTTP/2、gzip / brotli 展開、リダイレクト制限）、HTTPS-First、メモリ / ディスク HTTP キャッシュ、Cookie ストア、CSP のパースと適用、ストリーミングダウンロード |
 | ストレージ | SQLite（ブックマーク、FTS5 履歴、ダウンロード、Cookie、サイト設定、セッションタブ）と `config.toml` の読み書き・検証 |
-| JavaScript（任意） | `JsEngine` 抽象と `NoopJsEngine`、`js-engine` 機能で QuickJS-ng バックエンド。DOM 参照 / 操作、イベント（`keyup` を含む）、タイマー、`fetch`、`localStorage` / `sessionStorage`、`location` / `history`、`console`、`Node.innerText` フォールバック、`Node.cloneNode`、スコープ付き `querySelector` / `querySelectorAll`、`getAttributeNames` を提供。web ページから `file:` / `about:` への JS ナビゲーションは拒否し、`history.pushState` / `replaceState` は同一オリジンのみ許可します。デフォルトの `allowlist` ではサイト（`file:` は `file://`）単位で許可するまで JS は実行されません |
+| JavaScript（任意） | `JsEngine` 抽象と `NoopJsEngine`、`js-engine` 機能で QuickJS-ng バックエンド。DOM 参照 / 操作、イベント（`keyup`・`CustomEvent`・`MouseEvent`・`KeyboardEvent` 等）、タイマー、`fetch`（バイナリ対応）・`XMLHttpRequest`、`localStorage` / `sessionStorage`、`location` / `history`、`console.error` フォーマット、`Node.innerText` フォールバック、`Node.cloneNode`、スコープ付き `querySelector` / `querySelectorAll`、`getAttributeNames`、`DOMRect` / `getBoundingClientRect` / `getClientRects`、スクロール API、`getComputedStyle`（共通サブセット、擬似要素未対応）、`Range` / `Selection`、`MutationObserver` / `ResizeObserver` / `IntersectionObserver`（レイアウトティックのジオメトリ、`rootMargin` は数値 `%`）、`createNodeIterator` / `NodeFilter`、`document.cookie`（ページ内メモリ CookieJar、net/SQLite とは未共有）、Canvas 2D ピクセルバッファ（レイアウト / ペイントには未合成、簡易ビットマップ文字、WebGL なし）、`URL` / `URLSearchParams`、`TextEncoder` / `TextDecoder`、`Blob` / `FormData` / `Headers` / `Request` / `Response` / `AbortController`、`crypto`、`matchMedia`、`requestIdleCallback`、`MessageChannel` を提供。ES modules と importmap（exact/prefix、scopes 未対応）、CORS 対応のクロスオリジン module fetch（ACAO `*` または一致オリジン。`fetch`/XHR 自体は same-origin 制限）に対応。クラシックスクリプトは初回レイアウト前、初期 `defer` / `type=module` は初回レイアウト後に実行し、`DOMContentLoaded` / `load` / `readyState`、動的 `<script>` / `<img>` を提供。ヘッドレスは 2 秒の仮想 settle を実行。Watchdog は基本予算 + ソースサイズ比例予算（512B あたり 1ms、上限 8 秒）、同一ロードで 3 回タイムアウトまたは OOM で JS を無効化。web ページから `file:` / `about:` への JS ナビゲーションは拒否し、`history.pushState` / `replaceState` は同一オリジンのみ許可します。デフォルトの `allowlist` ではサイト（`file:` は `file://`）単位で許可するまで JS は実行されません |
 | ヘッドレス CLI | `--dump-dom`、`--dump-layout`（JSON）、`--headless-render <OUT.png>`、`--window-size`、`--zoom`、`--version`、`--help`。ウィンドウやディスプレイなしで動作。存在しないパス風の入力は Web 検索にフォールバックせず明示エラーを返します |
 
-未対応・スコープ外の代表例: 複数ウィンドウ、WebGL / WebGPU、音声・動画のフルメディアパイプライン、ブラウザ拡張 API、Service Worker / WebAssembly / IndexedDB、開発者ツール、ページ本文のテキスト選択・コピー、Windows ネイティブ対応。詳細は [docs/01-requirements.md](docs/01-requirements.md) を参照してください。
+未対応・スコープ外の代表例: 複数ウィンドウ、WebGL / WebGPU、音声・動画のフルメディアパイプライン（MSE 含む）、ブラウザ拡張 API、Service Worker / WebAssembly / IndexedDB、開発者ツール、ページ本文のテキスト選択・コピー、Windows ネイティブ対応、`customElements` / Shadow DOM / `DOMParser`、CSS keyframes / animation timeline、クロスオリジン `fetch` / XHR の CORS。詳細は [docs/01-requirements.md](docs/01-requirements.md) を参照してください。
 
 ## 既知の制約
 
@@ -48,7 +48,9 @@ Rust でフルスクラッチ実装する軽量・省メモリなデスクトッ
   env -u WAYLAND_DISPLAY DISPLAY=:0 WINIT_X11_SCALE_FACTOR=1 ./target/release/browser https://example.com
   ```
 
-- **Web フォント**: WOFF1 と生の TTF/OTF に対応しています。WOFF2 は未対応で、同じ `src` の次の候補（例: WOFF1）またはシステムフォントへフォールバックします。`general.load_web_fonts = false` で無効化でき、展開済みフォントは `memory.web_font_cache_mb`（デフォルト 8 MiB）で上限を設けています。詳細は [ADR-0005](docs/adr/0005-web-fonts.md) を参照してください。
+- **Web フォント**: WOFF1・WOFF2（純 Rust の `wuff 0.2.10`）・生の TTF/OTF、および `local()` ソースのエイリアスに対応しています。WOFF2 はヘッダの `totalSfntSize` を展開前に検証し、`memory.web_font_cache_mb`（デフォルト 8 MiB）を超える場合は拒否します。`local()` はフルネーム（name ID 4）と `@font-face` の weight/style 記述子を扱いません。`general.load_web_fonts = false` で無効化できます。詳細は [ADR-0005](docs/adr/0005-web-fonts.md) を参照してください。
+- **CSS / 描画の制約**: CSS keyframes / animation timeline は未対応です。ホバーによるスタイル変更は `StyleIndex` キャッシュ + 全再計算で、dirty-subtree の増分スタイリングは行いません（大規模 CSS ページでは数百 ms かかることがあります）。リサイズはフルレイアウト / ラスタライズで、GitHub では約 1 秒かかることがあります。古いジオメトリのフレームは拒否され、合流後のリサイズフレームが届くまでページ領域が一時的に空白になることがあります（旧 `last_frame` は内部的に保持されても、不一致ジオメトリでは提示されません）。インライン SVG には文書 CSS と登録済み Web フォントが渡されず、外部 href 解決も無効です。背景レイヤーは repeat/size/position を共有し、レイヤーごとのロングハンドや `background-clip` / `background-origin` は未対応です。`object-fit` は `object-position` 未対応です。
+- **JavaScript / サイト互換性**: `customElements` / Shadow DOM / `DOMParser` は未対応で、GitHub の JS hydration はこれらに依存するため停止します。GitHub リポジトリページの SSR は静的描画が良好ですが、GitHub ホームのヒーローは SSR の `opacity:0` が hydration 前提のため JS なしでは非表示のままです。YouTube は静的スケルトンとして劣化表示され、動画はスコープ外です。blood-lang は静的レイアウトが Chrome に近いものの、JS で React がマウントしても Canvas 2D ピクセルがレイアウト / ペイントに合成されず、重い Canvas エフェクトは Watchdog に達することがあります。`document.cookie` はページ内メモリのみ、Canvas 2D はレイアウト / ペイント未合成、`fetch` / XHR は同一オリジン制限です。
 - **4K ソフトウェア描画**: タイル・オーバーレイ最適化で大幅に改善しましたが、Xvfb 上の 4K フレームは約 30 fps（p50 約 30 ms）に留まります。CPU 描画のため、高解像度ではフレーム全体の再描画コストが支配的です。
 - **ローカルサイトの JS**: デフォルトの `allowlist` ポリシーでは、`file:` ページ（`file://` サイト）を含むサイトの JS は、アドレスバーの JS トグルなどでサイト単位に許可するまで実行されません。
 
@@ -97,7 +99,7 @@ cargo build -p browser-app --no-default-features
 cargo run -p browser-app --no-default-features -- https://example.com
 ```
 
-`browser-app` のデフォルト機能 `js-engine` を外すと QuickJS ランタイムをバイナリから完全に除外できます（スクリプトはパースされますが実行されません）。なお `--no-default-features` で無効になるのは JS のみで、`browser-gfx` の SVG サポートは依存クレートのデフォルト機能を通じて有効のままです。
+`browser-app` のデフォルト機能 `js-engine` を外すと QuickJS ランタイムをバイナリから完全に除外できます（スクリプトはパースされますが実行されません）。なお `--no-default-features` で無効になるのは JS のみで、`browser-gfx` の SVG サポート（resvg の `text` / `system-fonts` を含む）と WOFF2 デコードは依存クレートのデフォルト機能を通じて有効のままです。
 
 ## アーキテクチャ
 
@@ -126,7 +128,7 @@ flowchart LR
 | `crates/browser-dom/` / `browser-html/` / `browser-css/` / `browser-layout/` | Arena DOM、HTML パーサ、CSS パーサ / カスケード、レイアウトエンジン（Flex / Grid / sticky・fixed を含む） |
 | `crates/browser-blocker/` | フィルタパーサ、URL マッチャ、コスメティックルール、組み込みルール |
 | `crates/browser-net/` | HTTP / TLS、キャッシュ、Cookie、CSP、ダウンロード、`file:` / `about:` / `data:` |
-| `crates/browser-gfx/` | DisplayList、ラスタライザ、テキスト、画像デコード / キャッシュ、WOFF1 展開 |
+| `crates/browser-gfx/` | DisplayList、ラスタライザ、テキスト、画像デコード / キャッシュ、WOFF1 / WOFF2 展開 |
 | `crates/browser-js/` | `JsEngine` 抽象と任意の QuickJS 実装 |
 | `crates/browser-storage/` | SQLite 永続化と `config.toml` |
 | `crates/browser-engine/` | タブ単位の `PageEngine`、ワーカー、フォーム、Web フォント取得、ヘッドレスヘルパー |

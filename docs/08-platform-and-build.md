@@ -33,9 +33,9 @@ Linux・macOS（および将来の Windows）間の OS 差異をすべて `brows
 
 ## 2. 開発環境設計（Nix `flake.nix`）
 
-現在のリポジトリには `flakelight` + `rust-overlay` を用いた `flake.nix`（`x86_64-linux` 向け・`rust-bin.stable.latest.default`）が用意されている。Milestone 0 の実装時に、この構成を拡張して Linux (Wayland/X11/fontconfig) および macOS クロスプラットフォームビルドに対応させる。
+現在のリポジトリには `flakelight` + `rust-overlay` を用いた `flake.nix`（`x86_64-linux` 向け・`rust-bin.stable.latest.default`）が用意されている。これは開発シェル（devShell）のみを提供し、パッケージ出力は持たない。Linux (Wayland/X11/fontconfig) および macOS の開発環境を整える。
 
-### 推奨 `flake.nix` 拡張方針
+### `flake.nix` 構成方針
 
 - **対象システム (`systems`)**: `[ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ]` へ拡張
 - **Rust ツールチェーン (`rust-overlay`)**:
@@ -100,19 +100,22 @@ panic = "warn"
 - **エラー型**: ライブラリクレートは `thiserror` による構造化エラーを返す（`browser-app` のトップレベルのみ `anyhow` 可）。
 
 ### 3.2 Feature Flags（軽量性維持）
-- `js-engine`（デフォルト: M0〜M4 は `false`、M5 で `true`）: JS ランタイムをコンパイル時に完全除外した「超軽量 Static ビルド」も常に作成可能に保つ。
-- `svg`（デフォルト: `true`）: 簡易 SVG レンダリングの有効/無効。
+- `js-engine`（`browser-app` のデフォルト: `true`。`browser-engine` / `browser-js` のデフォルトは `false`）: JS ランタイムをコンパイル時に完全除外した「超軽量 Static ビルド」も常に作成可能に保つ。
+- `svg`（`browser-gfx` のデフォルト: `true`）: インライン SVG を resvg で描画する。resvg は `text` + `system-fonts` 機能を有効化しており、バイナリサイズに影響する。
+- WOFF2 デコーダ（`wuff 0.2.10`）は `browser-gfx` の通常依存として常に含まれる。`--no-default-features` で無効になるのは JS のみで、SVG と WOFF2 は有効のまま。
 
 ### 3.3 バイナリサイズ＆速度最適化プロファイル
 
 ```toml
 [profile.release]
-opt-level = 3          # レンダリング・パース性能優先（バイナリサイズ超過時は "s" も比較計測）
-lto = "thin"           # ビルド時間と実行速度/サイズ削減の好バランス
+opt-level = "s"        # バイナリサイズ優先（実ページ性能は別途で最適化）
+lto = "fat"            # サイズ削減と最適化
 codegen-units = 1      # 最適化最大化
 strip = "symbols"      # デバッグシンボル除去
 panic = "unwind"       # タブ境界の catch_unwind によるクラッシュ隔離を維持するため abort にしない
 ```
+
+> 補足: `resvg` の `text` + `system-fonts` 機能と WOFF2 デコーダ（`wuff`）はリリースバイナリサイズを増やす。サイズ上限は目安であり、機能追加時はリリースビルドで計測する。
 
 > [!IMPORTANT]
 > `panic = "unwind"` を明示的に維持すること。`panic = "abort"` にすると、1 つのタブ内での予期せぬパニックを `catch_unwind` で捕捉できずブラウザ全体が終了してしまう。
@@ -134,6 +137,7 @@ panic = "unwind"       # タブ境界の catch_unwind によるクラッシュ�
    - ウィンドウ: `winit`
    - 2D 描画/提示: `softbuffer`, `tiny-skia`
    - テキスト: `cosmic-text`（または `fontdb` + `rustybuzz` + `swash`）
+   - SVG / フォント: `resvg`（`svg` 機能、`text` + `system-fonts`）、`wuff`（`=0.2.10`、WOFF2 デコーダ。ADR-0005）
    - ネットワーク: `tokio`, `hyper`, `hyper-util`, `http-body-util`, `rustls`, `tokio-rustls`, `rustls-native-certs`, `webpki-roots`, `url`, `encoding_rs`, `flate2`, `brotli`
    - ストレージ/設定: `rusqlite` (`bundled`), `toml`, `serde`, `serde_json`
    - JS（M5・`browser-js` 隔離）: `rquickjs`（QuickJS-ng、feature `js-engine` でコンパイル時除外可）
@@ -148,6 +152,7 @@ panic = "unwind"       # タブ境界の catch_unwind によるクラッシュ�
 - **ターゲットランナー**: `ubuntu-latest`（Linux）および `macos-latest`（macOS Apple Silicon）の両方で自動検証する。
 - **検証ジョブ**:
   1. `cargo fmt --all -- --check`
-  2. `cargo clippy --workspace --all-targets -- -D warnings`
-  3. `cargo test --workspace`（単体テスト + `tests/fixtures/` を使ったヘッドレス Reftest）
-  4. リリースビルド確認（バイナリサイズ上限チェック + ヘッドレス RSS ベンチマーク回帰計測）
+  2. `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+  3. `cargo test --workspace --all-features`（単体テスト + 統合テスト + `tests/fixtures/` を使ったヘッドレス検証）
+  4. リリースビルド確認（`browser-app` のデフォルト機能と `--no-default-features`。Linux ではバイナリサイズをログ出力）
+- Windows CI、GUI/Xvfb テストジョブ、ベンチマークジョブは現状なし。テストは外部ネットワークに依存せずヘッドレスで実行できること。

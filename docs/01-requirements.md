@@ -26,13 +26,15 @@
 - **標準ナビゲーション操作**: 戻る / 進む（タブごとのセッション履歴スタック）、再読み込み、読み込み中止、リンクのクリック（新規タブで開く含む）
 - **HTML / CSS レンダリング**:
   - HTML5 構文解析（エラー回復含む）と日本語を含む UTF-8 / マルチバイト文字・CJK 禁則処理の自然な描画
-  - モダンな基本レイアウト（Block, Inline, Inline-Block, Flexbox, Positioned, Table 基本, 段階的に CSS Grid）
-  - レスポンシブ表示（ウィンドウリサイズ対応、メディアクエリ `min-width`/`max-width`/`prefers-color-scheme`）
-  - 画像表示（PNG, JPEG, WebP, GIF 静止画/基本アニメ, 簡易 SVG）
+  - モダンな基本レイアウト（Block, Inline, Inline-Block, Flexbox, Positioned, Table 基本, CSS Grid。`flex-flow`、`grid-template`、数値・負値・span の `grid-area`/`grid-row`/`grid-column`、auto トラックの min-content ベースと max-content 伸長に対応）
+  - レスポンシブ表示（ウィンドウリサイズ対応、メディアクエリの範囲構文 `<`/`<=`/`>`/`>=` と `width`/`height`/`device-*`/`aspect-ratio`/`resolution`、`prefers-color-scheme`）
+  - CSS 変数（持続チェーンの `Arc<CustomProps>` 共有）、`var()`、`calc()`、`min/max/clamp/env`、モダン単位（`dvh/svh/lvh/dvw/svw/lvw/lh/cqw/cqi/cqh/cqb/cqmin/cqmax`）、`@property` の initial/inherits、`:has()`、`@container` サイズクエリ + コンテナ単位、`color-mix()` srgb/srgb-linear、`inset`、`aspect-ratio`、`text-indent`、空擬似要素 `content:""`、`box-shadow`（近似ブラー/角丸インセット）、`outline`、`object-fit`（`object-position` 未対応）、`text-overflow: ellipsis`、個別 `translate`/`rotate`/`scale`
+  - 画像表示（PNG, JPEG, WebP, GIF 静止画）とインライン `<svg>` の resvg 描画（置換リーフ。`<text>` はシステムフォント、ルート `currentColor` 対応。文書 CSS と登録済み Web フォントは resvg に渡さない）
+  - 背景グラデーション（linear/radial/repeating）と URL 背景画像（repeat/size/position。複数レイヤーは単一の repeat/size/position を共有し、`background-clip`/`background-origin` は未対応）
 - **フォームと基本インタラクション**:
-  - `<form>`, `<input>`（text/password/search/checkbox/radio/submit/hidden）, `<textarea>`, `<select>`, `<button>`
+  - `<form>`, `<input>`（text/password/search/url/email/number/checkbox/radio/submit/button/reset/hidden/file）, `<textarea>`, `<select>`, `<button>`
   - GET / POST（`application/x-www-form-urlencoded`, `multipart/form-data`）による検索・ログイン等
-  - テキスト選択・コピー、ページズーム（拡大・縮小・リセット）
+  - ページズーム（拡大・縮小・リセット）
 
 ### 3.2 ミニマル標準 GUI（Browser Chrome）
 
@@ -61,8 +63,11 @@
 - **JavaScript（段階的導入・デフォルト Allowlist）**:
   - **Stage 0（MVP〜M4）**: JS 無効（`<noscript>` を正しく表示）でコンテンツ系サイトを最速・最小メモリで閲覧可能にする。
   - **Stage 1〜2（M5〜v1.0）**: `JsEngine` トレイト裏に超軽量な `QuickJS-ng` (`rquickjs`) を組み込む。初期ポリシーは **「デフォルト OFF・サイト単位ワンクリック許可（`allowlist`）」** とし、必要なサイトだけアドレスバーの `[JS]` で恒久許可する（設定で常時 ON へ切替可能）。
-- **Web フォント（`@font-face` / WOFF1・TTF/OTF）**:
-  - デフォルトで有効（`load_web_fonts = true`）。WOFF1（zlib 圧縮された sfnt テーブル）と生の TTF/OTF を読み込んでテキストエンジンに登録し、`@font-face` の family を解決する。WOFF2 は未対応のため、次の `src` 候補またはシステムフォントへフォールバックする。
+  - 実装済み: ES modules / importmap（exact/prefix、scopes 未対応）、CORS 対応クロスオリジン module fetch（ACAO `*` または一致オリジン。`fetch`/XHR は same-origin 制限）、クラシックスクリプトの初回レイアウト前実行と初期 `defer`/`type=module` の初回レイアウト後実行、`DOMContentLoaded`/`load`/`readyState`、動的 `<script>`/`<img>`、主要 Web API（Event 系、DOMRect/getBoundingClientRect、`getComputedStyle` 共通サブセット、`Range`/`Selection`、Observer、`document.cookie` のページ内メモリ CookieJar、Canvas 2D ピクセルバッファ等）。Canvas 2D はレイアウト/ペイントに未合成で、`document.cookie` は net/SQLite と未共有。`customElements`/Shadow DOM/`DOMParser`、WebAssembly/WebGL/Service Worker/IndexedDB/MSE/動画、CSS keyframes/animation timeline、クロスオリジン `fetch`/XHR の CORS は v1 スコープ外。
+  - Watchdog は基本予算 + ソースサイズ比例予算（512B あたり 1ms、上限 8 秒）、同一ロードで 3 回タイムアウトまたは OOM で JS を無効化する。ヘッドレスは 2 秒の仮想 settle を実行する。
+- **Web フォント（`@font-face` / WOFF1・WOFF2・TTF/OTF・`local()`）**:
+  - デフォルトで有効（`load_web_fonts = true`）。WOFF1（zlib 圧縮された sfnt テーブル）、WOFF2（純 Rust の `wuff 0.2.10`、exact-pin、ADR-0005）、生の TTF/OTF を読み込んでテキストエンジンに登録し、`@font-face` の family を解決する。WOFF2 はヘッダの `totalSfntSize` を展開前に検証し、上限超過は展開前に拒否する。
+  - `local()` ソースはインストール済みフォントのファミリ名/PostScript 名へエイリアスする。フルネーム（name ID 4）と `@font-face` の weight/style 記述子は扱わない。
   - 展開済みフォントの合計サイズは `memory.web_font_cache_mb`（デフォルト 8 MiB）で上限を設け、設定で読み込みを無効化（システムフォントのみ）可能とする。
 
 ---
@@ -81,6 +86,8 @@
 | **ブロッカー判定レイテンシ** | **< 50 μs / request** | 50,000 ルールロード時の URL マッチング |
 | **ブロッカー常駐メモリ** | **< 15 MB** | コンパイル済みフィルタインデックス全体 |
 
+> 補足: `browser-gfx` の SVG は resvg の `text` + `system-fonts` 機能を有効化しており、WOFF2 デコーダ（`wuff`）と合わせてリリースバイナリサイズに影響します。
+
 ---
 
 ## 5. 実用ターゲットサイト（互換性ティア定義）
@@ -93,6 +100,8 @@
 | **Tier 2（v0.8 目標）** | フォーム・検索・基本動的要素を含む実用サイト（DuckDuckGo HTML/Lite、GitHub リポジトリ・Issue・PR 閲覧、ニュースサイト、EC 閲覧、軽量フォーラム） | Milestone 4 |
 | **Tier 3（v1.0 目標）** | 軽量 JS 依存サイト（一般的なクライアントサイド UI 操作、動的コメント・メニュー、軽量な SPA/HTMX/Alpine.js サイト） | Milestone 5 |
 
+現状の確認例: GitHub リポジトリページの SSR は静的描画が良好です。GitHub ホームのヒーローは SSR の `opacity:0` が hydration 前提のため JS なしでは非表示のままです。YouTube は静的スケルトンとして劣化表示され、動画はスコープ外です。blood-lang は静的レイアウトが Chrome に近いものの、JS で React がマウントしても Canvas 2D ピクセルがレイアウト/ペイントに合成されず、重い Canvas エフェクトは Watchdog に達することがあります。
+
 ---
 
 ## 6. スコープ外（v1 時点の明確な Non-Goals）
@@ -101,9 +110,12 @@
 
 - 複数ウィンドウ同時管理（v1 は単一ウィンドウ＋複数タブに統一し、フレームバッファ重複を排除）
 - WebGL / WebGPU / 3D Canvas
-- WebRTC / 音声・動画ストリーミングのフルメディアパイプライン（EME / Widevine DRM 含む）
+- WebRTC / 音声・動画ストリーミングのフルメディアパイプライン（EME / Widevine DRM / MSE 含む）
 - Chrome / Firefox 互換のブラウザ拡張機能 API（WebExtensions）
 - Service Worker / Web Push / IndexedDB / WebAssembly
+- `customElements` / Shadow DOM / `DOMParser`
 - 開発者ツール（Web Inspector）のフル実装（※デバッグ用の軽量 DOM/Layout ダンプ CLI フラグのみ提供）
+- ページ本文のテキスト選択・コピー（フォーム入力内の編集・選択のみ対応）
 - クラウド同期（アカウント・ブックマーク同期）
-- 完全な CSS アニメーション / 3D Transform / 複雑な SVG フィルタ
+- CSS keyframes / animation timeline を含む完全な CSS アニメーション、3D Transform、複雑な SVG フィルタ
+- クロスオリジン `fetch` / XHR の CORS
