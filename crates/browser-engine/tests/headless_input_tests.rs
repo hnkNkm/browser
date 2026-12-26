@@ -91,6 +91,80 @@ fn free_form_text_still_becomes_a_search_query() {
     );
 }
 
+fn relative_fixture_path() -> Option<String> {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("fragments.html");
+    let cwd = std::env::current_dir().ok()?;
+    fixture
+        .strip_prefix(&cwd)
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+#[test]
+fn existing_file_paths_with_fragments_preserve_the_fragment() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("fragments.html");
+    let fixture_text = fixture.to_string_lossy().into_owned();
+    let url = resolve_input(&format!("{fixture_text}#second")).unwrap();
+    assert_eq!(url.scheme(), "file");
+    assert_eq!(url.fragment(), Some("second"));
+    assert_eq!(
+        std::fs::canonicalize(&fixture).unwrap(),
+        url.to_file_path().unwrap()
+    );
+
+    // Bare relative existing file and `./` relative file with a fragment.
+    let relative = relative_fixture_path().expect("fixture should be under cwd");
+    let url = resolve_input(&format!("{relative}#second")).unwrap();
+    assert_eq!(url.scheme(), "file");
+    assert_eq!(url.fragment(), Some("second"));
+    assert_eq!(
+        std::fs::canonicalize(&fixture).unwrap(),
+        url.to_file_path().unwrap()
+    );
+    let url = resolve_input(&format!("./{relative}#second")).unwrap();
+    assert_eq!(url.scheme(), "file");
+    assert_eq!(url.fragment(), Some("second"));
+}
+
+#[test]
+fn missing_path_like_inputs_with_fragments_error_without_searching() {
+    let temp = TempDir::new("missing-fragment");
+    let missing = temp.path().join("does-not-exist.html");
+    let with_fragment = format!("{}#second", missing.to_string_lossy());
+    let error = resolve_input(&with_fragment).unwrap_err();
+    assert!(error.contains("not found"), "{error}");
+    assert!(error.contains("does-not-exist.html"), "{error}");
+
+    let name = missing_name();
+    for input in [
+        format!("/tmp/{name}#second"),
+        format!("./{name}#second"),
+        format!("../{name}#second"),
+        format!("~/{name}#second"),
+    ] {
+        assert!(
+            resolve_input(&input).is_err(),
+            "missing path with fragment must not become a search: {input}"
+        );
+    }
+}
+
+#[test]
+fn file_url_fragments_are_preserved() {
+    let url = resolve_input("file:///tmp/missing.html#second").unwrap();
+    assert_eq!(url.scheme(), "file");
+    assert_eq!(url.path(), "/tmp/missing.html");
+    assert_eq!(url.fragment(), Some("second"));
+    let https = resolve_input("https://example.com/path#frag").unwrap();
+    assert_eq!(https.fragment(), Some("frag"));
+}
+
 #[test]
 fn existing_file_and_url_inputs_keep_working() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

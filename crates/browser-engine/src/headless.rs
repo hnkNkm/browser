@@ -53,18 +53,26 @@ pub fn resolve_input(input: &str) -> Result<Url, String> {
             &Config::default().general.search_engine_url,
         ));
     }
-    let path = Path::new(trimmed);
-    if path.is_file() {
-        let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        return Url::from_file_path(&absolute)
-            .map_err(|()| format!("invalid file path: {trimmed}"));
-    }
     if let Ok(url) = Url::parse(trimmed) {
         if matches!(url.scheme(), "http" | "https" | "file" | "about" | "data") {
             return Ok(url);
         }
     }
-    if looks_like_local_path(trimmed) {
+    let (path_part, fragment) = match trimmed.split_once('#') {
+        Some((path, fragment)) => (path, Some(fragment)),
+        None => (trimmed, None),
+    };
+    let path = Path::new(path_part);
+    if path.is_file() {
+        let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut url =
+            Url::from_file_path(&absolute).map_err(|()| format!("invalid file path: {trimmed}"))?;
+        if let Some(fragment) = fragment {
+            url.set_fragment(Some(fragment));
+        }
+        return Ok(url);
+    }
+    if looks_like_local_path(path_part) {
         if path.exists() {
             return Err(format!("local path is not a file: {trimmed}"));
         }

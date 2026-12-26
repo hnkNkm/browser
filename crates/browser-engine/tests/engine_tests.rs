@@ -333,10 +333,18 @@ fn scroll_commands_and_scroll_keys() {
     let _ = key_input(&mut engine, "ArrowDown");
     assert!((engine.scroll().y - (expected + 40.0)).abs() < 0.5);
 
-    let _ = key_input(&mut engine, "End");
+    let end_events = key_input(&mut engine, "End");
     assert!((engine.scroll().y - max_y).abs() < 0.5);
-    let _ = key_input(&mut engine, "Home");
+    assert!(
+        last_frame(&end_events).is_some(),
+        "End key must emit a frame when scrolling"
+    );
+    let home_events = key_input(&mut engine, "Home");
     assert_eq!(engine.scroll().y, 0.0);
+    assert!(
+        last_frame(&home_events).is_some(),
+        "Home key must emit a frame when scrolling back to the top"
+    );
     let _ = key_input(&mut engine, " ");
     assert!(engine.scroll().y > 100.0);
 }
@@ -1108,6 +1116,51 @@ html,body{margin:0;padding:0}\
         (rect.y + rect.height / 2.0) as u32,
     );
     assert_eq!(pixel_after, [255, 0, 255, 255]);
+}
+
+#[test]
+fn error_page_background_fills_viewport_and_card_is_centered() {
+    let mut engine = make_engine(Config::default());
+    let events = engine.navigate(
+        Url::parse("file:///etc/hostname").unwrap(),
+        Some(Url::parse("http://example.com/page").unwrap()),
+    );
+    let frame = last_frame(&events).unwrap();
+    assert_eq!((frame.width, frame.height), (1024, 728));
+    let corner = pixel(&frame, 1020, 720);
+    assert_eq!(
+        corner,
+        [0xf5, 0xf6, 0xf8, 255],
+        "error page background must fill the viewport"
+    );
+
+    let y = 100u32;
+    let mut left_edge = None;
+    let mut right_edge = None;
+    for x in 0..frame.width {
+        let p = pixel(&frame, x, y);
+        if p[0] == 0xff && p[1] == 0xff && p[2] == 0xff {
+            if left_edge.is_none() {
+                left_edge = Some(x);
+            }
+            right_edge = Some(x);
+        }
+    }
+    let left = left_edge.expect("white error card should be visible");
+    let right = right_edge.unwrap();
+    let left_margin = left;
+    let right_margin = frame.width - 1 - right;
+    assert!(
+        left_margin > 50,
+        "error card should not be left-aligned: left={left_margin} right={right_margin}"
+    );
+    assert!(
+        (left_margin as i32 - right_margin as i32).abs() <= 2,
+        "error card should be centered: left={left_margin} right={right_margin}"
+    );
+    let inside = pixel(&frame, frame.width / 2, y);
+    assert_eq!(&inside[..3], &[0xff, 0xff, 0xff]);
+    assert_eq!(pixel(&frame, 100, y), [0xf5, 0xf6, 0xf8, 255]);
 }
 
 #[test]

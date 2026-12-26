@@ -1248,8 +1248,9 @@ impl PageEngine {
                 self.scroll_by(0.0, page_height)
             }
         } else if key_name.eq_ignore_ascii_case("Home") {
+            let previous = self.scroll;
             self.scroll_to(self.scroll.x, 0.0);
-            if self.scroll.y == 0.0 {
+            if self.scroll.x == previous.x && self.scroll.y == previous.y {
                 return false;
             }
             let frame = self.paint_scroll_frame();
@@ -1259,7 +1260,11 @@ impl PageEngine {
             }]
         } else if key_name.eq_ignore_ascii_case("End") {
             let y = self.max_scroll().y;
+            let previous = self.scroll;
             self.scroll_to(self.scroll.x, y);
+            if self.scroll.x == previous.x && self.scroll.y == previous.y {
+                return false;
+            }
             let frame = self.paint_scroll_frame();
             vec![EngineToUi::FrameReady {
                 tab_id: self.tab_id,

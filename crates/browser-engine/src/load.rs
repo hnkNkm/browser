@@ -1474,6 +1474,15 @@ fn security_for_url(url: &Url, https_fallback: bool) -> SecurityState {
     }
 }
 
+fn error_html(title: &str, message: &str, url: &Url) -> String {
+    let title_escaped = escape_html(title);
+    let message_escaped = escape_html(message);
+    let url_escaped = escape_html(url.as_str());
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>{title_escaped}</title>\n<style>\nhtml,body{{margin:0;padding:0;background:#f5f6f8;color:#1f2328;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;}}\nbody{{min-height:100vh;}}\nmain{{box-sizing:border-box;width:44rem;max-width:calc(100% - 2rem);margin:10vh auto 0;padding:1.5rem 2rem;background:#fff;border:1px solid #d0d7de;border-radius:8px;}}\nh1{{font-size:1.4rem;margin:0 0 .75rem;}}\np{{margin:.5rem 0;line-height:1.5;}}\ncode{{display:block;margin-top:1rem;padding:.5rem .75rem;background:#eef1f4;border-radius:4px;font-size:.85rem;word-break:break-all;}}\n</style>\n</head>\n<body>\n<main>\n<h1>{title_escaped}</h1>\n<p>{message_escaped}</p>\n<code>{url_escaped}</code>\n</main>\n</body>\n</html>\n"
+    )
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -1553,13 +1562,4 @@ mod tests {
         assert_eq!(engine.url(), &replaced);
         assert_eq!(engine.snapshot().history_stack.len(), 1);
     }
-}
-
-fn error_html(title: &str, message: &str, url: &Url) -> String {
-    let title_escaped = escape_html(title);
-    let message_escaped = escape_html(message);
-    let url_escaped = escape_html(url.as_str());
-    format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>{title_escaped}</title>\n<style>\nhtml,body{{margin:0;padding:0;background:#f5f6f8;color:#1f2328;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;}}\nmain{{max-width:44rem;margin:10vh auto 0;padding:1.5rem 2rem;background:#fff;border:1px solid #d0d7de;border-radius:8px;}}\nh1{{font-size:1.4rem;margin:0 0 .75rem;}}\np{{margin:.5rem 0;line-height:1.5;}}\ncode{{display:block;margin-top:1rem;padding:.5rem .75rem;background:#eef1f4;border-radius:4px;font-size:.85rem;word-break:break-all;}}\n</style>\n</head>\n<body>\n<main>\n<h1>{title_escaped}</h1>\n<p>{message_escaped}</p>\n<code>{url_escaped}</code>\n</main>\n</body>\n</html>\n"
-    )
 }
