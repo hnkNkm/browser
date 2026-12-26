@@ -234,6 +234,7 @@ fn recover_page(
     let last_url: Url =
         catch_unwind(AssertUnwindSafe(|| page.url().clone())).unwrap_or_else(|_| about_blank_url());
     *page = PageEngine::new(tab_id, cfg.clone(), net.clone(), storage.clone());
+    page.set_retain_last_frame(false);
     page.set_cancel_handle(Arc::clone(cancel));
     page.set_cancellation(None);
     let events = page.crash_page(&last_url, "The tab crashed while rendering this page.");
@@ -262,6 +263,14 @@ fn record_resize_config(cfg: &mut EngineConfig, command: &UiToEngine) {
 
 fn is_scroll_command(command: &UiToEngine) -> bool {
     matches!(command, UiToEngine::Scroll { .. })
+}
+
+fn is_resize_command(command: &UiToEngine) -> bool {
+    matches!(command, UiToEngine::Resize { .. })
+}
+
+fn is_pointer_move_command(command: &UiToEngine) -> bool {
+    matches!(command, UiToEngine::PointerMove { .. })
 }
 
 /// Merge consecutive queued `Scroll` commands into the first one. The first
@@ -304,6 +313,90 @@ fn merge_queued_scrolls(
     }
 }
 
+/// Merge consecutive queued `Resize` commands for the same tab, keeping the
+/// latest viewport/scale. The first non-resize command is moved to `pending`
+/// so command ordering is preserved.
+fn merge_queued_resizes(
+    first: UiToEngine,
+    rx: &Receiver<UiToEngine>,
+    pending: &mut VecDeque<UiToEngine>,
+) -> UiToEngine {
+    let UiToEngine::Resize {
+        tab_id,
+        width: mut latest_width,
+        height: mut latest_height,
+        scale_factor: mut latest_scale,
+    } = first
+    else {
+        return first;
+    };
+    loop {
+        match rx.try_recv() {
+            Ok(UiToEngine::Resize {
+                tab_id: next_tab,
+                width,
+                height,
+                scale_factor,
+            }) if next_tab == tab_id => {
+                latest_width = width;
+                latest_height = height;
+                latest_scale = scale_factor;
+            }
+            Ok(other) => {
+                pending.push_back(other);
+                break;
+            }
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+        }
+    }
+    UiToEngine::Resize {
+        tab_id,
+        width: latest_width,
+        height: latest_height,
+        scale_factor: latest_scale,
+    }
+}
+
+/// Merge consecutive queued `PointerMove` commands for the same tab, keeping
+/// the latest pointer position. The first non-move command is moved to
+/// `pending` so command ordering is preserved.
+fn merge_queued_pointer_moves(
+    first: UiToEngine,
+    rx: &Receiver<UiToEngine>,
+    pending: &mut VecDeque<UiToEngine>,
+) -> UiToEngine {
+    let UiToEngine::PointerMove {
+        tab_id,
+        x: mut latest_x,
+        y: mut latest_y,
+    } = first
+    else {
+        return first;
+    };
+    loop {
+        match rx.try_recv() {
+            Ok(UiToEngine::PointerMove {
+                tab_id: next_tab,
+                x,
+                y,
+            }) if next_tab == tab_id => {
+                latest_x = x;
+                latest_y = y;
+            }
+            Ok(other) => {
+                pending.push_back(other);
+                break;
+            }
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+        }
+    }
+    UiToEngine::PointerMove {
+        tab_id,
+        x: latest_x,
+        y: latest_y,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tick_page(
     tab_id: TabId,
@@ -337,6 +430,7 @@ fn run_worker_loop(
 ) {
     let mut live_cfg = cfg;
     let mut page = PageEngine::new(tab_id, live_cfg.clone(), net.clone(), storage.clone());
+    page.set_retain_last_frame(false);
     page.set_cancel_handle(Arc::clone(&cancel));
     let mut pending: VecDeque<UiToEngine> = VecDeque::new();
     let mut next_tick = Instant::now() + TICK_INTERVAL;
@@ -369,6 +463,10 @@ fn run_worker_loop(
         }
         let command = if is_scroll_command(&command) {
             merge_queued_scrolls(command, &rx, &mut pending)
+        } else if is_resize_command(&command) {
+            merge_queued_resizes(command, &rx, &mut pending)
+        } else if is_pointer_move_command(&command) {
+            merge_queued_pointer_moves(command, &rx, &mut pending)
         } else {
             command
         };
@@ -517,6 +615,143 @@ mod tests {
             merged,
             UiToEngine::Scroll { delta_x, delta_y, .. }
                 if delta_x == 7.0 && delta_y == -3.0
+        ));
+    }
+
+    fn resize(width: u32, height: u32, scale_factor: f32) -> UiToEngine {
+        UiToEngine::Resize {
+            tab_id: TabId(1),
+            width,
+            height,
+            scale_factor,
+        }
+    }
+
+    #[test]
+    fn merge_queued_resizes_keeps_latest_and_preserves_order() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(resize(800, 600, 1.0)).unwrap();
+        tx.send(resize(1280, 720, 1.0)).unwrap();
+        tx.send(resize(1920, 1080, 1.5)).unwrap();
+        tx.send(scroll(0.0, 40.0)).unwrap();
+        tx.send(UiToEngine::SetZoom {
+            tab_id: TabId(1),
+            zoom: 1.25,
+        })
+        .unwrap();
+        tx.send(resize(3840, 2160, 1.0)).unwrap();
+
+        let first = rx.try_recv().unwrap();
+        let mut pending = VecDeque::new();
+        let merged = merge_queued_resizes(first, &rx, &mut pending);
+        match merged {
+            UiToEngine::Resize {
+                tab_id,
+                width,
+                height,
+                scale_factor,
+            } => {
+                assert_eq!(tab_id, TabId(1));
+                assert_eq!((width, height), (1920, 1080));
+                assert!((scale_factor - 1.5).abs() < f32::EPSILON);
+            }
+            other => panic!("expected merged resize, got {other:?}"),
+        }
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(
+            pending.front(),
+            Some(UiToEngine::Scroll { delta_y, .. }) if (*delta_y - 40.0).abs() < f32::EPSILON
+        ));
+        // Commands after the first non-resize stay queued in order.
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiToEngine::SetZoom { zoom, .. }) if (zoom - 1.25).abs() < f32::EPSILON
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiToEngine::Resize {
+                width: 3840,
+                height: 2160,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn merge_queued_resizes_stops_before_close_and_snapshot() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(resize(800, 600, 1.0)).unwrap();
+        tx.send(resize(900, 700, 2.0)).unwrap();
+        tx.send(UiToEngine::CaptureSnapshot {
+            tab_id: TabId(1),
+            request_id: 7,
+        })
+        .unwrap();
+        tx.send(UiToEngine::CloseTab { tab_id: TabId(1) }).unwrap();
+
+        let first = rx.try_recv().unwrap();
+        let mut pending = VecDeque::new();
+        let merged = merge_queued_resizes(first, &rx, &mut pending);
+        assert!(matches!(
+            merged,
+            UiToEngine::Resize {
+                width: 900,
+                height: 700,
+                ..
+            }
+        ));
+        assert!(matches!(
+            pending.front(),
+            Some(UiToEngine::CaptureSnapshot { request_id: 7, .. })
+        ));
+        assert!(matches!(rx.try_recv(), Ok(UiToEngine::CloseTab { .. })));
+    }
+
+    #[test]
+    fn merge_queued_pointer_moves_keeps_latest_and_preserves_order() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(UiToEngine::PointerMove {
+            tab_id: TabId(1),
+            x: 1.0,
+            y: 2.0,
+        })
+        .unwrap();
+        tx.send(UiToEngine::PointerMove {
+            tab_id: TabId(1),
+            x: 10.0,
+            y: 20.0,
+        })
+        .unwrap();
+        tx.send(UiToEngine::PointerDown {
+            tab_id: TabId(1),
+            x: 30.0,
+            y: 40.0,
+            button: browser_common::MouseButton::Left,
+            modifiers: browser_common::Modifiers::NONE,
+        })
+        .unwrap();
+        tx.send(UiToEngine::PointerMove {
+            tab_id: TabId(1),
+            x: 99.0,
+            y: 100.0,
+        })
+        .unwrap();
+
+        let first = rx.try_recv().unwrap();
+        let mut pending = VecDeque::new();
+        let merged = merge_queued_pointer_moves(first, &rx, &mut pending);
+        assert!(matches!(
+            merged,
+            UiToEngine::PointerMove { x, y, .. } if x == 10.0 && y == 20.0
+        ));
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(
+            pending.front(),
+            Some(UiToEngine::PointerDown { .. })
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiToEngine::PointerMove { x, y, .. }) if x == 99.0 && y == 100.0
         ));
     }
 }

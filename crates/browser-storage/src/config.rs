@@ -110,7 +110,7 @@ pub struct GeneralConfig {
     pub download_dir: String,
     /// Theme preference (`system`, `light`, `dark`).
     pub theme: ThemeMode,
-    /// Allow web fonts (system fonts only by default).
+    /// Allow web fonts (`@font-face`); disable to use system fonts only.
     pub load_web_fonts: bool,
 }
 
@@ -122,7 +122,7 @@ impl Default for GeneralConfig {
             search_engine_url: DEFAULT_SEARCH_ENGINE_URL.to_string(),
             download_dir: String::new(),
             theme: ThemeMode::System,
-            load_web_fonts: false,
+            load_web_fonts: true,
         }
     }
 }
@@ -382,7 +382,7 @@ mod tests {
         assert_eq!(config.general.search_engine_url, DEFAULT_SEARCH_ENGINE_URL);
         assert_eq!(config.general.download_dir, "");
         assert_eq!(config.general.theme, ThemeMode::System);
-        assert!(!config.general.load_web_fonts);
+        assert!(config.general.load_web_fonts);
 
         assert_eq!(config.memory.soft_limit_mb, 256);
         assert_eq!(config.memory.tab_warm_trim_after_secs, 10);
@@ -517,7 +517,7 @@ mod tests {
         let mut original = Config::default();
         original.general.homepage = "https://rust-lang.org/".to_string();
         original.general.theme = ThemeMode::Light;
-        original.general.load_web_fonts = true;
+        original.general.load_web_fonts = false;
         original.memory.soft_limit_mb = 1024;
         original.memory.suspend_pinned_tabs = true;
         original.blocker.enabled = false;

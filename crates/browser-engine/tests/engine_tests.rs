@@ -1774,3 +1774,77 @@ fn worker_stop_cancels_slow_fetch_and_shutdown_is_bounded() {
         shutdown_start.elapsed()
     );
 }
+
+#[test]
+fn fragment_forward_restores_anchor_scroll_after_back() {
+    let mut engine = make_engine(Config::default());
+    let plain = fixture_url("fragments.html");
+    let _ = engine.navigate(plain.clone(), None);
+    assert_eq!(engine.scroll().y, 0.0);
+    let link = engine.dom().get_element_by_id("to_second").unwrap();
+    let events = click_node(&mut engine, link);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        EngineToUi::LoadFinished {
+            same_document: true,
+            ..
+        }
+    )));
+    let anchor_scroll = engine.scroll().y;
+    assert!(anchor_scroll > 1000.0, "anchor scroll {anchor_scroll}");
+
+    let back = engine.handle_command(UiToEngine::GoBack { tab_id: tab() });
+    assert!(
+        back.iter()
+            .any(|event| matches!(event, EngineToUi::LoadFinished { .. }))
+    );
+    assert_eq!(engine.url().fragment(), None);
+    assert_eq!(engine.scroll().y, 0.0);
+
+    let forward = engine.handle_command(UiToEngine::GoForward { tab_id: tab() });
+    let finished = has_event(&forward, |event| match event {
+        EngineToUi::LoadFinished { final_url, .. } => Some(final_url.clone()),
+        _ => None,
+    })
+    .expect("forward navigation finishes");
+    assert_eq!(finished.fragment(), Some("second"));
+    assert_eq!(engine.url().fragment(), Some("second"));
+    assert!(
+        (engine.scroll().y - anchor_scroll).abs() < 0.5,
+        "forward must restore anchor scroll {anchor_scroll}, got {}",
+        engine.scroll().y
+    );
+}
+
+#[test]
+fn navigation_away_preserves_previous_history_scroll_for_back() {
+    let mut engine = make_engine(Config::default());
+    let plain = fixture_url("fragments.html");
+    let second = fixture_url("second.html");
+    let _ = engine.navigate(plain.clone(), None);
+    let scrolled = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 500.0,
+    });
+    assert!(
+        scrolled
+            .iter()
+            .any(|event| matches!(event, EngineToUi::FrameReady { .. }))
+    );
+    assert_eq!(engine.scroll().y, 500.0);
+    let _ = engine.navigate(second.clone(), Some(plain.clone()));
+    assert_eq!(engine.url(), &second);
+    assert_eq!(engine.scroll().y, 0.0);
+    let back = engine.handle_command(UiToEngine::GoBack { tab_id: tab() });
+    assert!(
+        back.iter()
+            .any(|event| matches!(event, EngineToUi::LoadFinished { .. }))
+    );
+    assert_eq!(engine.url(), &plain);
+    assert_eq!(
+        engine.scroll().y,
+        500.0,
+        "back must restore the previous page's scroll offset"
+    );
+}

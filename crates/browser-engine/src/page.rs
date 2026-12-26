@@ -6,13 +6,15 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use browser_common::{
     Color, CursorIcon, MemoryUsage, NodeId, Point, RenderedFrame, SecurityState, Size, TabId,
     TabMemoryStats, Url,
 };
-use browser_css::{MediaContext, Origin, StyleTree};
+use browser_css::{ComputedStyle, FontFace, MediaContext, Origin, StyleSheet, StyleTree};
 use browser_dom::{DomTree, NodeFlags};
+use browser_gfx::raster::OverlayLayer;
 use browser_gfx::{
     BorderColors, BorderLineStyle, BorderStyles, DisplayItem, DisplayList, MAX_FRAME_DIMENSION,
     MAX_FRAME_PIXELS, Rasterizer, TextStyle,
@@ -52,14 +54,127 @@ pub(crate) struct PostRequest {
     pub content_type: String,
 }
 
+/// A web font URL already decoded and registered with the text engine.
+#[derive(Debug, Clone)]
+pub(crate) struct LoadedWebFont {
+    /// Internal font family name reported by the font database.
+    pub(crate) family: Option<String>,
+}
+
 /// Physical pixel width of one content-anchored scroll tile.
 const SCROLL_TILE_WIDTH: u32 = 256;
 /// Physical pixel height of one content-anchored scroll tile.
 const SCROLL_TILE_HEIGHT: u32 = 128;
 /// Bytes retained by one fully cached scroll tile.
 const SCROLL_TILE_BYTES: usize = (SCROLL_TILE_WIDTH as usize) * (SCROLL_TILE_HEIGHT as usize) * 4;
-/// Upper bound for retained scroll tile pixels (32 MiB).
-const SCROLL_TILE_CACHE_BUDGET: usize = 32 * 1024 * 1024;
+/// Base scroll tile cache budget for ordinary viewports (64 MiB).
+const SCROLL_TILE_BASE_BUDGET: usize = 64 * 1024 * 1024;
+/// Hard upper bound for the adaptive per-tab scroll tile cache (256 MiB).
+const SCROLL_TILE_MAX_BUDGET: usize = 256 * 1024 * 1024;
+/// Extra tile rows retained beyond the largest visible grid so scrolling
+/// back and forth does not immediately evict the row just left.
+const SCROLL_TILE_SPARE_ROWS: usize = 2;
+/// Maximum pixels rasterized in one missing-tile region call (16 MiPixels,
+/// 64 MiB temporary RGBA buffer). Larger missing regions are chunked.
+const SCROLL_TILE_REGION_MAX_PIXELS: usize = 16 * 1024 * 1024;
+
+/// Counters describing incremental scroll tile cache behaviour.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScrollTileStats {
+    /// Scroll frames requested through [`PageEngine::paint_scroll_frame`].
+    pub frames: u64,
+    /// Scroll frames assembled from cached/rasterized tiles.
+    pub tile_frames: u64,
+    /// Scroll frames that fell back to a full viewport rasterization.
+    pub fallback_frames: u64,
+    /// Fallbacks caused by the visible tile grid exceeding the cache budget.
+    pub fallback_budget: u64,
+    /// Fallbacks caused by invalid geometry or a failed tile region render.
+    pub fallback_invalid: u64,
+    /// Tiles rasterized from missing-tile strip regions.
+    pub tiles_rendered: u64,
+    /// Tiles seeded by slicing a full non-scroll paint.
+    pub tiles_seeded: u64,
+    /// Visible tiles satisfied from the tile cache.
+    pub tile_hits: u64,
+    /// `render_static_region_pixels` calls issued for missing-tile regions.
+    pub strip_renders: u64,
+    /// Tile cache budget used for the most recent tile frame.
+    pub last_budget_bytes: usize,
+    /// Bytes required by the visible tile grid for the most recent frame.
+    pub last_required_bytes: usize,
+    /// Visible tiles that were missing and had to be rasterized for the most
+    /// recent tile frame.
+    pub last_tiles_missing: u64,
+    /// Time spent rasterizing missing-tile strip regions in the most recent
+    /// scroll frame.
+    pub last_strip_nanos: u64,
+    /// Time spent assembling the viewport frame from cached tiles in the most
+    /// recent scroll frame.
+    pub last_assemble_nanos: u64,
+    /// Time spent compositing sticky/fixed overlay scopes onto the assembled
+    /// frame in the most recent scroll frame.
+    pub last_overlay_nanos: u64,
+    /// Total time spent inside `paint_scroll_frame` for the most recent frame.
+    pub last_scroll_nanos: u64,
+    /// Scroll frames that reused the cached sticky/fixed overlay layer.
+    pub overlay_cache_hits: u64,
+    /// Scroll frames that rendered the sticky/fixed overlay directly or into
+    /// a fresh cached layer.
+    pub overlay_cache_misses: u64,
+}
+
+fn duration_nanos(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Maximum number of columns/rows that can be visible in a physical viewport
+/// for any integer scroll offset.
+fn scroll_tile_grid_for_physical(width: u32, height: u32) -> (usize, usize) {
+    let tile_w = SCROLL_TILE_WIDTH as usize;
+    let tile_h = SCROLL_TILE_HEIGHT as usize;
+    let cols = if width == 0 {
+        0
+    } else {
+        (width as usize - 1) / tile_w + 2
+    };
+    let rows = if height == 0 {
+        0
+    } else {
+        (height as usize - 1) / tile_h + 2
+    };
+    (cols, rows)
+}
+
+/// Adaptive scroll tile cache budget for a physical viewport size.
+///
+/// The budget covers the largest possible visible tile grid plus a couple of
+/// spare rows, with a 64 MiB floor and a 256 MiB per-tab cap. This avoids the
+/// old fixed 32 MiB cliff where a 3840x2160 viewport could need 270 tiles
+/// (33.75 MiB) at some scroll offsets.
+fn scroll_tile_budget_for_physical(width: u32, height: u32) -> usize {
+    let (cols, rows) = scroll_tile_grid_for_physical(width, height);
+    let visible = cols.saturating_mul(rows).saturating_mul(SCROLL_TILE_BYTES);
+    let spare = cols
+        .saturating_mul(SCROLL_TILE_SPARE_ROWS)
+        .saturating_mul(SCROLL_TILE_BYTES);
+    visible
+        .saturating_add(spare)
+        .clamp(SCROLL_TILE_BASE_BUDGET, SCROLL_TILE_MAX_BUDGET)
+}
+
+#[derive(PartialEq, Eq)]
+struct OverlayLayerKey {
+    generation: u64,
+    viewport_width: u32,
+    viewport_height: u32,
+    scale_bits: u32,
+    zoom_bits: u32,
+    bounds: Vec<(u32, u32, u32, u32)>,
+    /// Unclipped visual bounds per top-level overlay scope; changes when
+    /// sticky/fixed content moves even if clipped viewport bounds saturate.
+    signature: Vec<(i64, i64, i64, i64)>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TileCacheKey {
@@ -79,13 +194,26 @@ struct TileEntry {
 /// frames. Tiles are rendered with translation `-tile_origin`, so a frame at
 /// any integer physical scroll translation can be assembled by copying tiles
 /// without re-rasterizing visible content.
-#[derive(Default)]
 pub(crate) struct ScrollTileCache {
     key: Option<TileCacheKey>,
     tiles: FxHashMap<(i32, i32), TileEntry>,
     order: VecDeque<((i32, i32), u64)>,
     next_generation: u64,
     bytes: usize,
+    budget: usize,
+}
+
+impl Default for ScrollTileCache {
+    fn default() -> Self {
+        Self {
+            key: None,
+            tiles: FxHashMap::default(),
+            order: VecDeque::new(),
+            next_generation: 0,
+            bytes: 0,
+            budget: SCROLL_TILE_BASE_BUDGET,
+        }
+    }
 }
 
 impl ScrollTileCache {
@@ -96,10 +224,15 @@ impl ScrollTileCache {
         self.key = None;
     }
 
-    fn prepare(&mut self, key: TileCacheKey) {
+    fn prepare(&mut self, key: TileCacheKey, budget: usize) {
+        let budget = budget.clamp(SCROLL_TILE_BASE_BUDGET, SCROLL_TILE_MAX_BUDGET);
         if self.key != Some(key) {
             self.reset();
             self.key = Some(key);
+        }
+        self.budget = budget;
+        if self.bytes > self.budget {
+            self.evict_until(self.budget);
         }
     }
 
@@ -118,19 +251,20 @@ impl ScrollTileCache {
         true
     }
 
-    fn peek(&self, coord: (i32, i32)) -> Option<&RenderedFrame> {
-        self.tiles.get(&coord).map(|entry| &entry.frame)
-    }
-
     fn insert(&mut self, coord: (i32, i32), frame: RenderedFrame) {
         let bytes = frame.byte_len();
-        if bytes == 0 || bytes > SCROLL_TILE_CACHE_BUDGET {
+        if bytes == 0
+            || bytes > self.budget
+            || frame.width != SCROLL_TILE_WIDTH
+            || frame.height != SCROLL_TILE_HEIGHT
+            || !frame.is_valid()
+        {
             return;
         }
         if let Some(old) = self.tiles.remove(&coord) {
             self.bytes = self.bytes.saturating_sub(old.frame.byte_len());
         }
-        self.evict_until(SCROLL_TILE_CACHE_BUDGET.saturating_sub(bytes));
+        self.evict_until(self.budget.saturating_sub(bytes));
         let generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         self.bytes = self.bytes.saturating_add(bytes);
@@ -185,6 +319,81 @@ impl ScrollTileCache {
                     .saturating_mul(std::mem::size_of::<((i32, i32), u64)>()),
             )
     }
+
+    /// Assemble a viewport-sized frame at the physical scroll translation
+    /// `(shift_x, shift_y)` from cached content-anchored tiles.
+    fn assemble(
+        &self,
+        shift_x: i64,
+        shift_y: i64,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) -> Option<RenderedFrame> {
+        let byte_len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        let tile_w = i64::from(SCROLL_TILE_WIDTH);
+        let tile_h = i64::from(SCROLL_TILE_HEIGHT);
+        let tile_w_usize = SCROLL_TILE_WIDTH as usize;
+        let tile_h_usize = SCROLL_TILE_HEIGHT as usize;
+        let tile_row_bytes = tile_w_usize * 4;
+
+        let tx0 = i32::try_from(shift_x.div_euclid(tile_w)).ok()?;
+        let tx1 = i32::try_from((shift_x + i64::from(width) - 1).div_euclid(tile_w)).ok()?;
+        let ty0 = i32::try_from(shift_y.div_euclid(tile_h)).ok()?;
+        let ty1 = i32::try_from((shift_y + i64::from(height) - 1).div_euclid(tile_h)).ok()?;
+        if tx0 < 0 || ty0 < 0 || tx1 < tx0 || ty1 < ty0 {
+            return None;
+        }
+        let cols = (tx1 - tx0 + 1) as usize;
+        let rows = (ty1 - ty0 + 1) as usize;
+
+        // Resolve all visible tile frames once instead of hashing per segment
+        // per output row.
+        let mut tile_frames: Vec<&RenderedFrame> = Vec::with_capacity(cols.checked_mul(rows)?);
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                tile_frames.push(&self.tiles.get(&(tx, ty))?.frame);
+            }
+        }
+
+        // Horizontal tile runs are identical for every output row. Store
+        // byte offsets so the row loop only adds and copies.
+        let mut segments: Vec<(usize, usize, usize)> = Vec::with_capacity(cols + 1);
+        let mut x = 0u32;
+        while x < width {
+            let content_x = shift_x + i64::from(x);
+            let tx = content_x.div_euclid(tile_w) as i32;
+            let lx = (content_x - i64::from(tx) * tile_w) as usize;
+            let run = (tile_w_usize - lx).min((width - x) as usize);
+            segments.push(((tx - tx0) as usize, lx * 4, run * 4));
+            x += run as u32;
+        }
+
+        let mut pixels: Vec<u8> = Vec::with_capacity(byte_len);
+        let mut tile_row = (shift_y.div_euclid(tile_h) - i64::from(ty0)) as usize;
+        let mut local_y = shift_y.rem_euclid(tile_h) as usize;
+        for _ in 0..height {
+            let row_base = tile_row.checked_mul(cols)?;
+            let row_offset = local_y.checked_mul(tile_row_bytes)?;
+            for &(col, lx_bytes, run_bytes) in &segments {
+                let frame = *tile_frames.get(row_base.checked_add(col)?)?;
+                let start = row_offset.checked_add(lx_bytes)?;
+                let end = start.checked_add(run_bytes)?;
+                pixels.extend_from_slice(frame.pixels.get(start..end)?);
+            }
+            local_y += 1;
+            if local_y == tile_h_usize {
+                local_y = 0;
+                tile_row += 1;
+            }
+        }
+        if pixels.len() != byte_len {
+            return None;
+        }
+        Some(RenderedFrame::new(width, height, scale, pixels))
+    }
 }
 
 /// Per-tab page lifecycle orchestrator.
@@ -204,15 +413,37 @@ pub struct PageEngine {
     pub(crate) security: SecurityState,
     pub(crate) dom: DomTree,
     pub(crate) styles: StyleTree,
+    /// Parsed document stylesheets from the last full style rebuild, reused
+    /// for hover-only style recomputation without re-parsing CSS.
+    pub(crate) cached_sheets: Option<Vec<StyleSheet>>,
     pub(crate) layout: LayoutTree,
     pub(crate) display_list: DisplayList,
+    /// Filtered display list containing sticky/fixed overlay scopes plus the
+    /// enclosing transform/clip/opacity context needed to render them
+    /// identically to the full display list.
+    pub(crate) overlay_display_list: Option<DisplayList>,
     pub(crate) display_list_valid: bool,
+    /// A hidden tab was resized/scaled; styles (media queries), layout and
+    /// display list must be rebuilt once when it becomes visible again.
+    pub(crate) geometry_dirty: bool,
     pub(crate) display_list_generation: u64,
     pub(crate) scroll_tiles: ScrollTileCache,
+    pub(crate) tile_stats: ScrollTileStats,
+    /// Cached sticky/fixed overlay layer keyed by visual overlay bounds and
+    /// display-list generation.
+    overlay_layer: Option<OverlayLayer>,
+    overlay_layer_key: Option<OverlayLayerKey>,
     pub(crate) images: FxHashMap<NodeId, (browser_common::ImageId, Size)>,
     pub(crate) next_image_id: u64,
     pub(crate) csp: Option<CspPolicy>,
     pub(crate) external_css: Vec<(String, Origin)>,
+    /// `@font-face` rules for the current document paired with the base URL of
+    /// the stylesheet that declared them (document base URL for `<style>`).
+    pub(crate) document_font_faces: Vec<(FontFace, Url)>,
+    /// Web fonts already decoded and registered across navigations, keyed by
+    /// resolved font URL, with their total decoded byte accounting.
+    pub(crate) loaded_web_fonts: FxHashMap<String, LoadedWebFont>,
+    pub(crate) web_font_bytes: usize,
     pub(crate) blocker_css: String,
     pub(crate) blocked_count: u32,
     pub(crate) last_emitted_blocked: u32,
@@ -224,6 +455,13 @@ pub struct PageEngine {
     pub(crate) scroll: Point,
     pub(crate) visible: bool,
     pub(crate) last_frame: Option<RenderedFrame>,
+    /// Whether non-scroll paints retain a duplicate frame in `last_frame`.
+    /// The GUI tab worker disables this because the UI owns the live frame.
+    retain_last_frame: bool,
+    /// DOM generation produced by a hover-chain flag update that has not yet
+    /// been styled/painted. Coalesced in `tick` so rapid pointer moves cause at
+    /// most one style/layout pass and paint-only changes can skip layout.
+    pub(crate) pending_hover_generation: Option<u64>,
 
     // Navigation / history
     pub(crate) loading: bool,
@@ -322,15 +560,24 @@ impl PageEngine {
             security: SecurityState::Internal,
             dom,
             styles,
+            cached_sheets: None,
             layout,
             display_list: DisplayList::new(),
+            overlay_display_list: None,
             display_list_valid: false,
+            geometry_dirty: false,
             display_list_generation: 0,
             scroll_tiles: ScrollTileCache::default(),
+            tile_stats: ScrollTileStats::default(),
+            overlay_layer: None,
+            overlay_layer_key: None,
             images: FxHashMap::default(),
             next_image_id: 1,
             csp: None,
             external_css: Vec::new(),
+            document_font_faces: Vec::new(),
+            loaded_web_fonts: FxHashMap::default(),
+            web_font_bytes: 0,
             blocker_css: String::new(),
             blocked_count: 0,
             last_emitted_blocked: 0,
@@ -340,6 +587,8 @@ impl PageEngine {
             scroll: Point::ZERO,
             visible: true,
             last_frame: None,
+            retain_last_frame: true,
+            pending_hover_generation: None,
             loading: false,
             cancellation: None,
             cancel_handle: None,
@@ -468,6 +717,20 @@ impl PageEngine {
         self.last_frame.as_ref()
     }
 
+    /// Cumulative scroll tile cache counters and the most recent budget.
+    pub fn scroll_tile_stats(&self) -> ScrollTileStats {
+        self.tile_stats.clone()
+    }
+
+    /// Disable retaining a duplicate copy of non-scroll frames in
+    /// `last_frame` (used by the GUI tab worker, whose UI owns the live frame).
+    pub(crate) fn set_retain_last_frame(&mut self, retain: bool) {
+        self.retain_last_frame = retain;
+        if !retain {
+            self.last_frame = None;
+        }
+    }
+
     /// Whether scripts are allowed (and not disabled by a watchdog) for the
     /// current document.
     pub fn js_enabled_for_current(&self) -> bool {
@@ -499,12 +762,23 @@ impl PageEngine {
             .map_err(|error| error.to_string())
     }
 
+    /// Drop the cached sticky/fixed overlay layer (keeps the filtered overlay
+    /// display list, which is small and still valid for the current layout).
+    pub(crate) fn clear_overlay_layer(&mut self) {
+        self.overlay_layer = None;
+        self.overlay_layer_key = None;
+    }
+
     /// Per-tab memory breakdown.
     pub fn memory_stats(&self) -> TabMemoryStats {
         let dom_bytes = self.dom.estimated_bytes();
         let style_bytes = self.styles.estimated_bytes();
         let layout_bytes = MemoryUsage::estimated_bytes(&self.layout);
-        let display_list_bytes = self.display_list.estimated_bytes();
+        let display_list_bytes = self.display_list.estimated_bytes().saturating_add(
+            self.overlay_display_list
+                .as_ref()
+                .map_or(0, browser_gfx::DisplayList::estimated_bytes),
+        );
         let image_bytes = self.rasterizer.stats().image_cache_bytes;
         let js_bytes = self
             .js
@@ -527,10 +801,16 @@ impl PageEngine {
             .flat_map(|map| map.iter())
             .map(|(key, value)| key.len() + value.len() + 48)
             .sum();
+        let overlay_layer_bytes = self
+            .overlay_layer
+            .as_ref()
+            .map_or(0, browser_gfx::raster::OverlayLayer::estimated_bytes);
         let other_bytes = frame_bytes
             .saturating_add(tile_bytes)
+            .saturating_add(overlay_layer_bytes)
             .saturating_add(css_bytes)
             .saturating_add(local_storage_bytes)
+            .saturating_add(self.web_font_bytes)
             .saturating_add(self.rasterizer.stats().glyph_cache_bytes);
         TabMemoryStats {
             dom_bytes,
@@ -541,6 +821,12 @@ impl PageEngine {
             js_bytes,
             other_bytes,
         }
+    }
+
+    /// Total decoded web-font bytes registered for this tab (bounded by
+    /// `memory.web_font_cache_mb`).
+    pub fn web_font_cache_bytes(&self) -> usize {
+        self.web_font_bytes
     }
 
     /// Share a cancellation slot with the owning worker so the UI can cancel
@@ -637,6 +923,29 @@ impl PageEngine {
             &media,
         );
         self.styles = browser_css::compute_styles(&self.dom, &sheets, &media);
+        self.cached_sheets = Some(sheets);
+        self.pending_hover_generation = None;
+    }
+
+    /// Recompute styles from the cached parsed stylesheets (no CSS parsing or
+    /// DOM style-element walk). Returns whether the computed style tree changed.
+    ///
+    /// Used for hover-only DOM flag updates, which never change stylesheet
+    /// sources. Falls back to a full rebuild when no cached sheets exist.
+    pub(crate) fn recompute_hover_styles(&mut self) -> bool {
+        let media = self.media_context();
+        let Some(sheets) = self.cached_sheets.take() else {
+            self.rebuild_styles();
+            return true;
+        };
+        let styles = browser_css::compute_styles(&self.dom, &sheets, &media);
+        self.cached_sheets = Some(sheets);
+        if style_trees_equal(&self.styles, &styles) {
+            false
+        } else {
+            self.styles = styles;
+            true
+        }
     }
 
     pub(crate) fn rebuild_layout(&mut self) {
@@ -660,7 +969,10 @@ impl PageEngine {
         self.clamp_scroll();
         self.refresh_find_matches();
         self.display_list_valid = false;
+        self.geometry_dirty = false;
         self.last_built_generation = self.dom.generation();
+        self.scroll_tiles.reset();
+        self.pending_hover_generation = None;
     }
 
     pub(crate) fn refresh_find_matches(&mut self) {
@@ -845,9 +1157,13 @@ impl PageEngine {
             .layout
             .build_display_list(&self.dom, &self.styles, highlight.as_ref());
         self.append_select_overlay(&mut list);
+        self.overlay_display_list = build_overlay_display_list(&list);
         self.display_list = list;
         self.display_list_valid = true;
         self.display_list_generation = self.display_list_generation.wrapping_add(1);
+        self.scroll_tiles.reset();
+        self.overlay_layer = None;
+        self.overlay_layer_key = None;
     }
 
     pub(crate) fn ensure_display_list(&mut self) {
@@ -857,10 +1173,24 @@ impl PageEngine {
     }
 
     /// Render the viewport for non-scroll paints (navigation, relayout,
-    /// resize, zoom, find, input) and retain a copy in `last_frame`.
+    /// resize, zoom, find, input) and retain a copy in `last_frame` when
+    /// configured (disabled for GUI workers). Also seeds the scroll tile cache
+    /// from fully covered tiles so the first scroll reuses the painted frame.
     pub(crate) fn paint_frame(&mut self) -> RenderedFrame {
+        self.paint_frame_with_seed(true)
+    }
+
+    /// Like [`PageEngine::paint_frame`], optionally skipping scroll tile
+    /// seeding (hover repaints do not need to copy the full frame into tiles).
+    pub(crate) fn paint_frame_with_seed(&mut self, seed_tiles: bool) -> RenderedFrame {
         self.ensure_display_list();
-        let scroll = Point::new(self.scroll.x * self.zoom, self.scroll.y * self.zoom);
+        let raw_scroll = Point::new(self.scroll.x * self.zoom, self.scroll.y * self.zoom);
+        let scale = if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
+            self.scale_factor
+        } else {
+            1.0
+        };
+        let scroll = snap_physical_scroll(raw_scroll, scale);
         let frame = self.rasterizer.render(
             &self.display_list,
             self.viewport,
@@ -868,53 +1198,174 @@ impl PageEngine {
             self.scale_factor,
             self.clear_color(),
         );
-        self.last_frame = Some(frame.clone());
+        if self.retain_last_frame {
+            self.last_frame = Some(frame.clone());
+        }
+        if seed_tiles {
+            self.seed_scroll_tiles_from_frame(&frame, scroll);
+        }
         frame
     }
 
     /// Render a scroll frame using the content-anchored tile cache.
     ///
-    /// Does not copy the frame into `last_frame`. Falls back to a full
-    /// viewport render for fractional physical scroll translations or when the
-    /// viewport needs more tiles than the cache budget allows.
+    /// Does not copy the frame into `last_frame`. Subpixel physical scroll
+    /// translations snap to the nearest physical pixel so trackpad scrolling
+    /// stays on the tile path. Falls back to a full viewport render only when
+    /// the visible grid exceeds the adaptive budget or geometry is invalid.
     pub(crate) fn paint_scroll_frame(&mut self) -> RenderedFrame {
+        let total_start = Instant::now();
         self.ensure_display_list();
-        let scroll = Point::new(self.scroll.x * self.zoom, self.scroll.y * self.zoom);
-        if let Some(frame) = self.render_scroll_tiles(scroll) {
-            return frame;
-        }
-        self.rasterizer.render(
-            &self.display_list,
-            self.viewport,
-            scroll,
-            self.scale_factor,
-            self.clear_color(),
-        )
-    }
-
-    fn render_scroll_tiles(&mut self, scroll: Point) -> Option<RenderedFrame> {
+        let raw_scroll = Point::new(self.scroll.x * self.zoom, self.scroll.y * self.zoom);
         let scale = if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
             self.scale_factor
         } else {
             1.0
         };
-        let e_x = -(scroll.x * scale);
-        let e_y = -(scroll.y * scale);
-        if !e_x.is_finite() || !e_y.is_finite() {
-            return None;
+        // Snap the whole scroll frame (tiles, overlays and any fallback full
+        // render) to the same nearest physical pixel so fractional trackpad
+        // scrolling stays on the tile path without mixing subpixel origins.
+        let scroll = snap_physical_scroll(raw_scroll, scale);
+        self.tile_stats.frames = self.tile_stats.frames.saturating_add(1);
+        if let Some(mut frame) = self.render_scroll_tiles(scroll) {
+            let has_overlay = self.overlay_display_list.is_some();
+            let overlay_start = Instant::now();
+            let overlay_ok = !has_overlay || self.composite_scroll_overlay(&mut frame, scroll);
+            self.tile_stats.last_overlay_nanos = if has_overlay {
+                duration_nanos(overlay_start.elapsed())
+            } else {
+                0
+            };
+            if overlay_ok {
+                self.tile_stats.tile_frames = self.tile_stats.tile_frames.saturating_add(1);
+                self.tile_stats.last_scroll_nanos = duration_nanos(total_start.elapsed());
+                return frame;
+            }
         }
-        let rounded_x = e_x.round();
-        let rounded_y = e_y.round();
-        if (e_x - rounded_x).abs() > 1.0e-3 || (e_y - rounded_y).abs() > 1.0e-3 {
-            return None;
+        self.tile_stats.fallback_frames = self.tile_stats.fallback_frames.saturating_add(1);
+        self.tile_stats.last_strip_nanos = 0;
+        self.tile_stats.last_assemble_nanos = 0;
+        self.tile_stats.last_overlay_nanos = 0;
+        self.tile_stats.last_tiles_missing = 0;
+        let frame = self.rasterizer.render(
+            &self.display_list,
+            self.viewport,
+            scroll,
+            self.scale_factor,
+            self.clear_color(),
+        );
+        self.tile_stats.last_scroll_nanos = duration_nanos(total_start.elapsed());
+        frame
+    }
+
+    /// Composite sticky/fixed overlay scopes onto an assembled scroll frame,
+    /// reusing a cached cropped overlay layer while its viewport-relative
+    /// visual bounds are unchanged (the common stuck-scroll case).
+    fn composite_scroll_overlay(&mut self, frame: &mut RenderedFrame, scroll: Point) -> bool {
+        let scale = if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
+            self.scale_factor
+        } else {
+            1.0
+        };
+        let Some(overlay_list) = self.overlay_display_list.as_ref() else {
+            return true;
+        };
+        let Some((bounds, signature)) = self.rasterizer.overlay_content_bounds_with_signature(
+            overlay_list,
+            self.viewport,
+            scroll,
+            scale,
+        ) else {
+            return false;
+        };
+        let key = OverlayLayerKey {
+            generation: self.display_list_generation,
+            viewport_width: self.viewport.width.to_bits(),
+            viewport_height: self.viewport.height.to_bits(),
+            scale_bits: scale.to_bits(),
+            zoom_bits: self.zoom.to_bits(),
+            bounds,
+            signature,
+        };
+        if self.overlay_layer_key.as_ref() != Some(&key) {
+            let Some(layer) =
+                self.rasterizer
+                    .render_overlay_layer(overlay_list, self.viewport, scroll, scale)
+            else {
+                self.tile_stats.overlay_cache_misses =
+                    self.tile_stats.overlay_cache_misses.saturating_add(1);
+                return self.rasterizer.render_overlay_onto_opaque_frame(
+                    frame,
+                    overlay_list,
+                    self.viewport,
+                    scroll,
+                    scale,
+                );
+            };
+            self.overlay_layer = Some(layer);
+            self.overlay_layer_key = Some(key);
+            self.tile_stats.overlay_cache_misses =
+                self.tile_stats.overlay_cache_misses.saturating_add(1);
+        } else {
+            self.tile_stats.overlay_cache_hits =
+                self.tile_stats.overlay_cache_hits.saturating_add(1);
         }
-        let shift_x = -rounded_x as i64;
-        let shift_y = -rounded_y as i64;
+        let Some(layer) = self.overlay_layer.as_ref() else {
+            return false;
+        };
+        if self.rasterizer.composite_overlay_layer(frame, layer) {
+            true
+        } else {
+            self.rasterizer.render_overlay_onto_opaque_frame(
+                frame,
+                overlay_list,
+                self.viewport,
+                scroll,
+                scale,
+            )
+        }
+    }
+
+    fn render_scroll_tiles(&mut self, scroll: Point) -> Option<RenderedFrame> {
+        match self.render_scroll_tiles_inner(scroll) {
+            Ok(frame) => Some(frame),
+            Err(ScrollTileFallback::Budget) => {
+                self.tile_stats.fallback_budget = self.tile_stats.fallback_budget.saturating_add(1);
+                None
+            }
+            Err(ScrollTileFallback::Invalid) => {
+                self.tile_stats.fallback_invalid =
+                    self.tile_stats.fallback_invalid.saturating_add(1);
+                None
+            }
+        }
+    }
+
+    fn render_scroll_tiles_inner(
+        &mut self,
+        scroll: Point,
+    ) -> Result<RenderedFrame, ScrollTileFallback> {
+        let scale = if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
+            self.scale_factor
+        } else {
+            1.0
+        };
+        let phys_x = scroll.x * scale;
+        let phys_y = scroll.y * scale;
+        if !phys_x.is_finite() || !phys_y.is_finite() {
+            return Err(ScrollTileFallback::Invalid);
+        }
+        // Snap to the nearest physical pixel; integer offsets are unchanged.
+        let shift_x = phys_x.round() as i64;
+        let shift_y = phys_y.round() as i64;
+        if shift_x < 0 || shift_y < 0 {
+            return Err(ScrollTileFallback::Invalid);
+        }
 
         let phys_w = self.viewport.width * scale;
         let phys_h = self.viewport.height * scale;
         if !phys_w.is_finite() || !phys_h.is_finite() {
-            return None;
+            return Err(ScrollTileFallback::Invalid);
         }
         let width_f = phys_w.ceil();
         let height_f = phys_h.ceil();
@@ -923,87 +1374,283 @@ impl PageEngine {
             || width_f > MAX_FRAME_DIMENSION as f32
             || height_f > MAX_FRAME_DIMENSION as f32
         {
-            return None;
+            return Err(ScrollTileFallback::Invalid);
         }
         let width = width_f as u32;
         let height = height_f as u32;
-        let pixel_count = (width as usize).checked_mul(height as usize)?;
+        let pixel_count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(ScrollTileFallback::Invalid)?;
         if pixel_count > MAX_FRAME_PIXELS {
-            return None;
+            return Err(ScrollTileFallback::Invalid);
         }
 
         let tile_w = i64::from(SCROLL_TILE_WIDTH);
         let tile_h = i64::from(SCROLL_TILE_HEIGHT);
-        let tx0 = shift_x.div_euclid(tile_w) as i32;
-        let tx1 = (shift_x + i64::from(width) - 1).div_euclid(tile_w) as i32;
-        let ty0 = shift_y.div_euclid(tile_h) as i32;
-        let ty1 = (shift_y + i64::from(height) - 1).div_euclid(tile_h) as i32;
-        if tx0 < 0 || ty0 < 0 {
-            return None;
+        let tx0 =
+            i32::try_from(shift_x.div_euclid(tile_w)).map_err(|_| ScrollTileFallback::Invalid)?;
+        let tx1 = i32::try_from((shift_x + i64::from(width) - 1).div_euclid(tile_w))
+            .map_err(|_| ScrollTileFallback::Invalid)?;
+        let ty0 =
+            i32::try_from(shift_y.div_euclid(tile_h)).map_err(|_| ScrollTileFallback::Invalid)?;
+        let ty1 = i32::try_from((shift_y + i64::from(height) - 1).div_euclid(tile_h))
+            .map_err(|_| ScrollTileFallback::Invalid)?;
+        if tx0 < 0 || ty0 < 0 || tx1 < tx0 || ty1 < ty0 {
+            return Err(ScrollTileFallback::Invalid);
         }
         let cols = (tx1 - tx0 + 1) as usize;
         let rows = (ty1 - ty0 + 1) as usize;
-        let needed = cols.checked_mul(rows)?.checked_mul(SCROLL_TILE_BYTES)?;
-        if needed > SCROLL_TILE_CACHE_BUDGET {
-            return None;
+        let needed = cols
+            .checked_mul(rows)
+            .and_then(|tiles| tiles.checked_mul(SCROLL_TILE_BYTES))
+            .ok_or(ScrollTileFallback::Invalid)?;
+        let budget = scroll_tile_budget_for_physical(width, height);
+        self.tile_stats.last_budget_bytes = budget;
+        self.tile_stats.last_required_bytes = needed;
+        if needed > budget {
+            return Err(ScrollTileFallback::Budget);
         }
 
-        self.scroll_tiles.prepare(TileCacheKey {
-            generation: self.display_list_generation,
-            viewport_width: self.viewport.width.to_bits(),
-            viewport_height: self.viewport.height.to_bits(),
-            scale_bits: scale.to_bits(),
-            zoom_bits: self.zoom.to_bits(),
-        });
-        let clear = self.clear_color();
-        for ty in ty0..=ty1 {
-            for tx in tx0..=tx1 {
+        self.scroll_tiles.prepare(
+            TileCacheKey {
+                generation: self.display_list_generation,
+                viewport_width: self.viewport.width.to_bits(),
+                viewport_height: self.viewport.height.to_bits(),
+                scale_bits: scale.to_bits(),
+                zoom_bits: self.zoom.to_bits(),
+            },
+            budget,
+        );
+
+        // Touch all cached visible tiles first so LRU eviction removes
+        // off-screen tiles before any tile still needed by this frame.
+        let mut missing = vec![false; cols.saturating_mul(rows)];
+        let mut any_missing = false;
+        let mut missing_count = 0u64;
+        for (r, ty) in (ty0..=ty1).enumerate() {
+            for (c, tx) in (tx0..=tx1).enumerate() {
                 if self.scroll_tiles.touch((tx, ty)) {
-                    continue;
+                    self.tile_stats.tile_hits = self.tile_stats.tile_hits.saturating_add(1);
+                } else {
+                    missing[r * cols + c] = true;
+                    any_missing = true;
+                    missing_count = missing_count.saturating_add(1);
                 }
-                let origin_x = (i64::from(tx) * tile_w) as u32;
-                let origin_y = (i64::from(ty) * tile_h) as u32;
-                let frame = self.rasterizer.render_region_pixels(
+            }
+        }
+        self.tile_stats.last_tiles_missing = missing_count;
+
+        let strip_start = Instant::now();
+        if any_missing {
+            let clear = self.clear_color();
+            for r in 0..rows {
+                for c in 0..cols {
+                    if !missing[r * cols + c] {
+                        continue;
+                    }
+                    let mut c1 = c;
+                    while c1 + 1 < cols && missing[r * cols + c1 + 1] {
+                        c1 += 1;
+                    }
+                    let mut r1 = r;
+                    'expand: while r1 + 1 < rows {
+                        for cc in c..=c1 {
+                            if !missing[(r1 + 1) * cols + cc] {
+                                break 'expand;
+                            }
+                        }
+                        r1 += 1;
+                    }
+                    for rr in r..=r1 {
+                        for cc in c..=c1 {
+                            missing[rr * cols + cc] = false;
+                        }
+                    }
+                    self.render_missing_tile_rect(
+                        tx0 + c as i32,
+                        ty0 + r as i32,
+                        c1 - c + 1,
+                        r1 - r + 1,
+                        scale,
+                        clear,
+                    )
+                    .ok_or(ScrollTileFallback::Invalid)?;
+                }
+            }
+        }
+        self.tile_stats.last_strip_nanos = duration_nanos(strip_start.elapsed());
+
+        let assemble_start = Instant::now();
+        let frame = self
+            .scroll_tiles
+            .assemble(shift_x, shift_y, width, height, scale)
+            .ok_or(ScrollTileFallback::Invalid)?;
+        self.tile_stats.last_assemble_nanos = duration_nanos(assemble_start.elapsed());
+        Ok(frame)
+    }
+
+    /// Render a rectangular block of missing tiles with one
+    /// `render_region_pixels` call per bounded chunk and slice the result into
+    /// individual tile frames. This avoids replaying the display list once per
+    /// tile.
+    #[allow(clippy::too_many_arguments)]
+    fn render_missing_tile_rect(
+        &mut self,
+        tx: i32,
+        ty: i32,
+        span_cols: usize,
+        span_rows: usize,
+        scale: f32,
+        clear: Color,
+    ) -> Option<()> {
+        if span_cols == 0 || span_rows == 0 {
+            return Some(());
+        }
+        let tile_w = SCROLL_TILE_WIDTH as usize;
+        let tile_h = SCROLL_TILE_HEIGHT as usize;
+        let max_cols_dim = (MAX_FRAME_DIMENSION as usize / tile_w).max(1);
+        let max_rows_dim = (MAX_FRAME_DIMENSION as usize / tile_h).max(1);
+        let chunk_cols = span_cols.min(max_cols_dim).max(1);
+        let bytes_per_tile_row = chunk_cols.checked_mul(tile_w)?.checked_mul(tile_h)?;
+        let max_rows_pixels = (SCROLL_TILE_REGION_MAX_PIXELS / bytes_per_tile_row).max(1);
+        let chunk_rows = span_rows.min(max_rows_dim).min(max_rows_pixels).max(1);
+
+        let mut row_off = 0usize;
+        while row_off < span_rows {
+            let rows = (span_rows - row_off).min(chunk_rows);
+            let mut col_off = 0usize;
+            while col_off < span_cols {
+                let cols = (span_cols - col_off).min(chunk_cols);
+                let origin_tx = tx.checked_add(i32::try_from(col_off).ok()?)?;
+                let origin_ty = ty.checked_add(i32::try_from(row_off).ok()?)?;
+                let origin_x =
+                    u32::try_from(i64::from(origin_tx).checked_mul(tile_w as i64)?).ok()?;
+                let origin_y =
+                    u32::try_from(i64::from(origin_ty).checked_mul(tile_h as i64)?).ok()?;
+                let region_w = u32::try_from(cols.checked_mul(tile_w)?).ok()?;
+                let region_h = u32::try_from(rows.checked_mul(tile_h)?).ok()?;
+                let frame = self.rasterizer.render_static_region_pixels(
                     &self.display_list,
                     (origin_x, origin_y),
-                    (SCROLL_TILE_WIDTH, SCROLL_TILE_HEIGHT),
+                    (region_w, region_h),
                     Point::ZERO,
                     scale,
                     clear,
                 );
-                if frame.width != SCROLL_TILE_WIDTH
-                    || frame.height != SCROLL_TILE_HEIGHT
-                    || !frame.is_valid()
-                {
+                self.tile_stats.strip_renders = self.tile_stats.strip_renders.saturating_add(1);
+                if frame.width != region_w || frame.height != region_h || !frame.is_valid() {
                     return None;
                 }
-                self.scroll_tiles.insert((tx, ty), frame);
+                for rr in 0..rows {
+                    for cc in 0..cols {
+                        let tile = slice_tile_frame(&frame, cc, rr, scale)?;
+                        let coord = (
+                            origin_tx.checked_add(i32::try_from(cc).ok()?)?,
+                            origin_ty.checked_add(i32::try_from(rr).ok()?)?,
+                        );
+                        self.scroll_tiles.insert(coord, tile);
+                        self.tile_stats.tiles_rendered =
+                            self.tile_stats.tiles_rendered.saturating_add(1);
+                    }
+                }
+                col_off += cols;
             }
+            row_off += rows;
         }
+        Some(())
+    }
 
-        let byte_len = pixel_count.checked_mul(4)?;
-        let mut pixels: Vec<u8> = Vec::with_capacity(byte_len);
-        let tile_row_bytes = SCROLL_TILE_WIDTH as usize * 4;
-        for y in 0..height {
-            let content_y = shift_y + i64::from(y);
-            let ty = content_y.div_euclid(tile_h) as i32;
-            let ly = (content_y - i64::from(ty) * tile_h) as usize;
-            let mut x = 0u32;
-            while x < width {
-                let content_x = shift_x + i64::from(x);
-                let tx = content_x.div_euclid(tile_w) as i32;
-                let lx = (content_x - i64::from(tx) * tile_w) as usize;
-                let run = (SCROLL_TILE_WIDTH as usize - lx).min((width - x) as usize);
-                let frame = self.scroll_tiles.peek((tx, ty))?;
-                let start = ly * tile_row_bytes + lx * 4;
-                pixels.extend_from_slice(&frame.pixels[start..start + run * 4]);
-                x += run as u32;
+    /// Slice fully covered tiles from a full non-scroll paint into the cache so
+    /// the first scroll after load/resize/zoom only renders newly exposed rows.
+    fn seed_scroll_tiles_from_frame(&mut self, frame: &RenderedFrame, scroll: Point) {
+        if !frame.is_valid() || frame.width == 0 || frame.height == 0 {
+            return;
+        }
+        if !self.scroll_tiles.tiles.is_empty() {
+            return;
+        }
+        let max_scroll = self.max_scroll();
+        if max_scroll.x <= 0.0 && max_scroll.y <= 0.0 {
+            return;
+        }
+        let scale = if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
+            self.scale_factor
+        } else {
+            1.0
+        };
+        let phys_x = scroll.x * scale;
+        let phys_y = scroll.y * scale;
+        if !phys_x.is_finite() || !phys_y.is_finite() {
+            return;
+        }
+        let rounded_x = phys_x.round();
+        let rounded_y = phys_y.round();
+        if (phys_x - rounded_x).abs() > 1.0e-3 || (phys_y - rounded_y).abs() > 1.0e-3 {
+            return;
+        }
+        let shift_x = rounded_x as i64;
+        let shift_y = rounded_y as i64;
+        if shift_x < 0 || shift_y < 0 {
+            return;
+        }
+        let tile_w = i64::from(SCROLL_TILE_WIDTH);
+        let tile_h = i64::from(SCROLL_TILE_HEIGHT);
+        let frame_w = i64::from(frame.width);
+        let frame_h = i64::from(frame.height);
+        let tx0 = (shift_x + tile_w - 1).div_euclid(tile_w).max(0);
+        let tx1_excl = (shift_x + frame_w).div_euclid(tile_w);
+        let ty0 = (shift_y + tile_h - 1).div_euclid(tile_h).max(0);
+        let ty1_excl = (shift_y + frame_h).div_euclid(tile_h);
+        if tx1_excl <= tx0 || ty1_excl <= ty0 {
+            return;
+        }
+        // Full paints include viewport-anchored sticky/fixed overlay content.
+        // Tiles that intersect an overlay scope must not be seeded from those
+        // pixels (they would bake the overlay into content-anchored tiles);
+        // all other fully covered tiles are pure static content and can be
+        // reused by the first scroll.
+        let overlay_bounds = if let Some(overlay_list) = self.overlay_display_list.as_ref() {
+            match self
+                .rasterizer
+                .overlay_content_bounds(overlay_list, self.viewport, scroll, scale)
+            {
+                Some(bounds) => bounds,
+                None => return,
+            }
+        } else {
+            Vec::new()
+        };
+        let budget = scroll_tile_budget_for_physical(frame.width, frame.height);
+        self.scroll_tiles.prepare(
+            TileCacheKey {
+                generation: self.display_list_generation,
+                viewport_width: self.viewport.width.to_bits(),
+                viewport_height: self.viewport.height.to_bits(),
+                scale_bits: scale.to_bits(),
+                zoom_bits: self.zoom.to_bits(),
+            },
+            budget,
+        );
+        for ty in ty0..ty1_excl {
+            for tx in tx0..tx1_excl {
+                let Ok(tx32) = i32::try_from(tx) else {
+                    continue;
+                };
+                let Ok(ty32) = i32::try_from(ty) else {
+                    continue;
+                };
+                if tile_intersects_overlay_bounds(tx, ty, shift_x, shift_y, &overlay_bounds) {
+                    continue;
+                }
+                let src_x = (tx * tile_w - shift_x) as usize;
+                let src_y = (ty * tile_h - shift_y) as usize;
+                let Some(tile) = copy_tile_from_frame(frame, src_x, src_y, scale) else {
+                    continue;
+                };
+                self.scroll_tiles.insert((tx32, ty32), tile);
+                self.tile_stats.tiles_seeded = self.tile_stats.tiles_seeded.saturating_add(1);
             }
         }
-        if pixels.len() != byte_len {
-            return None;
-        }
-        Some(RenderedFrame::new(width, height, scale, pixels))
     }
 
     pub(crate) fn relayout_and_paint(&mut self) -> RenderedFrame {
@@ -1114,6 +1761,179 @@ impl PageEngine {
     }
 }
 
+/// Build a filtered display list containing sticky/fixed overlay scopes and
+/// the enclosing transform/clip/opacity context items needed to render them
+/// identically to the full display list.
+fn build_overlay_display_list(list: &DisplayList) -> Option<DisplayList> {
+    let mut out = DisplayList::with_capacity(list.len());
+    let mut overlay_depth = 0u32;
+    let mut has_scope = false;
+    for item in list.items() {
+        match item {
+            DisplayItem::PushSticky { .. } | DisplayItem::PushFixed => {
+                overlay_depth = overlay_depth.saturating_add(1);
+                has_scope = true;
+                out.push(item.clone());
+            }
+            DisplayItem::PopSticky | DisplayItem::PopFixed => {
+                overlay_depth = overlay_depth.saturating_sub(1);
+                out.push(item.clone());
+            }
+            DisplayItem::PushTransform { .. }
+            | DisplayItem::PopTransform
+            | DisplayItem::PushClip { .. }
+            | DisplayItem::PopClip
+            | DisplayItem::PushOpacity { .. }
+            | DisplayItem::PopOpacity => out.push(item.clone()),
+            _ if overlay_depth > 0 => out.push(item.clone()),
+            _ => {}
+        }
+    }
+    if has_scope { Some(out) } else { None }
+}
+
+fn snap_physical_scroll(scroll: Point, scale: f32) -> Point {
+    if !scroll.x.is_finite() || !scroll.y.is_finite() {
+        return scroll;
+    }
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let phys_x = (scroll.x * scale).round();
+    let phys_y = (scroll.y * scale).round();
+    Point::new(phys_x / scale, phys_y / scale)
+}
+
+fn tile_intersects_overlay_bounds(
+    tx: i64,
+    ty: i64,
+    shift_x: i64,
+    shift_y: i64,
+    bounds: &[(u32, u32, u32, u32)],
+) -> bool {
+    if bounds.is_empty() {
+        return false;
+    }
+    let tile_w = i64::from(SCROLL_TILE_WIDTH);
+    let tile_h = i64::from(SCROLL_TILE_HEIGHT);
+    let Some(x0) = tx.checked_mul(tile_w).and_then(|v| v.checked_sub(shift_x)) else {
+        return true;
+    };
+    let Some(y0) = ty.checked_mul(tile_h).and_then(|v| v.checked_sub(shift_y)) else {
+        return true;
+    };
+    let Some(x1) = x0.checked_add(tile_w) else {
+        return true;
+    };
+    let Some(y1) = y0.checked_add(tile_h) else {
+        return true;
+    };
+    bounds.iter().any(|&(bx0, by0, bx1, by1)| {
+        x0 < i64::from(bx1) && x1 > i64::from(bx0) && y0 < i64::from(by1) && y1 > i64::from(by0)
+    })
+}
+
+enum ScrollTileFallback {
+    Budget,
+    Invalid,
+}
+
+fn slice_tile_frame(
+    frame: &RenderedFrame,
+    col: usize,
+    row: usize,
+    scale: f32,
+) -> Option<RenderedFrame> {
+    let tile_w = SCROLL_TILE_WIDTH as usize;
+    let tile_h = SCROLL_TILE_HEIGHT as usize;
+    let frame_w = frame.width as usize;
+    let frame_h = frame.height as usize;
+    let src_stride = frame_w.checked_mul(4)?;
+    let x0 = col.checked_mul(tile_w)?.checked_mul(4)?;
+    let y0 = row.checked_mul(tile_h)?;
+    if x0.checked_add(tile_w * 4)? > src_stride || y0.checked_add(tile_h)? > frame_h {
+        return None;
+    }
+    let mut pixels = Vec::with_capacity(SCROLL_TILE_BYTES);
+    for y in 0..tile_h {
+        let start = (y0 + y).checked_mul(src_stride)?.checked_add(x0)?;
+        let end = start.checked_add(tile_w * 4)?;
+        pixels.extend_from_slice(frame.pixels.get(start..end)?);
+    }
+    Some(RenderedFrame::new(
+        SCROLL_TILE_WIDTH,
+        SCROLL_TILE_HEIGHT,
+        scale,
+        pixels,
+    ))
+}
+
+fn copy_tile_from_frame(
+    frame: &RenderedFrame,
+    src_x: usize,
+    src_y: usize,
+    scale: f32,
+) -> Option<RenderedFrame> {
+    let tile_w = SCROLL_TILE_WIDTH as usize;
+    let tile_h = SCROLL_TILE_HEIGHT as usize;
+    let frame_w = frame.width as usize;
+    let frame_h = frame.height as usize;
+    let src_stride = frame_w.checked_mul(4)?;
+    if src_x.checked_add(tile_w)? > frame_w || src_y.checked_add(tile_h)? > frame_h {
+        return None;
+    }
+    let x0 = src_x.checked_mul(4)?;
+    let mut pixels = Vec::with_capacity(SCROLL_TILE_BYTES);
+    for y in 0..tile_h {
+        let start = (src_y + y).checked_mul(src_stride)?.checked_add(x0)?;
+        let end = start.checked_add(tile_w * 4)?;
+        pixels.extend_from_slice(frame.pixels.get(start..end)?);
+    }
+    Some(RenderedFrame::new(
+        SCROLL_TILE_WIDTH,
+        SCROLL_TILE_HEIGHT,
+        scale,
+        pixels,
+    ))
+}
+
+fn computed_style_equal(a: &ComputedStyle, b: &ComputedStyle) -> bool {
+    a.pseudo == b.pseudo
+        && (Arc::ptr_eq(&a.inherited, &b.inherited) || a.inherited == b.inherited)
+        && (Arc::ptr_eq(&a.box_model, &b.box_model) || a.box_model == b.box_model)
+        && (Arc::ptr_eq(&a.flex, &b.flex) || a.flex == b.flex)
+        && (Arc::ptr_eq(&a.grid, &b.grid) || a.grid == b.grid)
+}
+
+fn style_trees_equal(a: &StyleTree, b: &StyleTree) -> bool {
+    if a.len() != b.len() || a.pseudo_len() != b.pseudo_len() {
+        return false;
+    }
+    let mut a_nodes = a.iter();
+    for (node_b, style_b) in b.iter() {
+        let Some((node_a, style_a)) = a_nodes.next() else {
+            return false;
+        };
+        if node_a != node_b || !computed_style_equal(style_a, style_b) {
+            return false;
+        }
+    }
+    if a_nodes.next().is_some() {
+        return false;
+    }
+    for ((node, pseudo), style_a) in a.iter_pseudo() {
+        let Some(style_b) = b.get_pseudo(node, pseudo) else {
+            return false;
+        };
+        if !computed_style_equal(style_a, style_b) {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) fn sanitize_viewport(viewport: Size) -> Size {
     let width = if viewport.width.is_finite() && viewport.width >= 1.0 {
         viewport.width.min(16_384.0)
@@ -1133,5 +1953,58 @@ pub(crate) fn sanitize_zoom(zoom: f32) -> f32 {
         zoom.clamp(0.25, 5.0)
     } else {
         1.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_tile_budget_covers_4k_to_8k_viewports() {
+        // Physical viewport sizes: 4K@1, 4K@2/8K, 5K@2, WSLg, 5K@2 max.
+        let cases = [
+            (3840u32, 2160u32),
+            (7680, 4320),
+            (5120, 2880),
+            (6400, 3600),
+            (10240, 5760),
+        ];
+        for (width, height) in cases {
+            let (cols, rows) = scroll_tile_grid_for_physical(width, height);
+            let needed = cols * rows * SCROLL_TILE_BYTES;
+            let budget = scroll_tile_budget_for_physical(width, height);
+            assert!(
+                budget >= needed,
+                "{width}x{height}: budget {budget} < max visible grid {needed} ({cols}x{rows} tiles)"
+            );
+            assert!(budget >= SCROLL_TILE_BASE_BUDGET);
+            assert!(budget <= SCROLL_TILE_MAX_BUDGET);
+            // Every alignment of the tile grid must fit within the max grid.
+            for offset in [0i64, 1, 40, 127, 255] {
+                let shift = offset % i64::from(SCROLL_TILE_WIDTH);
+                let cols_at = ((shift + i64::from(width) - 1)
+                    .div_euclid(i64::from(SCROLL_TILE_WIDTH))
+                    - shift.div_euclid(i64::from(SCROLL_TILE_WIDTH))
+                    + 1) as usize;
+                let rows_at = ((shift + i64::from(height) - 1)
+                    .div_euclid(i64::from(SCROLL_TILE_HEIGHT))
+                    - shift.div_euclid(i64::from(SCROLL_TILE_HEIGHT))
+                    + 1) as usize;
+                assert!(cols_at <= cols, "{width}x{height}: cols {cols_at} > {cols}");
+                assert!(rows_at <= rows, "{width}x{height}: rows {rows_at} > {rows}");
+                assert!(cols_at * rows_at * SCROLL_TILE_BYTES <= budget);
+            }
+        }
+        // 3840x2160: aligned 15x17=255 tiles, offset 15x18=270 tiles; the old
+        // fixed 32 MiB budget fell back at 270 tiles (33.75 MiB).
+        assert_eq!(scroll_tile_grid_for_physical(3840, 2160), (16, 18));
+        let budget_4k = scroll_tile_budget_for_physical(3840, 2160);
+        assert!(budget_4k >= 270 * SCROLL_TILE_BYTES);
+        assert!(budget_4k >= 64 * 1024 * 1024);
+        // 7680x4320 (4K@2 / 8K) needs ~135.6 MiB visible plus spare rows.
+        let budget_8k = scroll_tile_budget_for_physical(7680, 4320);
+        assert!(budget_8k >= 1020 * SCROLL_TILE_BYTES);
+        assert!(budget_8k > 128 * 1024 * 1024);
     }
 }

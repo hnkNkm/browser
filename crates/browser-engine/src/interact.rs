@@ -75,6 +75,10 @@ impl PageEngine {
             UiToEngine::SuspendTab { .. } => {
                 let snapshot = self.snapshot();
                 self.clear_for_suspend();
+                self.cached_sheets = None;
+                self.pending_hover_generation = None;
+                self.overlay_display_list = None;
+                self.clear_overlay_layer();
                 vec![EngineToUi::TabSuspended {
                     tab_id: self.tab_id,
                     snapshot,
@@ -129,11 +133,26 @@ impl PageEngine {
             }
         }
         if self.dom.generation() != self.last_built_generation {
+            // Hidden tabs keep JS/DOM state current but defer layout and
+            // rasterization until they become visible again.
+            if !self.visible {
+                return events;
+            }
+            let pending_hover = self.pending_hover_generation == Some(self.dom.generation());
+            if pending_hover && !self.recompute_hover_styles() {
+                // Hover flags changed without affecting any computed style.
+                self.last_built_generation = self.dom.generation();
+                self.pending_hover_generation = None;
+                return events;
+            }
+            self.pending_hover_generation = None;
             forms::ensure_form_states(&mut self.dom);
-            self.rebuild_styles();
+            if !pending_hover {
+                self.rebuild_styles();
+            }
             self.rebuild_layout();
             self.rebuild_display_list();
-            let frame = self.paint_frame();
+            let frame = self.paint_frame_with_seed(!pending_hover);
             events.push(EngineToUi::FrameReady {
                 tab_id: self.tab_id,
                 frame,
@@ -179,25 +198,39 @@ impl PageEngine {
     }
 
     pub(crate) fn resize(&mut self, width: u32, height: u32, scale_factor: f32) -> Vec<EngineToUi> {
-        self.viewport = Size::new(
+        let viewport = Size::new(
             (width.max(1) as f32).min(16_384.0),
             (height.max(1) as f32).min(16_384.0),
         );
-        if scale_factor.is_finite() && scale_factor > 0.0 {
-            self.scale_factor = scale_factor.clamp(0.25, 8.0);
+        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor.clamp(0.25, 8.0)
+        } else {
+            self.scale_factor
+        };
+        if viewport == self.viewport && (scale - self.scale_factor).abs() <= 1.0e-6 {
+            return Vec::new();
+        }
+        self.viewport = viewport;
+        self.scale_factor = scale;
+        if !self.visible {
+            // Background tabs must not rasterize 4K frames during a resize or
+            // tab activation burst; defer style/layout/paint until shown.
+            self.display_list_valid = false;
+            self.geometry_dirty = true;
+            self.overlay_display_list = None;
+            self.clear_overlay_layer();
+            self.scroll_tiles.reset();
+            self.last_frame = None;
+            return Vec::new();
         }
         let frame = self.relayout_and_paint();
-        let mut events = vec![
-            EngineToUi::FrameReady {
-                tab_id: self.tab_id,
-                frame,
-            },
-            self.memory_event(),
-        ];
-        if let Some(find) = self.find_results_event() {
-            events.push(find);
-        }
-        events
+        // Memory reports are intentionally omitted from resize frames: they
+        // scan the DOM/style/layout trees and resize bursts are already
+        // coalesced by the worker/app. Load, visibility and trim still report.
+        vec![EngineToUi::FrameReady {
+            tab_id: self.tab_id,
+            frame,
+        }]
     }
 
     pub(crate) fn set_zoom(&mut self, zoom: f32) -> Vec<EngineToUi> {
@@ -324,9 +357,26 @@ impl PageEngine {
     }
 
     pub(crate) fn set_visibility(&mut self, visible: bool) -> Vec<EngineToUi> {
-        self.visible = visible;
+        if self.visible == visible {
+            if !visible
+                || (self.display_list_valid && self.dom.generation() == self.last_built_generation)
+            {
+                return Vec::new();
+            }
+        } else {
+            self.visible = visible;
+        }
         if visible {
-            let frame = self.relayout_and_paint();
+            self.pending_hover_generation = None;
+            if self.geometry_dirty || self.dom.generation() != self.last_built_generation {
+                forms::ensure_form_states(&mut self.dom);
+                self.rebuild_styles();
+                self.rebuild_layout();
+                self.rebuild_display_list();
+            } else if !self.display_list_valid {
+                self.rebuild_display_list();
+            }
+            let frame = self.paint_frame();
             vec![
                 EngineToUi::FrameReady {
                     tab_id: self.tab_id,
@@ -338,6 +388,8 @@ impl PageEngine {
             self.rasterizer.trim_memory();
             self.last_frame = None;
             self.scroll_tiles.reset();
+            self.clear_overlay_layer();
+            self.pending_hover_generation = None;
             vec![self.memory_event()]
         }
     }
@@ -345,15 +397,21 @@ impl PageEngine {
     pub(crate) fn trim_memory(&mut self, level: MemoryTrimLevel) -> Vec<EngineToUi> {
         self.rasterizer.trim_memory();
         match level {
-            MemoryTrimLevel::Warm => {}
+            MemoryTrimLevel::Warm => {
+                self.clear_overlay_layer();
+            }
             MemoryTrimLevel::Cold => {
                 if let Some(js) = self.js.as_mut() {
                     js.trigger_gc();
                 }
                 self.display_list = browser_gfx::DisplayList::new();
+                self.overlay_display_list = None;
                 self.display_list_valid = false;
                 self.last_frame = None;
                 self.scroll_tiles.reset();
+                self.clear_overlay_layer();
+                self.cached_sheets = None;
+                self.pending_hover_generation = None;
             }
         }
         vec![self.memory_event()]
@@ -500,11 +558,11 @@ impl PageEngine {
             });
         }
         if hover_changed {
-            let frame = self.relayout_and_paint();
-            events.push(EngineToUi::FrameReady {
-                tab_id: self.tab_id,
-                frame,
-            });
+            // Coalesce hover styling/painting into the next worker tick so a
+            // rapid pointer burst causes at most one style/layout pass, and
+            // hover changes that do not alter computed styles skip layout and
+            // rasterization entirely.
+            self.pending_hover_generation = Some(self.dom.generation());
         }
         events
     }
@@ -1163,12 +1221,15 @@ impl PageEngine {
         } else {
             raw_key_name
         };
+        // Printable keys arrive with both KeyInput and TextInput; the keyup
+        // for those is dispatched by `text_input` after the value updates.
+        let keyup_key = if key.text.is_none() { Some(&key) } else { None };
         if !prevented {
             if key_name.eq_ignore_ascii_case("Tab") {
                 if let Some(next) = self.next_focusable(self.focused, key.modifiers.shift) {
                     self.set_focused_node(Some(next));
                 }
-                return self.finish_key_events(events);
+                return self.finish_key_input(events, keyup_key);
             }
             let editing_focus = self
                 .focused
@@ -1182,7 +1243,7 @@ impl PageEngine {
                                     let mut produced = self.form_submit(form, None);
                                     events.append(&mut produced);
                                 }
-                                return events;
+                                return self.finish_key_input(events, keyup_key);
                             }
                             self.dom.set_form_state(focus, outcome.state);
                             if outcome.value_changed {
@@ -1193,7 +1254,7 @@ impl PageEngine {
                                     return events;
                                 }
                             }
-                            return self.finish_key_events(events);
+                            return self.finish_key_input(events, keyup_key);
                         }
                     }
                 } else if (key_name.eq_ignore_ascii_case("Enter") || key_name == " ")
@@ -1201,11 +1262,30 @@ impl PageEngine {
                 {
                     let mut produced = self.activate_focused(focus, key.modifiers);
                     events.append(&mut produced);
-                    return self.finish_key_events(events);
+                    return self.finish_key_input(events, keyup_key);
                 }
             }
             if !editing_focus {
                 self.handle_scroll_key(key_name, key.modifiers, &mut events);
+            }
+        }
+        self.finish_key_input(events, keyup_key)
+    }
+
+    /// Dispatch the `keyup` companion of a handled keydown, then repaint if
+    /// the DOM changed.
+    fn finish_key_input(
+        &mut self,
+        mut events: Vec<EngineToUi>,
+        key: Option<&KeyEvent>,
+    ) -> Vec<EngineToUi> {
+        if let Some(key) = key {
+            if !has_navigation(&events) {
+                let target = self.focused.unwrap_or(NodeId::ROOT);
+                let mut keyup = DomEvent::keyup(key.clone());
+                keyup.target = target;
+                let (_, mut side) = self.dispatch_js_event(target, &keyup);
+                events.append(&mut side);
             }
         }
         self.finish_key_events(events)
@@ -1285,31 +1365,61 @@ impl PageEngine {
         if text.is_empty() {
             return events;
         }
-        let Some(focus) = self.focused else {
-            return events;
-        };
-        if !self.is_text_edit_control(focus) {
-            return events;
+        let focus = self.focused;
+        let edit_target = focus.filter(|node| self.is_text_edit_control(*node));
+        let target = focus.unwrap_or(NodeId::ROOT);
+        let key = synthetic_key_event(text);
+        // Printable text arrives as TextInput; synthesize the keydown/keyup
+        // pair around the value change. Space is the exception because the
+        // app sends KeyInput first, which already dispatched its keydown.
+        if text != " " {
+            let mut keydown = DomEvent::keydown(key.clone());
+            keydown.target = target;
+            let (_, mut side) = self.dispatch_js_event(target, &keydown);
+            events.append(&mut side);
+            if has_navigation(&events) {
+                return events;
+            }
         }
-        let Some(state) = self.dom.form_state(focus).cloned() else {
-            return events;
-        };
-        let Some(updated) = apply_text_input(state, text) else {
-            return events;
-        };
-        self.dom.set_form_state(focus, updated);
-        let (_, mut side) = self.dispatch_js_event(focus, &DomEvent::input());
+        if let Some(focus) = edit_target {
+            if let Some(state) = self.dom.form_state(focus).cloned() {
+                if let Some(updated) = apply_text_input(state, text) {
+                    self.dom.set_form_state(focus, updated);
+                    let (_, mut side) = self.dispatch_js_event(focus, &DomEvent::input());
+                    events.append(&mut side);
+                    if has_navigation(&events) {
+                        return events;
+                    }
+                }
+            }
+        }
+        let mut keyup = DomEvent::keyup(key);
+        keyup.target = target;
+        let (_, mut side) = self.dispatch_js_event(target, &keyup);
         events.append(&mut side);
         if has_navigation(&events) {
             return events;
         }
-        let frame = self.relayout_and_paint();
-        events.push(EngineToUi::FrameReady {
-            tab_id: self.tab_id,
-            frame,
-        });
-        events
+        self.finish_key_events(events)
     }
+}
+
+fn synthetic_key_event(text: &str) -> KeyEvent {
+    let code = match text {
+        " " => "Space".to_string(),
+        s if s.chars().count() == 1 => match s.chars().next() {
+            Some(c) if c.is_ascii_alphabetic() => format!("Key{}", c.to_ascii_uppercase()),
+            Some(c) if c.is_ascii_digit() => format!("Digit{c}"),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    };
+    KeyEvent::new(
+        code,
+        text.to_string(),
+        Some(text.to_string()),
+        Modifiers::NONE,
+    )
 }
 
 fn cursor_from_x(

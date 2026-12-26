@@ -15,7 +15,7 @@ use browser_common::app_info::APP_NAME;
 use browser_common::url::{looks_like_local_path, normalize_user_input, site_key};
 use browser_common::{
     Color, CursorIcon, EngineToUi, ImageId, KeyEvent, LoadError, MemoryTrimLevel, Modifiers,
-    MouseButton, Point, Rect, SecurityState, Size, TabId, UiToEngine, Url,
+    MouseButton, Point, Rect, RenderedFrame, SecurityState, Size, TabId, UiToEngine, Url,
 };
 use browser_gfx::{DisplayList, ImageData, Rasterizer};
 use browser_net::{DownloadId, DownloadManager, NetClient, NetConfig};
@@ -41,7 +41,7 @@ use winit::keyboard::{Key, ModifiersState, PhysicalKey};
 use winit::window::{CursorIcon as WinitCursorIcon, Theme as WinitTheme, Window, WindowId};
 
 use crate::cli::Cli;
-use crate::compose::{OverlayRegion, compose_into_u32, physical_size};
+use crate::compose::{OverlayRegion, compose_into_u32_opaque_page, physical_size};
 use crate::session::about_blank_url;
 use crate::tabs::{TabManager, TabSlot, sanitize_zoom, zoom_in, zoom_out, zoom_reset};
 
@@ -101,6 +101,32 @@ fn page_viewport_size(page_rect: Rect) -> Size {
         page_rect.width.ceil().clamp(1.0, 16_384.0),
         page_rect.height.ceil().clamp(1.0, 16_384.0),
     )
+}
+
+/// Whether `frame` was rendered for the current page viewport and scale.
+///
+/// Frames from an older resize/scale change are rejected instead of being
+/// composited clipped into the new window geometry.
+fn page_frame_matches_geometry(frame: &RenderedFrame, page_rect: Rect, scale: f32) -> bool {
+    if !frame.is_valid() {
+        return false;
+    }
+    let scale = sanitize_scale(scale);
+    let viewport = page_viewport_size(page_rect);
+    let expected_w = (viewport.width * scale).ceil();
+    let expected_h = (viewport.height * scale).ceil();
+    if !expected_w.is_finite()
+        || !expected_h.is_finite()
+        || expected_w < 1.0
+        || expected_h < 1.0
+        || expected_w > 16_384.0
+        || expected_h > 16_384.0
+    {
+        return false;
+    }
+    frame.width == expected_w as u32
+        && frame.height == expected_h as u32
+        && (frame.scale_factor - scale).abs() <= 1.0e-4
 }
 
 fn expand_rect(rect: Rect, pad: f32) -> Rect {
@@ -564,6 +590,9 @@ struct App {
     logical_size: Size,
     scale_factor: f32,
     page_rect: Rect,
+    /// Latest geometry/scale change waiting to be sent as one coalesced
+    /// `Resize` command before the event loop waits for new events.
+    pending_resize: bool,
 
     cursor_pos: Option<Point>,
     cursor_in_chrome: bool,
@@ -700,6 +729,7 @@ impl App {
             logical_size: Size::ZERO,
             scale_factor: 1.0,
             page_rect: Rect::ZERO,
+            pending_resize: false,
             cursor_pos: None,
             cursor_in_chrome: false,
             page_hover: false,
@@ -842,6 +872,19 @@ impl App {
         };
     }
 
+    fn flush_pending_resize(&mut self) {
+        if !self.pending_resize {
+            return;
+        }
+        self.pending_resize = false;
+        // `TabManager::resize_active` skips sending when the active tab's
+        // viewport/scale already match. Stale frames are filtered out by
+        // geometry during redraw and FrameReady handling, so the old frame is
+        // retained for a coalesced resize burst that returns to its original
+        // size instead of leaving a blank placeholder.
+        self.tabs.resize_active();
+    }
+
     fn flush_pending_scroll(&mut self) {
         let Some((tab_id, delta_x, delta_y)) = self.pending_scroll.take() else {
             return;
@@ -855,6 +898,14 @@ impl App {
                 });
             }
         }
+    }
+
+    /// Flush accumulated input/resize state before dispatching a new input
+    /// event so command ordering is preserved while resize bursts still
+    /// coalesce inside `handle_resize`/`handle_scale_change`.
+    fn flush_pending_input(&mut self) {
+        self.flush_pending_resize();
+        self.flush_pending_scroll();
     }
 
     fn request_redraw(&self) {
@@ -946,10 +997,13 @@ impl App {
         let changed = rect != self.page_rect
             || viewport != self.tabs.viewport
             || (self.tabs.scale_factor - self.scale_factor).abs() > 1.0e-6;
+        if !changed {
+            return;
+        }
         self.page_rect = rect;
         self.tabs.set_viewport(viewport, self.scale_factor);
-        if changed && send_resize {
-            self.tabs.resize_active();
+        if send_resize {
+            self.pending_resize = true;
         }
         self.rebuild_chrome();
         self.request_redraw();
@@ -1099,6 +1153,7 @@ impl App {
     }
 
     fn navigate_active(&mut self, url: Url) {
+        self.flush_pending_resize();
         if self.tabs.slots.is_empty() {
             return;
         }
@@ -1584,10 +1639,18 @@ impl App {
             }
             EngineToUi::FrameReady { frame, .. } => {
                 if is_active {
-                    if let Some(slot) = self.tabs.slots.get_mut(idx) {
-                        slot.frame = Some(frame);
+                    if page_frame_matches_geometry(&frame, self.page_rect, self.scale_factor) {
+                        if let Some(slot) = self.tabs.slots.get_mut(idx) {
+                            slot.frame = Some(frame);
+                        }
+                        self.request_redraw();
+                    } else {
+                        debug!(
+                            width = frame.width,
+                            height = frame.height,
+                            "ignoring stale page frame from old geometry"
+                        );
                     }
-                    self.request_redraw();
                 }
                 // Background frames are intentionally dropped to save memory;
                 // selecting the tab triggers a fresh repaint via SetVisibility.
@@ -1625,7 +1688,7 @@ impl App {
         if actions.is_empty() {
             return;
         }
-        self.flush_pending_scroll();
+        self.flush_pending_input();
         for action in actions {
             self.handle_action(event_loop, action);
             if self.quit {
@@ -2358,7 +2421,6 @@ impl App {
         };
         self.logical_size = logical;
         self.recompute_page_geometry(true);
-        self.request_redraw();
     }
 
     fn handle_scale_change(&mut self, new_scale: f64) {
@@ -2368,10 +2430,10 @@ impl App {
         // `inner_size()` reflects the new scale on some platforms. Keep the
         // previous logical size and let the following `Resized` reconcile it.
         self.recompute_page_geometry(true);
-        self.request_redraw();
     }
 
     fn handle_cursor_moved(&mut self, position: PhysicalPosition<f64>) {
+        self.flush_pending_input();
         let logical = position.to_logical::<f32>(f64::from(self.scale_factor));
         let point = Point::new(logical.x, logical.y);
         self.cursor_pos = Some(point);
@@ -2432,7 +2494,7 @@ impl App {
         let Some(point) = self.cursor_pos else {
             return;
         };
-        self.flush_pending_scroll();
+        self.flush_pending_input();
         let button_common = map_mouse_button(button);
         let page_rect = self.page_rect;
         let page_hit = page_rect.contains(point) && !self.overlay_blocking();
@@ -2504,7 +2566,7 @@ impl App {
         if event.state != ElementState::Pressed {
             return;
         }
-        self.flush_pending_scroll();
+        self.flush_pending_input();
         let code = physical_code_string(&event.physical_key);
         let key = logical_key_string(&event.logical_key);
         let text = event
@@ -2600,6 +2662,7 @@ impl App {
     }
 
     fn handle_ime(&mut self, event_loop: &ActiveEventLoop, ime: &Ime) {
+        self.flush_pending_input();
         let ui_text_focus = self.ui_state.omnibox.focused
             || self.ui_state.find.as_ref().is_some_and(|find| find.focused);
         match ime {
@@ -2673,8 +2736,9 @@ impl App {
             .tabs
             .slots
             .get(self.tabs.active)
-            .and_then(|slot| slot.frame.as_ref());
-        if !compose_into_u32(
+            .and_then(|slot| slot.frame.as_ref())
+            .filter(|frame| page_frame_matches_geometry(frame, self.page_rect, self.scale_factor));
+        if !compose_into_u32_opaque_page(
             &mut buffer,
             logical,
             scale,
@@ -2785,6 +2849,7 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
+                self.flush_pending_input();
                 self.cursor_pos = None;
                 self.page_pointer_down = false;
                 self.ui.handle_pointer_cancel();
@@ -2850,7 +2915,7 @@ impl ApplicationHandler<AppEvent> for App {
         }
         let now = Instant::now();
         self.register_worker_wakes();
-        self.flush_pending_scroll();
+        self.flush_pending_input();
         self.drain_worker_events();
         self.poll_downloads(now);
         self.run_lifecycle(now);
@@ -2920,6 +2985,49 @@ impl Drop for App {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_frame_geometry_validation_rejects_stale_frames() {
+        let rect = Rect::new(0.0, 70.0, 800.0, 600.0);
+        let frame = |w: u32, h: u32, scale: f32| {
+            RenderedFrame::new(w, h, scale, vec![0; (w as usize) * (h as usize) * 4])
+        };
+        assert!(page_frame_matches_geometry(
+            &frame(800, 600, 1.0),
+            rect,
+            1.0
+        ));
+        assert!(!page_frame_matches_geometry(
+            &frame(640, 480, 1.0),
+            rect,
+            1.0
+        ));
+        assert!(!page_frame_matches_geometry(
+            &frame(800, 600, 1.0),
+            rect,
+            2.0
+        ));
+        assert!(page_frame_matches_geometry(
+            &frame(1600, 1200, 2.0),
+            rect,
+            2.0
+        ));
+        // Fractional logical viewport is ceiled before scaling, matching the
+        // engine/rasterizer physical frame size.
+        let fractional = Rect::new(0.0, 0.0, 10.2, 20.1);
+        assert!(page_frame_matches_geometry(
+            &frame(17, 32, 1.5),
+            fractional,
+            1.5
+        ));
+        assert!(!page_frame_matches_geometry(
+            &frame(16, 32, 1.5),
+            fractional,
+            1.5
+        ));
+        let invalid = RenderedFrame::new(800, 600, 1.0, vec![0; 10]);
+        assert!(!page_frame_matches_geometry(&invalid, rect, 1.0));
+    }
 
     #[test]
     fn scroll_accumulator_combines_fractional_deltas() {

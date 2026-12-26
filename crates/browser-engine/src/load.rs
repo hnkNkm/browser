@@ -6,7 +6,7 @@ use browser_common::{
     EngineToUi, LoadError, NodeId, Point, ResourceType, SecurityState, SessionHistoryEntry, Size,
     Url,
 };
-use browser_css::{MediaContext, Origin};
+use browser_css::{FontFace, FontFaceSource, MediaContext, Origin};
 use browser_dom::DomTree;
 use browser_html::{ParseOptions, decode_html_bytes, parse_document_with_options};
 use browser_js::{DomEvent, JsEngine, JsError, JsLimits};
@@ -16,7 +16,7 @@ use browser_storage::JsMode;
 
 use crate::forms;
 use crate::js_host::{JsHost, NavRequest, local_storage_key};
-use crate::page::{LoadMode, PageEngine, PostRequest};
+use crate::page::{LoadMode, LoadedWebFont, PageEngine, PostRequest};
 use crate::util::{
     decode_text_bytes, escape_html, media_query_to_css, normalize_host, percent_decode, unix_now_ms,
 };
@@ -432,7 +432,17 @@ impl PageEngine {
         self.images.clear();
         self.next_image_id = 1;
         self.external_css.clear();
+        self.document_font_faces.clear();
         self.blocker_css.clear();
+        // `rebuild_layout` clamps the scroll offset and writes it back to the
+        // current history entry. Save the entry we are leaving so that
+        // Back/Forward can still restore its scroll position.
+        let preserved_history = if self.history.is_empty() {
+            None
+        } else {
+            self.update_history_scroll();
+            Some((self.history_index, self.scroll))
+        };
         self.scroll = Point::ZERO;
         self.hover_chain.clear();
         self.hover_url = None;
@@ -479,6 +489,7 @@ impl PageEngine {
             }
         }
         self.load_document_stylesheets(&final_url, &token, &media);
+        self.load_document_web_fonts(&final_url, &token);
 
         // JavaScript runtime + inline/external scripts.
         if js_allowed && !self.js_disabled_for_load {
@@ -516,6 +527,12 @@ impl PageEngine {
         // Style resolution, layout, paint.
         self.rebuild_styles();
         self.rebuild_layout();
+        if let Some((index, scroll)) = preserved_history {
+            if let Some(entry) = self.history.get_mut(index) {
+                entry.scroll_x = scroll.x;
+                entry.scroll_y = scroll.y;
+            }
+        }
         self.rebuild_display_list();
 
         self.title = parsed_title;
@@ -711,6 +728,37 @@ impl PageEngine {
                 }
             }
         }
+
+        // Inline `<style>` blocks: their base URL is the document base URL.
+        let style_nodes: Vec<NodeId> = self
+            .dom
+            .descendants(NodeId::ROOT)
+            .into_iter()
+            .filter(|node| {
+                self.dom
+                    .tag_name(*node)
+                    .is_some_and(|tag| tag.eq_ignore_ascii_case("style"))
+            })
+            .collect();
+        let style_base = self.base_url.clone();
+        for node in style_nodes {
+            if token.is_cancelled() {
+                break;
+            }
+            if let Some(media_attr) = self.dom.get_attribute(node, "media") {
+                if !media_attr_matches(media_attr, media) {
+                    continue;
+                }
+            }
+            let css = self.dom.text_content(node);
+            if css.trim().is_empty() {
+                continue;
+            }
+            let sheet = browser_css::parse_stylesheet(&css, Origin::Author);
+            for face in sheet.font_faces {
+                self.document_font_faces.push((face, style_base.clone()));
+            }
+        }
     }
 
     fn load_stylesheet_recursive(
@@ -753,11 +801,18 @@ impl PageEngine {
             return None;
         }
         *total_bytes = total_bytes.saturating_add(css.len());
+        // Resolve `@import` and font URLs against the final (post-redirect)
+        // stylesheet URL.
+        let final_url = response.url.clone();
         let sheet = browser_css::parse_stylesheet(&css, Origin::Author);
+        for face in &sheet.font_faces {
+            self.document_font_faces
+                .push((face.clone(), final_url.clone()));
+        }
         let imports: Vec<(String, Option<browser_css::MediaQuery>)> = sheet.imports().to_vec();
         let mut out = String::new();
         for (import_url, media_query) in imports {
-            let Some(abs) = resolve_url(&url, &import_url) else {
+            let Some(abs) = resolve_url(&final_url, &import_url) else {
                 continue;
             };
             let Some(imported) = self.load_stylesheet_recursive(
@@ -789,6 +844,106 @@ impl PageEngine {
         }
         out.push_str(&css);
         Some(out)
+    }
+
+    /// Fetch, decode and register `@font-face` sources for the current
+    /// document before scripts or layout measure text.
+    fn load_document_web_fonts(&mut self, doc_url: &Url, token: &CancellationToken) {
+        if !self.cfg.config.general.load_web_fonts {
+            self.document_font_faces.clear();
+            return;
+        }
+        let budget = crate::config::mib(self.cfg.config.memory.web_font_cache_mb);
+        if budget == 0 {
+            self.document_font_faces.clear();
+            return;
+        }
+        let faces = std::mem::take(&mut self.document_font_faces);
+        for (face, base) in faces {
+            if token.is_cancelled() {
+                break;
+            }
+            let Some(family) = face
+                .family
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            let Some(url) = choose_web_font_source(&face, &base) else {
+                continue;
+            };
+            let key = url.as_str().to_string();
+            if let Some(entry) = self.loaded_web_fonts.get(&key).cloned() {
+                if let Some(actual) = entry.family.as_deref() {
+                    let _ = self
+                        .rasterizer
+                        .text_engine_mut()
+                        .register_font_family_alias(family, actual);
+                }
+                continue;
+            }
+            if let Some(csp) = &self.csp {
+                if !csp.allows(ResourceType::Font, &url, doc_url) {
+                    continue;
+                }
+            }
+            let remaining = budget.saturating_sub(self.web_font_bytes);
+            if remaining == 0 {
+                break;
+            }
+            let request = FetchRequest::get(url.clone())
+                .with_resource_type(ResourceType::Font)
+                .with_source_url(doc_url.clone())
+                .with_cancellation(token.clone());
+            let response = match self.net.fetch_blocking(request) {
+                Ok(response) => response,
+                Err(NetError::Blocked { .. }) => {
+                    self.blocked_count = self.blocked_count.saturating_add(1);
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            if token.is_cancelled() {
+                break;
+            }
+            let body = response.body;
+            let decoded = if body.starts_with(b"wOFF") {
+                browser_gfx::decode_woff1(&body, remaining)
+            } else if body.starts_with(b"wOF2") {
+                // WOFF2 is not supported; fall through to the next rule.
+                continue;
+            } else if is_sfnt_magic(&body) {
+                if body.len() > remaining {
+                    continue;
+                }
+                Ok(body)
+            } else {
+                continue;
+            };
+            let Ok(font_bytes) = decoded else {
+                continue;
+            };
+            let byte_len = font_bytes.len();
+            if byte_len == 0 || byte_len > remaining {
+                continue;
+            }
+            let Some(actual) = self
+                .rasterizer
+                .text_engine_mut()
+                .register_web_font(family, font_bytes)
+            else {
+                continue;
+            };
+            self.web_font_bytes = self.web_font_bytes.saturating_add(byte_len);
+            self.loaded_web_fonts.insert(
+                key,
+                LoadedWebFont {
+                    family: Some(actual),
+                },
+            );
+        }
     }
 
     fn load_document_images(&mut self, doc_url: &Url, token: &CancellationToken) {
@@ -1027,7 +1182,8 @@ impl PageEngine {
                 })
             })?;
         let rect = self.layout.node_rect(node)?;
-        Some(Point::new(0.0, rect.y.max(0.0)))
+        let header = self.layout.sticky_top_extent();
+        Some(Point::new(0.0, (rect.y - header).max(0.0)))
     }
 
     // ------------------------------------------------------------------
@@ -1055,6 +1211,7 @@ impl PageEngine {
         self.security = SecurityState::Internal;
         self.csp = None;
         self.external_css.clear();
+        self.document_font_faces.clear();
         self.blocker_css.clear();
         self.images.clear();
         self.next_image_id = 1;
@@ -1432,6 +1589,46 @@ fn first_srcset_url(srcset: &str) -> Option<String> {
     } else {
         Some(url.to_string())
     }
+}
+
+fn choose_web_font_source(face: &FontFace, base: &Url) -> Option<Url> {
+    for source in &face.sources {
+        let FontFaceSource::Url { url, format } = source else {
+            continue;
+        };
+        if !web_font_format_supported(format.as_deref(), url) {
+            continue;
+        }
+        if let Some(resolved) = resolve_url(base, url) {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+fn web_font_format_supported(format: Option<&str>, raw_url: &str) -> bool {
+    if let Some(format) = format.map(str::trim).filter(|value| !value.is_empty()) {
+        return matches!(
+            format.to_ascii_lowercase().as_str(),
+            "woff" | "truetype" | "ttf" | "opentype" | "otf"
+        );
+    }
+    let path = raw_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(raw_url)
+        .to_ascii_lowercase();
+    !path.ends_with(".woff2")
+}
+
+fn is_sfnt_magic(data: &[u8]) -> bool {
+    let Some(magic) = data.get(0..4) else {
+        return false;
+    };
+    matches!(magic, [0x00, 0x01, 0x00, 0x00])
+        || magic == b"OTTO".as_slice()
+        || magic == b"true".as_slice()
+        || magic == b"ttcf".as_slice()
 }
 
 fn media_attr_matches(media_attr: &str, media: &MediaContext) -> bool {

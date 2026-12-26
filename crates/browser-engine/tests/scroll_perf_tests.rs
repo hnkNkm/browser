@@ -5,10 +5,10 @@ mod support;
 use browser_common::{
     Color, EngineToUi, MemoryTrimLevel, Point, RenderedFrame, Size, TabId, UiToEngine,
 };
-use browser_engine::PageEngine;
-use browser_gfx::Rasterizer;
+use browser_engine::{EngineConfig, PageEngine};
+use browser_gfx::{DisplayItem, ImageData, Rasterizer};
 use browser_storage::Config;
-use support::{TestResponse, TestServer, last_frame, make_engine};
+use support::{TestResponse, TestServer, last_frame, make_engine, make_net};
 
 fn tab() -> TabId {
     TabId(1)
@@ -56,16 +56,55 @@ fn load_scroll_page(server: &TestServer) -> PageEngine {
     engine
 }
 
+fn make_engine_with_viewport(viewport: Size, scale: f32) -> PageEngine {
+    let config = Config::default();
+    let net = make_net(&config);
+    let cfg = EngineConfig::from_config(config)
+        .with_viewport(viewport)
+        .with_scale_factor(scale);
+    PageEngine::new(TabId(1), cfg, net, None)
+}
+
+/// Post-zoom scroll offset that makes the rasterizer's physical translation
+/// equal to the nearest integer physical pixel (the tile cache snapping policy).
+fn snapped_scroll(engine: &PageEngine) -> Point {
+    let scale = if engine.scale_factor().is_finite() && engine.scale_factor() > 0.0 {
+        engine.scale_factor()
+    } else {
+        1.0
+    };
+    let zoom = engine.zoom();
+    let phys_x = (engine.scroll().x * zoom * scale).round();
+    let phys_y = (engine.scroll().y * zoom * scale).round();
+    Point::new(phys_x / scale, phys_y / scale)
+}
+
 fn reference_frame(engine: &PageEngine) -> RenderedFrame {
+    reference_frame_with_images(engine, false)
+}
+
+fn reference_frame_with_images(engine: &PageEngine, insert_red_image: bool) -> RenderedFrame {
     let mut raster = Rasterizer::new();
-    let scroll = Point::new(
-        engine.scroll().x * engine.zoom(),
-        engine.scroll().y * engine.zoom(),
-    );
+    if insert_red_image {
+        for item in engine.display_list().items() {
+            if let DisplayItem::DrawImage { image_id, .. } = item {
+                raster.insert_image(
+                    *image_id,
+                    ImageData {
+                        width: 2,
+                        height: 2,
+                        pixels: vec![
+                            255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+                        ],
+                    },
+                );
+            }
+        }
+    }
     raster.render(
         engine.display_list(),
         engine.viewport(),
-        scroll,
+        snapped_scroll(engine),
         engine.scale_factor(),
         Color::WHITE,
     )
@@ -142,14 +181,21 @@ fn incremental_scroll_matches_full_render_across_directions_and_deltas() {
         assert_matches_reference(&engine, &frame, &format!("step {index} ({dx},{dy})"));
     }
 
-    // Fractional physical scroll deltas fall back to a full render and remain
-    // pixel-correct.
+    // Fractional physical scroll deltas snap to the nearest physical pixel
+    // and stay on the tile path instead of falling back to a full render.
+    let before_fractional = engine.scroll_tile_stats();
     let events = scroll_by(&mut engine, 0.5, 0.75);
     let frame = last_frame(&events).expect("fractional scroll frame");
     assert_matches_reference(&engine, &frame, "fractional delta");
     let events = scroll_by(&mut engine, 0.0, 0.25);
     let frame = last_frame(&events).expect("second fractional scroll frame");
     assert_matches_reference(&engine, &frame, "second fractional delta");
+    let after_fractional = engine.scroll_tile_stats();
+    assert_eq!(
+        after_fractional.fallback_frames, before_fractional.fallback_frames,
+        "fractional scroll must not fall back to full render"
+    );
+    assert!(after_fractional.tile_frames > before_fractional.tile_frames);
 }
 
 #[test]
@@ -271,4 +317,163 @@ fn scroll_tile_cache_stays_within_viewport_and_reports_memory() {
         "scroll tile cache exceeded expected bound: {max_other}"
     );
     assert_eq!(engine.viewport(), Size::new(1024.0, 728.0));
+}
+
+fn rich_scroll_html() -> String {
+    let mut html = String::from(
+        "<!doctype html><title>Strip Correctness</title><style>\
+html,body{margin:0;padding:0}\
+body{width:1800px;background:#ffffff}\
+.row{height:90px;border-bottom:2px solid #222222;border-radius:14px}\
+.clip{width:260px;height:130px;overflow:hidden;border-radius:36px;background:#ddeeff;border:6px solid #224466}\
+.clip p{margin:8px;font-size:18px;color:#111111}\
+.clip img{display:block;width:72px;height:72px;margin-left:20px}\
+</style>",
+    );
+    let colors = ["#ff0000", "#00aa00", "#0000ff", "#dddd00", "#aa00aa"];
+    for i in 0..40 {
+        let width = 900 + (i % 5) * 140;
+        let color = colors[i % colors.len()];
+        html.push_str(&format!(
+            "<div class=\"row\" style=\"width:{width}px;background:{color}\"></div>"
+        ));
+        if i % 5 == 2 {
+            html.push_str(
+                "<div class=\"clip\"><p>clipped rounded text block with enough words to wrap across lines</p>\
+                 <img src=\"/red.png\"></div>",
+            );
+        }
+    }
+    html
+}
+
+fn rich_page_server() -> TestServer {
+    let html = rich_scroll_html();
+    let red_png = std::fs::read(support::fixture_path("red.png")).unwrap();
+    TestServer::start(move |request| match request.path() {
+        "/strip" => TestResponse::html(html.clone()),
+        "/red.png" => TestResponse::bytes(red_png.clone(), "image/png"),
+        _ => TestResponse::not_found(),
+    })
+}
+
+#[test]
+fn strip_tile_assembly_matches_full_render_with_clips_text_images_and_scales() {
+    let server = rich_page_server();
+    let steps: &[(f32, f32)] = &[
+        (0.0, 50.0),
+        (0.0, 90.0),
+        (140.0, 0.0),
+        (0.0, 220.0),
+        (-60.0, 0.0),
+        (0.0, -150.0),
+        (80.0, 60.0),
+    ];
+    for scale in [1.0_f32, 1.5, 2.0] {
+        let mut engine = make_engine_with_viewport(Size::new(520.0, 380.0), scale);
+        let events = engine.navigate(server.url("/strip"), None);
+        assert!(
+            last_frame(&events).is_some(),
+            "scale {scale}: load must emit a frame"
+        );
+        assert!(
+            engine
+                .display_list()
+                .items()
+                .iter()
+                .any(|item| matches!(item, DisplayItem::DrawImage { .. })),
+            "scale {scale}: test page must contain a loaded image"
+        );
+        for (index, &(dx, dy)) in steps.iter().enumerate() {
+            let events = scroll_by(&mut engine, dx, dy);
+            let frame = last_frame(&events).expect("strip scroll frame");
+            let reference = reference_frame_with_images(&engine, true);
+            assert_eq!(
+                (frame.width, frame.height),
+                (reference.width, reference.height),
+                "scale {scale} step {index}: dimensions"
+            );
+            assert!(
+                frame.is_valid(),
+                "scale {scale} step {index}: invalid frame"
+            );
+            if frame.pixels != reference.pixels {
+                let mismatch = frame
+                    .pixels
+                    .iter()
+                    .zip(reference.pixels.iter())
+                    .position(|(a, b)| a != b);
+                panic!(
+                    "scale {scale} step {index} ({dx},{dy}): strip frame differs from full render at byte {mismatch:?} (scroll {:?})",
+                    engine.scroll()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn scroll_tile_cache_uses_adaptive_budget_and_strip_path_at_4k() {
+    let server = page_server();
+    let mut engine = make_engine_with_viewport(Size::new(3840.0, 2160.0), 1.0);
+    let events = engine.navigate(server.url("/scroll"), None);
+    assert!(last_frame(&events).is_some(), "4K load must emit a frame");
+    let seeded = engine.scroll_tile_stats();
+    assert!(
+        seeded.tiles_seeded > 0,
+        "full 4K paint should seed fully covered tiles: {seeded:?}"
+    );
+
+    // Cold trim drops the display list and tile cache; the next scroll must
+    // rasterize the whole visible tile grid as bounded strips/regions rather
+    // than once per tile, and must not hit the old 32 MiB budget cliff.
+    let _ = engine.handle_command(UiToEngine::TrimMemory {
+        tab_id: tab(),
+        level: MemoryTrimLevel::Cold,
+    });
+    let before = engine.scroll_tile_stats();
+    let events = scroll_by(&mut engine, 0.0, 40.0);
+    let frame = last_frame(&events).expect("4K cold scroll frame");
+    assert!(frame.is_valid());
+    assert_eq!((frame.width, frame.height), (3840, 2160));
+    let cold = engine.scroll_tile_stats();
+    assert_eq!(cold.tile_frames, before.tile_frames + 1);
+    assert_eq!(cold.fallback_frames, before.fallback_frames);
+    assert_eq!(cold.fallback_budget, before.fallback_budget);
+    assert_eq!(cold.fallback_invalid, before.fallback_invalid);
+    assert!(cold.last_budget_bytes >= cold.last_required_bytes);
+    assert!(
+        cold.last_budget_bytes >= 64 * 1024 * 1024,
+        "adaptive budget should exceed the old 32 MiB cliff: {}",
+        cold.last_budget_bytes
+    );
+    assert!(
+        cold.last_required_bytes > 32 * 1024 * 1024,
+        "4K visible grid should need more than 32 MiB at some offsets: {}",
+        cold.last_required_bytes
+    );
+    let cold_strips = cold.strip_renders - before.strip_renders;
+    assert!(
+        (1..=2).contains(&cold_strips),
+        "cold 4K grid should be rendered in 1-2 regions, got {cold_strips}"
+    );
+    assert!(
+        cold.tiles_rendered - before.tiles_rendered >= 255,
+        "cold 4K grid should populate all visible tiles: {}",
+        cold.tiles_rendered - before.tiles_rendered
+    );
+
+    // Warm scroll reuses cached tiles and only rasterizes newly exposed rows.
+    let events = scroll_by(&mut engine, 0.0, 40.0);
+    let frame = last_frame(&events).expect("4K warm scroll frame");
+    assert!(frame.is_valid());
+    let warm = engine.scroll_tile_stats();
+    assert_eq!(warm.tile_frames, cold.tile_frames + 1);
+    assert_eq!(warm.fallback_frames, cold.fallback_frames);
+    assert!(warm.tile_hits > cold.tile_hits);
+    assert!(
+        warm.tiles_rendered - cold.tiles_rendered < 64,
+        "warm scroll should render only newly exposed strips: {}",
+        warm.tiles_rendered - cold.tiles_rendered
+    );
 }

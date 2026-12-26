@@ -14,6 +14,13 @@ pub fn rgba_to_u32(r: u8, g: u8, b: u8) -> u32 {
     (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
 }
 
+/// Convert one opaque straight RGBA8 pixel to softbuffer's `0RGB` `u32`.
+#[inline]
+fn opaque_rgba_to_u32(src: &[u8]) -> u32 {
+    let packed = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+    ((packed & 0xff) << 16) | (packed & 0xff00) | ((packed >> 16) & 0xff)
+}
+
 /// A rendered chrome overlay region in physical pixels.
 ///
 /// `pixels` holds straight RGBA8 pixels (`width * height * 4` bytes). The app
@@ -137,6 +144,7 @@ pub fn compose_frame(
 /// does not cover it; opaque page pixels are copied with a fast row path and
 /// only non-transparent overlay pixels are alpha-blended. Returns `false`
 /// when the window geometry is invalid or `out` has the wrong length.
+#[allow(dead_code)]
 pub fn compose_into_u32(
     out: &mut [u32],
     window_logical: Size,
@@ -145,6 +153,56 @@ pub fn compose_into_u32(
     page_frame: Option<&RenderedFrame>,
     overlay: &[OverlayRegion],
     base_bg: Color,
+) -> bool {
+    compose_into_u32_inner(
+        out,
+        window_logical,
+        scale,
+        page_rect,
+        page_frame,
+        overlay,
+        base_bg,
+        false,
+    )
+}
+
+/// Like [`compose_into_u32`] but assumes the page frame is fully opaque.
+///
+/// Engine page frames are always opaque (opaque clear color plus source-over
+/// compositing), so the GUI app uses this to skip the per-row alpha check and
+/// take the branch-free packed conversion path directly. Overlay regions are
+/// still alpha-handled.
+pub fn compose_into_u32_opaque_page(
+    out: &mut [u32],
+    window_logical: Size,
+    scale: f32,
+    page_rect: Rect,
+    page_frame: Option<&RenderedFrame>,
+    overlay: &[OverlayRegion],
+    base_bg: Color,
+) -> bool {
+    compose_into_u32_inner(
+        out,
+        window_logical,
+        scale,
+        page_rect,
+        page_frame,
+        overlay,
+        base_bg,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_into_u32_inner(
+    out: &mut [u32],
+    window_logical: Size,
+    scale: f32,
+    page_rect: Rect,
+    page_frame: Option<&RenderedFrame>,
+    overlay: &[OverlayRegion],
+    base_bg: Color,
+    page_is_opaque: bool,
 ) -> bool {
     let Some((width, height)) = physical_size(window_logical, scale) else {
         return false;
@@ -187,11 +245,19 @@ pub fn compose_into_u32(
                 let src_start = blit.src_x0 * 4;
                 let src_span = &src_row[src_start..src_start + copy_w * 4];
                 let dst_row = &mut out[dst_y * stride + blit.dst_x0..dst_y * stride + blit.dst_x1];
-                for (dst_px, src) in dst_row.iter_mut().zip(src_span.chunks_exact(4)) {
-                    match src[3] {
-                        255 => *dst_px = rgba_to_u32(src[0], src[1], src[2]),
-                        0 => {}
-                        alpha => *dst_px = blend_u32(*dst_px, src[0], src[1], src[2], alpha),
+                // Check opacity per row so the alpha scan stays cache-hot and
+                // opaque rows (all engine page frames) take a branch-free copy.
+                if page_is_opaque || src_span.chunks_exact(4).all(|pixel| pixel[3] == 255) {
+                    for (dst_px, src) in dst_row.iter_mut().zip(src_span.chunks_exact(4)) {
+                        *dst_px = opaque_rgba_to_u32(src);
+                    }
+                } else {
+                    for (dst_px, src) in dst_row.iter_mut().zip(src_span.chunks_exact(4)) {
+                        match src[3] {
+                            255 => *dst_px = rgba_to_u32(src[0], src[1], src[2]),
+                            0 => {}
+                            alpha => *dst_px = blend_u32(*dst_px, src[0], src[1], src[2], alpha),
+                        }
                     }
                 }
             }
@@ -244,6 +310,35 @@ fn clipped_blit(dst_w: u32, dst_h: u32, src_w: u32, src_h: u32, ox: i64, oy: i64
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegionOpacity {
+    Empty,
+    Opaque,
+    Mixed,
+}
+
+fn overlay_region_opacity(region: &OverlayRegion) -> RegionOpacity {
+    let mut all_zero = true;
+    let mut all_opaque = true;
+    for pixel in region.pixels.chunks_exact(4) {
+        match pixel[3] {
+            0 => all_opaque = false,
+            255 => all_zero = false,
+            _ => return RegionOpacity::Mixed,
+        }
+        if !all_zero && !all_opaque {
+            return RegionOpacity::Mixed;
+        }
+    }
+    if all_zero {
+        RegionOpacity::Empty
+    } else if all_opaque {
+        RegionOpacity::Opaque
+    } else {
+        RegionOpacity::Mixed
+    }
+}
+
 fn blend_overlay_region(out: &mut [u32], width: u32, height: u32, region: &OverlayRegion) {
     if region.width == 0 || region.height == 0 || !region.is_valid() {
         return;
@@ -255,6 +350,10 @@ fn blend_overlay_region(out: &mut [u32], width: u32, height: u32, region: &Overl
     if x0 >= dst_w || y0 >= dst_h {
         return;
     }
+    let opacity = overlay_region_opacity(region);
+    if opacity == RegionOpacity::Empty {
+        return;
+    }
     let region_w = region.width as usize;
     let copy_w = region_w.min(dst_w - x0);
     let copy_h = (region.height as usize).min(dst_h - y0);
@@ -263,11 +362,17 @@ fn blend_overlay_region(out: &mut [u32], width: u32, height: u32, region: &Overl
         let dst_start = (y0 + row) * dst_w + x0;
         let src_row = &region.pixels[src_start..src_start + copy_w * 4];
         let dst_row = &mut out[dst_start..dst_start + copy_w];
-        for (dst_px, src) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
-            match src[3] {
-                0 => {}
-                255 => *dst_px = rgba_to_u32(src[0], src[1], src[2]),
-                alpha => *dst_px = blend_u32(*dst_px, src[0], src[1], src[2], alpha),
+        if opacity == RegionOpacity::Opaque {
+            for (dst_px, src) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+                *dst_px = opaque_rgba_to_u32(src);
+            }
+        } else {
+            for (dst_px, src) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+                match src[3] {
+                    0 => {}
+                    255 => *dst_px = rgba_to_u32(src[0], src[1], src[2]),
+                    alpha => *dst_px = blend_u32(*dst_px, src[0], src[1], src[2], alpha),
+                }
             }
         }
     }
@@ -635,6 +740,171 @@ mod tests {
         assert_eq!(pixel(&out, 8, 3, 3), [10, 20, 30, 255]);
         assert_eq!(pixel(&out, 8, 1, 1), [255, 255, 255, 255]);
         assert_eq!(pixel(&out, 8, 4, 4), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn compose_opaque_fast_paths_match_reference() {
+        fn full_overlay(width: u32, height: u32, region: &OverlayRegion) -> RenderedFrame {
+            let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
+            let stride = width as usize * 4;
+            let region_stride = region.width as usize * 4;
+            for row in 0..region.height as usize {
+                let src = row * region_stride;
+                let dst = ((region.y as usize + row) * stride) + region.x as usize * 4;
+                pixels[dst..dst + region_stride]
+                    .copy_from_slice(&region.pixels[src..src + region_stride]);
+            }
+            RenderedFrame::new(width, height, 1.0, pixels)
+        }
+
+        let logical = Size::new(20.0, 16.0);
+        let rect = Rect::new(1.0, 2.0, 17.0, 13.0);
+        let base = Color::rgb(1, 2, 3);
+        let page = solid_frame(17, 13, Color::rgb(10, 20, 30));
+
+        // Fully opaque overlay region (fast path).
+        let opaque_overlay = solid_frame(5, 4, Color::rgb(200, 100, 50));
+        let opaque_region = OverlayRegion {
+            x: 3,
+            y: 2,
+            width: 5,
+            height: 4,
+            pixels: opaque_overlay.pixels.clone(),
+        };
+        let opaque_ref = compose_frame(
+            logical,
+            1.0,
+            rect,
+            Some(&page),
+            Some(&full_overlay(20, 16, &opaque_region)),
+            base,
+        );
+        let mut out = vec![0u32; 20 * 16];
+        assert!(compose_into_u32(
+            &mut out,
+            logical,
+            1.0,
+            rect,
+            Some(&page),
+            &[opaque_region],
+            base,
+        ));
+        for (index, px) in opaque_ref.chunks_exact(4).enumerate() {
+            assert_eq!(
+                out[index],
+                rgba_to_u32(px[0], px[1], px[2]),
+                "opaque px {index}"
+            );
+        }
+
+        // Mixed alpha overlay region (per-pixel blend path).
+        let mut mixed_overlay = solid_frame(4, 3, Color::TRANSPARENT);
+        mixed_overlay.pixels[0..4].copy_from_slice(&[0, 0, 0, 128]);
+        mixed_overlay.pixels[4..8].copy_from_slice(&[255, 255, 255, 255]);
+        mixed_overlay.pixels[20..24].copy_from_slice(&[10, 200, 30, 64]);
+        let mixed_region = OverlayRegion {
+            x: 1,
+            y: 1,
+            width: 4,
+            height: 3,
+            pixels: mixed_overlay.pixels.clone(),
+        };
+        let mixed_ref = compose_frame(
+            logical,
+            1.0,
+            rect,
+            Some(&page),
+            Some(&full_overlay(20, 16, &mixed_region)),
+            base,
+        );
+        let mut out = vec![0u32; 20 * 16];
+        assert!(compose_into_u32(
+            &mut out,
+            logical,
+            1.0,
+            rect,
+            Some(&page),
+            std::slice::from_ref(&mixed_region),
+            base,
+        ));
+        for (index, px) in mixed_ref.chunks_exact(4).enumerate() {
+            assert_eq!(
+                out[index],
+                rgba_to_u32(px[0], px[1], px[2]),
+                "mixed px {index}"
+            );
+        }
+        let mut opaque_out = vec![0u32; 20 * 16];
+        assert!(compose_into_u32_opaque_page(
+            &mut opaque_out,
+            logical,
+            1.0,
+            rect,
+            Some(&page),
+            std::slice::from_ref(&mixed_region),
+            base,
+        ));
+        assert_eq!(
+            opaque_out, out,
+            "opaque-page fast path must match generic composition"
+        );
+
+        // Translucent page frame falls back to per-pixel blending.
+        let mut translucent_page = solid_frame(4, 4, Color::rgba(100, 50, 200, 128));
+        translucent_page.pixels[0..4].copy_from_slice(&[255, 0, 0, 255]);
+        let translucent_ref = compose_frame(
+            Size::new(4.0, 4.0),
+            1.0,
+            Rect::ZERO,
+            Some(&translucent_page),
+            None,
+            Color::WHITE,
+        );
+        let bg = rgba_to_u32(Color::WHITE.r, Color::WHITE.g, Color::WHITE.b);
+        let mut out = vec![bg; 16];
+        assert!(compose_into_u32(
+            &mut out,
+            Size::new(4.0, 4.0),
+            1.0,
+            Rect::ZERO,
+            Some(&translucent_page),
+            &[],
+            Color::WHITE,
+        ));
+        for (index, px) in translucent_ref.chunks_exact(4).enumerate() {
+            assert_eq!(
+                out[index],
+                rgba_to_u32(px[0], px[1], px[2]),
+                "translucent px {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlay_region_opacity_classifies_regions() {
+        let region = |pixels: Vec<u8>| OverlayRegion {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 1,
+            pixels,
+        };
+        assert_eq!(
+            overlay_region_opacity(&region(vec![0; 8])),
+            RegionOpacity::Empty
+        );
+        assert_eq!(
+            overlay_region_opacity(&region(vec![1, 2, 3, 255, 4, 5, 6, 255])),
+            RegionOpacity::Opaque
+        );
+        assert_eq!(
+            overlay_region_opacity(&region(vec![1, 2, 3, 255, 4, 5, 6, 0])),
+            RegionOpacity::Mixed
+        );
+        assert_eq!(
+            overlay_region_opacity(&region(vec![1, 2, 3, 128, 4, 5, 6, 255])),
+            RegionOpacity::Mixed
+        );
     }
 
     #[test]

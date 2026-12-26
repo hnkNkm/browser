@@ -428,3 +428,170 @@ fn js_worker_runs_scripts_on_worker_thread() {
         .send(UiToEngine::CloseTab { tab_id: TabId(4) });
     worker.shutdown();
 }
+
+#[test]
+fn js_keyup_fires_for_text_and_non_text_keyboard_input() {
+    let html = "<!doctype html><title>Keyup</title><input id='q'><p id='out'>none</p><script>\
+var count = 0;\
+var q = document.getElementById('q');\
+q.addEventListener('keyup', function(e) {\
+  count++;\
+  document.getElementById('out').textContent = count + '|' + e.key + '|' + e.code + '|' + (e.shiftKey ? 'S' : 'N') + '|' + q.value;\
+});\
+</script>";
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = engine.navigate(server.url("/"), None);
+    let input = engine.dom().get_element_by_id("q").unwrap();
+    let _ = click_node(&mut engine, input);
+
+    let _ = engine.handle_command(UiToEngine::TextInput {
+        tab_id: tab(),
+        text: "a".to_string(),
+    });
+    assert!(
+        engine.dump_dom().contains("id=\"out\">1|a|KeyA|N|a<"),
+        "{}",
+        engine.dump_dom()
+    );
+
+    // Space arrives as KeyInput followed by TextInput: one keydown and one
+    // keyup, with keyup seeing the updated value.
+    let _ = engine.handle_command(UiToEngine::KeyInput {
+        tab_id: tab(),
+        key: KeyEvent::new("Space", " ", Some(" ".into()), Modifiers::NONE),
+    });
+    let _ = engine.handle_command(UiToEngine::TextInput {
+        tab_id: tab(),
+        text: " ".to_string(),
+    });
+    assert!(
+        engine.dump_dom().contains("id=\"out\">2| |Space|N|a <"),
+        "{}",
+        engine.dump_dom()
+    );
+
+    // Non-text keys dispatch keyup after the default edit action.
+    let _ = engine.handle_command(UiToEngine::KeyInput {
+        tab_id: tab(),
+        key: KeyEvent::new("Backspace", "Backspace", None, Modifiers::NONE),
+    });
+    assert!(
+        engine
+            .dump_dom()
+            .contains("id=\"out\">3|Backspace|Backspace|N|a<"),
+        "{}",
+        engine.dump_dom()
+    );
+
+    let modifiers = Modifiers {
+        shift: true,
+        ..Modifiers::NONE
+    };
+    let _ = engine.handle_command(UiToEngine::KeyInput {
+        tab_id: tab(),
+        key: KeyEvent::new("ArrowLeft", "ArrowLeft", None, modifiers),
+    });
+    assert!(
+        engine
+            .dump_dom()
+            .contains("id=\"out\">4|ArrowLeft|ArrowLeft|S|a<"),
+        "{}",
+        engine.dump_dom()
+    );
+}
+
+#[test]
+fn js_node_get_elements_by_tag_name_searches_descendants() {
+    let html = "<!doctype html><title>Lookup</title>\
+<div id='root'><p><input id='a' type='checkbox'></p><p><input id='b'></p></div>\
+<p id='out'>none</p><script>\
+var root = document.getElementById('root');\
+var inputs = root.getElementsByTagName('input');\
+inputs[0].checked = true;\
+var ps = root.getElementsByTagName('P');\
+document.getElementById('out').textContent = inputs.length + '|' + ps.length + '|' + inputs[0].id + '|' + inputs[1].id + '|' + inputs[0].checked;\
+</script>";
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = engine.navigate(server.url("/"), None);
+    assert!(
+        engine.dump_dom().contains("id=\"out\">2|2|a|b|true<"),
+        "{}",
+        engine.dump_dom()
+    );
+}
+
+#[test]
+fn js_inner_text_fallback_keeps_search_handler_from_throwing() {
+    let html = "<!doctype html><title>Search</title><style>.hidden{display:none}</style>\
+<input id='q'><nav id='MenuContents'><ul>\
+<li id='a'><input type='checkbox' class='toggle'><a>Alpha</a></li>\
+<li id='empty'></li>\
+</ul></nav><script>\
+var e = document.getElementById('q'), t = document.getElementById('MenuContents');\
+e.addEventListener('keyup', function () {\
+  var n = t.children[0];\
+  Array.from(n.children).map(function (t) {\
+    var s = t.textContent || t.innerText;\
+    var input = t.getElementsByTagName('input');\
+    s.toUpperCase().includes(e.value.toUpperCase()) ? (t.classList.remove('hidden'), input && input[0] && (input[0].checked = true)) : (t.classList.add('hidden'), input && input[0] && (input[0].checked = false));\
+  });\
+});\
+</script>";
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = engine.navigate(server.url("/"), None);
+    let input = engine.dom().get_element_by_id("q").unwrap();
+    let _ = click_node(&mut engine, input);
+    let _ = engine.handle_command(UiToEngine::TextInput {
+        tab_id: tab(),
+        text: "zz".to_string(),
+    });
+    let dom = engine.dump_dom();
+    let a = engine.dom().get_element_by_id("a").unwrap();
+    let empty = engine.dom().get_element_by_id("empty").unwrap();
+    let hidden = |node: NodeId| {
+        engine
+            .dom()
+            .get_attribute(node, "class")
+            .is_some_and(|v| v.split_whitespace().any(|c| c == "hidden"))
+    };
+    assert!(hidden(a), "matching item hidden: {dom}");
+    assert!(
+        hidden(empty),
+        "empty item must not throw on innerText fallback: {dom}"
+    );
+    assert!(
+        engine
+            .dom()
+            .get_attribute(empty, "class")
+            .is_some_and(|v| v.contains("hidden")),
+        "{dom}"
+    );
+}
+
+#[test]
+fn js_clone_node_and_scoped_query_selector_support_copy_script() {
+    let html = "<!doctype html><title>Clone</title>\
+<div id='src' class='box' title='hi' data-value='7'><span class='a conum'>one</span><b>two</b><i>three</i></div>\
+<p id='out'>none</p><script>\
+var src = document.getElementById('src');\
+var deep = src.cloneNode(true);\
+var shallow = src.cloneNode(false);\
+var clones = deep.querySelectorAll('.conum, .conum + b');\
+var removed = [];\
+for (var i = 0; i < clones.length; i++) { removed.push(clones[i].tagName); clones[i].remove(); }\
+document.getElementById('out').textContent = deep.tagName + '|' + deep.className + '|' + deep.getAttribute('data-value') + '|' + deep.children.length + '|' + deep.textContent + '|' + shallow.children.length + '|' + removed.join(',');\
+</script>";
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = engine.navigate(server.url("/"), None);
+    assert!(
+        engine
+            .dump_dom()
+            .contains("id=\"out\">DIV|box|7|1|three|0|SPAN,B<"),
+        "{}",
+        engine.dump_dom()
+    );
+}

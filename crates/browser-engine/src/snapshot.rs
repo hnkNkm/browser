@@ -101,6 +101,7 @@ impl PageEngine {
         self.suspended = true;
         self.dom = DomTree::new();
         self.external_css.clear();
+        self.document_font_faces.clear();
         self.blocker_css.clear();
         self.csp = None;
         self.images.clear();
