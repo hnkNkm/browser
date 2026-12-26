@@ -11,7 +11,8 @@ Rust でフルスクラッチ実装する軽量・省メモリなデスクトッ
 - **通信前ブロッカー**: 広告・トラッカーブロッカーをリクエスト送信前（DNS / TLS 確立前）に評価し、不要な通信とパース・描画を遮断します。組み込みルールに加え、ホスト単位の許可リストとコスメティックルールに対応します。
 - **No-JS ファースト + 任意の QuickJS**: JavaScript なしでも静的 HTML / CSS とフォームを閲覧できることを基本とし、`JsEngine` トレイト越しに QuickJS-ng（`rquickjs`）をオプションで組み込みます。`browser-app` のデフォルト機能 `js-engine` は有効ですが、実行ポリシーのデフォルトはサイト単位の許可制（`allowlist`）です。
 - **安全性と予測可能な劣化**: コアクレートは `#![forbid(unsafe_code)]` を原則とし、壊れた HTML / CSS や未対応機能でもパニックせずフォールバック表示を維持します。タブワーカー境界の `catch_unwind` により、特定タブのクラッシュをタブ単位のエラー画面に隔離します。
-- **CPU レンダリング**: `winit` でウィンドウと入力、`softbuffer` でフレーム提示、`tiny-skia` と `cosmic-text` でラスタライズとテキスト描画を行います。スクロールはコンテンツ固定のタイルキャッシュで差分描画し、Chrome はキャッシュした領域から `softbuffer` の `u32` バッファへ直接合成します。
+- **CPU レンダリング**: `winit` でウィンドウと入力、`softbuffer` でフレーム提示、`tiny-skia` と `cosmic-text` でラスタライズとテキスト描画を行います。スクロールはコンテンツ固定のタイルキャッシュ（ビューポートに応じた 64–256 MiB の適応予算）で差分描画し、`position: sticky` / `fixed` はキャッシュしたオーバーレイ層としてタイル上に合成します。Chrome はキャッシュした領域から `softbuffer` の `u32` バッファへ直接合成し、不透明ページ向けの高速パスを持ちます。
+- **実ページ最適化**: Flex / Grid レイアウトの書き直しやタイル・オーバーレイ合成の改善により、FreeBSD ドキュメントポータルでのレイアウト時間は約 986 ms から約 7 ms に短縮しました（ターゲットページ計測）。同ページでヘッダー / サイドバー / TOC の sticky 表示、Inter / FontAwesome の Web フォント描画、JS 有効時のサイドバー検索が機能します。
 
 ## 現在の実装範囲
 
@@ -23,14 +24,15 @@ Rust でフルスクラッチ実装する軽量・省メモリなデスクトッ
 | --- | --- |
 | アプリ / GUI | 単一ウィンドウ・複数タブ（新規 / 閉じる / 閉じたタブの Undo / ピン留め（左端のピン領域へ移動）/ ドラッグ並べ替え（ピン留め / 通常の領域内）/ 切替）、タブのサスペンドと復元、セッションの遅延復元（スクロール位置・履歴・フォーム下書き・ズームを含むライブスナップショット）、オムニボックス（URL・ローカルファイル・検索クエリ、ブックマーク / 履歴候補）、ページ内検索（ナビゲーション後に状態を再計算）、ズーム（0.25x–5.0x）、戻る / 進む / 再読み込み / 停止（進行中の取得を即時キャンセルし直前のページを維持）、ステータス表示（ホバー URL を離脱時にクリア）、テーマ切替（system / light / dark）、IME 入力を含むテキスト入力（オムニボックス / 検索欄への Ctrl+V ペースト対応） |
 | ブラウザ機能 | ブックマーク、閲覧履歴（`file:` の閲覧も記録）、ダウンロード管理（進捗表示・キャンセル・ファイルを開く / フォルダ表示、`Content-Disposition: attachment` によるナビゲーション時の自動ダウンロード）、サイト単位のブロッカー許可リストと JS トグル（`file:` ページの JS トグルに対応）、内部ページ（`about:blank` / `about:newtab` / `about:settings` / `about:memory`）。失敗したナビゲーションはエラーページをセッション履歴に追加し、履歴 / インデックスとセキュリティバッジを更新します |
-| レンダリング | HTML パース（エラー回復・`<noscript>` 対応）、Arena DOM、CSS パース / セレクタ / カスケード（`@media`・`@supports`・`@layer`・`@import`・`var()`・`calc()`）、Block / Inline / Inline-Block / Float / 位置指定 / Flexbox / Table / 基本 Grid レイアウト、CJK 改行、DisplayList 生成とタイルラスタライズ、スクロール用のコンテンツ固定タイルキャッシュ（256×128 物理ピクセル、32 MiB LRU 上限）と Chrome オーバーレイ領域キャッシュ、softbuffer の `u32` バッファへの直接合成、矩形クリップのシザー / 有界マスク、有界のテキストシェーピング / スケール画像キャッシュ、PNG / JPEG / WebP / GIF 画像と SVG（`browser-gfx` の `svg` 機能はデフォルト有効） |
-| フォーム / 操作 | リンク遷移と新規タブオープン（Ctrl / 中クリック、`file:` / `about:` への制限付き）、同一ドキュメント内のフラグメントリンクスクロール、スクロール、ヒットテスト、`<input>` 各種（`type="file"` のネイティブファイルピッカーと multipart ファイルパート送信を含む）・`<textarea>`・`<select>`・`<button>`、GET / POST（`application/x-www-form-urlencoded` / `multipart/form-data`）、サスペンド時のフォーム入力ドラフト保存、空白クリックによる入力フォーカス解除 |
+| レンダリング | HTML パース（エラー回復・`<noscript>` 対応）、Arena DOM、CSS パース / セレクタ / カスケード（`@media`・`@supports`・`@layer`・`@import`・`var()`・`calc()`・トップレベル誤宣言からの回復）、`@font-face` Web フォント（WOFF1・生 TTF/OTF、8 MiB 上限、WOFF2 は次の候補へフォールバック）、CSS 論理 margin/padding・`content: attr()`・基本 `transform` / `transform-origin`（translate / scale / rotate、ペイント / ヒットテスト対応）、Block / Inline / Inline-Block / Float / 位置指定（スクロール追従 `sticky` / `fixed`）/ Flexbox（実測クロスサイズ、grow/shrink/min/max freeze、auto margin、max-width clamp）/ Table / Grid（`grid-template-areas`・auto rows を含む）、`<button>` の子要素レイアウト / ペイント、CJK 改行、DisplayList 生成とタイルラスタライズ、矩形クリップのシザー / 有界マスク、有界のテキストシェーピング / スケール画像キャッシュ、PNG / JPEG / WebP / GIF 画像と SVG（`browser-gfx` の `svg` 機能はデフォルト有効） |
+| スクロール / 描画 | コンテンツ固定タイルキャッシュ（256×128 物理ピクセル、64–256 MiB 適応 LRU 上限 = 可視タイルグリッド最大 + 予備 2 行をクランプ、欠落タイルの矩形 / ストリップ描画、フルペイントからのシード、小数スクロールの物理ピクセルスナップ、`ScrollTileStats` テレメトリ）、sticky / fixed の表示リストマーカー（`PushSticky` / `PushFixed`）とキャッシュ付きオーバーレイ層合成、アンカースクロールの sticky ヘッダー分オフセット、Chrome オーバーレイ領域キャッシュ、softbuffer の `u32` バッファへの直接合成と不透明ページ高速パス、非表示タブのレイアウト / ラスタライズ遅延、リサイズ合流と古いジオメトリのフレーム破棄、ホバー変更のティック合流と計算スタイル不変時のスキップ |
+| フォーム / 操作 | リンク遷移と新規タブオープン（Ctrl / 中クリック、`file:` / `about:` への制限付き）、同一ドキュメント内のフラグメントリンクスクロール（sticky ヘッダー分を補正）、戻る / 進むでのアンカースクロール位置復元、スクロール、ヒットテスト（sticky / fixed / transform を考慮）、`<input>` 各種（`type="file"` のネイティブファイルピッカーと multipart ファイルパート送信を含む）・`<textarea>`・`<select>`・`<button>`（フォームコントロールのまま子要素をレイアウト / ペイント）、GET / POST（`application/x-www-form-urlencoded` / `multipart/form-data`）、サスペンド時のフォーム入力ドラフト保存、空白クリックによる入力フォーカス解除 |
 | ネットワーク | `http` / `https` / `file` / `about` / `data` の読み込み、`hyper` + `rustls`（HTTP/1.1・HTTP/2、gzip / brotli 展開、リダイレクト制限）、HTTPS-First、メモリ / ディスク HTTP キャッシュ、Cookie ストア、CSP のパースと適用、ストリーミングダウンロード |
 | ストレージ | SQLite（ブックマーク、FTS5 履歴、ダウンロード、Cookie、サイト設定、セッションタブ）と `config.toml` の読み書き・検証 |
-| JavaScript（任意） | `JsEngine` 抽象と `NoopJsEngine`、`js-engine` 機能で QuickJS-ng バックエンド。DOM 参照 / 操作、イベント、タイマー、`fetch`、`localStorage` / `sessionStorage`、`location` / `history`、`console` を提供。web ページから `file:` / `about:` への JS ナビゲーションは拒否し、`history.pushState` / `replaceState` は同一オリジンのみ許可します |
+| JavaScript（任意） | `JsEngine` 抽象と `NoopJsEngine`、`js-engine` 機能で QuickJS-ng バックエンド。DOM 参照 / 操作、イベント（`keyup` を含む）、タイマー、`fetch`、`localStorage` / `sessionStorage`、`location` / `history`、`console`、`Node.innerText` フォールバック、`Node.cloneNode`、スコープ付き `querySelector` / `querySelectorAll`、`getAttributeNames` を提供。web ページから `file:` / `about:` への JS ナビゲーションは拒否し、`history.pushState` / `replaceState` は同一オリジンのみ許可します。デフォルトの `allowlist` ではサイト（`file:` は `file://`）単位で許可するまで JS は実行されません |
 | ヘッドレス CLI | `--dump-dom`、`--dump-layout`（JSON）、`--headless-render <OUT.png>`、`--window-size`、`--zoom`、`--version`、`--help`。ウィンドウやディスプレイなしで動作。存在しないパス風の入力は Web 検索にフォールバックせず明示エラーを返します |
 
-未対応・スコープ外の代表例: 複数ウィンドウ、WebGL / WebGPU、音声・動画のフルメディアパイプライン、ブラウザ拡張 API、Service Worker / WebAssembly / IndexedDB、開発者ツール、ページ本文のテキスト選択・コピー、Web フォント（`@font-face` はパースのみ）、Windows ネイティブ対応。詳細は [docs/01-requirements.md](docs/01-requirements.md) を参照してください。
+未対応・スコープ外の代表例: 複数ウィンドウ、WebGL / WebGPU、音声・動画のフルメディアパイプライン、ブラウザ拡張 API、Service Worker / WebAssembly / IndexedDB、開発者ツール、ページ本文のテキスト選択・コピー、Windows ネイティブ対応。詳細は [docs/01-requirements.md](docs/01-requirements.md) を参照してください。
 
 ## 既知の制約
 
@@ -39,6 +41,16 @@ Rust でフルスクラッチ実装する軽量・省メモリなデスクトッ
   ```bash
   env -u WAYLAND_DISPLAY DISPLAY=:0 ./target/release/browser https://example.com
   ```
+
+  WSLg の X11 で 4K スケールが二重適用される場合（スケールトラップ）は、`WINIT_X11_SCALE_FACTOR=1` を追加して回避します:
+
+  ```bash
+  env -u WAYLAND_DISPLAY DISPLAY=:0 WINIT_X11_SCALE_FACTOR=1 ./target/release/browser https://example.com
+  ```
+
+- **Web フォント**: WOFF1 と生の TTF/OTF に対応しています。WOFF2 は未対応で、同じ `src` の次の候補（例: WOFF1）またはシステムフォントへフォールバックします。`general.load_web_fonts = false` で無効化でき、展開済みフォントは `memory.web_font_cache_mb`（デフォルト 8 MiB）で上限を設けています。詳細は [ADR-0005](docs/adr/0005-web-fonts.md) を参照してください。
+- **4K ソフトウェア描画**: タイル・オーバーレイ最適化で大幅に改善しましたが、Xvfb 上の 4K フレームは約 30 fps（p50 約 30 ms）に留まります。CPU 描画のため、高解像度ではフレーム全体の再描画コストが支配的です。
+- **ローカルサイトの JS**: デフォルトの `allowlist` ポリシーでは、`file:` ページ（`file://` サイト）を含むサイトの JS は、アドレスバーの JS トグルなどでサイト単位に許可するまで実行されません。
 
 ## クイックスタート
 
@@ -93,7 +105,7 @@ cargo run -p browser-app --no-default-features -- https://example.com
 
 - **厳格なクレート DAG**: `browser-common` を最下層とし、純粋クレート（`browser-dom`、`browser-html`、`browser-css`、`browser-layout`、`browser-blocker`）は OS・ネットワーク・ウィンドウに依存しません。その上に `browser-platform` / `browser-storage`、`browser-net` / `browser-gfx` / `browser-js`、`browser-engine` / `browser-ui`、`browser-app` が続きます。依存方向は逆流させません。
 - **タブごとのワーカー**: UI スレッド（`winit` + Chrome UI）は `UiToEngine` / `EngineToUi` の mpsc チャネルで、タブごとの `PageEngine` を所有する OS スレッド（`tab-engine-{id}`）と通信します。`PageEngine` は `!Send`（QuickJS を保持）です。
-- **描画パイプライン**: フェッチ（ブロッカー → キャッシュ / Cookie → HTTPS-First → `hyper` / `rustls` → 展開）→ HTML パース → CSS カスケード → レイアウト → DisplayList → ラスタライズ → `EngineToUi::FrameReady` → UI スレッドでページとキャッシュ済み Chrome 領域を `softbuffer` の `u32` バッファへ直接合成して提示します。スクロール時はコンテンツ固定タイルキャッシュから差分を組み立てます。ヘッドレス CLI はウィンドウ処理をバイパスします。
+- **描画パイプライン**: フェッチ（ブロッカー → キャッシュ / Cookie → HTTPS-First → `hyper` / `rustls` → 展開）→ HTML パース → CSS カスケード（`@font-face` の取得・登録を含む）→ レイアウト → DisplayList → ラスタライズ → `EngineToUi::FrameReady` → UI スレッドでページとキャッシュ済み Chrome 領域を `softbuffer` の `u32` バッファへ直接合成して提示します。スクロール時はコンテンツ固定タイルキャッシュ（64–256 MiB 適応予算）から差分を組み立て、`sticky` / `fixed` はキャッシュしたオーバーレイ層として合成します。不透明なページフレームは `compose_into_u32_opaque_page` の高速パスを使います。リサイズは app / worker で合流させ、古いジオメトリのフレームは破棄し、非表示タブはレイアウト / ラスタライズを遅延します。ホバー変更はティックに合流させ、計算スタイルが変わらない場合はレイアウト / ペイントを省略します。ヘッドレス CLI はウィンドウ処理をバイパスします。
 - **タブライフサイクル**: `Active` → `BackgroundWarm`（10 秒）→ `Suspended`（300 秒、または 256MB ソフトリミットの LRU）。サスペンド時はページをスナップショットしてエンジンを破棄し、再選択時に復元します。起動時に即ロードするのはアクティブタブのみです。
 
 ```mermaid
@@ -111,13 +123,13 @@ flowchart LR
 | --- | --- |
 | `crates/browser-common/` | 共有型、ID、幾何、入力、IPC、エラー、セッション、セキュリティ、メモリ |
 | `crates/browser-platform/` | OS 固有処理（ディレクトリ、クリップボード、ファイルダイアログ、テーマ、メモリ計測） |
-| `crates/browser-dom/` / `browser-html/` / `browser-css/` / `browser-layout/` | Arena DOM、HTML パーサ、CSS パーサ / カスケード、レイアウトエンジン |
+| `crates/browser-dom/` / `browser-html/` / `browser-css/` / `browser-layout/` | Arena DOM、HTML パーサ、CSS パーサ / カスケード、レイアウトエンジン（Flex / Grid / sticky・fixed を含む） |
 | `crates/browser-blocker/` | フィルタパーサ、URL マッチャ、コスメティックルール、組み込みルール |
 | `crates/browser-net/` | HTTP / TLS、キャッシュ、Cookie、CSP、ダウンロード、`file:` / `about:` / `data:` |
-| `crates/browser-gfx/` | DisplayList、ラスタライザ、テキスト、画像デコード / キャッシュ |
+| `crates/browser-gfx/` | DisplayList、ラスタライザ、テキスト、画像デコード / キャッシュ、WOFF1 展開 |
 | `crates/browser-js/` | `JsEngine` 抽象と任意の QuickJS 実装 |
 | `crates/browser-storage/` | SQLite 永続化と `config.toml` |
-| `crates/browser-engine/` | タブ単位の `PageEngine`、ワーカー、フォーム、ヘッドレスヘルパー |
+| `crates/browser-engine/` | タブ単位の `PageEngine`、ワーカー、フォーム、Web フォント取得、ヘッドレスヘルパー |
 | `crates/browser-ui/` | `winit` 非依存の Chrome UI（タブバー、オムニボックス、検索バー、パネル） |
 | `crates/browser-app/` | バイナリ `browser`、ウィンドウループ、タブ管理、合成、CLI |
 | `docs/` | 日本語の規範仕様 `01`–`09` と `adr/` |
@@ -164,7 +176,7 @@ cargo doc --workspace --no-deps --open
 - [docs/07-storage-and-security.md](docs/07-storage-and-security.md) — SQLite スキーマ、設定、セキュリティ / プライバシー
 - [docs/08-platform-and-build.md](docs/08-platform-and-build.md) — プラットフォーム抽象化、ビルド、依存方針
 - [docs/09-roadmap-and-testing.md](docs/09-roadmap-and-testing.md) — マイルストーン、テスト戦略、ベンチマーク
-- [ADR-0001](docs/adr/0001-full-scratch-rust-engine.md) / [ADR-0002](docs/adr/0002-arena-dom-and-tab-suspend.md) / [ADR-0003](docs/adr/0003-rendering-backend.md) / [ADR-0004](docs/adr/0004-javascript-strategy.md) — アーキテクチャ決定記録
+- [ADR-0001](docs/adr/0001-full-scratch-rust-engine.md) / [ADR-0002](docs/adr/0002-arena-dom-and-tab-suspend.md) / [ADR-0003](docs/adr/0003-rendering-backend.md) / [ADR-0004](docs/adr/0004-javascript-strategy.md) / [ADR-0005](docs/adr/0005-web-fonts.md) — アーキテクチャ決定記録
 - [AGENTS.md](AGENTS.md) — AI コーディングアシスタント向けの実装ガイド
 
 ## ライセンス

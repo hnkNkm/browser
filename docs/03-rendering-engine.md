@@ -112,7 +112,7 @@ WHATWG HTML Living Standard の構文解析仕様に準拠した **ストリー�
   - `@media`（`screen`, `all`, `min-width`, `max-width`, `min-height`, `max-height`, `prefers-color-scheme`, `and`/`or`/`not`）
   - `@import`（再帰深度上限 8）
   - `@supports`（対応プロパティ判定によるフォールバック）
-  - `@font-face`（初期はローカル優先・段階的に WOFF2 対応）
+  - `@font-face`（WOFF1・生 TTF/OTF の Web フォント読み込み。WOFF2 はスキップして次の `src` またはシステムフォントへフォールバック）
   - `@layer`（カスケードレイヤー：現代の CSS フレームワーク/MDN 等で広く使用されているため v0.8 までにサポート）
 - **エラー回復**: 未知のプロパティ・値・セレクタ・アットルールは仕様通りその宣言またはルールブロック単位でスキップし、後続ルールを壊さない。
 

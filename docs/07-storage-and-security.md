@@ -28,7 +28,7 @@ restore_session = true # 次回起動時に前回タブをサスペンド状態�
 search_engine_url = "https://html.duckduckgo.com/html/?q={query}"
 download_dir = "" # 空なら OS 標準の Downloads ディレクトリ
 theme = "system"  # "system" | "light" | "dark"
-load_web_fonts = false # デフォルト OFF（システムフォントのみで通信＆メモリ最小化）
+load_web_fonts = true # デフォルト ON（@font-face の WOFF1/TTF/OTF を読み込み。false でシステムフォントのみ）
 
 [memory]
 soft_limit_mb = 256

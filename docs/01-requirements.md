@@ -61,8 +61,9 @@
 - **JavaScript（段階的導入・デフォルト Allowlist）**:
   - **Stage 0（MVP〜M4）**: JS 無効（`<noscript>` を正しく表示）でコンテンツ系サイトを最速・最小メモリで閲覧可能にする。
   - **Stage 1〜2（M5〜v1.0）**: `JsEngine` トレイト裏に超軽量な `QuickJS-ng` (`rquickjs`) を組み込む。初期ポリシーは **「デフォルト OFF・サイト単位ワンクリック許可（`allowlist`）」** とし、必要なサイトだけアドレスバーの `[JS]` で恒久許可する（設定で常時 ON へ切替可能）。
-- **Web フォント（`@font-face` / WOFF2）**:
-  - デフォルトは **システムフォントのみ使用（`load_web_fonts = false`）** とし、1 ページあたり数百 KB〜数 MB に及ぶフォント通信・展開メモリをゼロ化する。オプション設定で WOFF2 読み込み（8 MB LRU 上限）を有効化可能とする。
+- **Web フォント（`@font-face` / WOFF1・TTF/OTF）**:
+  - デフォルトで有効（`load_web_fonts = true`）。WOFF1（zlib 圧縮された sfnt テーブル）と生の TTF/OTF を読み込んでテキストエンジンに登録し、`@font-face` の family を解決する。WOFF2 は未対応のため、次の `src` 候補またはシステムフォントへフォールバックする。
+  - 展開済みフォントの合計サイズは `memory.web_font_cache_mb`（デフォルト 8 MiB）で上限を設け、設定で読み込みを無効化（システムフォントのみ）可能とする。
 
 ---
 
