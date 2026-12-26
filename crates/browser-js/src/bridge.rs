@@ -1,0 +1,225 @@
+//! Host bridge between the JavaScript bindings and the browser engine's DOM,
+//! networking, history and storage.
+
+use crate::{FetchBridgeRequest, FetchBridgeResponse};
+use browser_common::NodeId;
+
+/// Operations the JavaScript engine performs against the embedding browser.
+///
+/// All methods are synchronous and run on the engine's worker thread. The
+/// node tree stays in `browser-dom`; the JS side only sees lightweight
+/// `NodeId` handles and resolves them through this bridge on every access, so
+/// detached or destroyed nodes are reported gracefully (`None` / `false`).
+///
+/// # Event dispatch semantics
+/// Listeners live in the JS engine keyed by `(NodeId, event_type, capture)`.
+/// [`crate::JsEngine::dispatch_event`] walks ancestors using
+/// [`DomHostBridge::event_parent`] and [`DomHostBridge::parent_node`], stopping
+/// at [`DomHostBridge::document_node`], then runs the capture, target and
+/// bubble phases. `window` listeners are invoked before/after the document
+/// phase. The bridge itself does not need to store listeners.
+///
+/// # Document mutations
+/// `set_inner_html` is expected to use `browser_html::parse_fragment_into` so
+/// the fragment is parsed with the browser's HTML5 parser. `set_style` is
+/// expected to update the element's inline `style` attribute and `class_list`
+/// helpers update the `class` attribute.
+pub trait DomHostBridge {
+    // ---------------------------------------------------------------------
+    // DOM queries
+    // ---------------------------------------------------------------------
+
+    /// Returns the first connected element with the given `id` attribute.
+    fn get_element_by_id(&mut self, id: &str) -> Option<NodeId>;
+
+    /// Returns the first element matching a CSS selector (document root scope).
+    fn query_selector(&mut self, selector: &str) -> Option<NodeId>;
+
+    /// Returns every element matching a CSS selector in document order.
+    fn query_selector_all(&mut self, selector: &str) -> Vec<NodeId>;
+
+    /// Returns elements whose `class` token list contains `class`.
+    fn get_elements_by_class_name(&mut self, class: &str) -> Vec<NodeId>;
+
+    /// Returns elements with the given tag name; `"*"` matches every element.
+    fn get_elements_by_tag_name(&mut self, tag: &str) -> Vec<NodeId>;
+
+    // ---------------------------------------------------------------------
+    // DOM construction and mutation
+    // ---------------------------------------------------------------------
+
+    /// Creates a detached element with the given tag name.
+    fn create_element(&mut self, tag: &str) -> NodeId;
+
+    /// Creates a detached text node.
+    fn create_text_node(&mut self, text: &str) -> NodeId;
+
+    /// Appends `child` to `parent`, detaching it from any previous parent.
+    /// Returns `true` on success.
+    fn append_child(&mut self, parent: NodeId, child: NodeId) -> bool;
+
+    /// Inserts `child` before `reference` inside `parent`; `None` appends.
+    /// Returns `true` on success.
+    fn insert_before(&mut self, parent: NodeId, child: NodeId, reference: Option<NodeId>) -> bool;
+
+    /// Removes `child` from `parent` when it really is a child. Returns `true`
+    /// when the node was removed.
+    fn remove_child(&mut self, parent: NodeId, child: NodeId) -> bool;
+
+    /// Removes `node` from its parent. Returns `true` when the node was removed
+    /// (a detached or invalid node returns `false`).
+    fn remove_node(&mut self, node: NodeId) -> bool;
+
+    /// Returns the parent node of `node`, if any.
+    fn parent_node(&mut self, node: NodeId) -> Option<NodeId>;
+
+    /// Returns all child nodes of `node` in order.
+    fn child_nodes(&mut self, node: NodeId) -> Vec<NodeId>;
+
+    /// Returns the next sibling of `node`, if any.
+    fn next_sibling(&mut self, node: NodeId) -> Option<NodeId>;
+
+    /// Returns the previous sibling of `node`, if any.
+    fn previous_sibling(&mut self, node: NodeId) -> Option<NodeId>;
+
+    /// Returns the text content of `node` (`None` for invalid nodes).
+    fn text_content(&mut self, node: NodeId) -> Option<String>;
+
+    /// Replaces the text content of `node`. Returns `true` on success.
+    fn set_text_content(&mut self, node: NodeId, text: &str) -> bool;
+
+    /// Returns the local tag name for element nodes (`None` for non-elements
+    /// and invalid nodes).
+    fn tag_name(&mut self, node: NodeId) -> Option<String>;
+
+    /// Serializes the children of `node` as HTML (`None` for invalid nodes).
+    fn inner_html(&mut self, node: NodeId) -> Option<String>;
+
+    /// Replaces the children of `node` with parsed HTML. Uses
+    /// `browser_html::parse_fragment_into`. Returns `true` on success.
+    fn set_inner_html(&mut self, node: NodeId, html: &str) -> bool;
+
+    /// Returns an attribute value (`None` when absent or invalid).
+    fn get_attribute(&mut self, node: NodeId, name: &str) -> Option<String>;
+
+    /// Sets an attribute value. Returns `true` on success.
+    fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) -> bool;
+
+    /// Removes an attribute. Returns `true` on success.
+    fn remove_attribute(&mut self, node: NodeId, name: &str) -> bool;
+
+    /// Reads a single inline style declaration (`None` when unset/invalid).
+    fn get_style(&mut self, node: NodeId, prop: &str) -> Option<String>;
+
+    /// Sets (or, with an empty value, removes) a single inline style
+    /// declaration in the element's `style` attribute. Returns `true` on
+    /// success.
+    fn set_style(&mut self, node: NodeId, prop: &str, value: &str) -> bool;
+
+    /// Returns the element's `class` attribute value, if any.
+    fn get_class_list(&mut self, node: NodeId) -> Option<String>;
+
+    /// Replaces the element's `class` attribute with `classes`.
+    fn set_class_list(&mut self, node: NodeId, classes: &str) -> bool;
+
+    // ---------------------------------------------------------------------
+    // Event path helpers
+    // ---------------------------------------------------------------------
+
+    /// Returns the next node in the event propagation path (parent element,
+    /// and finally the document node), or `None` for the document root or a
+    /// detached node. Returning only element parents is also supported: the
+    /// engine bridges the final element-to-document step with
+    /// [`DomHostBridge::parent_node`].
+    fn event_parent(&mut self, node: NodeId) -> Option<NodeId>;
+
+    /// Returns the document root node (`NodeId::ROOT` in the arena DOM).
+    fn document_node(&mut self) -> NodeId;
+
+    // ---------------------------------------------------------------------
+    // Window / Web APIs
+    // ---------------------------------------------------------------------
+
+    /// Performs a blocking network request on behalf of `fetch`.
+    ///
+    /// The host resolves relative URLs against `req.source_url` and enforces
+    /// same-origin/CORS rules; errors are returned as human-readable messages
+    /// which reject the JavaScript promise.
+    fn fetch(&mut self, req: &FetchBridgeRequest) -> Result<FetchBridgeResponse, String>;
+
+    /// Navigates the tab to `url` (resolved by the host). Returns `true` when
+    /// navigation was accepted.
+    fn navigate(&mut self, url: &str) -> bool;
+
+    /// Returns the current document URL.
+    fn current_url(&mut self) -> String;
+
+    /// Pushes a history entry. `state_json` is a JSON string; `url` is the
+    /// optional new URL. Returns `true` on success.
+    fn push_state(&mut self, state_json: &str, url: Option<&str>) -> bool;
+
+    /// Replaces the current history entry. Returns `true` on success.
+    fn replace_state(&mut self, state_json: &str, url: Option<&str>) -> bool;
+
+    /// Navigates one entry back in session history.
+    fn history_back(&mut self) -> bool;
+
+    /// Navigates one entry forward in session history.
+    fn history_forward(&mut self) -> bool;
+
+    /// Reads a persistent `localStorage` value.
+    fn local_storage_get(&mut self, key: &str) -> Option<String>;
+
+    /// Writes a persistent `localStorage` value.
+    fn local_storage_set(&mut self, key: &str, value: &str) -> bool;
+
+    /// Removes a persistent `localStorage` entry.
+    fn local_storage_remove(&mut self, key: &str) -> bool;
+
+    /// Clears all persistent `localStorage` entries for the origin.
+    fn local_storage_clear(&mut self) -> bool;
+
+    /// Receives a `console.*` message. `level` is `"log"`, `"info"`,
+    /// `"debug"`, `"warn"` or `"error"`.
+    fn console_log(&mut self, level: &str, message: &str);
+
+    /// Updates the document title. Returns `true` on success.
+    fn set_document_title(&mut self, title: &str) -> bool;
+
+    /// Returns the currently focused element, if available.
+    fn active_element(&mut self) -> Option<NodeId> {
+        None
+    }
+
+    /// Returns the current value of a form control.
+    ///
+    /// The default falls back to the `value` attribute. Hosts with
+    /// `FormControlState` should override this to expose live edit state.
+    fn get_value(&mut self, node: NodeId) -> Option<String> {
+        self.get_attribute(node, "value")
+    }
+
+    /// Updates the value of a form control.
+    ///
+    /// The default writes the `value` attribute. Hosts with
+    /// `FormControlState` should override this.
+    fn set_value(&mut self, node: NodeId, value: &str) -> bool {
+        self.set_attribute(node, "value", value)
+    }
+
+    /// Returns whether a checkbox/radio control is checked.
+    ///
+    /// The default falls back to the presence of the `checked` attribute.
+    fn get_checked(&mut self, node: NodeId) -> bool {
+        self.get_attribute(node, "checked").is_some()
+    }
+
+    /// Updates the checked state of a checkbox/radio control.
+    fn set_checked(&mut self, node: NodeId, checked: bool) -> bool {
+        if checked {
+            self.set_attribute(node, "checked", "")
+        } else {
+            self.remove_attribute(node, "checked")
+        }
+    }
+}

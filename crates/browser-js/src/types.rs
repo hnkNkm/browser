@@ -1,0 +1,277 @@
+//! Core JavaScript engine types shared by every backend.
+//!
+//! These types are always compiled, including the default no-JS build where
+//! only [`crate::NoopJsEngine`] is available.
+
+use browser_common::{KeyEvent, Modifiers, MouseButton, NodeId};
+
+/// Default JavaScript heap cap per tab (32 MiB).
+pub const DEFAULT_MAX_HEAP_BYTES: usize = 32 * 1024 * 1024;
+/// Default watchdog limit for one script/event/timer turn (100 ms).
+pub const DEFAULT_MAX_EXECUTION_MS: u64 = 100;
+/// Default call-stack depth guard (256 frames).
+pub const DEFAULT_MAX_CALL_STACK_DEPTH: usize = 256;
+
+/// Resource limits applied to a JavaScript runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsLimits {
+    /// Maximum QuickJS heap allocation in bytes.
+    pub max_heap_bytes: usize,
+    /// Maximum wall-clock time for one script, event dispatch, microtask
+    /// drain or timer turn, in milliseconds. `0` disables the watchdog.
+    pub max_execution_ms: u64,
+    /// Maximum JavaScript call-stack depth. Backends that only expose a byte
+    /// budget (QuickJS) map each frame to roughly 1 KiB and document the
+    /// approximation.
+    pub max_call_stack_depth: usize,
+}
+
+impl JsLimits {
+    /// Creates limits with the documented defaults (32 MiB / 100 ms / 256).
+    pub const fn new() -> Self {
+        Self {
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            max_execution_ms: DEFAULT_MAX_EXECUTION_MS,
+            max_call_stack_depth: DEFAULT_MAX_CALL_STACK_DEPTH,
+        }
+    }
+
+    /// Builder-style override of [`JsLimits::max_heap_bytes`].
+    pub const fn with_max_heap_bytes(mut self, bytes: usize) -> Self {
+        self.max_heap_bytes = bytes;
+        self
+    }
+
+    /// Builder-style override of [`JsLimits::max_execution_ms`].
+    pub const fn with_max_execution_ms(mut self, ms: u64) -> Self {
+        self.max_execution_ms = ms;
+        self
+    }
+
+    /// Builder-style override of [`JsLimits::max_call_stack_depth`].
+    pub const fn with_max_call_stack_depth(mut self, depth: usize) -> Self {
+        self.max_call_stack_depth = depth;
+        self
+    }
+}
+
+impl Default for JsLimits {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Error returned by a [`crate::JsEngine`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum JsError {
+    /// The script failed to parse (JavaScript `SyntaxError`).
+    #[error("JavaScript syntax error: {0}")]
+    Syntax(String),
+    /// The script threw an exception or the engine failed at runtime.
+    #[error("JavaScript runtime error: {0}")]
+    Runtime(String),
+    /// The execution watchdog interrupted a script (for example an infinite loop).
+    #[error("JavaScript execution timed out")]
+    Timeout,
+    /// The runtime exceeded its heap limit.
+    #[error("JavaScript heap limit exceeded")]
+    OutOfMemory,
+    /// The engine does not support the requested operation.
+    #[error("Unsupported JavaScript operation: {0}")]
+    Unsupported(String),
+}
+
+/// Mouse-specific payload attached to a [`DomEvent`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MouseEventData {
+    /// Viewport x coordinate in CSS pixels.
+    pub x: f32,
+    /// Viewport y coordinate in CSS pixels.
+    pub y: f32,
+    /// Mouse button that triggered the event.
+    pub button: MouseButton,
+    /// Modifier keys held at the time of the event.
+    pub modifiers: Modifiers,
+}
+
+/// A DOM event to dispatch into the JavaScript engine.
+///
+/// The engine clones this description and creates a fresh JavaScript `Event`
+/// object for every dispatch. The mutable flags on the supplied value are not
+/// modified by [`crate::JsEngine::dispatch_event`]; the return value reports
+/// whether the default action was prevented by JavaScript.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DomEvent {
+    /// Event type, e.g. `"click"`, `"input"`, `"keydown"`.
+    pub event_type: String,
+    /// Whether the event bubbles from the target up to the document/window.
+    pub bubbles: bool,
+    /// Whether `preventDefault()` has an effect.
+    pub cancelable: bool,
+    /// Node the event is targeted at. Overridden by the `target` passed to
+    /// `dispatch_event` when it differs.
+    pub target: NodeId,
+    /// Current listener target while dispatching, if known by the host.
+    pub current_target: Option<NodeId>,
+    /// Whether a listener called `preventDefault()`.
+    pub default_prevented: bool,
+    /// Whether a listener called `stopPropagation()`.
+    pub propagation_stopped: bool,
+    /// Mouse details for mouse events.
+    pub mouse: Option<MouseEventData>,
+    /// Keyboard details for keyboard events.
+    pub key: Option<KeyEvent>,
+}
+
+impl DomEvent {
+    /// Creates a generic bubbling, cancelable event of `event_type`.
+    pub fn new(event_type: impl Into<String>) -> Self {
+        Self {
+            event_type: event_type.into(),
+            bubbles: true,
+            cancelable: true,
+            target: NodeId::ROOT,
+            current_target: None,
+            default_prevented: false,
+            propagation_stopped: false,
+            mouse: None,
+            key: None,
+        }
+    }
+
+    /// Creates a bubbling, cancelable `"click"` event with mouse coordinates.
+    pub fn click(x: f32, y: f32, button: MouseButton) -> Self {
+        let mut event = Self::new("click");
+        event.mouse = Some(MouseEventData {
+            x,
+            y,
+            button,
+            modifiers: Modifiers::NONE,
+        });
+        event
+    }
+
+    /// Creates a bubbling, non-cancelable `"input"` event.
+    pub fn input() -> Self {
+        let mut event = Self::new("input");
+        event.cancelable = false;
+        event
+    }
+
+    /// Creates a bubbling, cancelable `"keydown"` event carrying `key`.
+    pub fn keydown(key: KeyEvent) -> Self {
+        let mut event = Self::new("keydown");
+        event.key = Some(key);
+        event
+    }
+
+    /// Builder-style override of [`DomEvent::bubbles`].
+    pub fn with_bubbles(mut self, bubbles: bool) -> Self {
+        self.bubbles = bubbles;
+        self
+    }
+
+    /// Builder-style override of [`DomEvent::cancelable`].
+    pub fn with_cancelable(mut self, cancelable: bool) -> Self {
+        self.cancelable = cancelable;
+        self
+    }
+
+    /// Marks the event as default-prevented when it is cancelable.
+    pub fn prevent_default(&mut self) {
+        if self.cancelable {
+            self.default_prevented = true;
+        }
+    }
+
+    /// Stops further propagation of the event.
+    pub fn stop_propagation(&mut self) {
+        self.propagation_stopped = true;
+    }
+}
+
+/// Request handed to [`crate::DomHostBridge::fetch`].
+///
+/// The host is responsible for resolving relative URLs against
+/// `source_url`, enforcing same-origin/CORS rules and performing the blocking
+/// network request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchBridgeRequest {
+    /// Request URL as written by the page (may be relative).
+    pub url: String,
+    /// HTTP method, normally `"GET"` or `"POST"`.
+    pub method: String,
+    /// Optional request body bytes.
+    pub body: Option<Vec<u8>>,
+    /// Optional `Content-Type` header for the request body.
+    pub content_type: Option<String>,
+    /// Document URL used to resolve relative URLs and check same-origin rules.
+    pub source_url: Option<String>,
+}
+
+impl Default for FetchBridgeRequest {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            method: "GET".to_string(),
+            body: None,
+            content_type: None,
+            source_url: None,
+        }
+    }
+}
+
+impl FetchBridgeRequest {
+    /// Builds a `GET` request for `url`.
+    pub fn get(url: impl Into<String>, source_url: Option<String>) -> Self {
+        Self {
+            url: url.into(),
+            method: "GET".to_string(),
+            body: None,
+            content_type: None,
+            source_url,
+        }
+    }
+
+    /// Builds a `POST` request with a byte body.
+    pub fn post(
+        url: impl Into<String>,
+        body: Vec<u8>,
+        content_type: Option<String>,
+        source_url: Option<String>,
+    ) -> Self {
+        Self {
+            url: url.into(),
+            method: "POST".to_string(),
+            body: Some(body),
+            content_type,
+            source_url,
+        }
+    }
+}
+
+/// Response returned by [`crate::DomHostBridge::fetch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchBridgeResponse {
+    /// HTTP status code.
+    pub status: u16,
+    /// Final URL after redirects.
+    pub url: String,
+    /// Value of the `Content-Type` header, if any.
+    pub content_type: Option<String>,
+    /// Raw response body bytes.
+    pub body: Vec<u8>,
+    /// Whether the request succeeded (2xx).
+    pub ok: bool,
+}
+
+/// Kind of scheduled callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TimerKind {
+    /// One-shot timer scheduled by `setTimeout`.
+    Timeout,
+    /// Repeating timer scheduled by `setInterval`.
+    Interval,
+    /// Frame callback scheduled by `requestAnimationFrame`.
+    AnimationFrame,
+}

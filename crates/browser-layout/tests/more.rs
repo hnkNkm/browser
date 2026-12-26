@@ -1,0 +1,1044 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use browser_common::{NodeId, Point, Rect, Size};
+use browser_css::{Origin, StyleTree, build_document_stylesheets, compute_styles};
+use browser_dom::DomTree;
+use browser_gfx::{DisplayItem, TextEngine};
+use browser_html::parse_document;
+use browser_layout::{FindHighlight, LayoutContext, LayoutTree, NoImages};
+
+struct Fx {
+    dom: DomTree,
+    styles: StyleTree,
+    layout: LayoutTree,
+}
+
+fn make(html: &str, css: &str, w: f32, h: f32, zoom: f32) -> Fx {
+    let dom = parse_document(html);
+    let media = browser_css::MediaContext {
+        viewport_width: w / zoom,
+        viewport_height: h / zoom,
+        prefers_dark: false,
+        prefers_reduced_motion: false,
+    };
+    let sheets = build_document_stylesheets(&dom, &[(css.to_string(), Origin::Author)], "", &media);
+    let styles = compute_styles(&dom, &sheets, &media);
+    let mut text = TextEngine::new();
+    let ctx = LayoutContext {
+        viewport: Size::new(w, h),
+        zoom,
+        media,
+    };
+    let layout = LayoutTree::layout(&dom, &styles, &ctx, &mut text, &NoImages);
+    Fx {
+        dom,
+        styles,
+        layout,
+    }
+}
+
+fn doc(body: &str, css: &str, w: f32, h: f32) -> Fx {
+    let html = format!("<!DOCTYPE html><html><body id=\"page\">{body}</body></html>");
+    let full = format!("html, body {{ margin: 0; padding: 0; }} {css}");
+    make(&html, &full, w, h, 1.0)
+}
+
+fn r(f: &Fx, id: &str) -> Rect {
+    let n = f.dom.get_element_by_id(id).unwrap();
+    f.layout.node_rect(n).unwrap()
+}
+
+fn ap(a: f32, b: f32) {
+    assert!((a - b).abs() < 0.75, "expected {b}, got {a}");
+}
+
+fn draw_texts(f: &Fx) -> Vec<String> {
+    f.layout
+        .build_display_list(&f.dom, &f.styles, None)
+        .items()
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::DrawText { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn min_max_height_and_percentage_height() {
+    let f = doc(
+        r#"<div id="box"><div id="c"></div></div><div id="a"></div><div id="b"></div>"#,
+        r#"
+        #box { height: 100px; }
+        #c { height: 50%; }
+        #a { height: 10px; min-height: 40px; }
+        #b { height: 80px; max-height: 30px; }
+        "#,
+        300.0,
+        300.0,
+    );
+    let c = r(&f, "c");
+    ap(c.height, 50.0);
+    ap(c.y, 0.0);
+    let a = r(&f, "a");
+    ap(a.height, 40.0);
+    let b = r(&f, "b");
+    ap(b.height, 30.0);
+}
+
+#[test]
+fn negative_margin_collapse_overlap() {
+    let f = doc(
+        r#"<div id="a"></div><div id="b"></div><div id="c"></div>"#,
+        r#"
+        #a { height: 20px; margin-bottom: 10px; }
+        #b { height: 20px; margin-top: -15px; margin-bottom: -5px; }
+        #c { height: 20px; margin-top: 10px; }
+        "#,
+        200.0,
+        200.0,
+    );
+    let a = r(&f, "a");
+    let b = r(&f, "b");
+    let c = r(&f, "c");
+    ap(a.y, 0.0);
+    // collapse(10, -15) = -5
+    ap(b.y, 15.0);
+    // collapse(-5, 10) = 5
+    ap(c.y, b.bottom() + 5.0);
+}
+
+#[test]
+fn inline_block_vertical_align_top_middle_bottom() {
+    let f = doc(
+        r#"<div id="l"><span id="tall"></span><span id="t"></span><span id="m"></span><span id="b"></span></div>"#,
+        r#"
+        #l { width: 300px; line-height: 20px; font-size: 16px; }
+        span { display: inline-block; width: 10px; }
+        #tall { height: 60px; }
+        #t { height: 20px; vertical-align: top; }
+        #m { height: 20px; vertical-align: middle; }
+        #b { height: 20px; vertical-align: bottom; }
+        "#,
+        300.0,
+        200.0,
+    );
+    let tall = r(&f, "tall");
+    let t = r(&f, "t");
+    let m = r(&f, "m");
+    let b = r(&f, "b");
+    ap(tall.height, 60.0);
+    // tall baseline is its bottom (60). Line height 60, top=0.
+    ap(t.y, tall.y);
+    ap(m.y, tall.y + 20.0);
+    ap(b.y, tall.y + 40.0);
+    let l = r(&f, "l");
+    assert!((l.height - 60.0).abs() < 2.0, "line height {}", l.height);
+}
+
+#[test]
+fn inline_block_baseline_aligns_text() {
+    let f = doc(
+        r#"<div id="l">x<span id="ib">inner</span>y</div>"#,
+        r#"
+        #l { width: 300px; font-size: 16px; line-height: 20px; }
+        #ib { display: inline-block; font-size: 16px; line-height: 20px; }
+        "#,
+        300.0,
+        200.0,
+    );
+    let ib = r(&f, "ib");
+    let frags = f.layout.text_fragments();
+    let inner = frags.iter().find(|fr| fr.text.contains("inner")).unwrap();
+    let outer = frags.iter().find(|fr| fr.text.contains('x')).unwrap();
+    // Baselines align for baseline-aligned inline-block.
+    ap(inner.baseline, outer.baseline);
+    assert!(inner.rect.x >= ib.x - 0.5);
+}
+
+#[test]
+fn white_space_pre_wrap_nowrap_and_tabs() {
+    let f = doc(
+        r#"<div id="nw" style="white-space:nowrap;width:30px">hello world</div><pre id="tab">a	b</pre><div id="pw" style="white-space:pre-wrap;width:50px">aa   bb   cc</div>"#,
+        "",
+        400.0,
+        400.0,
+    );
+    let nw = r(&f, "nw");
+    assert!(nw.height < 22.0, "nowrap height {}", nw.height);
+    let tab = r(&f, "tab");
+    assert!(tab.height < 40.0);
+    let pw = r(&f, "pw");
+    assert!(pw.height > 35.0, "pre-wrap should wrap: {}", pw.height);
+    let frags = f.layout.text_fragments();
+    assert!(frags.iter().any(|fr| fr.text.contains("   ")));
+}
+
+#[test]
+fn text_decoration_and_font_mapping() {
+    let f = doc(
+        r#"<div id="u" style="text-decoration: underline; font-weight: bold; font-style: italic">abc</div>"#,
+        "",
+        200.0,
+        100.0,
+    );
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let style = dl
+        .items()
+        .iter()
+        .find_map(|it| match it {
+            DisplayItem::DrawText { style, .. } => Some(style.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        style
+            .decoration
+            .contains(browser_gfx::TextDecorations::UNDERLINE)
+    );
+    assert_eq!(style.font_weight, 700);
+    assert!(style.italic);
+}
+
+#[test]
+fn flex_reverse_and_auto_margin() {
+    let f1 = doc(
+        r#"<div id="f"><div id="a"></div><div id="b"></div></div>"#,
+        r#"
+        #f { display: flex; flex-direction: row-reverse; width: 200px; height: 30px; }
+        #a { width: 50px; height: 10px; }
+        #b { width: 30px; height: 10px; }
+        "#,
+        300.0,
+        100.0,
+    );
+    let a = r(&f1, "a");
+    let b = r(&f1, "b");
+    ap(a.x, 150.0);
+    ap(b.x, 120.0);
+    let f2 = doc(
+        r#"<div id="f"><div id="a"></div><div id="b"></div></div>"#,
+        r#"
+        #f { display: flex; width: 200px; height: 30px; }
+        #a { width: 50px; height: 10px; margin-left: auto; }
+        #b { width: 30px; height: 10px; }
+        "#,
+        300.0,
+        100.0,
+    );
+    let a2 = r(&f2, "a");
+    let b2 = r(&f2, "b");
+    ap(a2.x, 120.0);
+    ap(b2.x, 170.0);
+    let f3 = doc(
+        r#"<div id="f"><div id="a"></div><div id="b"></div></div>"#,
+        r#"
+        #f { display: flex; flex-direction: column-reverse; width: 100px; height: 100px; }
+        #a { height: 40px; }
+        #b { height: 30px; }
+        "#,
+        200.0,
+        200.0,
+    );
+    let a3 = r(&f3, "a");
+    let b3 = r(&f3, "b");
+    // column-reverse: a at bottom (100-40=60), b above (60-30=30).
+    ap(a3.y, 60.0);
+    ap(b3.y, 30.0);
+}
+
+#[test]
+fn flex_column_auto_height_and_stretch_and_intrinsic_basis() {
+    let f = doc(
+        r#"<div id="f"><div id="a">hello</div><div id="b"></div></div>"#,
+        r#"
+        #f { display: flex; flex-direction: column; width: 120px; }
+        #a { font-size: 16px; }
+        #b { flex: 0 0 20px; }
+        "#,
+        300.0,
+        300.0,
+    );
+    let frect = r(&f, "f");
+    let a = r(&f, "a");
+    let b = r(&f, "b");
+    ap(a.width, 120.0); // stretched cross axis
+    ap(b.width, 120.0);
+    ap(b.y, a.height);
+    let h = a.height + 20.0;
+    ap(frect.height, h);
+    // Row flex auto basis from text content.
+    let f2 = doc(
+        r#"<div id="f"><span id="a">hello</span><span id="b"></span></div>"#,
+        r#"
+        #f { display: flex; width: 300px; height: 30px; }
+        #a { font-size: 16px; }
+        #b { flex: 1 0 40px; height: 10px; }
+        "#,
+        400.0,
+        100.0,
+    );
+    let a2 = r(&f2, "a");
+    let b2 = r(&f2, "b");
+    assert!(
+        a2.width > 20.0 && a2.width < 100.0,
+        "intrinsic basis {}",
+        a2.width
+    );
+    // b grows to fill the remainder.
+    ap(a2.width + b2.width, 300.0);
+}
+
+#[test]
+fn flex_nested_and_inline_flex() {
+    let f = doc(
+        r#"<div id="outer"><div id="inner"><div id="leaf"></div></div><div id="side"></div></div><span id="if">x</span>"#,
+        r#"
+        #outer { display: flex; width: 200px; height: 40px; }
+        #inner { flex: 1 0 100px; display: flex; }
+        #leaf { flex: 1 1 auto; height: 20px; }
+        #side { flex: 0 0 50px; height: 10px; }
+        #if { display: inline-flex; width: 30px; height: 12px; }
+        "#,
+        400.0,
+        200.0,
+    );
+    let inner = r(&f, "inner");
+    let leaf = r(&f, "leaf");
+    let side = r(&f, "side");
+    ap(side.width, 50.0);
+    ap(inner.width, 150.0);
+    ap(leaf.width, 150.0);
+    let inf = r(&f, "if");
+    ap(inf.width, 30.0);
+    ap(inf.height, 12.0);
+}
+
+#[test]
+fn positioned_abs_left_right_and_static_and_sticky() {
+    let f = doc(
+        r#"<div id="spacer"></div><div id="abs"></div>"#,
+        r#"
+        #spacer { height: 50px; }
+        #abs { position: absolute; left: 10px; right: 20px; top: 5px; height: 10px; }
+        "#,
+        200.0,
+        200.0,
+    );
+    let abs = r(&f, "abs");
+    ap(abs.x, 10.0);
+    ap(abs.width, 170.0);
+    ap(abs.height, 10.0);
+    ap(abs.y, 5.0);
+
+    let f2 = doc(
+        r#"<div id="rel"><div id="sticky"></div></div><div id="sp"></div>"#,
+        r#"
+        #rel { height: 40px; }
+        #sticky { position: sticky; top: 5px; height: 10px; margin-top: 10px; }
+        #sp { height: 300px; }
+        "#,
+        200.0,
+        200.0,
+    );
+    let rel = r(&f2, "rel");
+    let sticky = r(&f2, "sticky");
+    // Margin collapses with the parent, then the sticky top offset applies.
+    ap(sticky.y, rel.y + 5.0);
+}
+
+#[test]
+fn float_right_clear_and_bfc_containment() {
+    let f = doc(
+        r#"<div id="b"><div id="fr"></div><p id="p">some text here in a narrow block</p><div id="cl"></div></div>"#,
+        r#"
+        #b { width: 200px; overflow: hidden; font-size: 16px; }
+        #fr { float: right; width: 60px; height: 40px; }
+        #p { margin: 0; }
+        #cl { clear: right; height: 10px; width: 10px; }
+        "#,
+        300.0,
+        300.0,
+    );
+    let fr = r(&f, "fr");
+    ap(fr.x, 140.0);
+    ap(fr.y, 0.0);
+    let first = f.layout.text_fragments().first().unwrap();
+    assert!(
+        first.rect.right() <= 140.5,
+        "text overlaps float: {:?}",
+        first.rect
+    );
+    let cl = r(&f, "cl");
+    assert!(cl.y >= 39.0, "clear right y={}", cl.y);
+    // overflow:hidden BFC contains the float.
+    let b = r(&f, "b");
+    assert!(b.height >= 40.0, "bfc height {}", b.height);
+}
+
+#[test]
+fn table_spacing_caption_and_vertical_align() {
+    let f = doc(
+        r#"<table id="t"><caption id="cap">Title</caption><tr><td id="a"></td><td id="b">text</td></tr></table>"#,
+        r#"
+        #t { width: 220px; border-collapse: separate; border-spacing: 5px; }
+        #a { height: 60px; padding: 0; width: 100px; }
+        #b { padding: 0; width: 100px; vertical-align: middle; font-size: 16px; }
+        #cap { padding: 0; }
+        "#,
+        400.0,
+        300.0,
+    );
+    let cap = r(&f, "cap");
+    let t = r(&f, "t");
+    let a = r(&f, "a");
+    let b = r(&f, "b");
+    assert!(cap.height > 5.0);
+    assert!(cap.y < a.y);
+    ap(t.width, 220.0);
+    // border-spacing 5px around cells: a.x = 5, a.y = caption + 5.
+    ap(a.x, 5.0);
+    ap(b.x, a.right() + 5.0);
+    ap(a.y + 0.0, b.y);
+    // Available for columns is 220 - 3*5 = 205, distributed across equal columns.
+    ap(a.width + b.width, 205.0);
+    assert!(a.width > 95.0 && b.width > 95.0);
+    // b vertically centered: its text baseline should sit below the top of the 60px row.
+    let frag = f
+        .layout
+        .text_fragments()
+        .iter()
+        .find(|fr| fr.text.contains("text"))
+        .unwrap();
+    assert!(
+        frag.baseline > b.y + 20.0,
+        "vertically centered text baseline {}",
+        frag.baseline
+    );
+}
+
+#[test]
+fn table_auto_width_shrinks() {
+    let f = doc(
+        r#"<table id="t"><tr><td id="a">A</td><td id="b">B</td></tr></table>"#,
+        "",
+        400.0,
+        200.0,
+    );
+    let t = r(&f, "t");
+    assert!(
+        t.width > 10.0 && t.width < 200.0,
+        "auto table width {}",
+        t.width
+    );
+    let a = r(&f, "a");
+    let b = r(&f, "b");
+    assert!(b.x >= a.right());
+}
+
+#[test]
+fn grid_explicit_placement_auto_rows_and_column_flow() {
+    let f = doc(
+        r#"<div id="g"><div id="a"></div><div id="b"></div><div id="c"></div></div>"#,
+        r#"
+        #g { display: grid; width: 220px; grid-template-columns: 100px 100px; gap: 10px; }
+        #a { grid-column: 2; grid-row: 1; height: 20px; }
+        #b { grid-column: 1; grid-row: 2; height: 30px; }
+        #c { height: 15px; }
+        "#,
+        400.0,
+        300.0,
+    );
+    let a = r(&f, "a");
+    let b = r(&f, "b");
+    let c = r(&f, "c");
+    ap(a.x, 110.0);
+    ap(a.y, 0.0);
+    ap(b.x, 0.0);
+    ap(b.y, 30.0); // row1 height 20 + gap 10
+    // c auto-placed in first free cell (row 1, col 1).
+    ap(c.x, 0.0);
+    ap(c.y, 0.0);
+    // Explicit placement stretch width 100.
+    ap(a.width, 100.0);
+
+    let f2 = doc(
+        r#"<div id="g"><div id="a"></div><div id="b"></div><div id="c"></div></div>"#,
+        r#"
+        #g { display: grid; grid-auto-flow: column; width: 220px; grid-template-rows: 20px 20px; grid-template-columns: 50px 50px; gap: 10px; }
+        #a, #b, #c { height: 10px; }
+        "#,
+        400.0,
+        300.0,
+    );
+    let a2 = r(&f2, "a");
+    let b2 = r(&f2, "b");
+    let c2 = r(&f2, "c");
+    ap(a2.x, 0.0);
+    ap(a2.y, 0.0);
+    ap(b2.x, 0.0);
+    ap(b2.y, 30.0);
+    // c goes to the next column (column-flow): col 1 x = 50 + 10.
+    ap(c2.x, 60.0);
+    ap(c2.y, 0.0);
+}
+
+#[test]
+fn grid_minmax_fr_and_auto_row_height() {
+    let f = doc(
+        r#"<div id="g"><div id="a"></div><div id="b"></div></div>"#,
+        r#"
+        #g { display: grid; width: 320px; grid-template-columns: minmax(100px, 1fr) 2fr; gap: 20px; }
+        #a { height: 20px; }
+        #b { height: 40px; }
+        "#,
+        400.0,
+        300.0,
+    );
+    let a = r(&f, "a");
+    let b = r(&f, "b");
+    // remaining after gap = 300; 1:2 => 100 and 200.
+    ap(a.width, 100.0);
+    ap(b.width, 200.0);
+    ap(b.x, 120.0);
+    let g = r(&f, "g");
+    ap(g.height, 40.0);
+
+    // fr row with auto container height sizes to content.
+    let f2 = doc(
+        r#"<div id="g"><div id="a"></div></div>"#,
+        r#"
+        #g { display: grid; width: 100px; grid-template-rows: 1fr; }
+        #a { height: 25px; }
+        "#,
+        200.0,
+        200.0,
+    );
+    let g2 = r(&f2, "g");
+    let a2 = r(&f2, "a");
+    ap(g2.height, 25.0);
+    ap(a2.height, 25.0);
+}
+
+#[test]
+fn grid_align_items_center_and_default_stretch() {
+    let f = doc(
+        r#"<div id="g"><div id="a"></div><div id="b"></div><div id="c"></div></div>"#,
+        r#"
+        #g { display: grid; width: 200px; grid-template-columns: 100px 100px; align-items: center; }
+        #a { height: 60px; }
+        #b { height: 20px; }
+        #c { height: 20px; }
+        "#,
+        300.0,
+        200.0,
+    );
+    let a = r(&f, "a");
+    let b = r(&f, "b");
+    let c = r(&f, "c");
+    // row height 60 from a; b centered -> y = 20.
+    ap(a.y, 0.0);
+    ap(b.y, 20.0);
+    // c auto-placed row 2 (y=60), row height from c=20 -> y=60.
+    ap(c.y, 60.0);
+    ap(c.width, 100.0);
+}
+
+#[test]
+fn calc_vw_vh_units_in_layout() {
+    let f = doc(
+        r#"<div id="a"></div><div id="b"></div><div id="c"></div>"#,
+        r#"
+        #a { width: calc(100% - 20px); height: 10px; }
+        #b { width: 50vw; height: 10vh; }
+        #c { width: 2em; height: 10px; font-size: 20px; }
+        "#,
+        400.0,
+        300.0,
+    );
+    let a = r(&f, "a");
+    ap(a.width, 380.0);
+    let b = r(&f, "b");
+    ap(b.width, 200.0);
+    ap(b.height, 30.0);
+    let c = r(&f, "c");
+    ap(c.width, 40.0);
+}
+
+#[test]
+fn display_contents_promotes_children() {
+    let f = doc(
+        r#"<div id="wrap" style="display: contents"><span id="x">hi</span></div>"#,
+        "",
+        200.0,
+        100.0,
+    );
+    let wrap = f.dom.get_element_by_id("wrap").unwrap();
+    assert!(f.layout.node_rect(wrap).is_none());
+    let x = r(&f, "x");
+    assert!(x.width > 0.0);
+    assert!(draw_texts(&f).iter().any(|t| t.contains("hi")));
+}
+
+#[test]
+fn long_word_overflow_splits_across_lines() {
+    let f = doc(
+        r#"<div id="p">supercalifragilisticexpialidocious</div>"#,
+        r#"#p { width: 60px; font-size: 16px; }"#,
+        200.0,
+        200.0,
+    );
+    let p = r(&f, "p");
+    assert!(
+        p.height > 60.0,
+        "long word should wrap over lines: {}",
+        p.height
+    );
+    assert!(f.layout.text_fragments().len() >= 3);
+    for fr in f.layout.text_fragments() {
+        assert!(fr.rect.width <= 62.0 || fr.text.chars().count() == 1);
+    }
+}
+
+#[test]
+fn find_across_wrap_and_highlight_before_zoom_pop() {
+    let html = r#"<!DOCTYPE html><html><body id="page"><div id="p" style="width:60px;font-size:16px">hello world</div></body></html>"#;
+    let css = "html, body { margin: 0; padding: 0; }";
+    let f = make(html, css, 200.0, 200.0, 2.0);
+    let m = f.layout.find_matches("hello world", false);
+    assert_eq!(m.len(), 1, "match across wrap: {:?}", m);
+    assert_eq!(m[0].rects.len(), 2);
+    let hl = FindHighlight {
+        matches: m,
+        current: Some(0),
+    };
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, Some(&hl));
+    let items = dl.items();
+    assert!(matches!(
+        items.first(),
+        Some(DisplayItem::PushTransform { .. })
+    ));
+    assert!(matches!(items.last(), Some(DisplayItem::PopTransform)));
+    // Highlight fill must come before PopTransform.
+    let hl_idx = items
+        .iter()
+        .position(|it| matches!(it, DisplayItem::FillRect { color, .. } if color.r == 255 && color.g == 140))
+        .unwrap();
+    let pop_idx = items
+        .iter()
+        .rposition(|it| matches!(it, DisplayItem::PopTransform))
+        .unwrap();
+    assert!(hl_idx < pop_idx);
+}
+
+#[test]
+fn hit_test_text_returns_element_and_z_order() {
+    let f = doc(
+        r#"<div id="under"><span id="s">clickable text</span></div><div id="neg"></div><div id="pos"></div>"#,
+        r#"
+        #under { width: 200px; height: 50px; }
+        #neg { position: absolute; left: 0; top: 0; width: 200px; height: 50px; z-index: -1; }
+        #pos { position: absolute; left: 100px; top: 0; width: 50px; height: 50px; z-index: 10; }
+        "#,
+        300.0,
+        200.0,
+    );
+    let under = f.dom.get_element_by_id("under").unwrap();
+    let s = f.dom.get_element_by_id("s").unwrap();
+    let pos = f.dom.get_element_by_id("pos").unwrap();
+    // Click on text within span returns the span element (not text node).
+    let hit = f
+        .layout
+        .hit_test(Point::new(5.0, 5.0), Point::new(0.0, 0.0));
+    assert_eq!(hit, Some(s));
+    // Click inside under but outside span text area still returns under, not negative z.
+    let hit2 = f
+        .layout
+        .hit_test(Point::new(5.0, 40.0), Point::new(0.0, 0.0));
+    assert_eq!(hit2, Some(under));
+    // Positive z abs overlays.
+    let hit3 = f
+        .layout
+        .hit_test(Point::new(110.0, 20.0), Point::new(0.0, 0.0));
+    assert_eq!(hit3, Some(pos));
+}
+
+#[test]
+fn scroll_into_view_helper() {
+    let f = doc(
+        r#"<div id="tall"></div><div id="target" style="height: 50px; margin-top: 400px"></div>"#,
+        "#tall { height: 10px; }",
+        200.0,
+        200.0,
+    );
+    let target = f.dom.get_element_by_id("target").unwrap();
+    assert!(f.layout.content_size().height >= 450.0);
+    let t = f.layout.node_rect(target).unwrap();
+    let p0 = f
+        .layout
+        .scroll_into_view(target, Size::new(200.0, 200.0), Point::new(0.0, 0.0));
+    assert!((p0.y - (t.bottom() - 200.0)).abs() < 1.0, "scroll {:?}", p0);
+    // Already visible: unchanged.
+    let t_visible = f.dom.get_element_by_id("tall").unwrap();
+    let p1 = f
+        .layout
+        .scroll_into_view(t_visible, Size::new(200.0, 200.0), Point::new(0.0, 0.0));
+    ap(p1.y, 0.0);
+}
+
+#[test]
+fn forms_placeholder_disabled_textarea_and_size() {
+    let f = doc(
+        r#"<input id="ph" placeholder="Search here"><input id="dis" value="off" disabled><input id="sz" size="10"><textarea id="ta">line1
+line2</textarea><input id="ck" type="checkbox" checked>"#,
+        "",
+        600.0,
+        300.0,
+    );
+    let sz = r(&f, "sz");
+    ap(sz.width, 80.0);
+    let texts = draw_texts(&f);
+    assert!(
+        texts.iter().any(|t| t == "Search here"),
+        "placeholder missing: {texts:?}"
+    );
+    assert!(texts.iter().any(|t| t == "off"));
+    assert!(texts.iter().any(|t| t == "line1"));
+    assert!(texts.iter().any(|t| t == "line2"));
+    // Checked checkbox draws tick bars (extra FillRect inside content).
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let ck = f.dom.get_element_by_id("ck").unwrap();
+    let ck_rect = f.layout.node_rect(ck).unwrap();
+    let check_bars = dl
+        .items()
+        .iter()
+        .filter(|it| match it {
+            DisplayItem::FillRect { rect, color, .. } => {
+                *color == browser_common::Color::rgb(0x22, 0x22, 0x22)
+                    && rect.x >= ck_rect.x
+                    && rect.right() <= ck_rect.right()
+            }
+            _ => false,
+        })
+        .count();
+    assert!(check_bars >= 2, "checkbox check mark missing");
+
+    // Disabled input text is painted gray.
+    let off_node = f.dom.get_element_by_id("dis").unwrap();
+    let off_rect = f.layout.node_rect(off_node).unwrap();
+    let gray = dl.items().iter().any(|it| match it {
+        DisplayItem::DrawText {
+            style,
+            origin,
+            text,
+        } => {
+            text == "off"
+                && style.color == browser_common::Color::rgb(0x88, 0x88, 0x88)
+                && origin.x >= off_rect.x
+        }
+        _ => false,
+    });
+    assert!(gray, "disabled text not gray");
+}
+
+#[test]
+fn content_size_includes_overflow_and_abs() {
+    let f = doc(
+        r#"<div id="clip" style="width:50px;height:50px;overflow:auto"><div id="big" style="width:300px;height:400px"></div></div><div id="abs" style="position:absolute;left:500px;top:450px;width:20px;height:20px"></div>"#,
+        "",
+        200.0,
+        200.0,
+    );
+    let cs = f.layout.content_size();
+    assert!(cs.width >= 520.0, "content width {}", cs.width);
+    assert!(cs.height >= 470.0, "content height {}", cs.height);
+    let vp = f.layout.viewport();
+    ap(vp.width, 200.0);
+    ap(vp.height, 200.0);
+}
+
+#[test]
+fn deep_nesting_no_stack_overflow() {
+    let mut body = String::new();
+    for _ in 0..300 {
+        body.push_str("<div>");
+    }
+    body.push_str("deep");
+    for _ in 0..300 {
+        body.push_str("</div>");
+    }
+    // Override UA div margins by zeroing every div.
+    let f = doc(&body, "div { margin: 0; }", 200.0, 200.0);
+    assert!(f.layout.box_count() > 300);
+    assert!(f.layout.content_size().height.is_finite());
+    let _ = f.layout.dump_json();
+    let _ = f.layout.build_display_list(&f.dom, &f.styles, None);
+}
+
+#[test]
+fn list_style_none_and_ol_start() {
+    let f = doc(
+        r#"<ol id="o" start="5"><li id="a">A</li><li id="b">B</li></ol><ul id="u" style="list-style-type: none"><li id="c">C</li></ul>"#,
+        "",
+        300.0,
+        200.0,
+    );
+    let texts = draw_texts(&f);
+    assert!(texts.iter().any(|t| t == "5."), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "6."), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "•" || t == "7."));
+}
+
+#[test]
+fn dump_json_contains_real_tags() {
+    let f = doc(r#"<div id="a"><span>hi</span></div>"#, "", 200.0, 200.0);
+    let v: serde_json::Value = serde_json::from_str(&f.layout.dump_json()).unwrap();
+    let arr = v.as_array().unwrap();
+    assert_eq!(arr[0]["tag"], "html");
+    let node = f.dom.get_element_by_id("a").unwrap();
+    let vd = find_json_node(&arr[0], node.raw()).unwrap();
+    assert_eq!(vd["tag"], "div");
+    assert!(vd["rect"].is_array());
+    let _ = NodeId::ROOT;
+}
+
+fn find_json_node(val: &serde_json::Value, n: u32) -> Option<serde_json::Value> {
+    if val["node"] == n {
+        return Some(val.clone());
+    }
+    for c in val["children"].as_array()? {
+        if let Some(found) = find_json_node(c, n) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[test]
+fn content_rect_and_inline_fragments() {
+    let f = doc(
+        r#"<div id="p"></div><div id="q"><span id="s">one two three</span></div>"#,
+        r#"
+        #p { width: 100px; height: 50px; padding: 10px; border: 2px solid black; }
+        #q { width: 80px; font-size: 16px; }
+        #s { background: yellow; padding: 0 3px; }
+        "#,
+        300.0,
+        200.0,
+    );
+    let p = f.dom.get_element_by_id("p").unwrap();
+    let border = f.layout.node_rect(p).unwrap();
+    ap(border.x, 0.0);
+    ap(border.width, 124.0);
+    ap(border.height, 74.0);
+    let content = f.layout.node_content_rect(p).unwrap();
+    ap(content.x, 12.0);
+    ap(content.y, 12.0);
+    ap(content.width, 100.0);
+    ap(content.height, 50.0);
+    // An inline span wrapping over lines has multiple fragments whose union is node_rect.
+    let s = f.dom.get_element_by_id("s").unwrap();
+    let frags = f.layout.node_fragments(s);
+    assert!(
+        frags.len() >= 2,
+        "expected wrapped fragments, got {frags:?}"
+    );
+    let union = f.layout.node_rect(s).unwrap();
+    assert!(union.width >= 49.0);
+    assert!(union.height >= 30.0);
+}
+
+#[test]
+fn flex_margins_and_wrap_reverse() {
+    let f = doc(
+        r#"<div id="f"><div id="a"></div><div id="b"></div></div>"#,
+        r#"
+        #f { display: flex; width: 200px; height: 40px; gap: 4px; }
+        #a { width: 50px; height: 10px; margin: 5px 10px; }
+        #b { width: 30px; height: 10px; margin-left: 10px; }
+        "#,
+        300.0,
+        100.0,
+    );
+    let a = r(&f, "a");
+    let b = r(&f, "b");
+    ap(a.x, 10.0);
+    ap(b.x, 84.0);
+
+    let f2 = doc(
+        r#"<div id="f"><div id="a"></div><div id="b"></div></div>"#,
+        r#"
+        #f { display: flex; flex-wrap: wrap-reverse; width: 100px; height: 100px; align-content: flex-start; align-items: flex-start; }
+        #a { width: 60px; height: 20px; }
+        #b { width: 60px; height: 10px; }
+        "#,
+        200.0,
+        200.0,
+    );
+    let a2 = r(&f2, "a");
+    let b2 = r(&f2, "b");
+    // wrap-reverse stacks lines from the cross-end (bottom).
+    ap(a2.y, 80.0);
+    ap(b2.y, 70.0);
+}
+
+#[test]
+fn closure_image_resolver_and_hit_test_zoom_scroll() {
+    let html = r#"<!DOCTYPE html><html><body style="margin:0"><img id="img" src="x.png"><div id="box" style="height:20px;margin-top:50px"></div></body></html>"#;
+    let dom = parse_document(html);
+    let media = browser_css::MediaContext::default();
+    let sheets = build_document_stylesheets(&dom, &[], "", &media);
+    let styles = compute_styles(&dom, &sheets, &media);
+    let img_node = dom.get_element_by_id("img").unwrap();
+    let resolver = move |node: browser_common::NodeId| -> Option<(browser_common::ImageId, Size)> {
+        if node == img_node {
+            Some((browser_common::ImageId(42), Size::new(30.0, 15.0)))
+        } else {
+            None
+        }
+    };
+    let mut text = TextEngine::new();
+    let ctx = LayoutContext {
+        viewport: Size::new(200.0, 200.0),
+        zoom: 2.0,
+        media,
+    };
+    let layout = LayoutTree::layout(&dom, &styles, &ctx, &mut text, &resolver);
+    let img = layout.node_rect(img_node).unwrap();
+    ap(img.width, 30.0);
+    ap(img.height, 15.0);
+    let boxn = dom.get_element_by_id("box").unwrap();
+    let boxr = layout.node_rect(boxn).unwrap();
+    ap(boxr.y, 65.0); // 15px image line + 50px margin
+    // Viewport point is logical px at zoom 2; content = point/2 + scroll.
+    let hit = layout.hit_test(
+        Point::new(10.0, 2.0 * (boxr.y + 10.0)),
+        Point::new(0.0, 0.0),
+    );
+    assert_eq!(hit, Some(boxn));
+    // Scroll 5 content px down: point y must be 5 lower content -> viewport 2*(y-5).
+    let hit2 = layout.hit_test(
+        Point::new(10.0, 2.0 * (boxr.y - 5.0 + 10.0 - 10.0)),
+        Point::new(0.0, 0.0),
+    );
+    // At content y = boxr.y - 5 + 0? Point maps to boxr.y - 5 (above box), so miss.
+    assert_ne!(hit2, Some(boxn));
+    // With scroll=5, the same viewport point maps into the box.
+    let hit3 = layout.hit_test(
+        Point::new(10.0, 2.0 * (boxr.y - 5.0 + 10.0 - 10.0)),
+        Point::new(0.0, 5.0),
+    );
+    assert_eq!(hit3, Some(boxn));
+}
+
+#[test]
+fn find_skips_visibility_hidden_inline_text() {
+    let f = doc(
+        r#"<div id="p">a<span style="visibility:hidden">SECRET</span>b</div>"#,
+        "",
+        200.0,
+        100.0,
+    );
+    assert!(f.layout.find_matches("SECRET", false).is_empty());
+    // Visible parts concatenate without the hidden text.
+    let m = f.layout.find_matches("ab", false);
+    assert_eq!(m.len(), 1, "matches: {m:?}");
+}
+
+#[test]
+fn text_node_rect_union() {
+    let f = doc(
+        r#"<div id="p" style="width:50px">one two three four</div>"#,
+        "",
+        200.0,
+        200.0,
+    );
+    let text_node = f
+        .dom
+        .children(f.dom.get_element_by_id("p").unwrap())
+        .into_iter()
+        .find(|&n| f.dom.tag_name(n).is_none())
+        .unwrap();
+    let rect = f.layout.node_rect(text_node).unwrap();
+    assert!(
+        rect.height > 30.0,
+        "wrapped text union height {}",
+        rect.height
+    );
+    assert!(f.layout.node_border_rect(text_node).is_some());
+}
+
+#[test]
+fn flex_align_items_baseline() {
+    let f = doc(
+        r#"<div id="f"><div id="a">A</div><div id="b">B</div></div>"#,
+        r#"
+        #f { display: flex; align-items: baseline; width: 300px; height: 80px; }
+        #a { font-size: 32px; line-height: 40px; }
+        #b { font-size: 16px; line-height: 20px; }
+        "#,
+        300.0,
+        200.0,
+    );
+    let frags = f.layout.text_fragments();
+    let fa = frags.iter().find(|fr| fr.text == "A").unwrap();
+    let fb = frags.iter().find(|fr| fr.text == "B").unwrap();
+    ap(fa.baseline, fb.baseline);
+    // The smaller item is shifted down so its line sits on the same baseline.
+    let b = r(&f, "b");
+    let a = r(&f, "a");
+    assert!(b.y > a.y + 5.0, "b.y={} a.y={}", b.y, a.y);
+}
+
+#[test]
+fn grid_row_definite_auto_column() {
+    let f = doc(
+        r#"<div id="g"><div id="a"></div></div>"#,
+        r#"
+        #g { display: grid; width: 220px; grid-template-columns: 100px 100px; row-gap: 10px; }
+        #a { grid-row: 2; height: 20px; }
+        "#,
+        300.0,
+        200.0,
+    );
+    let a = r(&f, "a");
+    ap(a.x, 0.0);
+    // Row 1 is empty (height 0), row-gap 10 pushes row 2 down.
+    ap(a.y, 10.0);
+    ap(a.width, 100.0);
+}
+
+#[test]
+fn html_root_contains_body_margin() {
+    let f = make(
+        "<!DOCTYPE html><html><body><div id=\"d\" style=\"height:20px\"></div></body></html>",
+        "",
+        400.0,
+        400.0,
+        1.0,
+    );
+    let html = f.dom.get_element_by_id("d").unwrap();
+    let _ = html;
+    let html_node = f
+        .dom
+        .children(NodeId::ROOT)
+        .into_iter()
+        .find(|&n| f.dom.tag_name(n) == Some("html"))
+        .unwrap();
+    let hr = f.layout.node_rect(html_node).unwrap();
+    ap(hr.y, 0.0);
+    let body = f
+        .dom
+        .element_children(html_node)
+        .into_iter()
+        .find(|&n| f.dom.tag_name(n) == Some("body"))
+        .unwrap();
+    let br = f.layout.node_rect(body).unwrap();
+    ap(br.x, 8.0);
+    ap(br.y, 8.0);
+    let d = f.dom.get_element_by_id("d").unwrap();
+    let dr = f.layout.node_rect(d).unwrap();
+    ap(dr.x, 8.0);
+    ap(dr.y, 8.0);
+    assert!(f.layout.content_size().height >= 35.0);
+}

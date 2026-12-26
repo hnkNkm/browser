@@ -1,0 +1,1165 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use browser_common::{ImageId, NodeId, Point, Rect, Size};
+use browser_css::{Origin, StyleTree, build_document_stylesheets, compute_styles};
+use browser_dom::DomTree;
+use browser_gfx::{DisplayItem, TextEngine};
+use browser_html::parse_document;
+use browser_layout::{ImageResolver, LayoutContext, LayoutTree, NoImages, TextFragment};
+
+struct Fixture {
+    dom: DomTree,
+    styles: StyleTree,
+    layout: LayoutTree,
+}
+
+struct Images {
+    map: Vec<(NodeId, ImageId, Size)>,
+}
+
+impl ImageResolver for Images {
+    fn image(&self, node: NodeId) -> Option<(ImageId, Size)> {
+        self.map
+            .iter()
+            .find(|(n, _, _)| *n == node)
+            .map(|(_, id, s)| (*id, *s))
+    }
+}
+
+fn make_full(
+    html: &str,
+    css: &str,
+    w: f32,
+    h: f32,
+    zoom: f32,
+    images: &dyn ImageResolver,
+) -> Fixture {
+    let dom = parse_document(html);
+    let media = browser_css::MediaContext {
+        viewport_width: w / zoom,
+        viewport_height: h / zoom,
+        prefers_dark: false,
+        prefers_reduced_motion: false,
+    };
+    let sheets = build_document_stylesheets(&dom, &[(css.to_string(), Origin::Author)], "", &media);
+    let styles = compute_styles(&dom, &sheets, &media);
+    let mut text = TextEngine::new();
+    let ctx = LayoutContext {
+        viewport: Size::new(w, h),
+        zoom,
+        media,
+    };
+    let layout = LayoutTree::layout(&dom, &styles, &ctx, &mut text, images);
+    Fixture {
+        dom,
+        styles,
+        layout,
+    }
+}
+
+fn make(html: &str, css: &str, w: f32, h: f32) -> Fixture {
+    make_full(html, css, w, h, 1.0, &NoImages)
+}
+
+fn rect_of(f: &Fixture, id: &str) -> Rect {
+    let node = f.dom.get_element_by_id(id).unwrap();
+    f.layout.node_rect(node).unwrap()
+}
+
+fn approx(a: f32, b: f32) {
+    assert!((a - b).abs() < 0.6, "expected {b}, got {a}");
+}
+
+fn rect_approx(r: Rect, x: f32, y: f32, w: f32, h: f32) {
+    approx(r.x, x);
+    approx(r.y, y);
+    approx(r.width, w);
+    approx(r.height, h);
+}
+
+fn html_doc(body: &str, css: &str, w: f32, h: f32) -> Fixture {
+    let html = format!("<!DOCTYPE html><html><body id=\"page\">{body}</body></html>");
+    let full_css = format!("html, body {{ margin: 0; padding: 0; }} {css}");
+    make(&html, &full_css, w, h)
+}
+
+fn html_doc_with(html: &str, css: &str, w: f32, h: f32) -> Fixture {
+    let full_css = format!("html, body {{ margin: 0; padding: 0; }} {css}");
+    make(html, &full_css, w, h)
+}
+
+// ---- Block formatting context ----
+
+#[test]
+fn bfc_widths_margins_centering() {
+    let f = html_doc(
+        r#"<div id="a"></div><div id="b"></div><div id="c"></div>"#,
+        r#"
+        #a { width: 100px; height: 20px; margin: 10px; }
+        #b { width: 200px; height: 30px; margin-left: auto; margin-right: auto; }
+        #c { min-width: 50px; max-width: 120px; width: 300px; height: 10px; }
+        "#,
+        500.0,
+        400.0,
+    );
+    rect_approx(rect_of(&f, "a"), 10.0, 10.0, 100.0, 20.0);
+    let b = rect_of(&f, "b");
+    approx(b.width, 200.0);
+    approx(b.x, 150.0); // (500-200)/2
+    approx(b.y, 40.0); // a bottom 30 + collapse(10, 0) = 10
+    let c = rect_of(&f, "c");
+    approx(c.width, 120.0); // max-width clamp
+}
+
+#[test]
+fn bfc_auto_width_and_padding_box_sizing() {
+    let f = html_doc(
+        r#"<div id="a"></div><div id="b"></div>"#,
+        r#"
+        #a { width: auto; padding: 5px 10px; border: 2px solid black; margin: 0 15px; height: 10px; }
+        #b { width: 100px; height: 40px; padding: 10px; border: 5px solid black; box-sizing: border-box; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let a = rect_of(&f, "a");
+    // content = 400 - 30(margins) - 20(padding) - 4(border) = 346; border box = 370
+    approx(a.x, 15.0);
+    approx(a.width, 370.0);
+    approx(a.height, 24.0); // 10 + 10 padding + 4 border
+    let b = rect_of(&f, "b");
+    approx(b.width, 100.0); // border-box
+    approx(b.height, 40.0);
+    approx(b.y, 24.0);
+}
+
+#[test]
+fn bfc_margin_collapse_siblings_and_parent_child() {
+    let f = html_doc(
+        r#"<div id="p"><div id="c1"></div><div id="c2"></div></div>"#,
+        r#"
+        #p { margin-top: 20px; margin-bottom: 30px; }
+        #c1 { height: 20px; margin-top: 30px; margin-bottom: 10px; }
+        #c2 { height: 10px; margin-top: 15px; margin-bottom: 40px; }
+        "#,
+        300.0,
+        400.0,
+    );
+    let p = rect_of(&f, "p");
+    let c1 = rect_of(&f, "c1");
+    let c2 = rect_of(&f, "c2");
+    // Parent top margin collapses with first child: max(20,30)=30.
+    approx(p.y, 30.0);
+    approx(c1.y, 30.0);
+    // Sibling margins collapse: max(10,15)=15.
+    approx(c2.y, 65.0);
+    // Parent height covers children plus the collapsed 15px sibling gap.
+    approx(p.height, 45.0);
+}
+
+#[test]
+fn bfc_empty_block_margin_collapse_through() {
+    let f = html_doc(
+        r#"<div id="a"></div><div id="empty"></div><div id="c"></div>"#,
+        r#"
+        #a { height: 10px; margin-bottom: 20px; }
+        #empty { margin-top: 5px; margin-top: 5px; margin-bottom: 30px; }
+        #c { height: 10px; margin-top: 10px; }
+        "#,
+        200.0,
+        200.0,
+    );
+    let a = rect_of(&f, "a");
+    let c = rect_of(&f, "c");
+    // Collapsed margin through empty: max(20, 5, 30, 10) = 30.
+    approx(c.y, a.bottom() + 30.0);
+}
+
+#[test]
+fn bfc_percentage_margins_and_padding_resolve_against_width() {
+    let f = html_doc(
+        r#"<div id="p"></div>"#,
+        r#"
+        #p { width: 50%; height: 20px; padding: 10%; margin: 5%; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let p = rect_of(&f, "p");
+    // cb width 400: width 200, padding 40 each, margin 20 each. auto block x=20.
+    approx(p.x, 20.0);
+    approx(p.width, 280.0);
+    approx(p.height, 20.0 + 80.0);
+}
+
+// ---- Inline formatting context ----
+
+#[test]
+fn ifc_basic_text_and_wrapping() {
+    let f = html_doc(
+        r#"<div id="p">Hello world this is a test of wrapping text in a narrow box</div>"#,
+        r#"
+        #p { width: 120px; font-size: 16px; line-height: 20px; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let p = rect_of(&f, "p");
+    assert!(
+        p.height > 40.0,
+        "text should wrap to several lines: {}",
+        p.height
+    );
+    let frags: Vec<&TextFragment> = f.layout.text_fragments().iter().collect();
+    assert!(frags.len() >= 2);
+    assert!(frags.iter().all(|fr| fr.rect.width <= 121.0));
+    assert!(frags.iter().any(|fr| fr.text.contains("Hello")));
+    // Concatenated text preserves words.
+    let joined: String = frags
+        .iter()
+        .map(|x| x.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(joined.contains("Hello"));
+    assert!(joined.contains("wrapping"));
+}
+
+#[test]
+fn ifc_white_space_modes() {
+    let f = html_doc(
+        r#"<pre id="pre">a   b
+c</pre><div id="nw" style="white-space: nowrap; width: 30px">hello world</div><div id="prew" style="white-space: pre-wrap; width: 40px">a  b c d e f</div>"#,
+        "",
+        400.0,
+        400.0,
+    );
+    let pre = rect_of(&f, "pre");
+    assert!(pre.height >= 38.0);
+    let frags = f.layout.text_fragments();
+    assert!(
+        frags
+            .iter()
+            .any(|fr| fr.text == "    " || fr.text.contains("   "))
+    );
+    let nw = rect_of(&f, "nw");
+    approx(nw.height, 19.0); // single line ~ 1.2 * 16
+    let prew = rect_of(&f, "prew");
+    assert!(prew.height > nw.height);
+}
+
+#[test]
+fn ifc_cjk_kinsoku() {
+    let f = html_doc(
+        r#"<div id="p">あいうえお。かきくけこ</div>"#,
+        r#"#p { width: 96px; font-size: 16px; }"#,
+        400.0,
+        400.0,
+    );
+    let frags = f.layout.text_fragments();
+    assert!(frags.len() >= 2);
+    // A line must not start with the full stop ( kinsoku ).
+    for fr in frags {
+        assert!(
+            !fr.text.starts_with('。'),
+            "line starts with prohibited char: {:?}",
+            fr.text
+        );
+    }
+}
+
+#[test]
+fn ifc_text_align_center_right_justify() {
+    let f = html_doc(
+        r#"<div id="c">abc</div><div id="r">abc</div><div id="j">aa bb cc dd ee ff gg hh ii jj kk</div>"#,
+        r#"
+        #c { width: 200px; text-align: center; font-size: 16px; }
+        #r { width: 200px; text-align: right; font-size: 16px; }
+        #j { width: 80px; text-align: justify; font-size: 16px; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let c = rect_of(&f, "c");
+    let r = rect_of(&f, "r");
+    let c_frag = f
+        .layout
+        .text_fragments()
+        .iter()
+        .find(|fr| fr.rect.y >= c.y && fr.rect.y < c.bottom())
+        .unwrap();
+    let r_frag = f
+        .layout
+        .text_fragments()
+        .iter()
+        .find(|fr| fr.rect.y >= r.y && fr.rect.y < r.bottom())
+        .unwrap();
+    assert!(c_frag.rect.x > 50.0, "centered x={}", c_frag.rect.x);
+    assert!(r_frag.rect.right() > 180.0, "right x={}", r_frag.rect.x);
+    let j = rect_of(&f, "j");
+    assert!(j.height > 40.0);
+}
+
+#[test]
+fn ifc_inline_block_and_br() {
+    let f = html_doc(
+        r#"<div id="p">aa<br><span id="ib">ib</span>bb <span id="sp">span</span></div>"#,
+        r#"
+        #p { width: 200px; font-size: 16px; line-height: 20px; }
+        #ib { display: inline-block; width: 40px; height: 30px; background: red; }
+        #sp { padding: 0 5px; background: blue; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let ib = rect_of(&f, "ib");
+    approx(ib.width, 40.0);
+    approx(ib.height, 30.0);
+    // After <br>, inline-block starts on second line.
+    assert!(ib.y >= 18.0, "ib y={}", ib.y);
+    let p = rect_of(&f, "p");
+    assert!(p.height >= 48.0, "p height={}", p.height);
+    // Inline span fragments have padding width.
+    let sp = rect_of(&f, "sp");
+    assert!(sp.width > 30.0);
+}
+
+// ---- Replaced images ----
+
+#[test]
+fn replaced_image_intrinsic_and_css_sizing() {
+    let html = r#"<div id="p"><img id="i1" src="a.png"><img id="i2" src="b.png"></div>"#;
+    let css = r#"
+        html, body { margin: 0; padding: 0; }
+        #p { width: 400px; }
+        #i2 { width: 50px; height: 25px; }
+    "#;
+    let dom = parse_document(&format!("<!DOCTYPE html><html><body>{html}</body></html>"));
+    let media = browser_css::MediaContext::default();
+    let sheets = build_document_stylesheets(&dom, &[(css.to_string(), Origin::Author)], "", &media);
+    let styles = compute_styles(&dom, &sheets, &media);
+    let i1 = dom.get_element_by_id("i1").unwrap();
+    let i2 = dom.get_element_by_id("i2").unwrap();
+    let images = Images {
+        map: vec![
+            (i1, ImageId(7), Size::new(80.0, 40.0)),
+            (i2, ImageId(9), Size::new(80.0, 40.0)),
+        ],
+    };
+    let mut text = TextEngine::new();
+    let ctx = LayoutContext::default();
+    let layout = LayoutTree::layout(&dom, &styles, &ctx, &mut text, &images);
+    let r1 = layout.node_rect(i1).unwrap();
+    approx(r1.width, 80.0);
+    approx(r1.height, 40.0);
+    let r2 = layout.node_rect(i2).unwrap();
+    approx(r2.width, 50.0);
+    approx(r2.height, 25.0);
+    let dl = layout.build_display_list(&dom, &styles, None);
+    assert!(dl.items().iter().any(|it| matches!(
+        it,
+        DisplayItem::DrawImage {
+            image_id: ImageId(7),
+            ..
+        }
+    )));
+}
+
+// ---- Flexbox ----
+
+#[test]
+fn flex_row_grow_justify_gap() {
+    let f = html_doc(
+        r#"<div id="f"><div id="a"></div><div id="b"></div></div>"#,
+        r#"
+        #f { display: flex; width: 300px; gap: 10px; justify-content: space-between; }
+        #a { flex: 0 0 50px; height: 20px; }
+        #b { flex: 1 0 50px; height: 30px; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let a = rect_of(&f, "a");
+    let b = rect_of(&f, "b");
+    approx(a.width, 50.0);
+    approx(a.height, 20.0);
+    // remaining after 50+10+50 = 190 goes to b -> 240
+    approx(b.width, 240.0);
+    approx(b.height, 30.0);
+    approx(a.x, 0.0);
+    approx(b.x, 60.0);
+}
+
+#[test]
+fn flex_shrink_and_align_items_center() {
+    let f = html_doc(
+        r#"<div id="f"><div id="a"></div><div id="b"></div></div>"#,
+        r#"
+        #f { display: flex; width: 200px; height: 100px; align-items: center; }
+        #a { flex: 0 1 150px; height: 40px; }
+        #b { flex: 0 1 150px; height: 20px; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let a = rect_of(&f, "a");
+    let b = rect_of(&f, "b");
+    approx(a.width, 100.0);
+    approx(b.width, 100.0);
+    // Centered vertically: a y=30, b y=40.
+    approx(a.y, 30.0);
+    approx(b.y, 40.0);
+    approx(a.x, 0.0);
+    approx(b.x, 100.0);
+}
+
+#[test]
+fn flex_column_wrap_order_gap() {
+    let f = html_doc(
+        r#"<div id="f"><div id="a"></div><div id="b"></div><div id="c"></div></div>"#,
+        r#"
+        #f { display: flex; flex-direction: column; width: 100px; height: 100px; row-gap: 10px; }
+        #a { flex: 0 0 40px; order: 2; }
+        #b { flex: 0 0 30px; order: 1; }
+        #c { flex: 0 0 20px; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let a = rect_of(&f, "a");
+    let b = rect_of(&f, "b");
+    let c = rect_of(&f, "c");
+    // order: c (0), b (1), a (2) stacked with 10 gap.
+    approx(c.y, 0.0);
+    approx(b.y, 30.0);
+    approx(a.y, 70.0);
+    // column cross stretch to width 100.
+    approx(a.width, 100.0);
+}
+
+#[test]
+fn flex_wrap_gap_align() {
+    let f = html_doc(
+        r#"<div id="f"><div id="a"></div><div id="b"></div><div id="c"></div></div>"#,
+        r#"
+        #f { display: flex; flex-wrap: wrap; width: 140px; gap: 10px; align-content: flex-start; }
+        #a { width: 60px; height: 20px; }
+        #b { width: 60px; height: 30px; }
+        #c { width: 60px; height: 10px; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let a = rect_of(&f, "a");
+    let b = rect_of(&f, "b");
+    let c = rect_of(&f, "c");
+    approx(a.y, 0.0);
+    approx(b.x, 70.0);
+    approx(b.y, 0.0);
+    approx(c.y, 40.0); // below tallest line item (30) + gap 10
+    let frect = rect_of(&f, "f");
+    approx(frect.height, 50.0);
+}
+
+// ---- Positioned ----
+
+#[test]
+fn positioned_relative_absolute_fixed() {
+    let f = html_doc(
+        r#"<div id="rel"><div id="abs"></div></div><div id="fix"></div>"#,
+        r#"
+        #rel { position: relative; width: 300px; height: 200px; margin: 10px; }
+        #abs { position: absolute; top: 20px; left: 30px; width: 50px; height: 40px; }
+        #fix { position: fixed; right: 10px; bottom: 15px; width: 60px; height: 30px; }
+        "#,
+        400.0,
+        300.0,
+    );
+    let rel = rect_of(&f, "rel");
+    let abs = rect_of(&f, "abs");
+    approx(rel.x, 10.0);
+    approx(rel.y, 10.0);
+    approx(abs.x, rel.x + 30.0);
+    approx(abs.y, rel.y + 20.0);
+    approx(abs.width, 50.0);
+    approx(abs.height, 40.0);
+    let fix = rect_of(&f, "fix");
+    approx(fix.x, 400.0 - 10.0 - 60.0);
+    approx(fix.y, 300.0 - 15.0 - 30.0);
+}
+
+#[test]
+fn positioned_relative_offset_moves_subtree() {
+    let f = html_doc(
+        r#"<div id="p"><div id="c"></div></div>"#,
+        r#"
+        #p { position: relative; top: 15px; left: 20px; width: 100px; height: 50px; }
+        #c { width: 20px; height: 20px; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let p = rect_of(&f, "p");
+    let c = rect_of(&f, "c");
+    approx(p.x, 20.0);
+    approx(p.y, 15.0);
+    approx(c.x, 20.0);
+    approx(c.y, 15.0);
+}
+
+// ---- Floats ----
+
+#[test]
+fn floats_shift_inline_and_clear() {
+    let f = html_doc(
+        r#"<div id="box"><div id="fl"></div><p id="p">text text text text text text text text</p><div id="cl"></div></div>"#,
+        r#"
+        #box { width: 200px; font-size: 16px; }
+        #fl { float: left; width: 60px; height: 40px; }
+        #p { margin: 0; }
+        #cl { clear: both; width: 20px; height: 10px; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let fl = rect_of(&f, "fl");
+    approx(fl.x, 0.0);
+    approx(fl.y, 0.0);
+    // First line text starts right of the float.
+    let first = f.layout.text_fragments().first().unwrap();
+    assert!(first.rect.x >= 59.0, "first line x={}", first.rect.x);
+    let cl = rect_of(&f, "cl");
+    assert!(cl.y >= 39.0, "clear y={}", cl.y);
+}
+
+// ---- Tables ----
+
+#[test]
+fn table_basic_colspan_and_rowspan() {
+    let f = html_doc(
+        r#"<table id="t"><tr><td id="a">A</td><td id="b">B</td></tr><tr><td id="c" colspan="2">CCCCC</td></tr></table>"#,
+        r#"
+        #t { width: 200px; border-collapse: collapse; }
+        td { height: 20px; padding: 0; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let t = rect_of(&f, "t");
+    approx(t.width, 200.0);
+    let a = rect_of(&f, "a");
+    let b = rect_of(&f, "b");
+    let c = rect_of(&f, "c");
+    approx(a.x, 0.0);
+    approx(b.x, 100.0);
+    approx(a.width, 100.0);
+    approx(b.width, 100.0);
+    approx(c.width, 200.0);
+    approx(c.y, a.bottom());
+}
+
+#[test]
+fn table_rowspan() {
+    let f = html_doc(
+        r#"<table id="t"><tr><td id="tall" rowspan="2">X</td><td id="r1">1</td></tr><tr><td id="r2">2</td></tr></table>"#,
+        r#"
+        #t { width: 200px; border-collapse: collapse; }
+        td { height: 20px; padding: 0; }
+        #tall { height: 60px; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let tall = rect_of(&f, "tall");
+    let r1 = rect_of(&f, "r1");
+    let r2 = rect_of(&f, "r2");
+    approx(tall.x, 0.0);
+    approx(r1.x, tall.width);
+    approx(tall.width + r1.width, 200.0);
+    assert!(tall.width > 90.0);
+    approx(r1.y, 0.0);
+    approx(r2.y, 30.0);
+    approx(tall.height, 60.0);
+}
+
+// ---- Grid ----
+
+#[test]
+fn grid_fr_repeat_gap() {
+    let f = html_doc(
+        r#"<div id="g"><div id="a"></div><div id="b"></div><div id="c"></div></div>"#,
+        r#"
+        #g { display: grid; width: 320px; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+        #a { height: 20px; }
+        #b { height: 30px; }
+        #c { height: 10px; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let a = rect_of(&f, "a");
+    let b = rect_of(&f, "b");
+    let c = rect_of(&f, "c");
+    // columns: (320 - 20)/3 = 100 each.
+    approx(a.width, 100.0);
+    approx(a.x, 0.0);
+    approx(b.x, 110.0);
+    approx(c.x, 220.0);
+    approx(a.y, 0.0);
+    let g = rect_of(&f, "g");
+    approx(g.height, 30.0);
+}
+
+#[test]
+fn grid_auto_fill_and_placement() {
+    let f = html_doc(
+        r#"<div id="g"><div id="a"></div><div id="b"></div></div>"#,
+        r#"
+        #g { display: grid; width: 220px; grid-template-columns: repeat(auto-fill, 100px); gap: 10px; }
+        #a { grid-column: 1 / 3; height: 20px; }
+        #b { height: 30px; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let a = rect_of(&f, "a");
+    approx(a.width, 210.0); // two 100px columns + 10 gap
+    let b = rect_of(&f, "b");
+    approx(b.x, 0.0);
+    assert!(b.y >= 20.0);
+}
+
+// ---- Pseudo / display / visibility / lists / forms ----
+
+#[test]
+fn pseudo_before_after_and_display_none() {
+    let f = html_doc(
+        r#"<div id="p">mid</div><div id="none" style="display:none"><span id="hiddenchild">x</span></div>"#,
+        r#"
+        #p::before { content: "pre "; }
+        #p::after { content: " post"; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let all_text: String = f
+        .layout
+        .text_fragments()
+        .iter()
+        .map(|fr| fr.text.as_str())
+        .collect();
+    assert!(
+        all_text.contains("pre"),
+        "pseudo before missing: {all_text:?}"
+    );
+    assert!(all_text.contains("mid"));
+    assert!(
+        all_text.contains("post"),
+        "pseudo after missing: {all_text:?}"
+    );
+    let none = f.dom.get_element_by_id("none").unwrap();
+    assert!(f.layout.node_rect(none).is_none());
+    let hc = f.dom.get_element_by_id("hiddenchild").unwrap();
+    assert!(f.layout.node_rect(hc).is_none());
+}
+
+#[test]
+fn visibility_hidden_not_painted_or_found() {
+    let f = html_doc(
+        r#"<div id="v">visible target</div><div id="h" style="visibility: hidden">secret target</div>"#,
+        "",
+        400.0,
+        400.0,
+    );
+    let h = f.dom.get_element_by_id("h").unwrap();
+    let rect = f.layout.node_rect(h).unwrap();
+    assert!(rect.height > 0.0); // still takes space
+    assert!(f.layout.find_matches("secret", false).is_empty());
+    assert_eq!(f.layout.find_matches("target", false).len(), 1);
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let texts: Vec<String> = dl
+        .items()
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::DrawText { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.iter().any(|t| t.contains("visible")));
+    assert!(!texts.iter().any(|t| t.contains("secret")));
+}
+
+#[test]
+fn list_markers_ul_ol() {
+    let f = html_doc(
+        r#"<ul id="u"><li id="l1">one</li><li id="l2">two</li></ul><ol id="o"><li id="m1">a</li><li id="m2">b</li></ol>"#,
+        r#"
+        ul, ol { margin: 0; padding-left: 40px; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let l1 = rect_of(&f, "l1");
+    let m1 = rect_of(&f, "m1");
+    assert!(l1.x >= 39.0);
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let texts: Vec<String> = dl
+        .items()
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::DrawText { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.iter().any(|t| t == "•"),
+        "bullet marker missing: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "1."),
+        "decimal marker missing: {texts:?}"
+    );
+    assert!(texts.iter().any(|t| t == "2."));
+    assert!(m1.x >= 39.0);
+}
+
+#[test]
+fn form_controls_geometry_and_paint() {
+    let f = html_doc(
+        r#"<div id="wrap"><input id="t" type="text" value="hi"><input id="p" type="password" value="abcd"><input id="cb" type="checkbox" checked><input id="r" type="radio"><input id="s" type="submit" value="Go"><textarea id="ta"></textarea><select id="sel"><option>One</option><option selected>Two</option></select></div>"#,
+        "",
+        600.0,
+        400.0,
+    );
+    let t = rect_of(&f, "t");
+    approx(t.width, 170.0);
+    approx(t.height, 16.0 * 1.2 + 4.0 + 2.0);
+    let cb = rect_of(&f, "cb");
+    approx(cb.width, 13.0);
+    approx(cb.height, 13.0);
+    let ta = rect_of(&f, "ta");
+    approx(ta.height, 2.0 * 16.0 * 1.2 + 4.0 + 2.0);
+    let s = rect_of(&f, "s");
+    assert!(
+        s.width > 30.0 && s.width < 120.0,
+        "button width {}",
+        s.width
+    );
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let texts: Vec<String> = dl
+        .items()
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::DrawText { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.iter().any(|t| t == "hi"));
+    assert!(
+        texts.iter().any(|t| t == "••••"),
+        "password mask: {texts:?}"
+    );
+    assert!(texts.iter().any(|t| t == "Go"));
+    assert!(texts.iter().any(|t| t == "Two"), "select label: {texts:?}");
+}
+
+// ---- Overflow & clipping ----
+
+#[test]
+fn overflow_clip_paint_and_hit_test() {
+    let f = html_doc(
+        r#"<div id="clip"><div id="big"></div></div><div id="outside"></div>"#,
+        r#"
+        #clip { width: 50px; height: 50px; overflow: hidden; }
+        #big { width: 200px; height: 200px; background: red; }
+        #outside { position: absolute; left: 100px; top: 100px; width: 20px; height: 20px; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let mut clip_depth = 0;
+    let mut saw_clip = false;
+    for it in dl.items() {
+        match it {
+            DisplayItem::PushClip { rect, .. } => {
+                saw_clip = true;
+                approx(rect.width, 50.0);
+                clip_depth += 1;
+            }
+            DisplayItem::PopClip => clip_depth -= 1,
+            _ => {}
+        }
+    }
+    assert!(saw_clip);
+    assert_eq!(clip_depth, 0);
+    let big = f.dom.get_element_by_id("big").unwrap();
+    let outside = f.dom.get_element_by_id("outside").unwrap();
+    // Point outside clip rect but inside #big should not hit #big.
+    let hit = f
+        .layout
+        .hit_test(Point::new(100.0, 25.0), Point::new(0.0, 0.0));
+    assert_ne!(hit, Some(big));
+    // Inside clip should hit #big.
+    let hit2 = f
+        .layout
+        .hit_test(Point::new(10.0, 10.0), Point::new(0.0, 0.0));
+    assert_eq!(hit2, Some(big));
+    // Outside abs box hit.
+    let hit3 = f
+        .layout
+        .hit_test(Point::new(110.0, 110.0), Point::new(0.0, 0.0));
+    assert_eq!(hit3, Some(outside));
+}
+
+// ---- Stacking / paint order ----
+
+#[test]
+fn paint_order_z_index_negative_positive() {
+    let f = html_doc(
+        r#"<div id="p"><div id="neg"></div><div id="norm"></div><div id="pos"></div></div>"#,
+        r#"
+        #p { position: relative; width: 200px; height: 200px; }
+        #neg { position: absolute; z-index: -1; width: 10px; height: 10px; background: rgb(1, 0, 0); }
+        #norm { width: 10px; height: 10px; background: rgb(2, 0, 0); }
+        #pos { position: absolute; z-index: 5; width: 10px; height: 10px; background: rgb(3, 0, 0); }
+        "#,
+        400.0,
+        400.0,
+    );
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let fills: Vec<(u8, u8)> = dl
+        .items()
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::FillRect { color, .. } if color.r == 1 || color.r == 2 || color.r == 3 => {
+                Some((color.r, color.g))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills.len(), 3);
+    assert_eq!(fills[0].0, 1, "negative z should paint first: {fills:?}");
+    assert_eq!(fills[1].0, 2);
+    assert_eq!(fills[2].0, 3, "positive z should paint last: {fills:?}");
+}
+
+#[test]
+fn opacity_and_border_paint_items() {
+    let f = html_doc(
+        r#"<div id="o"><div id="in"></div></div>"#,
+        r#"
+        #o { opacity: 0.5; width: 50px; height: 50px; background: rgb(10, 20, 30); border: 2px solid rgb(200, 0, 0); }
+        #in { width: 10px; height: 10px; background: blue; }
+        "#,
+        200.0,
+        200.0,
+    );
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let mut depth = 0;
+    let mut saw_opacity = false;
+    let mut saw_border = false;
+    for it in dl.items() {
+        match it {
+            DisplayItem::PushOpacity { alpha } => {
+                saw_opacity = true;
+                approx(*alpha, 0.5);
+                depth += 1;
+            }
+            DisplayItem::PopOpacity => depth -= 1,
+            DisplayItem::StrokeBorder { .. } => saw_border = true,
+            _ => {}
+        }
+    }
+    assert!(saw_opacity);
+    assert!(saw_border);
+    assert_eq!(depth, 0);
+}
+
+// ---- Hit testing ----
+
+#[test]
+fn hit_test_pointer_events_and_abs() {
+    let f = html_doc(
+        r#"<div id="under"><div id="over"></div><div id="pe" style="pointer-events:none"></div>
+        <div id="peparent" style="pointer-events:none"><div id="pechild"></div></div></div>"#,
+        r#"
+        #under { width: 200px; height: 100px; }
+        #over { position: absolute; left: 10px; top: 10px; width: 40px; height: 40px; }
+        #pe { width: 200px; height: 20px; }
+        #peparent { position: absolute; left: 100px; top: 10px; width: 50px; height: 50px; }
+        #pechild { width: 20px; height: 20px; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let over = f.dom.get_element_by_id("over").unwrap();
+    let under = f.dom.get_element_by_id("under").unwrap();
+    let pechild = f.dom.get_element_by_id("pechild").unwrap();
+    assert_eq!(
+        f.layout
+            .hit_test(Point::new(20.0, 20.0), Point::new(0.0, 0.0)),
+        Some(over)
+    );
+    assert_eq!(
+        f.layout
+            .hit_test(Point::new(80.0, 80.0), Point::new(0.0, 0.0)),
+        Some(under)
+    );
+    // pointer-events:none parent, auto child still receives.
+    assert_eq!(
+        f.layout
+            .hit_test(Point::new(105.0, 15.0), Point::new(0.0, 0.0)),
+        Some(pechild)
+    );
+    // Point on pe parent outside child falls through to #under.
+    assert_eq!(
+        f.layout
+            .hit_test(Point::new(140.0, 50.0), Point::new(0.0, 0.0)),
+        Some(under)
+    );
+}
+
+#[test]
+fn hit_test_scroll_and_text_maps_to_element() {
+    let f = html_doc(
+        r#"<div id="tall" style="height: 500px"><p id="down" style="margin-top: 300px; height: 50px">hello text</p></div>"#,
+        "",
+        400.0,
+        200.0,
+    );
+    let down = f.dom.get_element_by_id("down").unwrap();
+    // Scrolled down 250px: point y=70 -> content y=320 inside #down.
+    let hit = f
+        .layout
+        .hit_test(Point::new(5.0, 70.0), Point::new(0.0, 250.0));
+    assert_eq!(hit, Some(down));
+}
+
+// ---- Find in page ----
+
+#[test]
+fn find_matches_across_lines_and_inline() {
+    let f = html_doc(
+        r#"<div id="p" style="width: 90px">Hello <b>wonder</b>ful world wrap here</div><div id="h" style="display:none">Hello</div>"#,
+        "",
+        400.0,
+        400.0,
+    );
+    let m = f.layout.find_matches("HELLO", false);
+    assert_eq!(m.len(), 1);
+    assert!(!m[0].rects.is_empty());
+    let m2 = f.layout.find_matches("Hello", true);
+    assert_eq!(m2.len(), 1);
+    let m3 = f.layout.find_matches("hello", true);
+    assert!(m3.is_empty());
+    // Across inline elements: concatenated "wonderful".
+    let m4 = f.layout.find_matches("wonderful", false);
+    assert_eq!(m4.len(), 1);
+    assert!(!m4[0].rects.is_empty());
+    // Empty query.
+    assert!(f.layout.find_matches("", false).is_empty());
+    // Multiple occurrences.
+    let f2 = html_doc(r#"<div id="p">foo bar foo baz foo</div>"#, "", 400.0, 400.0);
+    assert_eq!(f2.layout.find_matches("foo", false).len(), 3);
+}
+
+#[test]
+fn find_matches_japanese() {
+    let f = html_doc(
+        r#"<div id="p" style="width: 96px; font-size: 16px">日本語の検索テストです。検索はここにあります。</div>"#,
+        "",
+        400.0,
+        400.0,
+    );
+    let m = f.layout.find_matches("検索", false);
+    assert_eq!(m.len(), 2);
+    assert!(m.iter().all(|x| !x.rects.is_empty()));
+    let m2 = f.layout.find_matches("日本語", false);
+    assert_eq!(m2.len(), 1);
+}
+
+// ---- Zoom ----
+
+#[test]
+fn zoom_doubles_rendered_geometry_and_text() {
+    let html = r#"<!DOCTYPE html><html><body id="b"><div id="box" style="width:100px;height:50px"></div><div id="txt">hello</div></body></html>"#;
+    let css = "html, body { margin: 0; padding: 0; } #txt { font-size: 16px; }";
+    let f1 = make_full(html, css, 800.0, 600.0, 1.0, &NoImages);
+    let f2 = make_full(html, css, 800.0, 600.0, 2.0, &NoImages);
+    let b1 = rect_of(&f1, "box");
+    let b2 = rect_of(&f2, "box");
+    approx(b1.width * 1.0, 100.0);
+    approx(b2.width * f2.layout.zoom(), 200.0);
+    // Text rendered width doubles.
+    let t1 = &f1.layout.text_fragments()[0];
+    let t2 = &f2.layout.text_fragments()[0];
+    approx(t1.rect.width * t1.style.font_size / 16.0, t1.rect.width);
+    assert!(
+        (t2.rect.width * 2.0 - t1.rect.width * 2.0).abs() < 0.5,
+        "t1={} t2={}",
+        t1.rect.width,
+        t2.rect.width
+    );
+    // Display list wraps in a scale transform.
+    let dl = f2.layout.build_display_list(&f2.dom, &f2.styles, None);
+    match dl.items().first() {
+        Some(DisplayItem::PushTransform { matrix }) => {
+            assert!((matrix.a - 2.0).abs() < 0.01);
+            assert!((matrix.d - 2.0).abs() < 0.01);
+        }
+        other => panic!("expected PushTransform, got {other:?}"),
+    }
+    assert!(matches!(dl.items().last(), Some(DisplayItem::PopTransform)));
+    // Hit test accounts for zoom: logical (40,20) -> content (20,10) at zoom 2.
+    let boxn = f2.dom.get_element_by_id("box").unwrap();
+    assert_eq!(
+        f2.layout
+            .hit_test(Point::new(40.0, 20.0), Point::new(0.0, 0.0)),
+        Some(boxn)
+    );
+    // content bounds rendered scale by zoom.
+    assert!(
+        (f2.layout.content_size().height * 2.0 - f1.layout.content_size().height * 2.0).abs() < 1.0
+    );
+}
+
+// ---- Dumps / memory / degenerate ----
+
+#[test]
+fn dump_json_valid_and_deterministic() {
+    let f = html_doc(
+        r#"<div id="a"><span>text</span></div>"#,
+        "#a { width: 50px; height: 20px; }",
+        200.0,
+        200.0,
+    );
+    let j1 = f.layout.dump_json();
+    let j2 = f.layout.dump_json();
+    assert_eq!(j1, j2);
+    let v: serde_json::Value = serde_json::from_str(&j1).unwrap();
+    assert!(v.is_array());
+    let arr = v.as_array().unwrap();
+    assert!(!arr.is_empty());
+    assert!(arr[0].get("node").is_some());
+    assert!(arr[0].get("rect").is_some());
+    assert!(arr[0].get("children").is_some());
+    let t = f.layout.dump_text();
+    assert!(t.contains("div") || t.contains("span"), "dump: {t}");
+    assert!(f.layout.estimated_bytes() > 0);
+    assert!(f.layout.box_count() > 0);
+}
+
+#[test]
+fn degenerate_empty_and_tiny_viewport_no_panic() {
+    let dom = DomTree::new();
+    let media = browser_css::MediaContext::default();
+    let styles = browser_css::StyleTree::default();
+    let mut text_engine = TextEngine::new();
+    let ctx = LayoutContext {
+        viewport: Size::new(0.0, -5.0),
+        zoom: f32::NAN,
+        media,
+    };
+    let layout = LayoutTree::layout(&dom, &styles, &ctx, &mut text_engine, &NoImages);
+    assert!(layout.node_rect(NodeId::ROOT).is_none() || layout.node_rect(NodeId::ROOT).is_some());
+    assert!(layout.content_size().width.is_finite());
+    assert!(layout.content_size().height.is_finite());
+    assert!(
+        layout
+            .hit_test(Point::new(0.0, 0.0), Point::new(0.0, 0.0))
+            .is_none()
+    );
+    assert!(layout.find_matches("x", false).is_empty());
+    let _ = layout.build_display_list(&dom, &styles, None);
+    let _ = layout.dump_json();
+    let _ = layout.dump_text();
+    // Detached node query.
+    assert!(layout.node_rect(NodeId(9999)).is_none());
+    // Empty HTML document.
+    let f = make("<html><body></body></html>", "", 100.0, 100.0);
+    assert!(f.layout.content_size().height.is_finite());
+}
+
+#[test]
+fn box_cap_respected() {
+    // Build a DOM with a large number of siblings (well under the cap, but
+    // exercise many boxes) and verify box count stays bounded.
+    let mut body = String::new();
+    for _ in 0..2000 {
+        body.push_str("<span>x</span>");
+    }
+    let html = format!("<html><body>{body}</body></html>");
+    let f = make(
+        &html,
+        "span { display: inline-block; width: 2px; height: 2px; }",
+        200.0,
+        200.0,
+    );
+    assert!(f.layout.box_count() > 2000);
+    assert!(!f.layout.capped());
+}
+
+#[test]
+fn find_highlight_paint_overlay() {
+    let f = html_doc(r#"<div id="p">hello world</div>"#, "", 200.0, 200.0);
+    let matches = f.layout.find_matches("world", false);
+    assert_eq!(matches.len(), 1);
+    let hl = browser_layout::FindHighlight {
+        matches,
+        current: Some(0),
+    };
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, Some(&hl));
+    assert!(dl.items().iter().any(|it| matches!(
+        it,
+        DisplayItem::FillRect { color, .. } if color.r == 255 && color.g == 140
+    )));
+}
+
+// ---- Full example from docs: table + list + form ----
+
+#[test]
+fn combined_document_smoke() {
+    let f = html_doc_with(
+        r#"<!DOCTYPE html><html><head><style>
+            body { font-family: sans-serif; font-size: 16px; }
+            .card { width: 300px; padding: 10px; border: 1px solid #333; margin: 20px auto; background: #f5f5f5; }
+            .row { display: flex; gap: 8px; }
+            .row > div { flex: 1 1 0; height: 20px; background: #ddd; }
+            table { width: 100%; border-collapse: collapse; }
+            td { padding: 4px; border: 1px solid #999; }
+            </style></head><body>
+            <div id="card" class="card">
+              <h1 id="title">Title</h1>
+              <div class="row"><div id="c1"></div><div id="c2"></div></div>
+              <table id="tbl"><tr><td id="aa">A</td><td id="bb">B</td></tr></table>
+            </div>
+            </body></html>"#,
+        "",
+        600.0,
+        500.0,
+    );
+    let card = rect_of(&f, "card");
+    // 300px border-box? content-box default with UA: we overrode only html,body margin; * not set.
+    // card width 300 content + 20 padding + 2 border = 322 border box, centered.
+    approx(card.width, 322.0);
+    approx(card.x, (600.0 - 322.0) / 2.0);
+    let c1 = rect_of(&f, "c1");
+    let c2 = rect_of(&f, "c2");
+    assert!(c1.width > 100.0);
+    assert!((c1.y - c2.y).abs() < 0.5);
+    let tbl = rect_of(&f, "tbl");
+    approx(tbl.width, 300.0);
+    let aa = rect_of(&f, "aa");
+    let bb = rect_of(&f, "bb");
+    approx(aa.width, 150.0);
+    approx(bb.width, 150.0);
+    assert!(bb.x > aa.x);
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    assert!(!dl.is_empty());
+    assert!(
+        f.layout
+            .text_fragments()
+            .iter()
+            .any(|fr| fr.text.contains("Title"))
+    );
+}

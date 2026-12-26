@@ -13,7 +13,12 @@ js-engine = ["dep:rquickjs"]
 [dependencies]
 browser-common.workspace = true
 browser-dom.workspace = true
+thiserror.workspace = true
+# The workspace dependency pins rquickjs's default feature set (`std` only).
 rquickjs = { workspace = true, optional = true }
+
+[dev-dependencies]
+browser-html.workspace = true
 
 [lints]
 workspace = true

@@ -7,9 +7,14 @@ license.workspace = true
 description = "Scratch layout engine"
 
 [dependencies]
+browser-common.workspace = true
 browser-dom.workspace = true
 browser-css.workspace = true
 browser-gfx.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+browser-html.workspace = true
 
 [lints]
 workspace = true

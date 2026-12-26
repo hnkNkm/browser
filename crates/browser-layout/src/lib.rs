@@ -1,8 +1,502 @@
 #![forbid(unsafe_code)]
 //! Scratch layout engine: box tree, formatting contexts and fragment geometry.
 //!
-//! Planned modules (Milestone 1): box tree generation, block and inline
-//! formatting contexts, positioned/flex/table/grid layout, incremental layout.
+//! # Coordinate system and zoom
+//!
+//! All layout geometry (box rectangles, text fragment rectangles, find match
+//! rectangles, `node_rect`, `content_size` and `viewport`) is expressed in
+//! **unzoomed CSS pixels** relative to the document's content origin.
+//!
+//! [`LayoutContext::viewport`] is the logical (device-independent) viewport
+//! size in pixels *after* zoom. Layout runs against a layout viewport of
+//! `viewport / zoom` CSS pixels (recorded by [`LayoutTree::viewport`]).
+//! [`LayoutTree::build_display_list`] wraps the emitted commands in
+//! `PushTransform(scale(zoom))`, so rendered coordinates are CSS pixels
+//! multiplied by `zoom`.
+//!
+//! [`LayoutTree::hit_test`] takes a viewport point in logical pixels (after
+//! zoom, relative to the viewport's top-left corner) and a scroll offset in
+//! unzoomed content CSS pixels, and converts with
+//! `content_point = viewport_point / zoom + scroll`.
+//!
+//! Scrollable extent: `content_size` is the actual laid-out content bounds
+//! (union of box border boxes expanded by right/bottom margins). The engine
+//! computes the maximum unzoomed scroll offset as
+//! `max(0, content_size - viewport())` and multiplies by `zoom` when passing it
+//! to the rasterizer (the display list transform already includes zoom).
+//!
+//! # Formatting contexts
+//!
+//! The crate implements block formatting contexts (width resolution, margin
+//! collapsing, floats/clear, min/max sizing, box-sizing), inline formatting
+//! contexts (line breaking with CJK kinsoku, white-space modes, text-align,
+//! vertical-align, inline-blocks, replaced elements), positioned layout
+//! (`relative`, `absolute`, `fixed`, basic `sticky`), flexbox level 1, table
+//! layout (`colspan`/`rowspan`, border-collapse approximation) and basic CSS
+//! grid. Only the page scroll offset is modelled; `overflow: auto/scroll`
+//! containers clip their content and contribute to scrollable overflow, but
+//! inner scrolling is not implemented.
 
-/// Placeholder version marker for the crate skeleton.
-pub const CRATE_READY: bool = true;
+mod block;
+mod boxtree;
+mod flex;
+mod grid;
+mod inline;
+mod inline_tokens;
+mod inspect;
+mod paint;
+mod state;
+mod table;
+mod util;
+
+use std::sync::Arc;
+
+use browser_common::{ImageId, MemoryUsage, NodeId, Point, Rect, Size};
+use browser_css::{MediaContext, StyleTree};
+use browser_dom::DomTree;
+use browser_gfx::{DisplayList, TextEngine, TextStyle};
+
+use crate::boxtree::BoxId;
+use crate::state::LayoutState;
+
+/// Parameters for one layout pass.
+#[derive(Clone, Debug)]
+pub struct LayoutContext {
+    /// Logical viewport size (after zoom), in device-independent pixels.
+    pub viewport: Size,
+    /// Zoom factor applied to the final rendered coordinates (1.0 = 100%).
+    pub zoom: f32,
+    /// Media context (used for viewport units in style computation).
+    pub media: MediaContext,
+}
+
+impl Default for LayoutContext {
+    fn default() -> Self {
+        Self {
+            viewport: Size::new(800.0, 600.0),
+            zoom: 1.0,
+            media: MediaContext::default(),
+        }
+    }
+}
+
+impl LayoutContext {
+    /// Sanitized zoom factor (finite, positive, capped at 1000).
+    pub fn effective_zoom(&self) -> f32 {
+        let z = self.zoom;
+        if z.is_finite() && z > 0.0 {
+            z.clamp(0.01, 1000.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Logical viewport sanitized to at least 1x1.
+    pub fn effective_viewport(&self) -> Size {
+        let w = if self.viewport.width.is_finite() {
+            self.viewport.width
+        } else {
+            1.0
+        };
+        let h = if self.viewport.height.is_finite() {
+            self.viewport.height
+        } else {
+            1.0
+        };
+        Size::new(w.max(1.0), h.max(1.0))
+    }
+}
+
+/// Resolves decoded image data for replaced elements.
+pub trait ImageResolver {
+    /// Return the decoded image id and intrinsic CSS-pixel size for a node.
+    fn image(&self, node: NodeId) -> Option<(ImageId, Size)>;
+}
+
+/// Image resolver that never resolves images.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoImages;
+
+impl ImageResolver for NoImages {
+    fn image(&self, _node: NodeId) -> Option<(ImageId, Size)> {
+        None
+    }
+}
+
+impl<F> ImageResolver for F
+where
+    F: Fn(NodeId) -> Option<(ImageId, Size)>,
+{
+    fn image(&self, node: NodeId) -> Option<(ImageId, Size)> {
+        self(node)
+    }
+}
+
+/// A laid-out run of visible text on one line.
+#[derive(Clone, Debug)]
+pub struct TextFragment {
+    /// DOM node of the text box (a text node or generated pseudo host).
+    pub node: NodeId,
+    /// Nearest element host used for hit testing, selection and find results.
+    pub host: NodeId,
+    /// Rendered text (after whitespace collapsing and text-transform).
+    pub text: String,
+    /// Tight text rectangle in absolute unzoomed content CSS pixels.
+    pub rect: Rect,
+    /// Absolute baseline y coordinate.
+    pub baseline: f32,
+    /// Graphics text style (font size in unzoomed CSS pixels).
+    pub style: Arc<TextStyle>,
+    /// False when `visibility: hidden` (or collapse) suppresses painting.
+    pub visible: bool,
+}
+
+/// One find-in-page match in content coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FindMatch {
+    /// One or more rectangles (one per line/box fragment segment).
+    pub rects: Vec<Rect>,
+    /// DOM node of the first text fragment of the match.
+    pub node: NodeId,
+}
+
+/// Find-in-page highlight overlay description.
+#[derive(Clone, Debug, Default)]
+pub struct FindHighlight {
+    /// All matches for the current query.
+    pub matches: Vec<FindMatch>,
+    /// Index of the focused match (painted orange).
+    pub current: Option<usize>,
+}
+
+/// Result of a full layout pass: box arena, text fragments and geometry.
+#[derive(Clone, Debug)]
+pub struct LayoutTree {
+    pub(crate) boxes: Vec<boxtree::LayoutBox>,
+    pub(crate) fragments: Vec<TextFragment>,
+    pub(crate) root: BoxId,
+    pub(crate) viewport: Size,
+    pub(crate) logical_viewport: Size,
+    pub(crate) zoom: f32,
+    pub(crate) content_size: Size,
+    pub(crate) capped: bool,
+}
+
+impl LayoutTree {
+    /// Run layout for `dom` and `styles`.
+    ///
+    /// Never panics for degenerate input: empty/detached DOMs produce an empty
+    /// tree, the viewport is clamped to at least 1x1, and box creation is
+    /// capped at [`boxtree::MAX_BOXES`] boxes.
+    pub fn layout(
+        dom: &DomTree,
+        styles: &StyleTree,
+        ctx: &LayoutContext,
+        text: &mut TextEngine,
+        images: &dyn ImageResolver,
+    ) -> LayoutTree {
+        let zoom = ctx.effective_zoom();
+        let logical = ctx.effective_viewport();
+        let layout_w = (logical.width / zoom).max(1.0);
+        let layout_h = (logical.height / zoom).max(1.0);
+        let viewport = Size::new(layout_w, layout_h);
+
+        let mut builder = boxtree::BoxTreeBuilder::new(dom, styles);
+        let root = builder.build_document();
+        let capped = builder.capped;
+        let mut state = LayoutState {
+            dom,
+            text,
+            images,
+            boxes: builder.boxes,
+            fragments: Vec::new(),
+            viewport_w: layout_w,
+            viewport_h: layout_h,
+            pending_abs: Vec::new(),
+            pending_fixed: Vec::new(),
+            depth: 0,
+            capped,
+        };
+        state.layout_document(root);
+        let mut tree = state.finish(root, viewport, logical, zoom);
+        tree.capped = capped;
+        tree
+    }
+
+    /// Layout viewport in unzoomed CSS pixels (`ctx.viewport / zoom`).
+    pub fn viewport(&self) -> Size {
+        self.viewport
+    }
+
+    /// Logical viewport as supplied in [`LayoutContext::viewport`].
+    pub fn logical_viewport(&self) -> Size {
+        self.logical_viewport
+    }
+
+    /// Zoom factor used by this layout pass.
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// Actual laid-out content bounds in unzoomed CSS pixels.
+    ///
+    /// The engine computes `max_scroll = max(0, content_size - viewport())`.
+    pub fn content_size(&self) -> Size {
+        self.content_size
+    }
+
+    /// Whether the box cap was reached while building the tree.
+    pub fn capped(&self) -> bool {
+        self.capped
+    }
+
+    /// Number of layout boxes (including text and anonymous boxes).
+    pub fn box_count(&self) -> usize {
+        self.boxes.len()
+    }
+
+    /// All laid-out text fragments in document order.
+    pub fn text_fragments(&self) -> &[TextFragment] {
+        &self.fragments
+    }
+
+    /// Primary border-box rectangle of a DOM node in unzoomed content CSS px.
+    ///
+    /// For elements with multiple inline fragments the union is returned; for
+    /// text nodes the union of the node's text fragments is returned.
+    pub fn node_rect(&self, node: NodeId) -> Option<Rect> {
+        self.node_rect_inner(node, RectKind::Border)
+    }
+
+    /// Border-box rectangle(s) for an inline element (all line fragments).
+    pub fn node_fragments(&self, node: NodeId) -> Vec<Rect> {
+        for b in &self.boxes {
+            if b.node == node && b.kind == boxtree::BoxKind::Element {
+                if !b.inline_fragments.is_empty() {
+                    return b.inline_fragments.clone();
+                }
+                return vec![b.rect];
+            }
+        }
+        Vec::new()
+    }
+
+    /// Convenience alias for [`LayoutTree::node_rect`] (border box).
+    pub fn node_border_rect(&self, node: NodeId) -> Option<Rect> {
+        self.node_rect_inner(node, RectKind::Border)
+    }
+
+    /// Content-box rectangle of a node.
+    pub fn node_content_rect(&self, node: NodeId) -> Option<Rect> {
+        self.node_rect_inner(node, RectKind::Content)
+    }
+
+    fn node_rect_inner(&self, node: NodeId, kind: RectKind) -> Option<Rect> {
+        let mut out: Option<Rect> = None;
+        let mut found = false;
+        for b in &self.boxes {
+            if b.node != node {
+                continue;
+            }
+            // Prefer the primary element box over anonymous wrappers.
+            if found && b.kind != boxtree::BoxKind::Element && b.kind != boxtree::BoxKind::Text {
+                continue;
+            }
+            let rect = match kind {
+                RectKind::Border => b.rect,
+                RectKind::Content => b.content_rect(),
+            };
+            if b.kind == boxtree::BoxKind::Element && !b.inline_fragments.is_empty() {
+                let mut u: Option<Rect> = None;
+                for f in &b.inline_fragments {
+                    u = Some(match u {
+                        Some(prev) => prev.union(*f),
+                        None => *f,
+                    });
+                }
+                if let Some(u) = u {
+                    out = Some(match out {
+                        Some(prev) => prev.union(u),
+                        None => u,
+                    });
+                    found = true;
+                }
+                continue;
+            }
+            if b.kind == boxtree::BoxKind::Text {
+                // Union of text fragments for the text node.
+                let mut u: Option<Rect> = None;
+                for f in &self.fragments {
+                    if f.node == node {
+                        u = Some(match u {
+                            Some(prev) => prev.union(f.rect),
+                            None => f.rect,
+                        });
+                    }
+                }
+                if let Some(u) = u {
+                    out = Some(match out {
+                        Some(prev) => prev.union(u),
+                        None => u,
+                    });
+                    found = true;
+                }
+                continue;
+            }
+            out = Some(match out {
+                Some(prev) => prev.union(rect),
+                None => rect,
+            });
+            found = true;
+        }
+        out
+    }
+
+    /// Compute a scroll offset that brings `node` into view.
+    ///
+    /// `viewport` is the layout viewport in unzoomed CSS pixels; the returned
+    /// scroll offset is in unzoomed content CSS pixels and is never negative.
+    pub fn scroll_into_view(&self, node: NodeId, viewport: Size, scroll: Point) -> Point {
+        let Some(rect) = self.node_rect(node) else {
+            return Point::new(scroll.x.max(0.0), scroll.y.max(0.0));
+        };
+        let vw = if viewport.width.is_finite() {
+            viewport.width.max(1.0)
+        } else {
+            1.0
+        };
+        let vh = if viewport.height.is_finite() {
+            viewport.height.max(1.0)
+        } else {
+            1.0
+        };
+        let max_x = (self.content_size.width - vw).max(0.0);
+        let max_y = (self.content_size.height - vh).max(0.0);
+        let mut sx = if scroll.x.is_finite() {
+            scroll.x.max(0.0)
+        } else {
+            0.0
+        };
+        let mut sy = if scroll.y.is_finite() {
+            scroll.y.max(0.0)
+        } else {
+            0.0
+        };
+        if rect.x < sx {
+            sx = rect.x;
+        } else if rect.right() > sx + vw {
+            sx = rect.right() - vw;
+        }
+        if rect.y < sy {
+            sy = rect.y;
+        } else if rect.bottom() > sy + vh {
+            sy = rect.bottom() - vh;
+        }
+        Point::new(sx.clamp(0.0, max_x.max(0.0)), sy.clamp(0.0, max_y.max(0.0)))
+    }
+
+    /// Build a display list in CSS 2.1 stacking order for this layout.
+    pub fn build_display_list(
+        &self,
+        dom: &DomTree,
+        styles: &StyleTree,
+        highlight: Option<&FindHighlight>,
+    ) -> DisplayList {
+        paint::build_display_list(self, dom, styles, highlight)
+    }
+
+    /// Hit test a viewport point against laid-out boxes.
+    ///
+    /// `viewport_point` is in logical (post-zoom) pixels relative to the
+    /// viewport top-left; `scroll` is the scroll offset in unzoomed content
+    /// CSS pixels. Returns the deepest hit DOM node (text hits map to the
+    /// nearest element ancestor).
+    pub fn hit_test(&self, viewport_point: Point, scroll: Point) -> Option<NodeId> {
+        inspect::hit_test(self, viewport_point, scroll)
+    }
+
+    /// Find all occurrences of `query` in visible rendered text.
+    ///
+    /// Matching is ASCII case-insensitive unless `case_sensitive` is true.
+    /// Each match carries one rectangle per line/fragment segment it spans.
+    /// Empty queries produce no matches.
+    pub fn find_matches(&self, query: &str, case_sensitive: bool) -> Vec<FindMatch> {
+        inspect::find_matches(self, query, case_sensitive)
+    }
+
+    /// Deterministic JSON dump of the box tree (`--dump-layout`).
+    pub fn dump_json(&self) -> String {
+        inspect::dump_json(self)
+    }
+
+    /// Human-readable indented dump of the box tree.
+    pub fn dump_text(&self) -> String {
+        inspect::dump_text(self)
+    }
+
+    /// Estimated retained heap bytes.
+    pub fn estimated_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            + self.boxes.capacity() * std::mem::size_of::<boxtree::LayoutBox>()
+            + self.fragments.capacity() * std::mem::size_of::<TextFragment>();
+        for b in &self.boxes {
+            bytes = bytes.saturating_add(b.children.capacity() * std::mem::size_of::<BoxId>());
+            bytes = bytes.saturating_add(b.frag_indices.capacity() * std::mem::size_of::<usize>());
+            bytes =
+                bytes.saturating_add(b.inline_fragments.capacity() * std::mem::size_of::<Rect>());
+            if let Some(t) = &b.text {
+                bytes = bytes.saturating_add(t.capacity());
+            }
+            if let Some(t) = &b.tag {
+                bytes = bytes.saturating_add(t.capacity());
+            }
+            if let Some(m) = &b.marker {
+                bytes = bytes.saturating_add(m.text.capacity());
+                bytes = bytes
+                    .saturating_add(m.style.font_family.capacity() * std::mem::size_of::<String>());
+                for f in &m.style.font_family {
+                    bytes = bytes.saturating_add(f.capacity());
+                }
+            }
+            if let Some(f) = &b.form {
+                bytes = bytes.saturating_add(form_bytes(f));
+            }
+        }
+        for f in &self.fragments {
+            bytes = bytes.saturating_add(f.text.capacity());
+        }
+        bytes
+    }
+
+    /// Index of the root synthetic box (internal).
+    #[allow(dead_code)]
+    pub(crate) fn root_box(&self) -> BoxId {
+        self.root
+    }
+}
+
+impl MemoryUsage for LayoutTree {
+    fn estimated_bytes(&self) -> usize {
+        LayoutTree::estimated_bytes(self)
+    }
+}
+
+fn form_bytes(f: &boxtree::FormInfo) -> usize {
+    use boxtree::FormWidget;
+    std::mem::size_of::<boxtree::FormInfo>()
+        + match &f.widget {
+            FormWidget::TextInput {
+                value, input_type, ..
+            } => value.capacity() + input_type.capacity(),
+            FormWidget::Textarea { value } => value.capacity(),
+            FormWidget::Button { label } => label.capacity(),
+            FormWidget::Select { label } => label.capacity(),
+            FormWidget::Checkbox { .. } | FormWidget::Radio { .. } => 0,
+        }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RectKind {
+    Border,
+    Content,
+}
