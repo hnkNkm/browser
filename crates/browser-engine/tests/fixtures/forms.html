@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Forms</title>
+<style>body { margin: 0; } input, textarea, select, button { display: block; }</style>
+</head>
+<body>
+<form id="getform" action="/submit" method="get">
+<input id="name" name="q" value="">
+<textarea id="note" name="body"></textarea>
+<select id="choice" name="choice">
+<option value="one">One</option>
+<option value="two" selected>Two</option>
+<option value="three">Three</option>
+</select>
+<label id="agree_label" for="agree">Agree</label>
+<input id="agree" type="checkbox" name="agree" style="width:20px;height:20px">
+<input id="r1" type="radio" name="color" value="red" style="width:20px;height:20px">
+<input id="r2" type="radio" name="color" value="blue" checked style="width:20px;height:20px">
+<input id="pw" type="password" name="pw" value="initpw">
+<input id="hidden" type="hidden" name="token" value="tok123">
+<input id="submit_btn" type="submit" name="go" value="Send" style="width:80px;height:24px">
+<input id="reset_btn" type="reset" value="Reset" style="width:80px;height:24px">
+</form>
+<form id="postform" action="/post" method="post">
+<input id="pq" name="q" value="start">
+<button id="post_btn" type="submit" name="act" value="save" style="width:80px;height:24px">Post</button>
+</form>
+<form id="mpform" action="/multipart" method="post" enctype="multipart/form-data">
+<input id="mq" name="q" value="multi">
+<input id="mfile" type="file" name="upload">
+<button id="mp_btn" type="submit" style="width:80px;height:24px">Multi</button>
+</form>
+<div id="spacer" style="height:2400px;width:50px;background-color:#eeeeee"></div>
+</body>
+</html>

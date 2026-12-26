@@ -1,0 +1,1231 @@
+//! Navigation and document loading pipeline: fetch, parse, stylesheets,
+//! scripts, images, layout, paint, history and site-policy helpers.
+
+use browser_common::url::{is_local_host, is_private_ipv4};
+use browser_common::{
+    EngineToUi, LoadError, NodeId, Point, ResourceType, SecurityState, SessionHistoryEntry, Size,
+    Url,
+};
+use browser_css::{MediaContext, Origin};
+use browser_dom::DomTree;
+use browser_html::{ParseOptions, decode_html_bytes, parse_document_with_options};
+use browser_js::{DomEvent, JsEngine, JsError, JsLimits};
+use browser_net::about::{AboutContext, about_page};
+use browser_net::{CancellationToken, FetchRequest, NetError};
+use browser_storage::JsMode;
+
+use crate::forms;
+use crate::js_host::{JsHost, NavRequest, local_storage_key};
+use crate::page::{LoadMode, PageEngine, PostRequest};
+use crate::util::{
+    decode_text_bytes, escape_html, media_query_to_css, normalize_host, unix_now_ms,
+};
+
+const MAX_STYLESHEET_BYTES: usize = 10 * 1024 * 1024;
+const MAX_IMPORT_DEPTH: usize = 8;
+const MAX_IMAGES: usize = 500;
+const MAX_JS_DEPTH: usize = 256;
+
+impl PageEngine {
+    /// Navigate the tab to `url`, replacing the current document.
+    pub fn navigate(&mut self, url: Url, referrer: Option<Url>) -> Vec<EngineToUi> {
+        self.navigate_internal(url, referrer, false, None, LoadMode::Normal)
+    }
+
+    /// Reload the current document. `bypass_cache` skips the HTTP cache lookup.
+    pub fn reload(&mut self, bypass_cache: bool) -> Vec<EngineToUi> {
+        let url = self.url.clone();
+        self.navigate_internal(url, None, bypass_cache, None, LoadMode::Reload)
+    }
+
+    /// Toggle the content blocker for `host`, updating the shared network
+    /// allowlist and persisting the site override when storage is available.
+    pub fn set_host_blocker_enabled(&mut self, host: &str, enabled: bool) {
+        let key = normalize_host(host);
+        if key.is_empty() {
+            return;
+        }
+        self.site_blocker.insert(key.clone(), enabled);
+        self.applied_blocker.insert(key.clone());
+        self.net.set_host_allowlisted(&key, !enabled);
+        let global_default = self.cfg.config.blocker.enabled;
+        let override_value = if enabled == global_default {
+            None
+        } else {
+            Some(enabled)
+        };
+        self.persist_site_blocker(&key, override_value);
+    }
+
+    /// Toggle JavaScript for `host`. Persists the site override and reloads the
+    /// current page when the host matches (emitted events are buffered and
+    /// returned by the next `handle_command` / `tick` or
+    /// [`PageEngine::take_pending_events`]).
+    pub fn set_host_js_enabled(&mut self, host: &str, enabled: bool) {
+        let key = normalize_host(host);
+        self.site_js.insert(key.clone(), enabled);
+        let global_default = matches!(self.cfg.config.javascript.mode, JsMode::Enabled);
+        let override_value = if enabled == global_default {
+            None
+        } else {
+            Some(enabled)
+        };
+        self.persist_site_js(&key, override_value);
+        if self.current_host() == key && self.url.scheme() != "about" {
+            let events = self.reload(false);
+            self.pending_events.extend(events);
+        }
+    }
+
+    /// Whether JavaScript should run for `host` under the configured mode and
+    /// per-site override (in-memory map first, then storage).
+    pub fn js_enabled_for_host(&self, host: &str) -> bool {
+        let key = normalize_host(host);
+        let override_value = if let Some(value) = self.site_js.get(&key) {
+            Some(*value)
+        } else {
+            self.storage_site_js(&key)
+        };
+        match self.cfg.config.javascript.mode {
+            JsMode::Disabled => false,
+            JsMode::Enabled => override_value != Some(false),
+            JsMode::Allowlist => override_value == Some(true),
+        }
+    }
+
+    fn storage_site_js(&self, host: &str) -> Option<bool> {
+        let storage = self.storage.as_ref()?;
+        let guard = storage.lock().unwrap_or_else(|poison| poison.into_inner());
+        let settings = guard.site_settings(host).ok().flatten()?;
+        settings.js_enabled
+    }
+
+    fn storage_site_blocker(&self, host: &str) -> Option<bool> {
+        let storage = self.storage.as_ref()?;
+        let guard = storage.lock().unwrap_or_else(|poison| poison.into_inner());
+        let settings = guard.site_settings(host).ok().flatten()?;
+        settings.blocker_enabled
+    }
+
+    fn js_allowed_for_url(&self, url: &Url) -> bool {
+        if url.scheme() == "about" {
+            return false;
+        }
+        let host = url.host_str().unwrap_or("");
+        self.js_enabled_for_host(host)
+    }
+
+    fn sync_blocker_override(&mut self, host: &str) {
+        let key = normalize_host(host);
+        if key.is_empty() {
+            return;
+        }
+        let value = self
+            .site_blocker
+            .get(&key)
+            .copied()
+            .or_else(|| self.storage_site_blocker(&key));
+        match value {
+            Some(enabled) => {
+                self.net.set_host_allowlisted(&key, !enabled);
+                self.applied_blocker.insert(key);
+            }
+            None => {
+                if self.applied_blocker.remove(&key) {
+                    self.net.set_host_allowlisted(&key, false);
+                }
+            }
+        }
+    }
+
+    fn history_event(&self) -> EngineToUi {
+        EngineToUi::HistoryStateChanged {
+            tab_id: self.tab_id,
+            can_go_back: !self.history.is_empty() && self.history_index > 0,
+            can_go_forward: !self.history.is_empty() && self.history_index + 1 < self.history.len(),
+        }
+    }
+
+    fn go_history(&mut self, delta: i32) -> Vec<EngineToUi> {
+        if self.history.is_empty() {
+            return Vec::new();
+        }
+        let current = self.history_index as i64;
+        let target = current + i64::from(delta);
+        if target < 0 || target >= self.history.len() as i64 {
+            return Vec::new();
+        }
+        self.update_history_scroll();
+        let index = target as usize;
+        let entry = self.history[index].clone();
+        self.navigate_internal(
+            entry.url.clone(),
+            None,
+            false,
+            None,
+            LoadMode::History {
+                index,
+                scroll: Point::new(entry.scroll_x, entry.scroll_y),
+            },
+        )
+    }
+
+    pub(crate) fn go_back(&mut self) -> Vec<EngineToUi> {
+        self.go_history(-1)
+    }
+
+    pub(crate) fn go_forward(&mut self) -> Vec<EngineToUi> {
+        self.go_history(1)
+    }
+
+    pub(crate) fn process_nav_requests(&mut self, requests: Vec<NavRequest>) -> Vec<EngineToUi> {
+        let mut events = Vec::new();
+        for request in requests {
+            let mut produced = match request {
+                NavRequest::Navigate(url) => self.navigate(url, None),
+                NavRequest::Back => self.go_back(),
+                NavRequest::Forward => self.go_forward(),
+                NavRequest::PushState(url) => self.apply_state_url(url, true),
+                NavRequest::ReplaceState(url) => self.apply_state_url(url, false),
+            };
+            events.append(&mut produced);
+        }
+        events
+    }
+
+    fn apply_state_url(&mut self, url: Url, push: bool) -> Vec<EngineToUi> {
+        self.url = url.clone();
+        if !self.has_base_element {
+            self.base_url = url.clone();
+        }
+        if push {
+            if self.history.is_empty() {
+                self.history.push(SessionHistoryEntry::new(
+                    url,
+                    self.title.clone(),
+                    self.scroll.x,
+                    self.scroll.y,
+                ));
+                self.history_index = 0;
+            } else {
+                let keep = (self.history_index + 1).min(self.history.len());
+                self.history.truncate(keep);
+                self.history.push(SessionHistoryEntry::new(
+                    url,
+                    self.title.clone(),
+                    self.scroll.x,
+                    self.scroll.y,
+                ));
+                self.history_index = self.history.len().saturating_sub(1);
+            }
+        } else if !self.history.is_empty() {
+            if let Some(entry) = self.history.get_mut(self.history_index) {
+                entry.url = url;
+                entry.title = self.title.clone();
+            }
+        } else {
+            self.history.push(SessionHistoryEntry::new(
+                url,
+                self.title.clone(),
+                self.scroll.x,
+                self.scroll.y,
+            ));
+            self.history_index = 0;
+        }
+        vec![self.history_event()]
+    }
+
+    /// Main synchronous navigation pipeline.
+    pub(crate) fn navigate_internal(
+        &mut self,
+        url: Url,
+        referrer: Option<Url>,
+        bypass_cache: bool,
+        post: Option<PostRequest>,
+        mode: LoadMode,
+    ) -> Vec<EngineToUi> {
+        if let Some(old) = self.cancellation.take() {
+            old.cancel();
+        }
+        let token = CancellationToken::new();
+        self.cancellation = Some(token.clone());
+        self.loading = true;
+        self.suspended = false;
+        self.blocked_count = 0;
+
+        let mut events = Vec::new();
+        events.push(EngineToUi::LoadStarted {
+            tab_id: self.tab_id,
+            url: url.clone(),
+        });
+        events.push(EngineToUi::LoadProgress {
+            tab_id: self.tab_id,
+            progress: 0.05,
+        });
+
+        if let Some(referrer) = &referrer {
+            if matches!(referrer.scheme(), "http" | "https")
+                && matches!(url.scheme(), "file" | "about")
+            {
+                self.show_error_page(
+                    "Error",
+                    "Navigation from a web page to a local or internal page was blocked.",
+                    &url,
+                    LoadError::Security(
+                        "web content may not navigate to file: or about: URLs".to_string(),
+                    ),
+                    &mut events,
+                );
+                return events;
+            }
+        }
+
+        // A new document drops the old JS runtime and per-load state.
+        self.js = None;
+        self.js_enabled = false;
+        self.js_disabled_for_load = false;
+        self.timer_origin = None;
+        self.pending_js_nav.clear();
+        self.pending_js_title = None;
+
+        let host = normalize_host(url.host_str().unwrap_or(""));
+        self.sync_blocker_override(&host);
+
+        let about_stats = Some(self.memory_stats());
+        let response = if url.scheme() == "about" {
+            let context = AboutContext {
+                config: Some(self.cfg.config.clone()),
+                stats: about_stats,
+                rss_bytes: None,
+                cache_stats: Some(self.net.cache_stats()),
+                suffix: None,
+            };
+            about_page(&url, &context)
+                .ok_or_else(|| NetError::InvalidUrl(format!("unsupported about page: {url}")))
+        } else if let Some(post) = post {
+            let mut request = FetchRequest::post(url.clone(), post.body, &post.content_type)
+                .with_resource_type(ResourceType::Document)
+                .with_bypass_cache(bypass_cache)
+                .with_upgrade_https(false)
+                .with_cancellation(token.clone());
+            if let Some(referrer) = referrer {
+                request = request.with_referrer(referrer);
+            }
+            self.net.fetch_blocking(request)
+        } else {
+            let mut request = FetchRequest::document(url.clone())
+                .with_bypass_cache(bypass_cache)
+                .with_cancellation(token.clone());
+            if let Some(referrer) = referrer {
+                request = request.with_referrer(referrer);
+            }
+            self.net.fetch_blocking(request)
+        };
+
+        let response = match response {
+            Ok(response) => response,
+            Err(NetError::Cancelled) => {
+                self.loading = false;
+                return events;
+            }
+            Err(NetError::Blocked { .. }) => {
+                self.blocked_count = self.blocked_count.saturating_add(1);
+                self.show_error_page(
+                    "Blocked",
+                    "This page was blocked by the content blocker.",
+                    &url,
+                    LoadError::Blocked,
+                    &mut events,
+                );
+                return events;
+            }
+            Err(error) => {
+                let load_error: LoadError = error.clone().into();
+                let message = error.to_string();
+                self.show_error_page("Error", &message, &url, load_error, &mut events);
+                return events;
+            }
+        };
+
+        if response.body.len() > self.cfg.max_html_bytes {
+            self.show_error_page(
+                "Error",
+                "The document exceeded the maximum allowed size.",
+                &url,
+                LoadError::TooLarge,
+                &mut events,
+            );
+            return events;
+        }
+
+        let final_url = response.url.clone();
+        let security = security_for_url(&final_url, response.https_fallback);
+        events.push(EngineToUi::LoadProgress {
+            tab_id: self.tab_id,
+            progress: 0.25,
+        });
+
+        // Reset the per-document state.
+        self.url = final_url.clone();
+        self.base_url = final_url.clone();
+        self.has_base_element = false;
+        self.security = security;
+        self.favicon_png = None;
+        self.csp = response
+            .header("content-security-policy")
+            .and_then(browser_net::CspPolicy::parse_header);
+        self.images.clear();
+        self.next_image_id = 1;
+        self.external_css.clear();
+        self.blocker_css.clear();
+        self.scroll = Point::ZERO;
+        self.hover_chain.clear();
+        self.hover_url = None;
+        self.cursor = browser_common::CursorIcon::Default;
+        self.focused = None;
+        self.pressed = None;
+        self.find_query.clear();
+        self.find_case_sensitive = false;
+        self.find_matches.clear();
+        self.find_current = None;
+
+        let js_allowed = self.js_allowed_for_url(&final_url);
+        self.js_enabled = js_allowed;
+        self.js_disabled_for_load = false;
+
+        let html = decode_html_bytes(&response.body, response.charset.as_deref());
+        let parsed = parse_document_with_options(
+            &html,
+            &ParseOptions {
+                scripting_enabled: js_allowed,
+                ..ParseOptions::default()
+            },
+        );
+        self.dom = parsed.dom;
+        self.resolve_base_url();
+        forms::ensure_form_states(&mut self.dom);
+
+        let mut parsed_title = extract_title(&self.dom);
+
+        // Cosmetic blocker CSS + author stylesheets.
+        let media = self.media_context();
+        if self.cfg.config.blocker.enabled && self.cfg.config.blocker.cosmetic_filtering {
+            let host = final_url.host_str().unwrap_or("");
+            if !host.is_empty() && !self.net.is_host_allowlisted(host) {
+                self.blocker_css = self.net.cosmetic_css_for(host);
+            }
+        }
+        self.load_document_stylesheets(&final_url, &token, &media);
+
+        // JavaScript runtime + inline/external scripts.
+        if js_allowed && !self.js_disabled_for_load {
+            let limits = JsLimits {
+                max_heap_bytes: crate::config::mib(self.cfg.config.javascript.max_heap_mb),
+                max_execution_ms: self.cfg.config.javascript.max_execution_ms,
+                max_call_stack_depth: MAX_JS_DEPTH,
+            };
+            match browser_js::create_engine(limits) {
+                Ok(engine) => {
+                    self.js = Some(engine);
+                    self.timer_origin = Some(unix_now_ms());
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "failed to create JavaScript engine; running without JS");
+                    self.js = None;
+                    self.js_disabled_for_load = true;
+                }
+            }
+        }
+        self.run_document_scripts(&final_url, &token);
+        if let Some(script_title) = self.pending_js_title.take() {
+            parsed_title = script_title;
+        }
+        let script_navs = std::mem::take(&mut self.pending_js_nav);
+        self.pending_js_nav.clear();
+        self.pending_js_title = None;
+
+        forms::ensure_form_states(&mut self.dom);
+
+        // Subresources: images and favicon.
+        self.load_document_images(&final_url, &token);
+        let favicon = self.load_favicon(&final_url, &token);
+
+        // Style resolution, layout, paint.
+        self.rebuild_styles();
+        self.rebuild_layout();
+        self.rebuild_display_list();
+
+        self.title = parsed_title;
+
+        // Session history and scroll restoration.
+        let target_scroll = match &mode {
+            LoadMode::Normal => {
+                if self.history.is_empty() {
+                    self.history.push(SessionHistoryEntry::new(
+                        final_url.clone(),
+                        self.title.clone(),
+                        0.0,
+                        0.0,
+                    ));
+                    self.history_index = 0;
+                } else {
+                    let keep = (self.history_index + 1).min(self.history.len());
+                    self.history.truncate(keep);
+                    self.history.push(SessionHistoryEntry::new(
+                        final_url.clone(),
+                        self.title.clone(),
+                        0.0,
+                        0.0,
+                    ));
+                    self.history_index = self.history.len().saturating_sub(1);
+                }
+                Point::ZERO
+            }
+            LoadMode::Reload => {
+                if self.history.is_empty() {
+                    self.history.push(SessionHistoryEntry::new(
+                        final_url.clone(),
+                        self.title.clone(),
+                        0.0,
+                        0.0,
+                    ));
+                    self.history_index = 0;
+                } else if let Some(entry) = self.history.get_mut(self.history_index) {
+                    entry.url = final_url.clone();
+                    entry.title = self.title.clone();
+                    entry.scroll_x = 0.0;
+                    entry.scroll_y = 0.0;
+                }
+                Point::ZERO
+            }
+            LoadMode::History { index, scroll } => {
+                let bounded = (*index).min(self.history.len().saturating_sub(1));
+                self.history_index = bounded;
+                if let Some(entry) = self.history.get_mut(bounded) {
+                    entry.url = final_url.clone();
+                    entry.title = self.title.clone();
+                }
+                *scroll
+            }
+            LoadMode::Restore => Point::ZERO,
+        };
+        self.scroll = target_scroll;
+        self.clamp_scroll();
+        self.rebuild_display_list();
+
+        let frame = self.paint_frame();
+        self.loading = false;
+        self.last_built_generation = self.dom.generation();
+        self.record_visit(&final_url, &self.title);
+
+        events.push(EngineToUi::TitleChanged {
+            tab_id: self.tab_id,
+            title: self.title.clone(),
+        });
+        if let Some((rgba, width, height)) = favicon {
+            events.push(EngineToUi::FaviconChanged {
+                tab_id: self.tab_id,
+                rgba,
+                width,
+                height,
+            });
+        }
+        self.blocked_event_if_changed(&mut events);
+        events.push(EngineToUi::LoadProgress {
+            tab_id: self.tab_id,
+            progress: 1.0,
+        });
+        events.push(EngineToUi::LoadFinished {
+            tab_id: self.tab_id,
+            final_url: final_url.clone(),
+            security,
+        });
+        if !matches!(mode, LoadMode::Restore) {
+            events.push(self.history_event());
+        }
+        events.push(self.memory_event());
+        events.push(EngineToUi::FrameReady {
+            tab_id: self.tab_id,
+            frame,
+        });
+
+        if !script_navs.is_empty() {
+            let mut extra = self.process_nav_requests(script_navs);
+            events.append(&mut extra);
+        }
+        events
+    }
+
+    fn resolve_base_url(&mut self) {
+        for node in self.dom.descendants(NodeId::ROOT) {
+            if self
+                .dom
+                .tag_name(node)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("base"))
+            {
+                if let Some(href) = self.dom.get_attribute(node, "href") {
+                    let href = href.trim();
+                    if !href.is_empty() {
+                        if let Ok(base) = self.base_url.join(href) {
+                            self.base_url = base;
+                            self.has_base_element = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn load_document_stylesheets(
+        &mut self,
+        doc_url: &Url,
+        token: &CancellationToken,
+        media: &MediaContext,
+    ) {
+        let link_nodes: Vec<NodeId> = self
+            .dom
+            .descendants(NodeId::ROOT)
+            .into_iter()
+            .filter(|node| {
+                self.dom
+                    .tag_name(*node)
+                    .is_some_and(|tag| tag.eq_ignore_ascii_case("link"))
+            })
+            .collect();
+        let mut visited = rustc_hash::FxHashSet::default();
+        let mut total_bytes = 0usize;
+        for node in link_nodes {
+            let rel = self
+                .dom
+                .get_attribute(node, "rel")
+                .unwrap_or("")
+                .to_string();
+            if !rel
+                .split_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+            {
+                continue;
+            }
+            if let Some(media_attr) = self.dom.get_attribute(node, "media") {
+                if !media_attr_matches(media_attr, media) {
+                    continue;
+                }
+            }
+            let Some(href) = self
+                .dom
+                .get_attribute(node, "href")
+                .map(str::trim)
+                .filter(|href| !href.is_empty())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let Some(abs) = resolve_url(&self.base_url, &href) else {
+                continue;
+            };
+            if let Some(csp) = &self.csp {
+                if !csp.allows(ResourceType::Stylesheet, &abs, doc_url) {
+                    continue;
+                }
+            }
+            if let Some(css) = self.load_stylesheet_recursive(
+                abs,
+                0,
+                &mut visited,
+                &mut total_bytes,
+                token,
+                doc_url,
+            ) {
+                if !css.trim().is_empty() {
+                    self.external_css.push((css, Origin::Author));
+                }
+            }
+        }
+    }
+
+    fn load_stylesheet_recursive(
+        &mut self,
+        url: Url,
+        depth: usize,
+        visited: &mut rustc_hash::FxHashSet<String>,
+        total_bytes: &mut usize,
+        token: &CancellationToken,
+        doc_url: &Url,
+    ) -> Option<String> {
+        if depth > MAX_IMPORT_DEPTH {
+            return None;
+        }
+        if !visited.insert(url.as_str().to_string()) {
+            return None;
+        }
+        if let Some(csp) = &self.csp {
+            if !csp.allows(ResourceType::Stylesheet, &url, doc_url) {
+                return None;
+            }
+        }
+        let request = FetchRequest::document(url.clone())
+            .with_resource_type(ResourceType::Stylesheet)
+            .with_source_url(doc_url.clone())
+            .with_cancellation(token.clone());
+        let response = match self.net.fetch_blocking(request) {
+            Ok(response) => response,
+            Err(NetError::Blocked { .. }) => {
+                self.blocked_count = self.blocked_count.saturating_add(1);
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let css = decode_text_bytes(&response.body, response.charset.as_deref());
+        if css.len() > MAX_STYLESHEET_BYTES.saturating_sub(*total_bytes) {
+            return None;
+        }
+        *total_bytes = total_bytes.saturating_add(css.len());
+        let sheet = browser_css::parse_stylesheet(&css, Origin::Author);
+        let imports: Vec<(String, Option<browser_css::MediaQuery>)> = sheet.imports().to_vec();
+        let mut out = String::new();
+        for (import_url, media_query) in imports {
+            let Some(abs) = resolve_url(&url, &import_url) else {
+                continue;
+            };
+            let Some(imported) = self.load_stylesheet_recursive(
+                abs,
+                depth + 1,
+                visited,
+                total_bytes,
+                token,
+                doc_url,
+            ) else {
+                continue;
+            };
+            if imported.trim().is_empty() {
+                continue;
+            }
+            match media_query {
+                Some(query) => {
+                    out.push_str("@media ");
+                    out.push_str(&media_query_to_css(&query));
+                    out.push_str(" {\n");
+                    out.push_str(&imported);
+                    out.push_str("\n}\n");
+                }
+                None => {
+                    out.push_str(&imported);
+                    out.push('\n');
+                }
+            }
+        }
+        out.push_str(&css);
+        Some(out)
+    }
+
+    fn load_document_images(&mut self, doc_url: &Url, token: &CancellationToken) {
+        let nodes: Vec<NodeId> = self
+            .dom
+            .descendants(NodeId::ROOT)
+            .into_iter()
+            .filter(|node| {
+                self.dom.tag_name(*node).is_some_and(|tag| {
+                    tag.eq_ignore_ascii_case("img")
+                        || (tag.eq_ignore_ascii_case("input")
+                            && self
+                                .dom
+                                .get_attribute(*node, "type")
+                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("image")))
+                })
+            })
+            .collect();
+        let mut count = 0usize;
+        for node in nodes {
+            if count >= MAX_IMAGES {
+                break;
+            }
+            let src = self
+                .dom
+                .get_attribute(node, "src")
+                .map(str::trim)
+                .filter(|src| !src.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    self.dom
+                        .get_attribute(node, "srcset")
+                        .and_then(first_srcset_url)
+                });
+            let Some(src) = src else {
+                continue;
+            };
+            if src.to_ascii_lowercase().starts_with("javascript:") {
+                continue;
+            }
+            let Some(abs) = resolve_url(&self.base_url, &src) else {
+                continue;
+            };
+            if let Some(csp) = &self.csp {
+                if !csp.allows(ResourceType::Image, &abs, doc_url) {
+                    continue;
+                }
+            }
+            count += 1;
+            let request = FetchRequest::document(abs.clone())
+                .with_resource_type(ResourceType::Image)
+                .with_source_url(doc_url.clone())
+                .with_cancellation(token.clone());
+            match self.net.fetch_blocking(request) {
+                Ok(response) => {
+                    let mime = response.mime().to_ascii_lowercase();
+                    let is_svg =
+                        mime.contains("svg") || abs.path().to_ascii_lowercase().ends_with(".svg");
+                    let decoded = if is_svg {
+                        browser_gfx::decode_svg(&response.body, Some(4096), Some(4096))
+                    } else {
+                        browser_gfx::decode_image(&response.body)
+                    };
+                    if let Ok(image) = decoded {
+                        let id = browser_common::ImageId(self.next_image_id.max(1));
+                        self.next_image_id = id.0.wrapping_add(1).max(1);
+                        let size = Size::new(image.width as f32, image.height as f32);
+                        self.rasterizer.insert_image(id, image);
+                        self.images.insert(node, (id, size));
+                    }
+                }
+                Err(NetError::Blocked { .. }) => {
+                    self.blocked_count = self.blocked_count.saturating_add(1);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn load_favicon(
+        &mut self,
+        doc_url: &Url,
+        token: &CancellationToken,
+    ) -> Option<(Vec<u8>, u32, u32)> {
+        let candidates: Vec<NodeId> = self
+            .dom
+            .descendants(NodeId::ROOT)
+            .into_iter()
+            .filter(|node| {
+                self.dom
+                    .tag_name(*node)
+                    .is_some_and(|tag| tag.eq_ignore_ascii_case("link"))
+            })
+            .collect();
+        for node in candidates {
+            let rel = self
+                .dom
+                .get_attribute(node, "rel")
+                .unwrap_or("")
+                .to_string();
+            if !rel
+                .split_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("icon"))
+            {
+                continue;
+            }
+            let Some(href) = self
+                .dom
+                .get_attribute(node, "href")
+                .map(str::trim)
+                .filter(|href| !href.is_empty())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let Some(abs) = resolve_url(&self.base_url, &href) else {
+                continue;
+            };
+            if let Some(csp) = &self.csp {
+                if !csp.allows(ResourceType::Image, &abs, doc_url) {
+                    continue;
+                }
+            }
+            let request = FetchRequest::document(abs.clone())
+                .with_resource_type(ResourceType::Image)
+                .with_source_url(doc_url.clone())
+                .with_cancellation(token.clone());
+            match self.net.fetch_blocking(request) {
+                Ok(response) => {
+                    let mime = response.mime().to_ascii_lowercase();
+                    let is_svg =
+                        mime.contains("svg") || abs.path().to_ascii_lowercase().ends_with(".svg");
+                    let decoded = if is_svg {
+                        browser_gfx::decode_svg(&response.body, Some(512), Some(512))
+                    } else {
+                        browser_gfx::decode_image(&response.body)
+                    };
+                    if let Ok(image) = decoded {
+                        return Some((image.pixels, image.width, image.height));
+                    }
+                }
+                Err(NetError::Blocked { .. }) => {
+                    self.blocked_count = self.blocked_count.saturating_add(1);
+                }
+                Err(_) => {}
+            }
+            break;
+        }
+        None
+    }
+
+    // ------------------------------------------------------------------
+    // Internal error / crash pages
+    // ------------------------------------------------------------------
+
+    pub(crate) fn show_error_page(
+        &mut self,
+        title: &str,
+        message: &str,
+        url: &Url,
+        error: LoadError,
+        events: &mut Vec<EngineToUi>,
+    ) {
+        self.js = None;
+        self.js_enabled = false;
+        self.js_disabled_for_load = false;
+        self.loading = false;
+        self.url = url.clone();
+        self.base_url = url.clone();
+        self.has_base_element = false;
+        self.security = SecurityState::Internal;
+        self.csp = None;
+        self.external_css.clear();
+        self.blocker_css.clear();
+        self.images.clear();
+        self.next_image_id = 1;
+        self.title = title.to_string();
+        self.favicon_png = None;
+        self.scroll = Point::ZERO;
+        self.hover_chain.clear();
+        self.hover_url = None;
+        self.cursor = browser_common::CursorIcon::Default;
+        self.focused = None;
+        self.pressed = None;
+        self.find_query.clear();
+        self.find_case_sensitive = false;
+        self.find_matches.clear();
+        self.find_current = None;
+
+        let html = error_html(title, message, url);
+        let parsed = parse_document_with_options(&html, &ParseOptions::default());
+        self.dom = parsed.dom;
+        forms::ensure_form_states(&mut self.dom);
+        self.rebuild_styles();
+        self.rebuild_layout();
+        self.rebuild_display_list();
+        let frame = self.paint_frame();
+        self.last_built_generation = self.dom.generation();
+
+        events.push(EngineToUi::TitleChanged {
+            tab_id: self.tab_id,
+            title: self.title.clone(),
+        });
+        self.blocked_event_if_changed(events);
+        events.push(EngineToUi::LoadFailed {
+            tab_id: self.tab_id,
+            url: url.clone(),
+            error,
+        });
+        events.push(self.memory_event());
+        events.push(EngineToUi::FrameReady {
+            tab_id: self.tab_id,
+            frame,
+        });
+    }
+
+    /// Render the tab crash fallback page after a caught panic in the worker.
+    pub(crate) fn crash_page(&mut self, url: &Url, message: &str) -> Vec<EngineToUi> {
+        let mut events = Vec::new();
+        self.show_error_page(
+            "Tab crashed",
+            message,
+            url,
+            LoadError::Other("tab crashed".to_string()),
+            &mut events,
+        );
+        events
+    }
+
+    // ------------------------------------------------------------------
+    // JavaScript integration
+    // ------------------------------------------------------------------
+
+    pub(crate) fn with_js_host<R>(
+        &mut self,
+        f: impl FnOnce(&mut dyn JsEngine, &mut JsHost<'_>) -> R,
+    ) -> Option<R> {
+        let key = local_storage_key(&self.url);
+        let js = self.js.as_mut()?;
+        let storage_map = self.local_storage.entry(key).or_default();
+        let mut host = JsHost {
+            dom: &mut self.dom,
+            net: self.net.clone(),
+            current_url: self.url.clone(),
+            nav_requests: Vec::new(),
+            title: None,
+            active: self.focused,
+            local_storage: storage_map,
+            csp: self.csp.clone(),
+            cancellation: self.cancellation.clone(),
+        };
+        let result = f(js.as_mut(), &mut host);
+        let navs = std::mem::take(&mut host.nav_requests);
+        let title = host.title.take();
+        self.pending_js_nav.extend(navs);
+        if title.is_some() {
+            self.pending_js_title = title;
+        }
+        Some(result)
+    }
+
+    pub(crate) fn note_js_error(&mut self, error: JsError) {
+        tracing::warn!(%error, "JavaScript error");
+        if matches!(error, JsError::Timeout | JsError::OutOfMemory) {
+            self.js_disabled_for_load = true;
+            self.js = None;
+        }
+    }
+
+    fn run_document_scripts(&mut self, final_url: &Url, token: &CancellationToken) {
+        if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
+            return;
+        }
+        let script_nodes: Vec<NodeId> = self
+            .dom
+            .descendants(NodeId::ROOT)
+            .into_iter()
+            .filter(|node| {
+                self.dom
+                    .tag_name(*node)
+                    .is_some_and(|tag| tag.eq_ignore_ascii_case("script"))
+            })
+            .collect();
+        for (index, node) in script_nodes.into_iter().enumerate() {
+            if self.js_disabled_for_load || self.js.is_none() {
+                break;
+            }
+            let script_type = self
+                .dom
+                .get_attribute(node, "type")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if !script_type.is_empty()
+                && !matches!(
+                    script_type.as_str(),
+                    "text/javascript"
+                        | "application/javascript"
+                        | "text/ecmascript"
+                        | "application/ecmascript"
+                        | "module"
+                        | "application/x-javascript"
+                        | "text/js"
+                )
+            {
+                continue;
+            }
+            let src = self
+                .dom
+                .get_attribute(node, "src")
+                .map(str::trim)
+                .filter(|src| !src.is_empty())
+                .map(str::to_string);
+            let (source, filename) = if let Some(src) = src {
+                let Some(abs) = resolve_url(&self.base_url, &src) else {
+                    continue;
+                };
+                if let Some(csp) = &self.csp {
+                    if !csp.allows(ResourceType::Script, &abs, final_url) {
+                        continue;
+                    }
+                }
+                let request = FetchRequest::document(abs.clone())
+                    .with_resource_type(ResourceType::Script)
+                    .with_source_url(final_url.clone())
+                    .with_cancellation(token.clone());
+                match self.net.fetch_blocking(request) {
+                    Ok(response) => (
+                        decode_text_bytes(&response.body, response.charset.as_deref()),
+                        abs.to_string(),
+                    ),
+                    Err(NetError::Blocked { .. }) => {
+                        self.blocked_count = self.blocked_count.saturating_add(1);
+                        continue;
+                    }
+                    Err(_) => continue,
+                }
+            } else {
+                if let Some(csp) = &self.csp {
+                    if !csp.allows_inline_script() {
+                        continue;
+                    }
+                }
+                let text = self.dom.text_content(node);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                (text, format!("{final_url}#inline-{index}"))
+            };
+            let result = self.with_js_host(|js, host| js.eval_script(&source, &filename, host));
+            match result {
+                Some(Ok(())) => {}
+                Some(Err(error)) => {
+                    self.note_js_error(error);
+                }
+                None => break,
+            }
+        }
+        if self.js.is_some() && !self.js_disabled_for_load {
+            let micro = self.with_js_host(|js, host| js.run_microtasks(host));
+            if let Some(Err(error)) = micro {
+                self.note_js_error(error);
+            }
+        }
+    }
+
+    /// Apply side effects queued by the JS host (document.title, navigations
+    /// and history changes). Returns `true` when a navigation/history action
+    /// ran (new page events were appended).
+    pub(crate) fn process_js_side_effects(&mut self, events: &mut Vec<EngineToUi>) -> bool {
+        if let Some(title) = self.pending_js_title.take() {
+            if title != self.title {
+                self.title = title.clone();
+                events.push(EngineToUi::TitleChanged {
+                    tab_id: self.tab_id,
+                    title,
+                });
+                if !self.history.is_empty() {
+                    if let Some(entry) = self.history.get_mut(self.history_index) {
+                        entry.title = self.title.clone();
+                    }
+                }
+            }
+        }
+        let navs = std::mem::take(&mut self.pending_js_nav);
+        if navs.is_empty() {
+            return false;
+        }
+        let mut produced = self.process_nav_requests(navs);
+        events.append(&mut produced);
+        true
+    }
+
+    /// Dispatch a DOM event into JavaScript if the runtime is active. Returns
+    /// `(default_prevented, events)`.
+    pub(crate) fn dispatch_js_event(
+        &mut self,
+        target: NodeId,
+        event: &DomEvent,
+    ) -> (bool, Vec<EngineToUi>) {
+        if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
+            return (false, Vec::new());
+        }
+        let result = self.with_js_host(|js, host| js.dispatch_event(target, event, host));
+        let prevented = match result {
+            Some(Ok(prevented)) => prevented,
+            Some(Err(error)) => {
+                self.note_js_error(error);
+                false
+            }
+            None => false,
+        };
+        let mut events = Vec::new();
+        self.process_js_side_effects(&mut events);
+        (prevented, events)
+    }
+
+    /// Run microtasks and due timers for `now_ms` (Unix epoch milliseconds).
+    pub(crate) fn run_tick_js(&mut self, now_ms: u64) {
+        if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
+            return;
+        }
+        let origin = match self.timer_origin {
+            Some(origin) if now_ms >= origin => origin,
+            _ => {
+                self.timer_origin = Some(now_ms);
+                now_ms
+            }
+        };
+        let relative = now_ms.saturating_sub(origin);
+        let micro = self.with_js_host(|js, host| js.run_microtasks(host));
+        if let Some(Err(error)) = micro {
+            self.note_js_error(error);
+        }
+        if self.js.is_some() && !self.js_disabled_for_load {
+            let timers = self.with_js_host(|js, host| js.run_due_timers(relative, host));
+            if let Some(Err(error)) = timers {
+                self.note_js_error(error);
+            }
+        }
+    }
+}
+
+fn resolve_url(base: &Url, raw: &str) -> Option<Url> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(abs) = Url::parse(raw) {
+        return Some(abs);
+    }
+    base.join(raw).ok()
+}
+
+fn first_srcset_url(srcset: &str) -> Option<String> {
+    let first = srcset.split(',').next()?.trim();
+    let url = first.split_whitespace().next()?.trim();
+    if url.is_empty() {
+        None
+    } else {
+        Some(url.to_string())
+    }
+}
+
+fn media_attr_matches(media_attr: &str, media: &MediaContext) -> bool {
+    let tokens = browser_css::tokenize(media_attr);
+    match browser_css::parse_media_query_list(&tokens) {
+        Some(query) => query.matches(media),
+        None => true,
+    }
+}
+
+fn extract_title(dom: &DomTree) -> String {
+    for node in dom.descendants(NodeId::ROOT) {
+        if dom
+            .tag_name(node)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("title"))
+        {
+            let text = dom.text_content(node);
+            return text.split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+    }
+    String::new()
+}
+
+fn security_for_url(url: &Url, https_fallback: bool) -> SecurityState {
+    match url.scheme() {
+        "https" => SecurityState::Secure,
+        "http" => {
+            let host = url.host_str().unwrap_or("");
+            if is_local_host(host) || is_private_ipv4(host) {
+                SecurityState::Local
+            } else {
+                let _ = https_fallback;
+                SecurityState::Insecure
+            }
+        }
+        "file" => SecurityState::Local,
+        "about" => SecurityState::Internal,
+        "data" => SecurityState::Internal,
+        _ => SecurityState::Insecure,
+    }
+}
+
+fn error_html(title: &str, message: &str, url: &Url) -> String {
+    let title_escaped = escape_html(title);
+    let message_escaped = escape_html(message);
+    let url_escaped = escape_html(url.as_str());
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>{title_escaped}</title>\n<style>\nhtml,body{{margin:0;padding:0;background:#f5f6f8;color:#1f2328;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;}}\nmain{{max-width:44rem;margin:10vh auto 0;padding:1.5rem 2rem;background:#fff;border:1px solid #d0d7de;border-radius:8px;}}\nh1{{font-size:1.4rem;margin:0 0 .75rem;}}\np{{margin:.5rem 0;line-height:1.5;}}\ncode{{display:block;margin-top:1rem;padding:.5rem .75rem;background:#eef1f4;border-radius:4px;font-size:.85rem;word-break:break-all;}}\n</style>\n</head>\n<body>\n<main>\n<h1>{title_escaped}</h1>\n<p>{message_escaped}</p>\n<code>{url_escaped}</code>\n</main>\n</body>\n</html>\n"
+    )
+}

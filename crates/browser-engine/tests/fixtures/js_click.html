@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>JS Click</title>
+</head>
+<body>
+<a id="no" href="second.html" style="display:block;width:120px;height:30px;background-color:#cccccc">No Nav</a>
+<button id="btn" style="display:block;width:100px;height:30px">Button</button>
+<p id="msg">idle</p>
+<p id="out">none</p>
+<script>
+document.getElementById('no').addEventListener('click', function(e) {
+  e.preventDefault();
+  document.getElementById('msg').textContent = 'clicked';
+});
+document.getElementById('btn').addEventListener('click', function() {
+  document.getElementById('out').textContent = 'btn';
+});
+</script>
+</body>
+</html>

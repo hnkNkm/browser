@@ -1,0 +1,364 @@
+#![cfg(feature = "js-engine")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use browser_common::{EngineToUi, KeyEvent, Modifiers, MouseButton, NodeId, TabId, UiToEngine};
+use browser_engine::{EngineConfig, PageEngine};
+use browser_storage::{Config, JsMode};
+use support::{
+    TestResponse, TestServer, fixture_text, has_event, last_frame, make_engine, make_net,
+    node_center,
+};
+
+fn tab() -> TabId {
+    TabId(1)
+}
+
+fn js_config(mode: JsMode, max_execution_ms: u64) -> Config {
+    let mut config = Config::default();
+    config.javascript.mode = mode;
+    config.javascript.max_execution_ms = max_execution_ms;
+    config
+}
+
+fn click_node(engine: &mut PageEngine, node: NodeId) -> Vec<EngineToUi> {
+    let (x, y) = node_center(engine, node);
+    let mut events = engine.handle_command(UiToEngine::PointerDown {
+        tab_id: tab(),
+        x,
+        y,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    events.extend(engine.handle_command(UiToEngine::PointerUp {
+        tab_id: tab(),
+        x,
+        y,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    }));
+    events
+}
+
+fn layout_text(engine: &PageEngine) -> String {
+    engine
+        .layout()
+        .text_fragments()
+        .iter()
+        .filter(|fragment| fragment.visible)
+        .map(|fragment| fragment.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(0))
+        .unwrap_or(0)
+}
+
+fn serve_page(html: String) -> TestServer {
+    TestServer::start(move |request| match request.path() {
+        "/data" => TestResponse::bytes(b"hello-fetch".to_vec(), "text/plain; charset=utf-8"),
+        "/" | "/js" | "/click" | "/timeout" | "/timer" | "/fetch" | "/ls" => {
+            TestResponse::html(html.clone())
+        }
+        _ => TestResponse::not_found(),
+    })
+}
+
+#[test]
+fn js_inline_script_runs_updates_dom_and_title() {
+    let server = serve_page(fixture_text("js_basic.html"));
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let url = server.url("/js");
+    let events = engine.navigate(url, None);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, EngineToUi::LoadFinished { .. }))
+    );
+    let title = has_event(&events, |event| match event {
+        EngineToUi::TitleChanged { title, .. } => Some(title.clone()),
+        _ => None,
+    });
+    assert_eq!(title.as_deref(), Some("Changed"));
+    assert_eq!(engine.title(), "Changed");
+    assert!(engine.js_enabled_for_current());
+    assert!(engine.dump_dom().contains("JS works"));
+    assert!(
+        layout_text(&engine).contains("JS works"),
+        "{}",
+        layout_text(&engine)
+    );
+    let frame = last_frame(&events).unwrap();
+    assert!(frame.is_valid());
+}
+
+#[test]
+fn js_allowlist_blocks_until_site_enabled_and_disabled_mode_blocks() {
+    let server = serve_page(fixture_text("js_basic.html"));
+    let config = js_config(JsMode::Allowlist, 100);
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/js"), None);
+    assert_eq!(engine.title(), "JS Original");
+    assert!(!layout_text(&engine).contains("JS works"));
+    assert!(!engine.js_enabled_for_current());
+
+    engine.set_host_js_enabled("127.0.0.1", true);
+    let pending = engine.take_pending_events();
+    assert!(
+        pending
+            .iter()
+            .any(|e| matches!(e, EngineToUi::LoadFinished { .. }))
+    );
+    assert_eq!(engine.title(), "Changed");
+    assert!(layout_text(&engine).contains("JS works"));
+    assert!(engine.js_enabled_for_current());
+
+    engine.set_host_js_enabled("127.0.0.1", false);
+    let pending = engine.take_pending_events();
+    assert!(
+        pending
+            .iter()
+            .any(|e| matches!(e, EngineToUi::LoadFinished { .. }))
+    );
+    assert_eq!(engine.title(), "JS Original");
+    assert!(!layout_text(&engine).contains("JS works"));
+
+    let mut disabled = make_engine(js_config(JsMode::Disabled, 100));
+    let _ = disabled.navigate(server.url("/js"), None);
+    assert_eq!(disabled.title(), "JS Original");
+    assert!(!layout_text(&disabled).contains("JS works"));
+    assert!(!disabled.js_enabled_for_current());
+}
+
+#[test]
+fn js_timeout_watchdog_stops_infinite_loop() {
+    let server = serve_page(fixture_text("js_timeout.html"));
+    let mut engine = make_engine(js_config(JsMode::Enabled, 50));
+    let started = Instant::now();
+    let events = engine.navigate(server.url("/timeout"), None);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "timeout watchdog took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, EngineToUi::LoadFinished { .. }))
+    );
+    assert_eq!(engine.title(), "Timeout");
+    assert!(layout_text(&engine).contains("alive"));
+    assert!(!engine.js_enabled_for_current());
+    let frame = last_frame(&events).unwrap();
+    assert!(frame.is_valid());
+    // The tab remains usable after a script watchdog abort.
+    let scroll = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 5.0,
+    });
+    assert!(last_frame(&scroll).is_some());
+}
+
+#[test]
+fn js_click_prevent_default_and_dom_mutation() {
+    let server = serve_page(fixture_text("js_click.html"));
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let url = server.url("/click");
+    let _ = engine.navigate(url.clone(), None);
+    let no = engine.dom().get_element_by_id("no").unwrap();
+    let events = click_node(&mut engine, no);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, EngineToUi::LoadStarted { .. }))
+    );
+    assert_eq!(engine.url(), &url);
+    assert!(
+        engine.dump_dom().contains("clicked"),
+        "{}",
+        engine.dump_dom()
+    );
+    assert!(layout_text(&engine).contains("clicked"));
+    assert!(last_frame(&events).is_some());
+
+    let btn = engine.dom().get_element_by_id("btn").unwrap();
+    let events = click_node(&mut engine, btn);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, EngineToUi::LoadStarted { .. }))
+    );
+    assert!(engine.dump_dom().contains("btn"));
+    assert!(layout_text(&engine).contains("btn"));
+    assert!(last_frame(&events).is_some());
+}
+
+#[test]
+fn js_timer_fires_on_tick_and_idle_tick_produces_nothing() {
+    let server = serve_page(fixture_text("js_timer.html"));
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = engine.navigate(server.url("/timer"), None);
+    assert!(layout_text(&engine).contains("no"));
+    let now = now_ms().saturating_add(100);
+    let events = engine.tick(now);
+    assert!(last_frame(&events).is_some(), "events: {events:?}");
+    assert!(
+        layout_text(&engine).contains("fired"),
+        "{}",
+        layout_text(&engine)
+    );
+    let idle = engine.tick(now);
+    assert!(idle.is_empty(), "idle tick produced {idle:?}");
+}
+
+#[test]
+fn js_fetch_same_origin_succeeds_and_cross_origin_is_blocked() {
+    let html = "<!doctype html><title>Fetch</title><p id='out'>none</p><p id='blocked'>no</p><script>\
+fetch('/data').then(function(r) { return r.text(); }).then(function(t) { document.getElementById('out').textContent = t; });\
+fetch('http://example.com/x').then(function() { document.getElementById('blocked').textContent = 'leaked'; }).catch(function() { document.getElementById('blocked').textContent = 'blocked'; });\
+</script>";
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/fetch"), None);
+    assert_eq!(server.requests_for("/data").len(), 1);
+    assert!(
+        engine.dump_dom().contains("hello-fetch"),
+        "{}",
+        engine.dump_dom()
+    );
+    assert!(
+        engine.dump_dom().contains(">blocked<"),
+        "{}",
+        engine.dump_dom()
+    );
+    assert_eq!(
+        server.requests().len(),
+        2,
+        "only /fetch and /data hit the server"
+    );
+}
+
+#[test]
+fn js_local_storage_persists_per_origin_across_reload() {
+    let html = "<!doctype html><title>Storage</title><p id='out'>none</p><script>\
+var n = Number(localStorage.getItem('n') || '0') + 1;\
+localStorage.setItem('n', String(n));\
+document.getElementById('out').textContent = String(n);\
+</script>";
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = engine.navigate(server.url("/ls"), None);
+    let first = layout_text(&engine);
+    assert!(first.contains('1'), "{first}");
+    let events = engine.handle_command(UiToEngine::Reload {
+        tab_id: tab(),
+        bypass_cache: true,
+    });
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, EngineToUi::LoadFinished { .. }))
+    );
+    let second = layout_text(&engine);
+    assert!(second.contains('2'), "{second}");
+}
+
+#[test]
+fn js_push_state_updates_url_and_history() {
+    let html = "<!doctype html><title>Push</title><p id='u'>init</p><script>\
+history.pushState({x: 1}, '', '/pushed');\
+document.getElementById('u').textContent = location.pathname;\
+</script>";
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let base = server.url("/ls");
+    let events = engine.navigate(base.clone(), None);
+    assert_eq!(engine.url(), &server.url("/pushed"));
+    assert!(
+        engine.dump_dom().contains("/pushed"),
+        "{}",
+        engine.dump_dom()
+    );
+    let pushed_history = events.iter().any(|event| {
+        matches!(
+            event,
+            EngineToUi::HistoryStateChanged {
+                can_go_back: true,
+                can_go_forward: false,
+                ..
+            }
+        )
+    });
+    assert!(pushed_history, "events: {events:?}");
+    let _ = base;
+}
+
+#[test]
+fn js_keyboard_and_worker_smoke() {
+    // A JS keydown listener sees keyboard events dispatched by the engine.
+    let html = "<!doctype html><title>Keys</title><p id='k'>none</p><input id='in'><script>\
+document.getElementById('in').addEventListener('keydown', function(e) { document.getElementById('k').textContent = e.key; });\
+</script>";
+    let server = serve_page(html.to_string());
+    let config = js_config(JsMode::Enabled, 100);
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/"), None);
+    let input = engine.dom().get_element_by_id("in").unwrap();
+    let _ = click_node(&mut engine, input);
+    let _ = engine.handle_command(UiToEngine::KeyInput {
+        tab_id: tab(),
+        key: KeyEvent::new("KeyZ", "z", Some("z".into()), Modifiers::NONE),
+    });
+    let _ = engine.handle_command(UiToEngine::TextInput {
+        tab_id: tab(),
+        text: "z".to_string(),
+    });
+    assert!(engine.dump_dom().contains(">z<"), "{}", engine.dump_dom());
+    assert!(
+        engine.dump_dom().contains("id=\"k\">z<"),
+        "{}",
+        engine.dump_dom()
+    );
+}
+
+#[test]
+fn js_worker_runs_scripts_on_worker_thread() {
+    let server = serve_page(fixture_text("js_basic.html"));
+    let config = js_config(JsMode::Enabled, 100);
+    let net = make_net(&config);
+    let engine_cfg = EngineConfig::from_config(config);
+    let worker = browser_engine::TabWorker::spawn(TabId(4), engine_cfg, net, None);
+    worker
+        .commands
+        .send(UiToEngine::Navigate {
+            tab_id: TabId(4),
+            url: server.url("/js"),
+            referrer: None,
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut title = None;
+    let mut finished = false;
+    while Instant::now() < deadline && !(finished && title.as_deref() == Some("Changed")) {
+        match worker.events.recv_timeout(Duration::from_millis(500)) {
+            Ok(EngineToUi::TitleChanged { title: t, .. }) => title = Some(t),
+            Ok(EngineToUi::LoadFinished { .. }) => finished = true,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(finished);
+    assert_eq!(title.as_deref(), Some("Changed"));
+    let _ = worker
+        .commands
+        .send(UiToEngine::CloseTab { tab_id: TabId(4) });
+    worker.shutdown();
+}

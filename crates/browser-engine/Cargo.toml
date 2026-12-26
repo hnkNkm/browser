@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "Per-tab page lifecycle integration: navigation, parse, style, layout, paint, input"
 
+[features]
+default = []
+js-engine = ["browser-js/js-engine"]
+
 [dependencies]
 browser-common.workspace = true
 browser-html.workspace = true
@@ -15,8 +19,16 @@ browser-layout.workspace = true
 browser-gfx.workspace = true
 browser-net.workspace = true
 browser-js.workspace = true
-browser-blocker.workspace = true
 browser-storage.workspace = true
+url.workspace = true
+encoding_rs.workspace = true
+rustc-hash.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+browser-blocker.workspace = true
 
 [lints]
 workspace = true

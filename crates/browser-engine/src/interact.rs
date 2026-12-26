@@ -1,0 +1,1430 @@
+//! Command dispatch, pointer/keyboard/text input, focus, scrolling, zoom,
+//! resize, find-in-page and memory/visibility handling.
+
+use browser_common::{
+    CursorIcon, EngineToUi, KeyEvent, MemoryTrimLevel, Modifiers, MouseButton, NodeId, Point, Rect,
+    Size, UiToEngine,
+};
+use browser_css::Cursor as CssCursor;
+use browser_dom::FormControlState;
+use browser_js::{DomEvent, MouseEventData};
+
+use crate::forms;
+use crate::page::{LoadMode, PageEngine, PostRequest};
+
+fn has_navigation(events: &[EngineToUi]) -> bool {
+    events
+        .iter()
+        .any(|event| matches!(event, EngineToUi::LoadStarted { .. }))
+}
+
+impl PageEngine {
+    /// Single dispatch entry for every UI command.
+    pub fn handle_command(&mut self, cmd: UiToEngine) -> Vec<EngineToUi> {
+        let mut events = std::mem::take(&mut self.pending_events);
+        let mut produced = match cmd {
+            UiToEngine::Navigate { url, referrer, .. } => self.navigate(url, referrer),
+            UiToEngine::Reload { bypass_cache, .. } => self.reload(bypass_cache),
+            UiToEngine::Stop { .. } => {
+                if let Some(token) = self.cancellation.take() {
+                    token.cancel();
+                }
+                self.loading = false;
+                Vec::new()
+            }
+            UiToEngine::GoBack { .. } => self.go_back(),
+            UiToEngine::GoForward { .. } => self.go_forward(),
+            UiToEngine::Resize {
+                width,
+                height,
+                scale_factor,
+                ..
+            } => self.resize(width, height, scale_factor),
+            UiToEngine::Scroll {
+                delta_x, delta_y, ..
+            } => self.scroll_by(delta_x, delta_y),
+            UiToEngine::SetZoom { zoom, .. } => self.set_zoom(zoom),
+            UiToEngine::PointerMove { x, y, .. } => self.pointer_move(x, y),
+            UiToEngine::PointerDown {
+                x,
+                y,
+                button,
+                modifiers,
+                ..
+            } => self.pointer_down(x, y, button, modifiers),
+            UiToEngine::PointerUp {
+                x,
+                y,
+                button,
+                modifiers,
+                ..
+            } => self.pointer_up(x, y, button, modifiers),
+            UiToEngine::KeyInput { key, .. } => self.key_input(key),
+            UiToEngine::TextInput { text, .. } => self.text_input(&text),
+            UiToEngine::FindInPage {
+                query,
+                case_sensitive,
+                ..
+            } => self.find_in_page(&query, case_sensitive),
+            UiToEngine::FindNext { forward, .. } => self.find_next(forward),
+            UiToEngine::ClearFind { .. } => self.clear_find(),
+            UiToEngine::SetVisibility { visible, .. } => self.set_visibility(visible),
+            UiToEngine::TrimMemory { level, .. } => self.trim_memory(level),
+            UiToEngine::SuspendTab { .. } => {
+                let snapshot = self.snapshot();
+                self.clear_for_suspend();
+                vec![EngineToUi::TabSuspended {
+                    tab_id: self.tab_id,
+                    snapshot,
+                }]
+            }
+            UiToEngine::RestoreTab { snapshot, .. } => self.restore_from_snapshot(&snapshot),
+            UiToEngine::CloseTab { .. } => {
+                if let Some(token) = self.cancellation.take() {
+                    token.cancel();
+                }
+                self.js = None;
+                self.loading = false;
+                self.visible = false;
+                self.last_frame = None;
+                Vec::new()
+            }
+        };
+        events.append(&mut produced);
+        events
+    }
+
+    /// Periodic tick driven by the tab worker (~50 ms). Runs JS microtasks and
+    /// due timers, processes queued JavaScript navigations and recomputes
+    /// style/layout/paint when the DOM changed.
+    pub fn tick(&mut self, now_ms: u64) -> Vec<EngineToUi> {
+        let mut events = std::mem::take(&mut self.pending_events);
+        if self.suspended {
+            return events;
+        }
+        if self.js.is_some() && self.js_enabled && !self.js_disabled_for_load {
+            self.run_tick_js(now_ms);
+            let mut side = Vec::new();
+            let navigated = self.process_js_side_effects(&mut side);
+            events.append(&mut side);
+            if navigated {
+                return events;
+            }
+        }
+        if self.dom.generation() != self.last_built_generation {
+            forms::ensure_form_states(&mut self.dom);
+            self.rebuild_styles();
+            self.rebuild_layout();
+            self.rebuild_display_list();
+            let frame = self.paint_frame();
+            events.push(EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            });
+        }
+        events
+    }
+
+    // ------------------------------------------------------------------
+    // Viewport / scroll / zoom / find
+    // ------------------------------------------------------------------
+
+    pub(crate) fn scroll_by(&mut self, delta_x: f32, delta_y: f32) -> Vec<EngineToUi> {
+        if !delta_x.is_finite() || !delta_y.is_finite() {
+            return Vec::new();
+        }
+        let max = self.max_scroll();
+        let x = (self.scroll.x + delta_x).clamp(0.0, max.x);
+        let y = (self.scroll.y + delta_y).clamp(0.0, max.y);
+        self.scroll = Point::new(x, y);
+        self.update_history_scroll();
+        let frame = self.paint_frame();
+        vec![EngineToUi::FrameReady {
+            tab_id: self.tab_id,
+            frame,
+        }]
+    }
+
+    pub(crate) fn scroll_to(&mut self, x: f32, y: f32) {
+        let max = self.max_scroll();
+        let x = if x.is_finite() { x } else { self.scroll.x };
+        let y = if y.is_finite() { y } else { self.scroll.y };
+        self.scroll = Point::new(x.clamp(0.0, max.x), y.clamp(0.0, max.y));
+        self.update_history_scroll();
+    }
+
+    pub(crate) fn resize(&mut self, width: u32, height: u32, scale_factor: f32) -> Vec<EngineToUi> {
+        self.viewport = Size::new(
+            (width.max(1) as f32).min(16_384.0),
+            (height.max(1) as f32).min(16_384.0),
+        );
+        if scale_factor.is_finite() && scale_factor > 0.0 {
+            self.scale_factor = scale_factor.clamp(0.25, 8.0);
+        }
+        let frame = self.relayout_and_paint();
+        vec![
+            EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            },
+            self.memory_event(),
+        ]
+    }
+
+    pub(crate) fn set_zoom(&mut self, zoom: f32) -> Vec<EngineToUi> {
+        if !zoom.is_finite() || zoom <= 0.0 {
+            return Vec::new();
+        }
+        let zoom = zoom.clamp(0.25, 5.0);
+        if (zoom - self.zoom).abs() < f32::EPSILON {
+            return Vec::new();
+        }
+        self.zoom = zoom;
+        let frame = self.relayout_and_paint();
+        vec![
+            EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            },
+            self.memory_event(),
+        ]
+    }
+
+    pub(crate) fn find_counts(&self) -> (usize, usize) {
+        let total = self.find_matches.len();
+        let current = if total == 0 {
+            0
+        } else {
+            self.find_current.map_or(1, |index| index + 1)
+        };
+        (current, total)
+    }
+
+    pub(crate) fn find_in_page(&mut self, query: &str, case_sensitive: bool) -> Vec<EngineToUi> {
+        self.find_query = query.to_string();
+        self.find_case_sensitive = case_sensitive;
+        self.find_current = None;
+        self.refresh_find_matches();
+        self.scroll_current_match_into_view();
+        self.rebuild_display_list();
+        let frame = self.paint_frame();
+        let (current, total) = self.find_counts();
+        vec![
+            EngineToUi::FindResults {
+                tab_id: self.tab_id,
+                current,
+                total,
+            },
+            EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            },
+        ]
+    }
+
+    pub(crate) fn find_next(&mut self, forward: bool) -> Vec<EngineToUi> {
+        if self.find_matches.is_empty() {
+            return Vec::new();
+        }
+        let len = self.find_matches.len();
+        let current = self.find_current.unwrap_or(0);
+        let next = if forward {
+            (current + 1) % len
+        } else {
+            (current + len - 1) % len
+        };
+        self.find_current = Some(next);
+        self.scroll_current_match_into_view();
+        self.rebuild_display_list();
+        let frame = self.paint_frame();
+        let (current, total) = self.find_counts();
+        vec![
+            EngineToUi::FindResults {
+                tab_id: self.tab_id,
+                current,
+                total,
+            },
+            EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            },
+        ]
+    }
+
+    pub(crate) fn clear_find(&mut self) -> Vec<EngineToUi> {
+        self.find_query.clear();
+        self.find_case_sensitive = false;
+        self.find_matches.clear();
+        self.find_current = None;
+        self.rebuild_display_list();
+        let frame = self.paint_frame();
+        vec![
+            EngineToUi::FindResults {
+                tab_id: self.tab_id,
+                current: 0,
+                total: 0,
+            },
+            EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            },
+        ]
+    }
+
+    fn scroll_current_match_into_view(&mut self) {
+        let Some(index) = self.find_current else {
+            return;
+        };
+        let Some(found) = self.find_matches.get(index) else {
+            return;
+        };
+        let mut bbox: Option<Rect> = None;
+        for rect in &found.rects {
+            bbox = Some(match bbox {
+                Some(existing) => existing.union(*rect),
+                None => *rect,
+            });
+        }
+        let Some(bbox) = bbox else {
+            return;
+        };
+        let vp = self.layout.viewport();
+        let x = bbox.x + bbox.width / 2.0 - vp.width / 2.0;
+        let y = bbox.y + bbox.height / 2.0 - vp.height / 2.0;
+        self.scroll_to(x, y);
+    }
+
+    pub(crate) fn set_visibility(&mut self, visible: bool) -> Vec<EngineToUi> {
+        self.visible = visible;
+        if visible {
+            let frame = self.relayout_and_paint();
+            vec![
+                EngineToUi::FrameReady {
+                    tab_id: self.tab_id,
+                    frame,
+                },
+                self.memory_event(),
+            ]
+        } else {
+            self.rasterizer.trim_memory();
+            self.last_frame = None;
+            vec![self.memory_event()]
+        }
+    }
+
+    pub(crate) fn trim_memory(&mut self, level: MemoryTrimLevel) -> Vec<EngineToUi> {
+        self.rasterizer.trim_memory();
+        match level {
+            MemoryTrimLevel::Warm => {}
+            MemoryTrimLevel::Cold => {
+                if let Some(js) = self.js.as_mut() {
+                    js.trigger_gc();
+                }
+                self.display_list = browser_gfx::DisplayList::new();
+                self.display_list_valid = false;
+                self.last_frame = None;
+            }
+        }
+        vec![self.memory_event()]
+    }
+
+    // ------------------------------------------------------------------
+    // Pointer input
+    // ------------------------------------------------------------------
+
+    fn hit_element(&self, x: f32, y: f32) -> Option<NodeId> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let hit = self.layout.hit_test(Point::new(x, y), self.scroll)?;
+        if self.dom.is_element(hit) {
+            return Some(hit);
+        }
+        forms::nearest_ancestor(&self.dom, hit, |dom, id| dom.is_element(id))
+    }
+
+    fn hover_chain_for(&self, node: NodeId) -> Vec<NodeId> {
+        let mut chain = Vec::new();
+        let mut current = Some(node);
+        let mut steps = 0usize;
+        let limit = self.dom.len().saturating_add(1);
+        while let Some(id) = current {
+            if self.dom.node(id).is_none() {
+                break;
+            }
+            if self.dom.is_element(id) {
+                chain.push(id);
+            }
+            current = self.dom.parent(id);
+            steps += 1;
+            if steps > limit {
+                break;
+            }
+        }
+        chain
+    }
+
+    fn link_for_node(&self, node: NodeId) -> Option<(NodeId, browser_common::Url)> {
+        let anchor = forms::nearest_ancestor(&self.dom, node, |dom, id| {
+            dom.tag_name(id)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("a"))
+        })?;
+        let href = self.dom.get_attribute(anchor, "href")?.trim();
+        if href.is_empty() || href.to_ascii_lowercase().starts_with("javascript:") {
+            return None;
+        }
+        let target = browser_common::Url::parse(href)
+            .or_else(|_| self.base_url.join(href))
+            .ok()?;
+        Some((anchor, target))
+    }
+
+    fn auto_cursor(&self, hit: Option<NodeId>, x: f32, y: f32) -> CursorIcon {
+        let Some(node) = hit else {
+            return CursorIcon::Default;
+        };
+        if self.link_for_node(node).is_some() {
+            return CursorIcon::Pointer;
+        }
+        if let Some(tag) = self.dom.tag_name(node).map(|t| t.to_ascii_lowercase()) {
+            match tag.as_str() {
+                "textarea" => return CursorIcon::Text,
+                "select" | "button" => return CursorIcon::Pointer,
+                "input" => {
+                    let kind = self
+                        .dom
+                        .get_attribute(node, "type")
+                        .map(|t| t.trim().to_ascii_lowercase())
+                        .unwrap_or_else(|| "text".to_string());
+                    return match kind.as_str() {
+                        "checkbox" | "radio" | "submit" | "button" | "reset" | "image" => {
+                            CursorIcon::Pointer
+                        }
+                        "hidden" => CursorIcon::Default,
+                        _ => CursorIcon::Text,
+                    };
+                }
+                _ => {}
+            }
+        }
+        let content = Point::new(x / self.zoom + self.scroll.x, y / self.zoom + self.scroll.y);
+        if self
+            .layout
+            .text_fragments()
+            .iter()
+            .any(|fragment| fragment.visible && fragment.rect.contains(content))
+        {
+            CursorIcon::Text
+        } else {
+            CursorIcon::Default
+        }
+    }
+
+    fn cursor_for(&self, hit: Option<NodeId>, x: f32, y: f32) -> CursorIcon {
+        let css_cursor = hit
+            .and_then(|node| self.styles.get(node))
+            .map_or(CssCursor::Auto, |style| style.cursor());
+        match css_cursor {
+            CssCursor::Auto => self.auto_cursor(hit, x, y),
+            CssCursor::Default => CursorIcon::Default,
+            CssCursor::Pointer => CursorIcon::Pointer,
+            CssCursor::Text | CssCursor::VerticalText => CursorIcon::Text,
+            CssCursor::Move => CursorIcon::Move,
+            CssCursor::Wait => CursorIcon::Wait,
+            CssCursor::Help => CursorIcon::Help,
+            CssCursor::Crosshair => CursorIcon::Crosshair,
+            CssCursor::NotAllowed => CursorIcon::NotAllowed,
+            CssCursor::Grab => CursorIcon::Grab,
+            CssCursor::Grabbing => CursorIcon::Grabbing,
+            CssCursor::Progress => CursorIcon::Progress,
+        }
+    }
+
+    pub(crate) fn pointer_move(&mut self, x: f32, y: f32) -> Vec<EngineToUi> {
+        let mut events = Vec::new();
+        let hit = self.hit_element(x, y);
+        let chain = hit
+            .map(|node| self.hover_chain_for(node))
+            .unwrap_or_default();
+        let hover_changed = self.set_hover_flags(&chain);
+
+        let hover_url = hit.and_then(|node| self.link_for_node(node).map(|(_, url)| url));
+        if hover_url != self.hover_url {
+            self.hover_url = hover_url.clone();
+            events.push(EngineToUi::HoverUrlChanged {
+                tab_id: self.tab_id,
+                url: hover_url,
+            });
+        }
+        let cursor = self.cursor_for(hit, x, y);
+        if cursor != self.cursor {
+            self.cursor = cursor;
+            events.push(EngineToUi::CursorChanged {
+                tab_id: self.tab_id,
+                cursor,
+            });
+        }
+        if hover_changed {
+            let frame = self.relayout_and_paint();
+            events.push(EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            });
+        }
+        events
+    }
+
+    pub(crate) fn pointer_down(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: MouseButton,
+        modifiers: Modifiers,
+    ) -> Vec<EngineToUi> {
+        let mut events = Vec::new();
+        // Native <select> dropdown overlay takes precedence while open.
+        if let Some(select) = self.open_select() {
+            let content = Point::new(x / self.zoom + self.scroll.x, y / self.zoom + self.scroll.y);
+            let rows = self.select_option_rects(select);
+            if let Some((index, _)) = rows.into_iter().find(|(_, rect)| rect.contains(content)) {
+                self.apply_select_choice(select, index);
+                let mut side = self.dispatch_value_change_events(select);
+                events.append(&mut side);
+                if !has_navigation(&events) {
+                    let frame = self.relayout_and_paint();
+                    events.push(EngineToUi::FrameReady {
+                        tab_id: self.tab_id,
+                        frame,
+                    });
+                }
+                self.pressed = None;
+                self.swallow_pointer_up = true;
+                return events;
+            }
+            self.set_select_open(select, false);
+            let frame = self.relayout_and_paint();
+            events.push(EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            });
+        }
+
+        let hit = self.hit_element(x, y);
+        self.pressed = hit;
+        if button == MouseButton::Left {
+            if let Some(node) = hit {
+                let target = if forms::is_focusable(&self.dom, node) {
+                    Some(node)
+                } else {
+                    forms::nearest_ancestor(&self.dom, node, forms::is_focusable)
+                };
+                if let Some(target) = target {
+                    self.set_focused_node(Some(target));
+                }
+            }
+        }
+        if let Some(target) = hit {
+            let mut event = DomEvent::new("mousedown");
+            event.target = target;
+            event.mouse = Some(MouseEventData {
+                x,
+                y,
+                button,
+                modifiers,
+            });
+            let (_, mut side) = self.dispatch_js_event(target, &event);
+            events.append(&mut side);
+        }
+        if has_navigation(&events) {
+            self.pressed = None;
+            return events;
+        }
+        if self.dom.generation() != self.last_built_generation {
+            let frame = self.relayout_and_paint();
+            events.push(EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            });
+        }
+        events
+    }
+
+    pub(crate) fn pointer_up(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: MouseButton,
+        modifiers: Modifiers,
+    ) -> Vec<EngineToUi> {
+        if self.swallow_pointer_up {
+            self.swallow_pointer_up = false;
+            self.pressed = None;
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        let pressed = self.pressed.take();
+        let target = match self.hit_element(x, y).or(pressed) {
+            Some(target) => target,
+            None => return events,
+        };
+        let mut click = DomEvent::click(x, y, button);
+        click.target = target;
+        click.mouse = Some(MouseEventData {
+            x,
+            y,
+            button,
+            modifiers,
+        });
+        let (prevented, mut side) = self.dispatch_js_event(target, &click);
+        events.append(&mut side);
+        if !prevented && !has_navigation(&events) {
+            let mut produced = self.perform_click_default(target, button, modifiers, Some((x, y)));
+            events.append(&mut produced);
+        }
+        if !has_navigation(&events) && self.dom.generation() != self.last_built_generation {
+            let frame = self.relayout_and_paint();
+            events.push(EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            });
+        }
+        events
+    }
+
+    fn perform_click_default(
+        &mut self,
+        target: NodeId,
+        button: MouseButton,
+        modifiers: Modifiers,
+        coords: Option<(f32, f32)>,
+    ) -> Vec<EngineToUi> {
+        if let Some((_, url)) = self.link_for_node(target) {
+            let anchor = forms::nearest_ancestor(&self.dom, target, |dom, id| {
+                dom.tag_name(id)
+                    .is_some_and(|tag| tag.eq_ignore_ascii_case("a"))
+            });
+            let download = anchor.and_then(|node| self.dom.get_attribute(node, "download"));
+            if let Some(download) = download {
+                let suggested = if download.trim().is_empty() {
+                    None
+                } else {
+                    Some(download.trim().to_string())
+                };
+                return vec![EngineToUi::StartDownload {
+                    url,
+                    suggested_filename: suggested,
+                }];
+            }
+            let new_tab = button == MouseButton::Middle || modifiers.ctrl || modifiers.meta;
+            if new_tab {
+                return vec![EngineToUi::OpenNewTab {
+                    url,
+                    background: true,
+                }];
+            }
+            if button == MouseButton::Left {
+                let referrer = Some(self.url.clone());
+                return self.navigate(url, referrer);
+            }
+            return Vec::new();
+        }
+        let target_is_control = self.dom.tag_name(target).is_some_and(|tag| {
+            matches!(
+                tag.to_ascii_lowercase().as_str(),
+                "input" | "button" | "select" | "textarea"
+            )
+        });
+        if !target_is_control {
+            if let Some(label) = forms::nearest_ancestor(&self.dom, target, |dom, id| {
+                dom.tag_name(id)
+                    .is_some_and(|tag| tag.eq_ignore_ascii_case("label"))
+            }) {
+                let control = self
+                    .dom
+                    .get_attribute(label, "for")
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .and_then(|id| self.dom.get_element_by_id(id))
+                    .or_else(|| {
+                        self.dom.descendants(label).into_iter().find(|node| {
+                            self.dom.tag_name(*node).is_some_and(|tag| {
+                                matches!(
+                                    tag.to_ascii_lowercase().as_str(),
+                                    "input" | "button" | "select" | "textarea"
+                                )
+                            })
+                        })
+                    });
+                if let Some(control) = control {
+                    return self.activate_control_node(control, button, modifiers, coords);
+                }
+                return Vec::new();
+            }
+        }
+        self.perform_control_default(target, button, modifiers, coords)
+    }
+
+    fn activate_control_node(
+        &mut self,
+        control: NodeId,
+        button: MouseButton,
+        modifiers: Modifiers,
+        coords: Option<(f32, f32)>,
+    ) -> Vec<EngineToUi> {
+        let mut events = Vec::new();
+        if forms::is_focusable(&self.dom, control) {
+            self.set_focused_node(Some(control));
+        }
+        let mut click = DomEvent::click(
+            coords.map_or(0.0, |c| c.0),
+            coords.map_or(0.0, |c| c.1),
+            button,
+        );
+        click.target = control;
+        click.mouse = Some(MouseEventData {
+            x: coords.map_or(0.0, |c| c.0),
+            y: coords.map_or(0.0, |c| c.1),
+            button,
+            modifiers,
+        });
+        let (prevented, mut side) = self.dispatch_js_event(control, &click);
+        events.append(&mut side);
+        if prevented || has_navigation(&events) {
+            return events;
+        }
+        let mut produced = self.perform_control_default(control, button, modifiers, coords);
+        events.append(&mut produced);
+        events
+    }
+
+    fn perform_control_default(
+        &mut self,
+        target: NodeId,
+        _button: MouseButton,
+        _modifiers: Modifiers,
+        coords: Option<(f32, f32)>,
+    ) -> Vec<EngineToUi> {
+        let Some(tag) = self.dom.tag_name(target).map(|t| t.to_ascii_lowercase()) else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        match tag.as_str() {
+            "input" => {
+                let kind = self
+                    .dom
+                    .get_attribute(target, "type")
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| "text".to_string());
+                match kind.as_str() {
+                    "checkbox" => {
+                        self.set_focused_node(Some(target));
+                        forms::toggle_checkbox(&mut self.dom, target);
+                        let mut side = self.dispatch_value_change_events(target);
+                        events.append(&mut side);
+                        if !has_navigation(&events) {
+                            let frame = self.relayout_and_paint();
+                            events.push(EngineToUi::FrameReady {
+                                tab_id: self.tab_id,
+                                frame,
+                            });
+                        }
+                    }
+                    "radio" => {
+                        self.set_focused_node(Some(target));
+                        forms::select_radio(&mut self.dom, target);
+                        let mut side = self.dispatch_value_change_events(target);
+                        events.append(&mut side);
+                        if !has_navigation(&events) {
+                            let frame = self.relayout_and_paint();
+                            events.push(EngineToUi::FrameReady {
+                                tab_id: self.tab_id,
+                                frame,
+                            });
+                        }
+                    }
+                    "submit" | "image" => {
+                        if let Some(form) = forms::owning_form(&self.dom, target) {
+                            let mut produced = self.form_submit(form, Some(target));
+                            events.append(&mut produced);
+                        }
+                    }
+                    "reset" => {
+                        if let Some(form) = forms::owning_form(&self.dom, target) {
+                            forms::reset_form(&mut self.dom, form);
+                            let frame = self.relayout_and_paint();
+                            events.push(EngineToUi::FrameReady {
+                                tab_id: self.tab_id,
+                                frame,
+                            });
+                        }
+                    }
+                    "button" | "hidden" | "file" => {}
+                    _ => {
+                        self.set_focused_node(Some(target));
+                        self.set_text_cursor_from_click(target, coords);
+                        let frame = self.relayout_and_paint();
+                        events.push(EngineToUi::FrameReady {
+                            tab_id: self.tab_id,
+                            frame,
+                        });
+                    }
+                }
+            }
+            "textarea" => {
+                self.set_focused_node(Some(target));
+                self.set_text_cursor_from_click(target, coords);
+                let frame = self.relayout_and_paint();
+                events.push(EngineToUi::FrameReady {
+                    tab_id: self.tab_id,
+                    frame,
+                });
+            }
+            "select" => {
+                self.set_focused_node(Some(target));
+                let open = match self.dom.form_state(target) {
+                    Some(FormControlState::Select { is_open, .. }) => !*is_open,
+                    _ => true,
+                };
+                if let Some(previous) = self.open_select() {
+                    if previous != target {
+                        self.set_select_open(previous, false);
+                    }
+                }
+                self.set_select_open(target, open);
+                let frame = self.relayout_and_paint();
+                events.push(EngineToUi::FrameReady {
+                    tab_id: self.tab_id,
+                    frame,
+                });
+            }
+            "button" => {
+                self.set_focused_node(Some(target));
+                let kind = self
+                    .dom
+                    .get_attribute(target, "type")
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| "submit".to_string());
+                match kind.as_str() {
+                    "submit" => {
+                        if let Some(form) = forms::owning_form(&self.dom, target) {
+                            let mut produced = self.form_submit(form, Some(target));
+                            events.append(&mut produced);
+                        }
+                    }
+                    "reset" => {
+                        if let Some(form) = forms::owning_form(&self.dom, target) {
+                            forms::reset_form(&mut self.dom, form);
+                            let frame = self.relayout_and_paint();
+                            events.push(EngineToUi::FrameReady {
+                                tab_id: self.tab_id,
+                                frame,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        events
+    }
+
+    fn set_text_cursor_from_click(&mut self, node: NodeId, coords: Option<(f32, f32)>) {
+        let Some((x, _)) = coords else {
+            return;
+        };
+        let Some(state) = self.dom.form_state(node).cloned() else {
+            return;
+        };
+        let rect = self.layout.node_rect(node);
+        let font_size = self
+            .styles
+            .get(node)
+            .map(|style| style.font_size())
+            .unwrap_or(16.0);
+        let updated = match state {
+            FormControlState::Text {
+                value,
+                placeholder,
+                input_type,
+                ..
+            } => {
+                let cursor = cursor_from_x(x, self.zoom, self.scroll.x, rect, font_size, &value);
+                FormControlState::Text {
+                    value,
+                    cursor,
+                    selection: None,
+                    placeholder,
+                    input_type,
+                }
+            }
+            FormControlState::TextArea {
+                value, scroll_y, ..
+            } => {
+                let cursor = cursor_from_x(x, self.zoom, self.scroll.x, rect, font_size, &value);
+                FormControlState::TextArea {
+                    value,
+                    cursor,
+                    selection: None,
+                    scroll_y,
+                }
+            }
+            other => other,
+        };
+        self.dom.set_form_state(node, updated);
+    }
+
+    fn set_select_open(&mut self, node: NodeId, open: bool) {
+        if let Some(FormControlState::Select {
+            selected_index,
+            options,
+            ..
+        }) = self.dom.form_state(node).cloned()
+        {
+            self.dom.set_form_state(
+                node,
+                FormControlState::Select {
+                    selected_index,
+                    is_open: open,
+                    options,
+                },
+            );
+        }
+    }
+
+    fn apply_select_choice(&mut self, node: NodeId, index: usize) {
+        if let Some(FormControlState::Select { options, .. }) = self.dom.form_state(node).cloned() {
+            if options.is_empty() {
+                return;
+            }
+            let selected_index = index.min(options.len() - 1);
+            let options = options
+                .into_iter()
+                .enumerate()
+                .map(|(i, mut option)| {
+                    option.selected = i == selected_index;
+                    option
+                })
+                .collect();
+            self.dom.set_form_state(
+                node,
+                FormControlState::Select {
+                    selected_index,
+                    is_open: false,
+                    options,
+                },
+            );
+        }
+    }
+
+    fn dispatch_value_change_events(&mut self, target: NodeId) -> Vec<EngineToUi> {
+        let mut events = Vec::new();
+        for event in [DomEvent::input(), DomEvent::new("change")] {
+            let (_, mut side) = self.dispatch_js_event(target, &event);
+            events.append(&mut side);
+            if has_navigation(&events) {
+                break;
+            }
+        }
+        events
+    }
+
+    pub(crate) fn form_submit(
+        &mut self,
+        form: NodeId,
+        submitter: Option<NodeId>,
+    ) -> Vec<EngineToUi> {
+        let Some(submission) =
+            forms::prepare_form_submission(&self.dom, form, submitter, &self.base_url, &self.url)
+        else {
+            return Vec::new();
+        };
+        let referrer = Some(self.url.clone());
+        match submission.method {
+            forms::FormMethod::Get => self.navigate(submission.url, referrer),
+            forms::FormMethod::Post => {
+                let post = PostRequest {
+                    body: submission.body.unwrap_or_default(),
+                    content_type: submission
+                        .content_type
+                        .unwrap_or_else(|| "application/x-www-form-urlencoded".to_string()),
+                };
+                self.navigate_internal(
+                    submission.url,
+                    referrer,
+                    false,
+                    Some(post),
+                    LoadMode::Normal,
+                )
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Keyboard / text input
+    // ------------------------------------------------------------------
+
+    fn is_text_edit_control(&self, node: NodeId) -> bool {
+        matches!(
+            self.dom.form_state(node),
+            Some(FormControlState::Text { .. }) | Some(FormControlState::TextArea { .. })
+        )
+    }
+
+    fn is_activatable(&self, node: NodeId) -> bool {
+        let Some(tag) = self.dom.tag_name(node).map(|t| t.to_ascii_lowercase()) else {
+            return false;
+        };
+        match tag.as_str() {
+            "a" | "area" => self.dom.has_attribute(node, "href"),
+            "button" | "select" => true,
+            "input" => {
+                let kind = self
+                    .dom
+                    .get_attribute(node, "type")
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "text".to_string());
+                matches!(
+                    kind.as_str(),
+                    "checkbox" | "radio" | "submit" | "button" | "reset" | "image"
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn next_focusable(&self, current: Option<NodeId>, backwards: bool) -> Option<NodeId> {
+        let focusable = forms::focusable_elements(&self.dom);
+        if focusable.is_empty() {
+            return None;
+        }
+        let Some(current) = current else {
+            return if backwards {
+                focusable.last().copied()
+            } else {
+                focusable.first().copied()
+            };
+        };
+        let Some(position) = focusable.iter().position(|node| *node == current) else {
+            return if backwards {
+                focusable.last().copied()
+            } else {
+                focusable.first().copied()
+            };
+        };
+        let len = focusable.len();
+        let next = if backwards {
+            (position + len - 1) % len
+        } else {
+            (position + 1) % len
+        };
+        focusable.get(next).copied()
+    }
+
+    fn activate_focused(&mut self, focus: NodeId, modifiers: Modifiers) -> Vec<EngineToUi> {
+        let mut events = Vec::new();
+        let mut click = DomEvent::click(0.0, 0.0, MouseButton::Left);
+        click.target = focus;
+        click.mouse = Some(MouseEventData {
+            x: 0.0,
+            y: 0.0,
+            button: MouseButton::Left,
+            modifiers,
+        });
+        let (prevented, mut side) = self.dispatch_js_event(focus, &click);
+        events.append(&mut side);
+        if prevented || has_navigation(&events) {
+            return events;
+        }
+        let mut produced = self.perform_click_default(focus, MouseButton::Left, modifiers, None);
+        events.append(&mut produced);
+        events
+    }
+
+    pub(crate) fn key_input(&mut self, key: KeyEvent) -> Vec<EngineToUi> {
+        let mut events = Vec::new();
+        let target = self.focused.unwrap_or(NodeId::ROOT);
+        let mut keydown = DomEvent::keydown(key.clone());
+        keydown.target = target;
+        let (prevented, mut side) = self.dispatch_js_event(target, &keydown);
+        events.append(&mut side);
+        if has_navigation(&events) {
+            return events;
+        }
+        let raw_key_name = if !key.key.is_empty() {
+            key.key.as_str()
+        } else {
+            key.code.as_str()
+        };
+        let key_name = if raw_key_name.eq_ignore_ascii_case("Return") {
+            "Enter"
+        } else if raw_key_name.eq_ignore_ascii_case("Space")
+            || raw_key_name.eq_ignore_ascii_case("Spacebar")
+        {
+            " "
+        } else {
+            raw_key_name
+        };
+        if !prevented {
+            if key_name.eq_ignore_ascii_case("Tab") {
+                if let Some(next) = self.next_focusable(self.focused, key.modifiers.shift) {
+                    self.set_focused_node(Some(next));
+                }
+                return self.finish_key_events(events);
+            }
+            let editing_focus = self
+                .focused
+                .is_some_and(|node| self.is_text_edit_control(node));
+            if let Some(focus) = self.focused {
+                if editing_focus {
+                    if let Some(state) = self.dom.form_state(focus).cloned() {
+                        if let Some(outcome) = apply_edit_key(state, key_name, key.modifiers) {
+                            if outcome.submit {
+                                if let Some(form) = forms::owning_form(&self.dom, focus) {
+                                    let mut produced = self.form_submit(form, None);
+                                    events.append(&mut produced);
+                                }
+                                return events;
+                            }
+                            self.dom.set_form_state(focus, outcome.state);
+                            if outcome.value_changed {
+                                let (_, mut side) =
+                                    self.dispatch_js_event(focus, &DomEvent::input());
+                                events.append(&mut side);
+                                if has_navigation(&events) {
+                                    return events;
+                                }
+                            }
+                            return self.finish_key_events(events);
+                        }
+                    }
+                } else if (key_name.eq_ignore_ascii_case("Enter") || key_name == " ")
+                    && self.is_activatable(focus)
+                {
+                    let mut produced = self.activate_focused(focus, key.modifiers);
+                    events.append(&mut produced);
+                    return self.finish_key_events(events);
+                }
+            }
+            if !editing_focus {
+                self.handle_scroll_key(key_name, key.modifiers, &mut events);
+            }
+        }
+        self.finish_key_events(events)
+    }
+
+    fn finish_key_events(&mut self, mut events: Vec<EngineToUi>) -> Vec<EngineToUi> {
+        if !has_navigation(&events) && self.dom.generation() != self.last_built_generation {
+            let frame = self.relayout_and_paint();
+            events.push(EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            });
+        }
+        events
+    }
+
+    fn handle_scroll_key(
+        &mut self,
+        key_name: &str,
+        modifiers: Modifiers,
+        events: &mut Vec<EngineToUi>,
+    ) -> bool {
+        let page_height = self.layout.viewport().height.max(1.0) * 0.9;
+        let produced = if key_name.eq_ignore_ascii_case("ArrowDown") {
+            self.scroll_by(0.0, 40.0)
+        } else if key_name.eq_ignore_ascii_case("ArrowUp") {
+            self.scroll_by(0.0, -40.0)
+        } else if key_name.eq_ignore_ascii_case("ArrowLeft") {
+            self.scroll_by(-40.0, 0.0)
+        } else if key_name.eq_ignore_ascii_case("ArrowRight") {
+            self.scroll_by(40.0, 0.0)
+        } else if key_name.eq_ignore_ascii_case("PageDown") {
+            self.scroll_by(0.0, page_height)
+        } else if key_name.eq_ignore_ascii_case("PageUp") {
+            self.scroll_by(0.0, -page_height)
+        } else if key_name == " " {
+            if modifiers.shift {
+                self.scroll_by(0.0, -page_height)
+            } else {
+                self.scroll_by(0.0, page_height)
+            }
+        } else if key_name.eq_ignore_ascii_case("Home") {
+            let y = 0.0;
+            self.scroll_to(self.scroll.x, y);
+            let frame = self.paint_frame();
+            vec![EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            }]
+        } else if key_name.eq_ignore_ascii_case("End") {
+            let y = self.max_scroll().y;
+            self.scroll_to(self.scroll.x, y);
+            let frame = self.paint_frame();
+            vec![EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            }]
+        } else {
+            Vec::new()
+        };
+        if produced.is_empty() {
+            return false;
+        }
+        events.extend(produced);
+        true
+    }
+
+    pub(crate) fn text_input(&mut self, text: &str) -> Vec<EngineToUi> {
+        let mut events = Vec::new();
+        if text.is_empty() {
+            return events;
+        }
+        let Some(focus) = self.focused else {
+            return events;
+        };
+        let Some(state) = self.dom.form_state(focus).cloned() else {
+            return events;
+        };
+        let Some(updated) = apply_text_input(state, text) else {
+            return events;
+        };
+        self.dom.set_form_state(focus, updated);
+        let (_, mut side) = self.dispatch_js_event(focus, &DomEvent::input());
+        events.append(&mut side);
+        if has_navigation(&events) {
+            return events;
+        }
+        let frame = self.relayout_and_paint();
+        events.push(EngineToUi::FrameReady {
+            tab_id: self.tab_id,
+            frame,
+        });
+        events
+    }
+}
+
+fn cursor_from_x(
+    x: f32,
+    zoom: f32,
+    scroll_x: f32,
+    rect: Option<Rect>,
+    font_size: f32,
+    value: &str,
+) -> usize {
+    let Some(rect) = rect else {
+        return value.chars().count();
+    };
+    let content_x = x / zoom + scroll_x;
+    let relative = (content_x - rect.x - 4.0).max(0.0);
+    let average = (font_size * 0.6).max(1.0);
+    let target = (relative / average).round() as usize;
+    target.min(value.chars().count())
+}
+
+struct EditOutcome {
+    state: FormControlState,
+    value_changed: bool,
+    submit: bool,
+}
+
+type BufferEdit = (String, usize, Option<(usize, usize)>, bool, bool);
+
+fn apply_edit_key(
+    state: FormControlState,
+    key_name: &str,
+    _modifiers: Modifiers,
+) -> Option<EditOutcome> {
+    match state {
+        FormControlState::Text {
+            value,
+            cursor,
+            selection,
+            placeholder,
+            input_type,
+        } => {
+            let (value, cursor, selection, changed, submit) =
+                edit_buffer(value, cursor, selection, key_name, false)?;
+            Some(EditOutcome {
+                state: FormControlState::Text {
+                    value,
+                    cursor,
+                    selection,
+                    placeholder,
+                    input_type,
+                },
+                value_changed: changed,
+                submit,
+            })
+        }
+        FormControlState::TextArea {
+            value,
+            cursor,
+            selection,
+            scroll_y,
+        } => {
+            let (value, cursor, selection, changed, submit) =
+                edit_buffer(value, cursor, selection, key_name, true)?;
+            Some(EditOutcome {
+                state: FormControlState::TextArea {
+                    value,
+                    cursor,
+                    selection,
+                    scroll_y,
+                },
+                value_changed: changed,
+                submit,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn edit_buffer(
+    value: String,
+    cursor: usize,
+    selection: Option<(usize, usize)>,
+    key_name: &str,
+    multiline: bool,
+) -> Option<BufferEdit> {
+    let mut chars: Vec<char> = value.chars().collect();
+    let len = chars.len();
+    let mut cursor = cursor.min(len);
+    let mut selection = selection.map(|(a, b)| {
+        let start = a.min(b).min(len);
+        let end = a.max(b).min(len);
+        (start, end)
+    });
+    if key_name.eq_ignore_ascii_case("Backspace") {
+        let changed;
+        if let Some((start, end)) = selection.take() {
+            changed = end > start;
+            chars.drain(start..end);
+            cursor = start;
+        } else if cursor > 0 {
+            chars.remove(cursor - 1);
+            cursor -= 1;
+            changed = true;
+        } else {
+            changed = false;
+        }
+        return Some((chars.into_iter().collect(), cursor, None, changed, false));
+    }
+    if key_name.eq_ignore_ascii_case("Delete") {
+        let changed;
+        if let Some((start, end)) = selection.take() {
+            changed = end > start;
+            chars.drain(start..end);
+            cursor = start;
+        } else if cursor < len {
+            chars.remove(cursor);
+            changed = true;
+        } else {
+            changed = false;
+        }
+        return Some((chars.into_iter().collect(), cursor, None, changed, false));
+    }
+    if key_name.eq_ignore_ascii_case("ArrowLeft") {
+        if let Some((start, _)) = selection.take() {
+            cursor = start;
+        } else {
+            cursor = cursor.saturating_sub(1);
+        }
+        return Some((chars.into_iter().collect(), cursor, None, false, false));
+    }
+    if key_name.eq_ignore_ascii_case("ArrowRight") {
+        if let Some((_, end)) = selection.take() {
+            cursor = end;
+        } else {
+            cursor = (cursor + 1).min(len);
+        }
+        return Some((chars.into_iter().collect(), cursor, None, false, false));
+    }
+    if key_name.eq_ignore_ascii_case("Home") {
+        return Some((chars.into_iter().collect(), 0, None, false, false));
+    }
+    if key_name.eq_ignore_ascii_case("End") {
+        return Some((chars.into_iter().collect(), len, None, false, false));
+    }
+    if key_name.eq_ignore_ascii_case("Enter") {
+        if !multiline {
+            return Some((chars.into_iter().collect(), cursor, selection, false, true));
+        }
+        if let Some((start, end)) = selection.take() {
+            chars.splice(start..end, ['\n']);
+            cursor = start + 1;
+        } else {
+            chars.insert(cursor, '\n');
+            cursor += 1;
+        }
+        return Some((chars.into_iter().collect(), cursor, None, true, false));
+    }
+    None
+}
+
+fn apply_text_input(state: FormControlState, text: &str) -> Option<FormControlState> {
+    match state {
+        FormControlState::Text {
+            value,
+            cursor,
+            selection,
+            placeholder,
+            input_type,
+        } => {
+            let sanitized: String = text
+                .chars()
+                .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+                .collect();
+            let mut chars: Vec<char> = value.chars().collect();
+            let len = chars.len();
+            let mut cursor = cursor.min(len);
+            if let Some((a, b)) = selection {
+                let start = a.min(b).min(len);
+                let end = a.max(b).min(len);
+                chars.drain(start..end);
+                cursor = start;
+            }
+            let inserted: Vec<char> = sanitized.chars().collect();
+            let count = inserted.len();
+            chars.splice(cursor..cursor, inserted);
+            cursor += count;
+            Some(FormControlState::Text {
+                value: chars.into_iter().collect(),
+                cursor,
+                selection: None,
+                placeholder,
+                input_type,
+            })
+        }
+        FormControlState::TextArea {
+            value,
+            cursor,
+            selection,
+            scroll_y,
+        } => {
+            let mut chars: Vec<char> = value.chars().collect();
+            let len = chars.len();
+            let mut cursor = cursor.min(len);
+            if let Some((a, b)) = selection {
+                let start = a.min(b).min(len);
+                let end = a.max(b).min(len);
+                chars.drain(start..end);
+                cursor = start;
+            }
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            let inserted: Vec<char> = normalized.chars().collect();
+            let count = inserted.len();
+            chars.splice(cursor..cursor, inserted);
+            cursor += count;
+            Some(FormControlState::TextArea {
+                value: chars.into_iter().collect(),
+                cursor,
+                selection: None,
+                scroll_y,
+            })
+        }
+        _ => None,
+    }
+}

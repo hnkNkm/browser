@@ -1,0 +1,144 @@
+//! Tab suspend snapshot capture, restoration and heavy-state release.
+
+use browser_common::{EngineToUi, Point, SessionHistoryEntry, TabSnapshot};
+use browser_css::MediaContext;
+use browser_dom::DomTree;
+use browser_layout::{LayoutContext, LayoutTree, NoImages};
+
+use crate::forms;
+use crate::page::{LoadMode, PageEngine, sanitize_zoom};
+use crate::util::unix_now_ms;
+
+impl PageEngine {
+    /// Capture a lightweight, serializable snapshot of the tab.
+    pub fn snapshot(&self) -> TabSnapshot {
+        let history_index = if self.history.is_empty() {
+            0
+        } else {
+            self.history_index.min(self.history.len() - 1)
+        };
+        TabSnapshot {
+            tab_id: self.tab_id,
+            url: self.url.clone(),
+            title: self.title.clone(),
+            favicon_png: self.favicon_png.clone(),
+            scroll_x: self.scroll.x,
+            scroll_y: self.scroll.y,
+            zoom: self.zoom,
+            history_stack: self.history.clone(),
+            history_index,
+            form_drafts: forms::collect_form_drafts(&self.dom),
+            suspended_at: unix_now_ms(),
+        }
+    }
+
+    /// Rehydrate the tab from `snapshot`: reload the URL, restore zoom, scroll,
+    /// history stack and non-password form drafts, then repaint.
+    pub fn restore_from_snapshot(&mut self, snapshot: &TabSnapshot) -> Vec<EngineToUi> {
+        self.zoom = sanitize_zoom(snapshot.zoom);
+        let mut events =
+            self.navigate_internal(snapshot.url.clone(), None, false, None, LoadMode::Restore);
+        let load_failed = events
+            .iter()
+            .any(|event| matches!(event, EngineToUi::LoadFailed { .. }));
+
+        if !snapshot.title.is_empty() && (load_failed || self.title != snapshot.title) {
+            self.title = snapshot.title.clone();
+            if !self.history.is_empty() {
+                // History is replaced below; emit the title for the UI.
+            }
+            events.push(EngineToUi::TitleChanged {
+                tab_id: self.tab_id,
+                title: self.title.clone(),
+            });
+        }
+
+        self.history = snapshot.history_stack.clone();
+        if self.history.is_empty() {
+            self.history.push(SessionHistoryEntry::new(
+                self.url.clone(),
+                self.title.clone(),
+                0.0,
+                0.0,
+            ));
+        }
+        self.history_index = snapshot
+            .history_index
+            .min(self.history.len().saturating_sub(1));
+
+        self.zoom = sanitize_zoom(snapshot.zoom);
+        self.scroll = Point::new(snapshot.scroll_x, snapshot.scroll_y);
+        forms::apply_form_drafts(&mut self.dom, &snapshot.form_drafts);
+        forms::ensure_form_states(&mut self.dom);
+        self.rebuild_styles();
+        self.rebuild_layout();
+        self.rebuild_display_list();
+        let frame = self.paint_frame();
+        self.last_built_generation = self.dom.generation();
+        self.suspended = false;
+
+        events.push(EngineToUi::HistoryStateChanged {
+            tab_id: self.tab_id,
+            can_go_back: self.history_index > 0,
+            can_go_forward: self.history_index + 1 < self.history.len(),
+        });
+        events.push(self.memory_event());
+        events.push(EngineToUi::FrameReady {
+            tab_id: self.tab_id,
+            frame,
+        });
+        events
+    }
+
+    /// Release heavy document state after a suspend snapshot has been taken.
+    pub(crate) fn clear_for_suspend(&mut self) {
+        if let Some(token) = self.cancellation.take() {
+            token.cancel();
+        }
+        self.js = None;
+        self.js_enabled = false;
+        self.loading = false;
+        self.suspended = true;
+        self.dom = DomTree::new();
+        self.external_css.clear();
+        self.blocker_css.clear();
+        self.csp = None;
+        self.images.clear();
+        self.next_image_id = 1;
+        self.favicon_png = None;
+        self.display_list = browser_gfx::DisplayList::new();
+        self.display_list_valid = false;
+        self.last_frame = None;
+        self.hover_chain.clear();
+        self.hover_url = None;
+        self.cursor = browser_common::CursorIcon::Default;
+        self.focused = None;
+        self.pressed = None;
+        self.find_query.clear();
+        self.find_case_sensitive = false;
+        self.find_matches.clear();
+        self.find_current = None;
+        self.scroll = Point::ZERO;
+
+        let media = MediaContext {
+            viewport_width: (self.viewport.width / self.zoom).max(1.0),
+            viewport_height: (self.viewport.height / self.zoom).max(1.0),
+            prefers_dark: self.cfg.prefers_dark,
+            prefers_reduced_motion: false,
+        };
+        self.styles = browser_css::compute_styles(&self.dom, &[], &media);
+        self.layout = LayoutTree::layout(
+            &self.dom,
+            &self.styles,
+            &LayoutContext {
+                viewport: self.viewport,
+                zoom: self.zoom,
+                media,
+            },
+            self.rasterizer.text_engine_mut(),
+            &NoImages,
+        );
+        self.rasterizer.trim_memory();
+        self.last_built_generation = self.dom.generation();
+    }
+}

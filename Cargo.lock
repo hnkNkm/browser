@@ -274,6 +274,12 @@ dependencies = [
  "browser-layout",
  "browser-net",
  "browser-storage",
+ "encoding_rs",
+ "rustc-hash",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tracing",
+ "url",
 ]
 
 [[package]]
