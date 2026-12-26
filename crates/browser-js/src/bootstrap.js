@@ -258,6 +258,132 @@
   }
 
   // -------------------------------------------------------------------
+  // Minimal selector matching for node-scoped querySelector(All)
+  // -------------------------------------------------------------------
+
+  function parseSelectorCompound(text) {
+    const out = { tag: '', id: '', classes: [], attrs: [] };
+    let i = 0;
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === '*') { i++; continue; }
+      if (ch === '.' || ch === '#') {
+        let j = i + 1;
+        while (j < text.length && '.#[:'.indexOf(text[j]) < 0) j++;
+        const value = text.slice(i + 1, j);
+        if (ch === '.') out.classes.push(value); else out.id = value;
+        i = j;
+      } else if (ch === '[') {
+        let j = text.indexOf(']', i);
+        if (j < 0) j = text.length;
+        const inner = text.slice(i + 1, j).trim();
+        const eq = inner.indexOf('=');
+        if (eq >= 0) {
+          out.attrs.push([inner.slice(0, eq).trim(), inner.slice(eq + 1).trim().replace(/^["']|["']$/g, '')]);
+        } else {
+          out.attrs.push([inner, null]);
+        }
+        i = j + 1;
+      } else {
+        let j = i;
+        while (j < text.length && '.#[:'.indexOf(text[j]) < 0) j++;
+        if (j === i) { i++; continue; }
+        out.tag = text.slice(i, j).toLowerCase();
+        i = j;
+      }
+    }
+    return out;
+  }
+
+  function parseSelector(selector) {
+    const groups = [];
+    let group = '', depth = 0;
+    for (let i = 0; i < selector.length; i++) {
+      const ch = selector[i];
+      if (ch === '[' || ch === '(') depth++;
+      else if (ch === ']' || ch === ')') depth = Math.max(0, depth - 1);
+      if (ch === ',' && depth === 0) { groups.push(group); group = ''; }
+      else group += ch;
+    }
+    if (group.trim()) groups.push(group);
+    return groups.map(function (text) {
+      const seq = [];
+      let cur = '', comb = null;
+      const push = function () {
+        if (cur.trim()) {
+          seq.push({ comp: parseSelectorCompound(cur.trim()), comb: comb });
+          cur = '';
+          comb = null;
+        }
+      };
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (ch === '>' || ch === '+' || ch === '~') { push(); comb = ch; }
+        else if (ch === ' ' || ch === '\t' || ch === '\n') {
+          if (cur.trim()) { push(); if (!comb) comb = ' '; }
+        } else cur += ch;
+      }
+      push();
+      return seq;
+    }).filter(function (seq) { return seq.length > 0; });
+  }
+
+  function matchSelectorCompound(id, comp) {
+    const tag = __native.tagName(id);
+    if (tag === undefined || tag === null) return false;
+    if (comp.tag && String(tag).toLowerCase() !== comp.tag) return false;
+    if (comp.id !== '') {
+      const v = __native.getAttribute(id, 'id');
+      if (v === undefined || v === null || String(v) !== comp.id) return false;
+    }
+    if (comp.classes.length > 0) {
+      const raw = __native.getClassList(id);
+      const classes = raw === undefined || raw === null ? [] : String(raw).split(/\s+/);
+      for (let i = 0; i < comp.classes.length; i++) {
+        if (classes.indexOf(comp.classes[i]) < 0) return false;
+      }
+    }
+    for (let i = 0; i < comp.attrs.length; i++) {
+      const v = __native.getAttribute(id, comp.attrs[i][0]);
+      if (v === undefined || v === null) return false;
+      if (comp.attrs[i][1] !== null && String(v) !== comp.attrs[i][1]) return false;
+    }
+    return true;
+  }
+
+  function matchSelector(id, seq, index) {
+    if (!matchSelectorCompound(id, seq[index].comp)) return false;
+    if (index === 0) return true;
+    const comb = seq[index].comb;
+    if (comb === '>') {
+      const p = __native.parentNode(id);
+      return p >= 0 && __native.isElement(p) && matchSelector(p, seq, index - 1);
+    }
+    if (comb === '+') {
+      let s = __native.previousSibling(id), guard = 0;
+      while (s >= 0 && guard++ < 200000) {
+        if (__native.isElement(s)) return matchSelector(s, seq, index - 1);
+        s = __native.previousSibling(s);
+      }
+      return false;
+    }
+    if (comb === '~') {
+      let s = __native.previousSibling(id), guard = 0;
+      while (s >= 0 && guard++ < 200000) {
+        if (__native.isElement(s) && matchSelector(s, seq, index - 1)) return true;
+        s = __native.previousSibling(s);
+      }
+      return false;
+    }
+    let p = __native.parentNode(id), guard = 0;
+    while (p >= 0 && guard++ < 200000) {
+      if (__native.isElement(p) && matchSelector(p, seq, index - 1)) return true;
+      p = __native.parentNode(p);
+    }
+    return false;
+  }
+
+  // -------------------------------------------------------------------
   // Node wrappers
   // -------------------------------------------------------------------
 
@@ -313,6 +439,9 @@
     get textContent() {
       const id = nodeIdOf(this);
       return attrOrNull(__native.textContent(id));
+    },
+    get innerText() {
+      return this.textContent || '';
     },
     set textContent(value) {
       const id = nodeIdOf(this);
@@ -434,6 +563,71 @@
     remove() {
       const id = nodeIdOf(this);
       __native.removeNode(id);
+    },
+    cloneNode(deep) {
+      const id = nodeIdOf(this);
+      const tag = __native.tagName(id);
+      if (tag === undefined || tag === null) {
+        return documentObj.createTextNode(this.textContent || '');
+      }
+      const clone = documentObj.createElement(String(tag));
+      const cloneId = nodeIdOf(clone);
+      const names = __native.getAttributeNames(id);
+      for (let i = 0; i < names.length; i++) {
+        const name = String(names[i]);
+        const value = __native.getAttribute(id, name);
+        if (value !== undefined && value !== null) {
+          __native.setAttribute(cloneId, name, String(value));
+        }
+      }
+      if (deep) {
+        const html = __native.innerHTML(id);
+        if (html !== undefined && html !== null && String(html) !== '') {
+          __native.setInnerHTML(cloneId, String(html));
+        }
+      }
+      return clone;
+    },
+    querySelector(selector) {
+      if (selector === undefined || selector === null) return null;
+      const all = this.querySelectorAll(selector);
+      return all.length > 0 ? all[0] : null;
+    },
+    querySelectorAll(selector) {
+      if (selector === undefined || selector === null) return [];
+      const id = nodeIdOf(this);
+      const groups = parseSelector(String(selector));
+      if (groups.length === 0) return [];
+      const out = [];
+      const stack = __native.childNodes(id).slice().reverse();
+      let guard = 0;
+      while (stack.length > 0 && guard++ < 200000) {
+        const cur = stack.pop();
+        if (__native.isElement(cur)) {
+          for (let g = 0; g < groups.length; g++) {
+            const seq = groups[g];
+            if (matchSelector(cur, seq, seq.length - 1)) {
+              out.push(wrapNode(cur));
+              break;
+            }
+          }
+          const kids = __native.childNodes(cur);
+          for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+        }
+      }
+      return out;
+    },
+    getElementsByTagName(tag) {
+      const id = nodeIdOf(this), want = String(tag).trim().toLowerCase();
+      const all = __native.querySelectorAll(want || '*'), out = [];
+      for (let i = 0; i < all.length; i++) {
+        let p = __native.parentNode(all[i]), g = 0;
+        while (p >= 0 && g++ < 200000) {
+          if (p === id) { out.push(wrapNode(all[i])); break; }
+          p = __native.parentNode(p);
+        }
+      }
+      return out;
     },
     getAttribute(name) {
       const id = nodeIdOf(this);

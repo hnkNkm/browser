@@ -102,6 +102,11 @@ pub trait DomHostBridge {
     /// Returns an attribute value (`None` when absent or invalid).
     fn get_attribute(&mut self, node: NodeId, name: &str) -> Option<String>;
 
+    /// Returns all attribute names present on an element, in source order.
+    fn get_attribute_names(&mut self, _node: NodeId) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Sets an attribute value. Returns `true` on success.
     fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) -> bool;
 

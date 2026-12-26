@@ -756,8 +756,12 @@ fn dom_event_constructors_and_flags() {
     let key = KeyEvent::new("Enter", "Enter", Some("\n".into()), Modifiers::NONE);
     let keydown = DomEvent::keydown(key.clone());
     assert_eq!(keydown.event_type, "keydown");
-    assert_eq!(keydown.key, Some(key));
+    assert_eq!(keydown.key, Some(key.clone()));
     assert!(keydown.bubbles && keydown.cancelable);
+    let keyup = DomEvent::keyup(key.clone());
+    assert_eq!(keyup.event_type, "keyup");
+    assert_eq!(keyup.key, Some(key));
+    assert!(keyup.bubbles && keyup.cancelable);
 
     let quiet = DomEvent::new("focus")
         .with_bubbles(false)

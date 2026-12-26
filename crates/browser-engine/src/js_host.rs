@@ -421,6 +421,14 @@ impl DomHostBridge for JsHost<'_> {
         self.dom.get_attribute(node, name).map(str::to_string)
     }
 
+    fn get_attribute_names(&mut self, node: NodeId) -> Vec<String> {
+        self.dom
+            .attributes(node)
+            .iter()
+            .map(|attr| self.dom.resolve(attr.name).to_string())
+            .collect()
+    }
+
     fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) -> bool {
         if !self.dom.is_element(node) {
             return false;

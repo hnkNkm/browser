@@ -165,6 +165,13 @@ impl DomEvent {
         event
     }
 
+    /// Creates a bubbling, cancelable `"keyup"` event carrying `key`.
+    pub fn keyup(key: KeyEvent) -> Self {
+        let mut event = Self::new("keyup");
+        event.key = Some(key);
+        event
+    }
+
     /// Builder-style override of [`DomEvent::bubbles`].
     pub fn with_bubbles(mut self, bubbles: bool) -> Self {
         self.bubbles = bubbles;

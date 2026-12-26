@@ -189,6 +189,22 @@ impl QuickJsEngine {
         })
     }
 
+    /// QuickJS can surface an allocation failure as a `null`/`undefined`
+    /// exception when the heap limit is reached during compilation. Report it
+    /// as `OutOfMemory` when the runtime is near its configured heap limit.
+    fn reclassify_oom(&self, result: Result<(), JsError>) -> Result<(), JsError> {
+        if let Err(JsError::Runtime(message)) = &result {
+            if (message == "null" || message == "undefined")
+                && self.limits.max_heap_bytes > 0
+                && self.memory_usage_bytes().saturating_mul(100)
+                    >= self.limits.max_heap_bytes.saturating_mul(80)
+            {
+                return Err(JsError::OutOfMemory);
+            }
+        }
+        result
+    }
+
     fn begin_execution(&self) -> ExecutionGuard {
         self.interrupted.set(false);
         let deadline = if self.limits.max_execution_ms == 0 {
@@ -224,7 +240,7 @@ impl JsEngine for QuickJsEngine {
         let _guard = self.begin_execution();
         let interrupted = self.interrupted.clone();
         let context = self.context.clone();
-        context.with(|ctx| {
+        let result = context.with(|ctx| {
             let mut options = EvalOptions::default();
             options.global = true;
             options.strict = false;
@@ -233,7 +249,8 @@ impl JsEngine for QuickJsEngine {
                 Ok(()) => drain_jobs(&ctx, &interrupted),
                 Err(err) => Err(map_eval_error(&ctx, err, interrupted.get())),
             }
-        })
+        });
+        self.reclassify_oom(result)
     }
 
     fn dispatch_event(
@@ -582,6 +599,11 @@ fn register_native<'js>(ctx: &Ctx<'js>, native: &Object<'js>) -> rquickjs::Resul
         host_or(None, |h| h.get_attribute(node_id(node), &name))
     })?;
     native.set("getAttribute", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> Vec<String> {
+        host_or(Vec::new(), |h| h.get_attribute_names(node_id(node)))
+    })?;
+    native.set("getAttributeNames", f)?;
 
     let f = Function::new(
         ctx.clone(),
