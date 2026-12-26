@@ -669,7 +669,7 @@ impl Rasterizer {
             1.0
         };
         let effective_opacity = opacity * (f32::from(style.color.a) / 255.0);
-        if effective_opacity <= 0.0 || !self.text.has_fonts() {
+        if effective_opacity <= 0.0 {
             return;
         }
         let Some(scale_est) = linear_scale(transform) else {
@@ -689,11 +689,9 @@ impl Rasterizer {
         let glyphs_before = self.glyph_cache.image_cache.len();
 
         {
-            let TextEngine {
-                font_system,
-                buffer,
-                ..
-            } = &mut self.text;
+            let Some((font_system, buffer)) = self.text.font_parts_mut() else {
+                return;
+            };
             let glyph_cache = &mut self.glyph_cache;
             let mut first_line_y: Option<f32> = None;
             for run in buffer.layout_runs() {

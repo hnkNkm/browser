@@ -1,10 +1,11 @@
 //! Text styling, shaping and measurement backed by `cosmic-text`.
 //!
 //! The engine keeps one reusable shaping buffer and a bounded measurement
-//! cache. Fonts are discovered from the operating system through
-//! `cosmic-text`/`fontdb`; no fonts are bundled. When the host has no usable
-//! system fonts the engine falls back to deterministic metric estimates so
-//! layout can still run headlessly.
+//! cache. Fonts are discovered lazily from the operating system through
+//! `cosmic-text`/`fontdb`; no fonts are bundled and no font scan happens until
+//! the first non-empty text operation. When the host has no usable system
+//! fonts the engine falls back to deterministic metric estimates so layout can
+//! still run headlessly.
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -199,25 +200,63 @@ impl MeasureCacheEntry {
     }
 }
 
-/// Text shaping and measurement engine.
+/// Lazily-initialized fonts and shaping state.
 ///
-/// One instance should be shared per layout/rasterization worker; it owns a
-/// `cosmic-text` [`FontSystem`] and reuses its shaping buffer across calls.
-pub struct TextEngine {
-    pub(crate) font_system: FontSystem,
-    pub(crate) buffer: Buffer,
+/// Constructing this struct scans all system fonts and allocates the
+/// `cosmic-text` database, so it is only created on the first non-empty text
+/// operation.
+struct FontState {
+    font_system: FontSystem,
+    buffer: Buffer,
     available_families: FxHashMap<String, String>,
     resolved: Arc<ResolvedFamilies>,
-    measure_cache: FxHashMap<u64, MeasureCacheEntry>,
     has_fonts: bool,
     face_count: usize,
 }
 
+impl FontState {
+    fn load() -> Self {
+        let font_system = FontSystem::new();
+        let (available_families, resolved, face_count) = collect_families(&font_system);
+        let has_fonts = face_count > 0;
+        let metrics = Metrics::new(16.0, 16.0 * LINE_HEIGHT_FACTOR);
+        let mut buffer = Buffer::new_empty(metrics);
+        buffer.set_hinting(cosmic_text::Hinting::Disabled);
+        Self {
+            font_system,
+            buffer,
+            available_families,
+            resolved: Arc::new(resolved),
+            has_fonts,
+            face_count,
+        }
+    }
+}
+
+/// Text shaping and measurement engine.
+///
+/// One instance should be shared per layout/rasterization worker. Creating an
+/// engine is cheap: system fonts (`cosmic-text::FontSystem`) are loaded lazily
+/// on the first non-empty measurement or shaping operation, so workers that
+/// never draw text (for example an `about:blank` tab rasterizer) never scan
+/// the font database.
+pub struct TextEngine {
+    state: Option<Box<FontState>>,
+    measure_cache: FxHashMap<u64, MeasureCacheEntry>,
+    #[cfg(test)]
+    init_count: usize,
+}
+
 impl std::fmt::Debug for TextEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (loaded, has_fonts, face_count) = match self.state.as_deref() {
+            Some(state) => (true, state.has_fonts, state.face_count),
+            None => (false, false, 0),
+        };
         f.debug_struct("TextEngine")
-            .field("has_fonts", &self.has_fonts)
-            .field("face_count", &self.face_count)
+            .field("fonts_loaded", &loaded)
+            .field("has_fonts", &has_fonts)
+            .field("face_count", &face_count)
             .field("cached_measurements", &self.measure_cache.len())
             .finish_non_exhaustive()
     }
@@ -230,36 +269,49 @@ impl Default for TextEngine {
 }
 
 impl TextEngine {
-    /// Create an engine backed by the operating system's installed fonts.
+    /// Create a lazy engine.
     ///
-    /// Never panics when no fonts are found: [`TextEngine::has_fonts`] returns
-    /// `false` and all measurements use deterministic fallback metrics.
+    /// This performs no I/O, allocates no font data and does not scan system
+    /// fonts. Fonts are initialized on the first non-empty [`Self::measure`],
+    /// [`Self::measure_paragraph`] or shaping call (or explicitly via
+    /// [`Self::ensure_fonts_loaded`]).
     pub fn new() -> Self {
-        let font_system = FontSystem::new();
-        let (available_families, resolved, face_count) = collect_families(&font_system);
-        let has_fonts = face_count > 0;
-        let metrics = Metrics::new(16.0, 16.0 * LINE_HEIGHT_FACTOR);
-        let mut buffer = Buffer::new_empty(metrics);
-        buffer.set_hinting(cosmic_text::Hinting::Disabled);
         Self {
-            font_system,
-            buffer,
-            available_families,
-            resolved: Arc::new(resolved),
+            state: None,
             measure_cache: FxHashMap::default(),
-            has_fonts,
-            face_count,
+            #[cfg(test)]
+            init_count: 0,
         }
     }
 
-    /// Whether at least one usable system font face was discovered.
-    pub fn has_fonts(&self) -> bool {
-        self.has_fonts
+    /// Whether the font system has been initialized yet.
+    pub fn fonts_loaded(&self) -> bool {
+        self.state.is_some()
     }
 
-    /// Number of installed font faces discovered at construction.
+    /// Force lazy font initialization and report whether any usable font face
+    /// was discovered.
+    ///
+    /// Never panics when no fonts are installed: returns `false` and all
+    /// measurements then use deterministic fallback metrics.
+    pub fn ensure_fonts_loaded(&mut self) -> bool {
+        self.ensure_initialized()
+            .is_some_and(|state| state.has_fonts)
+    }
+
+    /// Whether at least one usable system font face was discovered.
+    ///
+    /// Font initialization is lazy: before fonts have been loaded (for example
+    /// right after [`TextEngine::new`]), this returns `false` without forcing
+    /// a scan. Call [`TextEngine::ensure_fonts_loaded`] to force loading.
+    pub fn has_fonts(&self) -> bool {
+        self.state.as_deref().is_some_and(|state| state.has_fonts)
+    }
+
+    /// Number of installed font faces discovered, or `0` when fonts have not
+    /// been loaded yet (lazy initialization).
     pub fn face_count(&self) -> usize {
-        self.face_count
+        self.state.as_deref().map_or(0, |state| state.face_count)
     }
 
     /// Measure a single-line string in logical pixels.
@@ -269,6 +321,9 @@ impl TextEngine {
     /// width is the widest line and the height is the sum of line heights.
     /// Invalid styles (non-finite or non-positive `font_size`) return
     /// [`TextMetrics::ZERO`].
+    ///
+    /// Empty text returns zero width and synthetic line-box metrics without
+    /// initializing fonts. Non-empty text initializes fonts on first use.
     pub fn measure(&mut self, text: &str, style: &TextStyle) -> TextMetrics {
         let Some(font_size) = sanitize_font_size(style.font_size) else {
             return TextMetrics::ZERO;
@@ -276,15 +331,16 @@ impl TextEngine {
         if text.is_empty() {
             return synthetic_metrics(font_size);
         }
-        if !self.has_fonts {
-            return fallback_measure(text, style, font_size);
-        }
 
         let hash = hash_measure(text, style);
         if let Some(entry) = self.measure_cache.get(&hash) {
             if entry.matches(text, style) {
                 return entry.metrics;
             }
+        }
+
+        if !self.ensure_fonts_loaded() {
+            return fallback_measure(text, style, font_size);
         }
 
         let metrics = self.measure_uncached(text, style, font_size);
@@ -315,7 +371,8 @@ impl TextEngine {
     /// Uses word-or-glyph wrapping (which also breaks CJK text at character
     /// boundaries). Passing `None` or a non-positive width disables wrapping.
     /// The returned width is the widest laid-out line, and the height is the
-    /// sum of all line-box heights.
+    /// sum of all line-box heights. Empty text returns zero width and a
+    /// synthetic line height without initializing fonts.
     pub fn measure_paragraph(
         &mut self,
         text: &str,
@@ -329,7 +386,7 @@ impl TextEngine {
         if text.is_empty() {
             return Size::new(0.0, line_height_for(font_size));
         }
-        if !self.has_fonts {
+        if !self.ensure_fonts_loaded() {
             return fallback_paragraph(text, style, font_size, width_opt);
         }
         let wrap = if width_opt.is_some() {
@@ -340,10 +397,13 @@ impl TextEngine {
         if !self.shape_line(text, style, width_opt, wrap) {
             return fallback_paragraph(text, style, font_size, width_opt);
         }
+        let Some(state) = self.state.as_deref_mut() else {
+            return fallback_paragraph(text, style, font_size, width_opt);
+        };
         let mut max_line_width = 0.0f32;
         let mut total_height = 0.0f32;
         let mut any = false;
-        for run in self.buffer.layout_runs() {
+        for run in state.buffer.layout_runs() {
             any = true;
             max_line_width = max_line_width.max(run.line_w);
             total_height += run.line_height;
@@ -354,21 +414,28 @@ impl TextEngine {
         Size::new(max_line_width.max(0.0), total_height.max(0.0))
     }
 
-    /// Clear measurement caches (keeps fonts and the shaping buffer).
+    /// Clear measurement caches (keeps fonts and the shaping buffer, and does
+    /// not initialize lazy fonts).
     pub fn clear_caches(&mut self) {
         self.measure_cache.clear();
     }
 
     /// Release cached allocations and reset the shaping buffer contents.
+    ///
+    /// Does not initialize lazy fonts; an already-loaded font system is
+    /// retained so subsequent text work does not rescan system fonts.
     pub fn trim_memory(&mut self) {
         self.measure_cache.clear();
         self.measure_cache.shrink_to_fit();
-        let attrs = Attrs::new();
-        self.buffer.set_text("", &attrs, Shaping::Advanced, None);
-        self.buffer.lines.shrink_to_fit();
+        if let Some(state) = self.state.as_deref_mut() {
+            let attrs = Attrs::new();
+            state.buffer.set_text("", &attrs, Shaping::Advanced, None);
+            state.buffer.lines.shrink_to_fit();
+        }
     }
 
-    /// Approximate retained bytes (fonts metadata, shaping buffer, cache).
+    /// Approximate retained bytes (measurement cache plus, once initialized,
+    /// fonts metadata and the shaping buffer).
     pub fn estimated_bytes(&self) -> usize {
         let mut bytes = std::mem::size_of::<Self>();
         for entry in self.measure_cache.values() {
@@ -382,27 +449,51 @@ impl TextEngine {
                     .sum::<usize>(),
             );
         }
-        bytes = bytes.saturating_add(
-            self.buffer
-                .lines
-                .iter()
-                .map(|line| line.text().len())
-                .sum::<usize>(),
-        );
-        bytes = bytes.saturating_add(
-            self.buffer.lines.capacity() * std::mem::size_of::<cosmic_text::BufferLine>(),
-        );
-        bytes = bytes.saturating_add(
-            self.available_families
-                .iter()
-                .map(|(k, v)| k.len() + v.len() + 2 * std::mem::size_of::<String>())
-                .sum::<usize>(),
-        );
-        // Rough fixed overhead for the font database, fallback tables and
-        // internal cosmic-text caches.
-        bytes = bytes.saturating_add(self.face_count.saturating_mul(512));
-        bytes = bytes.saturating_add(4096);
+        if let Some(state) = self.state.as_deref() {
+            bytes = bytes.saturating_add(std::mem::size_of::<FontState>());
+            bytes = bytes.saturating_add(
+                state
+                    .buffer
+                    .lines
+                    .iter()
+                    .map(|line| line.text().len())
+                    .sum::<usize>(),
+            );
+            bytes = bytes.saturating_add(
+                state.buffer.lines.capacity() * std::mem::size_of::<cosmic_text::BufferLine>(),
+            );
+            bytes = bytes.saturating_add(
+                state
+                    .available_families
+                    .iter()
+                    .map(|(k, v)| k.len() + v.len() + 2 * std::mem::size_of::<String>())
+                    .sum::<usize>(),
+            );
+            // Rough fixed overhead for the font database, fallback tables and
+            // internal cosmic-text caches.
+            bytes = bytes.saturating_add(state.face_count.saturating_mul(512));
+            bytes = bytes.saturating_add(4096);
+        }
         bytes
+    }
+
+    /// Lazily load system fonts, returning the initialized state.
+    fn ensure_initialized(&mut self) -> Option<&mut FontState> {
+        if self.state.is_none() {
+            self.state = Some(Box::new(FontState::load()));
+            #[cfg(test)]
+            {
+                self.init_count += 1;
+            }
+        }
+        self.state.as_deref_mut()
+    }
+
+    /// Borrow the shaped buffer and font system for rasterization after
+    /// [`Self::prepare_for_draw`] succeeded.
+    pub(crate) fn font_parts_mut(&mut self) -> Option<(&mut FontSystem, &mut Buffer)> {
+        let state = self.state.as_deref_mut()?;
+        Some((&mut state.font_system, &mut state.buffer))
     }
 
     /// Shape `text` into the reusable buffer for rasterization.
@@ -416,8 +507,16 @@ impl TextEngine {
         if !self.shape_line(text, style, None, Wrap::None) {
             return fallback_measure(text, style, font_size);
         }
+        let Some(state) = self.state.as_deref_mut() else {
+            return fallback_measure(text, style, font_size);
+        };
+        let FontState {
+            font_system,
+            buffer,
+            ..
+        } = state;
         let mut runs: Vec<(usize, f32, f32)> = Vec::new();
-        for run in self.buffer.layout_runs() {
+        for run in buffer.layout_runs() {
             runs.push((run.line_i, run.line_w, run.line_height));
         }
         if runs.is_empty() {
@@ -429,9 +528,8 @@ impl TextEngine {
         let mut ascent = 0.0f32;
         let mut descent = 0.0f32;
         for (index, (line_i, line_w, line_height)) in runs.iter().copied().enumerate() {
-            let (max_ascent, max_descent) = self
-                .buffer
-                .line_layout(&mut self.font_system, line_i)
+            let (max_ascent, max_descent) = buffer
+                .line_layout(font_system, line_i)
                 .and_then(|lines| lines.first())
                 .map(|line| (line.max_ascent, line.max_descent))
                 .unwrap_or((0.0, 0.0));
@@ -474,70 +572,76 @@ impl TextEngine {
         let Some(font_size) = sanitize_font_size(style.font_size) else {
             return false;
         };
-        if !self.has_fonts {
+        let Some(state) = self.ensure_initialized() else {
+            return false;
+        };
+        if !state.has_fonts {
             return false;
         }
-        let resolved = Arc::clone(&self.resolved);
-        let family_name = self.resolve_family_name(style, &resolved);
+        let resolved = Arc::clone(&state.resolved);
+        let family_name = resolve_family_name(&state.available_families, style, &resolved);
         let family = match family_name.as_deref() {
             Some(name) => Family::Name(name),
             None => Family::SansSerif,
         };
         let attrs = build_attrs(style, font_size, family);
-        self.buffer
+        state
+            .buffer
             .set_metrics(Metrics::new(font_size, line_height_for(font_size)));
-        self.buffer.set_wrap(wrap);
-        self.buffer.set_size(max_width, None);
-        self.buffer.set_text(text, &attrs, Shaping::Advanced, None);
-        self.buffer.shape_until_scroll(&mut self.font_system, false);
+        state.buffer.set_wrap(wrap);
+        state.buffer.set_size(max_width, None);
+        state.buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        state
+            .buffer
+            .shape_until_scroll(&mut state.font_system, false);
         true
     }
+}
 
-    fn resolve_family_name(
-        &self,
-        style: &TextStyle,
-        resolved: &ResolvedFamilies,
-    ) -> Option<String> {
-        for raw in &style.font_family {
-            let name = raw.trim().trim_matches(['"', '\'']);
-            if name.is_empty() {
-                continue;
-            }
-            let lower = name.to_ascii_lowercase();
-            let generic = match lower.as_str() {
-                "sans-serif" | "system-ui" | "ui-sans-serif" | "-apple-system" => {
-                    resolved.sans_serif.as_ref()
-                }
-                "serif" | "ui-serif" => resolved.serif.as_ref(),
-                "monospace" | "ui-monospace" => resolved.monospace.as_ref(),
-                "cursive" => resolved.cursive.as_ref(),
-                "fantasy" => resolved.fantasy.as_ref(),
-                _ => {
-                    if let Some(actual) = self.available_families.get(&lower) {
-                        return Some(actual.clone());
-                    }
-                    None
-                }
-            };
-            if let Some(found) = generic {
-                return Some(found.clone());
-            }
-            if matches!(
-                lower.as_str(),
-                "sans-serif" | "system-ui" | "ui-sans-serif" | "-apple-system"
-            ) {
-                // A generic entry with no resolved family: keep looking in
-                // case a later concrete family exists.
-                continue;
-            }
+fn resolve_family_name(
+    available_families: &FxHashMap<String, String>,
+    style: &TextStyle,
+    resolved: &ResolvedFamilies,
+) -> Option<String> {
+    for raw in &style.font_family {
+        let name = raw.trim().trim_matches(['"', '\'']);
+        if name.is_empty() {
+            continue;
         }
-        resolved
-            .sans_serif
-            .clone()
-            .or_else(|| resolved.serif.clone())
-            .or_else(|| resolved.monospace.clone())
-            .or_else(|| self.available_families.values().next().cloned())
+        let lower = name.to_ascii_lowercase();
+        let generic = match lower.as_str() {
+            "sans-serif" | "system-ui" | "ui-sans-serif" | "-apple-system" => {
+                resolved.sans_serif.as_ref()
+            }
+            "serif" | "ui-serif" => resolved.serif.as_ref(),
+            "monospace" | "ui-monospace" => resolved.monospace.as_ref(),
+            "cursive" => resolved.cursive.as_ref(),
+            "fantasy" => resolved.fantasy.as_ref(),
+            _ => {
+                if let Some(actual) = available_families.get(&lower) {
+                    return Some(actual.clone());
+                }
+                None
+            }
+        };
+        if let Some(found) = generic {
+            return Some(found.clone());
+        }
+        if matches!(
+            lower.as_str(),
+            "sans-serif" | "system-ui" | "ui-sans-serif" | "-apple-system"
+        ) {
+            // A generic entry with no resolved family: keep looking in
+            // case a later concrete family exists.
+            continue;
+        }
     }
+    resolved
+        .sans_serif
+        .clone()
+        .or_else(|| resolved.serif.clone())
+        .or_else(|| resolved.monospace.clone())
+        .or_else(|| available_families.values().next().cloned())
 }
 
 fn collect_families(
@@ -825,6 +929,69 @@ mod tests {
         style.font_size = 16.0;
         assert_eq!(engine.measure("", &style).width, 0.0);
         assert!(engine.measure("", &style).height > 0.0);
+        // Invalid and empty measurements never initialize fonts.
+        assert!(!engine.fonts_loaded());
+        assert!(!engine.has_fonts());
+        assert_eq!(engine.face_count(), 0);
+    }
+
+    #[test]
+    fn lazy_font_initialization() {
+        let mut engine = TextEngine::new();
+        assert!(!engine.fonts_loaded());
+        assert!(!engine.has_fonts());
+        assert_eq!(engine.face_count(), 0);
+        let base_bytes = engine.estimated_bytes();
+        assert!(
+            base_bytes < 64 * 1024,
+            "lazy engine should have a small footprint, got {base_bytes} bytes"
+        );
+        let style = TextStyle::default();
+
+        // Empty text operations must not load fonts or fail.
+        let empty = engine.measure("", &style);
+        assert_eq!(empty.width, 0.0);
+        assert!(empty.height > 0.0);
+        let empty_para = engine.measure_paragraph("", &style, Some(50.0));
+        assert_eq!(empty_para.width, 0.0);
+        assert!(empty_para.height > 0.0);
+        engine.clear_caches();
+        engine.trim_memory();
+        assert!(!engine.fonts_loaded());
+        assert_eq!(engine.init_count, 0);
+        assert_eq!(engine.estimated_bytes(), base_bytes);
+
+        // First non-empty measurement initializes fonts exactly once.
+        let first = engine.measure("Hello", &style);
+        assert!(first.width > 0.0);
+        assert!(engine.fonts_loaded());
+        assert_eq!(engine.init_count, 1);
+        let faces = engine.face_count();
+        let loaded_bytes = engine.estimated_bytes();
+        assert!(loaded_bytes >= base_bytes);
+
+        // Repeated calls use the cache / existing state without re-loading.
+        let second = engine.measure("Hello", &style);
+        assert_eq!(first, second);
+        let paragraph = engine.measure_paragraph("Hello world", &style, Some(100.0));
+        assert!(paragraph.width > 0.0);
+        let jp = engine.measure("日本語", &style);
+        assert!(jp.width > 0.0);
+        assert_eq!(engine.init_count, 1);
+        assert_eq!(engine.face_count(), faces);
+
+        // Debug formatting must not force lazy initialization.
+        let lazy = TextEngine::new();
+        let debug = format!("{lazy:?}");
+        assert!(debug.contains("fonts_loaded: false"));
+        assert!(!lazy.fonts_loaded());
+
+        // Explicit initialization reports the same result as lazy loading.
+        let mut forced = TextEngine::new();
+        let forced_has = forced.ensure_fonts_loaded();
+        assert!(forced.fonts_loaded());
+        assert_eq!(forced_has, forced.has_fonts());
+        assert_eq!(forced_has, engine.has_fonts());
     }
 
     #[test]
@@ -877,7 +1044,7 @@ mod tests {
 
     #[test]
     fn family_resolution_maps_generics() {
-        let engine = TextEngine::new();
+        let available: FxHashMap<String, String> = FxHashMap::default();
         let resolved = ResolvedFamilies {
             sans_serif: Some("Test Sans".into()),
             serif: Some("Test Serif".into()),
@@ -888,17 +1055,17 @@ mod tests {
         let mut style = TextStyle::default();
         style.font_family = vec!["monospace".into()];
         assert_eq!(
-            engine.resolve_family_name(&style, &resolved).as_deref(),
+            resolve_family_name(&available, &style, &resolved).as_deref(),
             Some("Test Mono")
         );
         style.font_family = vec!["definitely-not-installed-xyz".into(), "serif".into()];
         assert_eq!(
-            engine.resolve_family_name(&style, &resolved).as_deref(),
+            resolve_family_name(&available, &style, &resolved).as_deref(),
             Some("Test Serif")
         );
         style.font_family = vec!["definitely-not-installed-xyz".into()];
         assert_eq!(
-            engine.resolve_family_name(&style, &resolved).as_deref(),
+            resolve_family_name(&available, &style, &resolved).as_deref(),
             Some("Test Sans")
         );
     }

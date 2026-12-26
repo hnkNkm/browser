@@ -157,7 +157,7 @@ fn full_viewport_clip_does_not_restrict_drawing() {
 #[test]
 fn clip_applies_to_text_and_images() {
     let mut raster = Rasterizer::new();
-    let has_fonts = raster.text_engine().has_fonts();
+    let has_fonts = raster.text_engine_mut().ensure_fonts_loaded();
 
     // 2x2 solid red image stretched to 8x8, clipped to the left half.
     let red = decode_image(&make_png(2, 2, [255, 0, 0, 255].repeat(4))).unwrap();
@@ -444,14 +444,14 @@ fn text_measurement_latin_and_japanese() {
 #[test]
 fn rendered_text_and_baseline_placement() {
     let mut raster = Rasterizer::new();
+    let mut style = TextStyle::default();
+    style.font_size = 24.0;
+    let metrics = raster.text_engine_mut().measure("Hello", &style);
     if !raster.text_engine().has_fonts() {
         // Headless CI without system fonts: measurement fallback is already
         // covered by text_measurement_latin_and_japanese.
         return;
     }
-    let mut style = TextStyle::default();
-    style.font_size = 24.0;
-    let metrics = raster.text_engine_mut().measure("Hello", &style);
     assert!(metrics.ascent > 0.0);
 
     let baseline = 40.0f32;
@@ -511,7 +511,7 @@ fn rendered_text_and_baseline_placement() {
 #[test]
 fn renders_japanese_text_when_fonts_available() {
     let mut raster = Rasterizer::new();
-    if !raster.text_engine().has_fonts() {
+    if !raster.text_engine_mut().ensure_fonts_loaded() {
         return;
     }
     let mut style = TextStyle::default();
@@ -555,7 +555,7 @@ fn renders_japanese_text_when_fonts_available() {
 #[test]
 fn text_decorations_are_drawn() {
     let mut raster = Rasterizer::new();
-    if !raster.text_engine().has_fonts() {
+    if !raster.text_engine_mut().ensure_fonts_loaded() {
         return;
     }
     let mut style = TextStyle::default();
@@ -966,7 +966,7 @@ fn degenerate_inputs_do_not_panic() {
 #[test]
 fn glyph_cache_budget_and_trim_memory() {
     let mut raster = Rasterizer::with_limits(1024 * 1024, 1);
-    if !raster.text_engine().has_fonts() {
+    if !raster.text_engine_mut().ensure_fonts_loaded() {
         return;
     }
     let mut list = DisplayList::new();
@@ -1047,6 +1047,76 @@ fn offscreen_text_and_primitives_are_culled() {
     let stats = raster.stats();
     assert_eq!(stats.text_runs, 0, "offscreen text should be culled");
     assert_eq!(stats.images_drawn, 0, "offscreen image should be culled");
+}
+
+#[test]
+fn rasterizer_initializes_fonts_lazily() {
+    let mut raster = Rasterizer::new();
+    assert!(!raster.text_engine().fonts_loaded());
+    assert!(!raster.text_engine().has_fonts());
+    assert_eq!(raster.text_engine().face_count(), 0);
+    assert!(
+        raster.estimated_bytes() < 64 * 1024,
+        "fresh rasterizer should be small: {} bytes",
+        raster.estimated_bytes()
+    );
+
+    // Drawing only primitives never touches fonts.
+    let mut primitives = DisplayList::new();
+    primitives.push(fill(Rect::new(0.0, 0.0, 10.0, 10.0), Color::rgb(1, 2, 3)));
+    raster.render(
+        &primitives,
+        Size::new(20.0, 20.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    assert!(!raster.text_engine().fonts_loaded());
+
+    // Empty text also never initializes fonts.
+    let mut empty_text = DisplayList::new();
+    empty_text.push(DisplayItem::DrawText {
+        origin: Point::new(2.0, 12.0),
+        text: String::new(),
+        style: TextStyle::default(),
+    });
+    raster.render(
+        &empty_text,
+        Size::new(20.0, 20.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    assert!(!raster.text_engine().fonts_loaded());
+
+    // Non-empty visible text initializes fonts.
+    let mut style = TextStyle::default();
+    style.font_size = 16.0;
+    let mut text_list = DisplayList::new();
+    text_list.push(DisplayItem::DrawText {
+        origin: Point::new(2.0, 16.0),
+        text: "Hi".into(),
+        style,
+    });
+    let frame = raster.render(
+        &text_list,
+        Size::new(40.0, 24.0),
+        Point::ZERO,
+        1.0,
+        Color::WHITE,
+    );
+    assert!(frame.is_valid());
+    assert!(raster.text_engine().fonts_loaded());
+    if raster.text_engine().has_fonts() {
+        assert!(raster.text_engine().face_count() > 0);
+        assert!(raster.stats().text_runs >= 1);
+    }
+
+    // trim_memory on a fresh, never-initialized engine keeps fonts lazy.
+    let mut fresh = Rasterizer::new();
+    fresh.trim_memory();
+    assert!(!fresh.text_engine().fonts_loaded());
+    assert!(!fresh.text_engine().has_fonts());
 }
 
 #[test]
