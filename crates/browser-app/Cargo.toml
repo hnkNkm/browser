@@ -10,6 +10,10 @@ description = "Browser binary entry point: window event loop, thread startup, ta
 name = "browser"
 path = "src/main.rs"
 
+[features]
+default = ["js-engine"]
+js-engine = ["browser-engine/js-engine"]
+
 [dependencies]
 browser-common.workspace = true
 browser-ui.workspace = true
@@ -18,6 +22,9 @@ browser-net.workspace = true
 browser-storage.workspace = true
 browser-platform.workspace = true
 browser-gfx.workspace = true
+browser-blocker.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
 winit.workspace = true
 softbuffer.workspace = true
 mimalloc.workspace = true

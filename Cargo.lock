@@ -208,6 +208,7 @@ name = "browser-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "browser-blocker",
  "browser-common",
  "browser-engine",
  "browser-gfx",
@@ -216,7 +217,9 @@ dependencies = [
  "browser-storage",
  "browser-ui",
  "mimalloc",
+ "serde_json",
  "softbuffer",
+ "tracing",
  "tracing-subscriber",
  "winit",
 ]

@@ -1,0 +1,2321 @@
+//! `winit` application: window + softbuffer presentation, input routing,
+//! chrome rendering, tab lifecycle timers, downloads and session persistence.
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use anyhow::anyhow;
+use browser_blocker::BlockerEngine;
+use browser_common::app_info::APP_NAME;
+use browser_common::url::normalize_user_input;
+use browser_common::{
+    Color, CursorIcon, EngineToUi, ImageId, KeyEvent, LoadError, MemoryTrimLevel, Modifiers,
+    MouseButton, Point, Rect, SecurityState, Size, TabId, UiToEngine, Url,
+};
+use browser_gfx::{DisplayList, ImageData, Rasterizer};
+use browser_net::{DownloadId, DownloadManager, NetClient, NetConfig};
+use browser_platform::dirs;
+use browser_platform::open::{open_path, reveal_dir};
+use browser_platform::theme::{self as platform_theme, Theme};
+use browser_storage::{Config, DownloadStatus, JsMode, Storage, ThemeMode};
+use browser_ui::{
+    BrowserUi, DownloadAction, DownloadRow, FindUiState, Palette, Panel, PanelRow, PanelState,
+    SuggestionItem, TabInfo, UiAction, UiState, content_viewport,
+};
+use softbuffer::{Context as SoftContext, Surface};
+use tracing::{debug, error, warn};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{
+    ElementState, Ime, KeyEvent as WinitKeyEvent, Modifiers as WinitModifiers,
+    MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent,
+};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, ModifiersState, PhysicalKey};
+use winit::window::{CursorIcon as WinitCursorIcon, Theme as WinitTheme, Window, WindowId};
+
+use crate::cli::Cli;
+use crate::compose::{compose_frame, physical_size, rgba_to_u32};
+use crate::session::about_blank_url;
+use crate::tabs::{TabManager, TabSlot, sanitize_zoom, zoom_in, zoom_out, zoom_reset};
+
+/// High bit marking download row ids that refer to a live `DownloadManager`
+/// entry rather than a storage row.
+const ACTIVE_DOWNLOAD_ROW_BIT: u64 = 1 << 63;
+
+/// Session persistence debounce interval (docs/06 §3.5).
+const SESSION_DEBOUNCE: Duration = Duration::from_secs(2);
+/// LRU memory-pressure check interval.
+const LRU_INTERVAL: Duration = Duration::from_secs(30);
+/// Lifecycle timer tick (warm trim / suspend / LRU checks).
+const LIFECYCLE_INTERVAL: Duration = Duration::from_millis(500);
+/// Downloads poll interval (avoids a tokio broadcast receiver dependency).
+const DOWNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Poll interval while any engine worker is alive (~60 fps event latency).
+const ACTIVE_POLL_MS: u64 = 16;
+/// Poll interval when only suspended tabs remain.
+const IDLE_POLL_MS: u64 = 100;
+
+/// Launch the GUI event loop. Errors (e.g. no display server) are returned
+/// instead of panicking.
+pub fn run(cli: Cli) -> anyhow::Result<()> {
+    let event_loop = EventLoop::new()
+        .map_err(|error| anyhow!("failed to initialize the windowing event loop: {error}"))?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut app = App::new(cli)?;
+    event_loop
+        .run_app(&mut app)
+        .map_err(|error| anyhow!("event loop error: {error}"))?;
+    Ok(())
+}
+
+fn lock_storage(storage: &Mutex<Storage>) -> MutexGuard<'_, Storage> {
+    storage.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.25, 8.0)
+    } else {
+        1.0
+    }
+}
+
+fn page_viewport_size(page_rect: Rect) -> Size {
+    Size::new(
+        page_rect.width.ceil().clamp(1.0, 16_384.0),
+        page_rect.height.ceil().clamp(1.0, 16_384.0),
+    )
+}
+
+fn resolve_theme(config: &Config) -> Theme {
+    match config.general.theme {
+        ThemeMode::System => platform_theme::system_theme(),
+        ThemeMode::Light => Theme::Light,
+        ThemeMode::Dark => Theme::Dark,
+    }
+}
+
+fn effective_js_enabled(config: &Config, storage: &Mutex<Storage>, url: &Url) -> bool {
+    if url.scheme() == "about" {
+        return false;
+    }
+    let host = url.host_str().unwrap_or("");
+    let override_value = if host.is_empty() {
+        None
+    } else {
+        lock_storage(storage)
+            .site_settings(host)
+            .ok()
+            .flatten()
+            .and_then(|settings| settings.js_enabled)
+    };
+    match config.javascript.mode {
+        JsMode::Disabled => false,
+        JsMode::Enabled => override_value != Some(false),
+        JsMode::Allowlist => override_value == Some(true),
+    }
+}
+
+fn parse_url_input(raw: &str, search_engine_url: &str) -> Url {
+    let trimmed = raw.trim();
+    if let Ok(url) = Url::parse(trimmed) {
+        if matches!(url.scheme(), "http" | "https" | "file" | "about" | "data") {
+            return url;
+        }
+    }
+    normalize_user_input(trimmed, search_engine_url)
+}
+
+fn resolve_gui_input(input: &str, search_engine_url: &str) -> Url {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return normalize_user_input("", search_engine_url);
+    }
+    let path = Path::new(trimmed);
+    if path.is_file() {
+        if let Ok(absolute) = std::fs::canonicalize(path) {
+            if let Ok(url) = Url::from_file_path(&absolute) {
+                return url;
+            }
+        }
+    }
+    parse_url_input(trimmed, search_engine_url)
+}
+
+fn map_mouse_button(button: WinitMouseButton) -> MouseButton {
+    match button {
+        WinitMouseButton::Left => MouseButton::Left,
+        WinitMouseButton::Right => MouseButton::Right,
+        WinitMouseButton::Middle => MouseButton::Middle,
+        WinitMouseButton::Back => MouseButton::Back,
+        WinitMouseButton::Forward => MouseButton::Forward,
+        WinitMouseButton::Other(code) => MouseButton::Other(code),
+    }
+}
+
+fn map_cursor(cursor: CursorIcon) -> WinitCursorIcon {
+    match cursor {
+        CursorIcon::Default => WinitCursorIcon::Default,
+        CursorIcon::Pointer => WinitCursorIcon::Pointer,
+        CursorIcon::Text => WinitCursorIcon::Text,
+        CursorIcon::Crosshair => WinitCursorIcon::Crosshair,
+        CursorIcon::Wait => WinitCursorIcon::Wait,
+        CursorIcon::Progress => WinitCursorIcon::Progress,
+        CursorIcon::NotAllowed => WinitCursorIcon::NotAllowed,
+        CursorIcon::Grab => WinitCursorIcon::Grab,
+        CursorIcon::Grabbing => WinitCursorIcon::Grabbing,
+        CursorIcon::Move => WinitCursorIcon::Move,
+        CursorIcon::ResizeHorizontal => WinitCursorIcon::EwResize,
+        CursorIcon::ResizeVertical => WinitCursorIcon::NsResize,
+        CursorIcon::ResizeNwSe => WinitCursorIcon::NwseResize,
+        CursorIcon::ResizeNeSw => WinitCursorIcon::NeswResize,
+        CursorIcon::Help => WinitCursorIcon::Help,
+        CursorIcon::Cell => WinitCursorIcon::Cell,
+        CursorIcon::ContextMenu => WinitCursorIcon::ContextMenu,
+        CursorIcon::Copy => WinitCursorIcon::Copy,
+        CursorIcon::ZoomIn => WinitCursorIcon::ZoomIn,
+        CursorIcon::ZoomOut => WinitCursorIcon::ZoomOut,
+    }
+}
+
+fn physical_code_string(physical: &PhysicalKey) -> String {
+    match physical {
+        PhysicalKey::Code(code) => format!("{code:?}"),
+        PhysicalKey::Unidentified(_) => "Unidentified".to_string(),
+    }
+}
+
+fn logical_key_string(logical: &Key) -> String {
+    match logical {
+        Key::Named(named) => format!("{named:?}"),
+        Key::Character(text) => text.to_string(),
+        Key::Dead(Some(ch)) => ch.to_string(),
+        Key::Dead(None) => "Dead".to_string(),
+        Key::Unidentified(_) => String::new(),
+    }
+}
+
+fn is_printable_text(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|ch| !ch.is_control())
+}
+
+fn key_is_space(event: &KeyEvent) -> bool {
+    event.key.eq_ignore_ascii_case("Space")
+        || event.key == " "
+        || event.code.eq_ignore_ascii_case("Space")
+}
+
+fn event_tab_id(event: &EngineToUi) -> Option<TabId> {
+    match event {
+        EngineToUi::OpenNewTab { .. } | EngineToUi::StartDownload { .. } => None,
+        EngineToUi::LoadStarted { tab_id, .. }
+        | EngineToUi::LoadProgress { tab_id, .. }
+        | EngineToUi::LoadFinished { tab_id, .. }
+        | EngineToUi::LoadFailed { tab_id, .. }
+        | EngineToUi::TitleChanged { tab_id, .. }
+        | EngineToUi::FaviconChanged { tab_id, .. }
+        | EngineToUi::HistoryStateChanged { tab_id, .. }
+        | EngineToUi::BlockedCountChanged { tab_id, .. }
+        | EngineToUi::HoverUrlChanged { tab_id, .. }
+        | EngineToUi::CursorChanged { tab_id, .. }
+        | EngineToUi::FindResults { tab_id, .. }
+        | EngineToUi::FrameReady { tab_id, .. }
+        | EngineToUi::TabSuspended { tab_id, .. }
+        | EngineToUi::MemoryReport { tab_id, .. } => Some(*tab_id),
+    }
+}
+
+fn download_display_name(file_path: &Path, url: &Url) -> String {
+    if let Some(name) = file_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+    {
+        return name.to_string();
+    }
+    url.path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "download".to_string())
+}
+
+struct App {
+    cli: Cli,
+    config: Config,
+    storage: Arc<Mutex<Storage>>,
+    net: NetClient,
+    downloads: DownloadManager,
+    download_dir: PathBuf,
+    browsing_theme: Theme,
+    ui: BrowserUi,
+    ui_state: UiState,
+    chrome_rasterizer: Rasterizer,
+    chrome_dl: DisplayList,
+    tabs: TabManager,
+    next_image_id: u64,
+
+    window: Option<Arc<Window>>,
+    context: Option<SoftContext<Arc<Window>>>,
+    surface: Option<Surface<Arc<Window>, Arc<Window>>>,
+    initialized: bool,
+    logical_size: Size,
+    scale_factor: f32,
+    page_rect: Rect,
+
+    cursor_pos: Option<Point>,
+    cursor_in_chrome: bool,
+    modifiers: Modifiers,
+    page_pointer_down: bool,
+    page_cursor: CursorIcon,
+    last_cursor_icon: Option<WinitCursorIcon>,
+
+    download_owners: HashMap<DownloadId, TabId>,
+    tab_downloads: HashMap<TabId, usize>,
+    last_download_fingerprint: u64,
+    last_download_poll: Instant,
+    last_lifecycle_check: Instant,
+    last_lru_check: Instant,
+
+    session_dirty: bool,
+    session_changed_at: Instant,
+    quit: bool,
+}
+
+impl App {
+    fn new(cli: Cli) -> anyhow::Result<Self> {
+        let config = match Config::load_default() {
+            Ok(config) => config,
+            Err(error) => {
+                warn!(%error, "failed to load configuration; using defaults");
+                Config::default()
+            }
+        };
+
+        let data_dir = dirs::data_dir();
+        if let Err(error) = dirs::ensure_dir(&data_dir) {
+            warn!(%error, path = %data_dir.display(), "failed to create data directory");
+        }
+        let cache_dir = dirs::cache_dir();
+        if let Err(error) = dirs::ensure_dir(&cache_dir) {
+            debug!(%error, path = %cache_dir.display(), "failed to create cache directory");
+        }
+
+        let db_path = data_dir.join("browser.sqlite3");
+        let storage = match Storage::open(&db_path) {
+            Ok(storage) => storage,
+            Err(error) => {
+                warn!(%error, path = %db_path.display(), "failed to open storage; falling back to in-memory storage");
+                Storage::open_in_memory()
+                    .map_err(|fallback| anyhow!("failed to open in-memory storage: {fallback}"))?
+            }
+        };
+        let storage = Arc::new(Mutex::new(storage));
+
+        let storage_path = {
+            let guard = lock_storage(&storage);
+            guard
+                .path()
+                .filter(|path| *path == db_path.as_path())
+                .map(Path::to_path_buf)
+        };
+        let net_storage = match storage_path {
+            Some(path) => match Storage::open(&path) {
+                Ok(connection) => Some(connection),
+                Err(error) => {
+                    warn!(%error, "failed to open secondary storage connection for networking");
+                    None
+                }
+            },
+            None => match Storage::open_in_memory() {
+                Ok(connection) => Some(connection),
+                Err(error) => {
+                    warn!(%error, "failed to open in-memory storage for networking");
+                    None
+                }
+            },
+        };
+
+        let net_cfg = NetConfig::from_config(&config);
+        let blocker = if config.blocker.enabled {
+            BlockerEngine::with_builtin_rules()
+        } else {
+            BlockerEngine::new()
+        };
+        let net = NetClient::with_blocker(net_cfg, blocker, net_storage)
+            .map_err(|error| anyhow!("failed to initialize the network client: {error}"))?;
+
+        let download_dir = dirs::download_dir(Some(&config.general.download_dir));
+        if let Err(error) = dirs::ensure_dir(&download_dir) {
+            warn!(%error, path = %download_dir.display(), "failed to create download directory");
+        }
+        let downloads =
+            DownloadManager::with_storage(net.clone(), download_dir.clone(), storage.clone());
+
+        let theme = resolve_theme(&config);
+        let ui = BrowserUi::new(theme);
+        let chrome_rasterizer = Rasterizer::with_limits(4 * 1024 * 1024, 2 * 1024 * 1024);
+        let tabs = TabManager::new(
+            config.clone(),
+            net.clone(),
+            storage.clone(),
+            Size::new(1024.0, 728.0),
+            1.0,
+            theme == Theme::Dark,
+            cli.zoom,
+        );
+
+        let now = Instant::now();
+        Ok(Self {
+            cli,
+            config,
+            storage,
+            net,
+            downloads,
+            download_dir,
+            browsing_theme: theme,
+            ui,
+            ui_state: UiState::new(),
+            chrome_rasterizer,
+            chrome_dl: DisplayList::new(),
+            tabs,
+            next_image_id: 1,
+            window: None,
+            context: None,
+            surface: None,
+            initialized: false,
+            logical_size: Size::ZERO,
+            scale_factor: 1.0,
+            page_rect: Rect::ZERO,
+            cursor_pos: None,
+            cursor_in_chrome: false,
+            modifiers: Modifiers::NONE,
+            page_pointer_down: false,
+            page_cursor: CursorIcon::Default,
+            last_cursor_icon: None,
+            download_owners: HashMap::new(),
+            tab_downloads: HashMap::new(),
+            last_download_fingerprint: 0,
+            last_download_poll: now,
+            last_lifecycle_check: now,
+            last_lru_check: now,
+            session_dirty: false,
+            session_changed_at: now,
+            quit: false,
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Chrome / UI refresh
+    // ------------------------------------------------------------------
+
+    fn rebuild_chrome(&mut self) {
+        let size = self.logical_size;
+        let display_list = self.ui.build_display_list(
+            &self.ui_state,
+            size,
+            self.chrome_rasterizer.text_engine_mut(),
+        );
+        self.chrome_dl = display_list;
+    }
+
+    fn request_redraw(&self) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn update_window_title(&self, title: &str) {
+        if let Some(window) = &self.window {
+            let trimmed = title.trim();
+            let text = if trimmed.is_empty() {
+                APP_NAME.to_string()
+            } else {
+                format!("{trimmed} - {APP_NAME}")
+            };
+            window.set_title(&text);
+        }
+    }
+
+    fn refresh_ui_from_active(&mut self) {
+        self.ui_state.tabs = self
+            .tabs
+            .slots
+            .iter()
+            .map(TabSlot::tab_info)
+            .collect::<Vec<TabInfo>>();
+        let active_info = self.tabs.slots.get(self.tabs.active).map(|slot| {
+            (
+                slot.id,
+                slot.title.clone(),
+                slot.url.clone(),
+                slot.blocked_count,
+                slot.loading,
+                slot.loading_progress,
+                slot.security,
+                slot.zoom,
+            )
+        });
+        match active_info {
+            Some((id, title, url, blocked, loading, progress, security, zoom)) => {
+                self.ui_state.active_tab = Some(id);
+                self.ui_state.blocked_count = blocked;
+                self.ui_state.loading = loading;
+                self.ui_state.loading_progress = progress;
+                self.ui_state.security = security;
+                self.ui_state.zoom = zoom;
+                self.ui_state.js_enabled = effective_js_enabled(&self.config, &self.storage, &url);
+                self.ui_state.bookmark_active = lock_storage(&self.storage)
+                    .is_bookmarked(url.as_str())
+                    .unwrap_or(false);
+                if !self.ui_state.omnibox.focused {
+                    let text = url.to_string();
+                    if self.ui_state.omnibox.text != text {
+                        self.ui_state.omnibox.set_text(text);
+                    }
+                    self.ui_state.omnibox.suggestions.clear();
+                    self.ui_state.omnibox.selected_suggestion = None;
+                    if self.ui_state.panel == Panel::Suggestions {
+                        self.ui_state.panel = Panel::None;
+                    }
+                }
+                self.update_window_title(&title);
+            }
+            None => {
+                self.ui_state.active_tab = None;
+                self.ui_state.blocked_count = 0;
+                self.ui_state.loading = false;
+                self.ui_state.loading_progress = 0.0;
+                self.ui_state.security = SecurityState::Internal;
+                self.ui_state.zoom = 1.0;
+                self.ui_state.js_enabled = false;
+                self.ui_state.bookmark_active = false;
+                self.update_window_title("");
+            }
+        }
+    }
+
+    fn refresh_ui(&mut self) {
+        self.refresh_ui_from_active();
+        self.rebuild_chrome();
+        self.request_redraw();
+    }
+
+    fn recompute_page_geometry(&mut self, send_resize: bool) {
+        let find_open = self.ui_state.find.is_some();
+        let rect = content_viewport(self.logical_size, find_open);
+        let viewport = page_viewport_size(rect);
+        let changed = rect != self.page_rect
+            || viewport != self.tabs.viewport
+            || (self.tabs.scale_factor - self.scale_factor).abs() > 1.0e-6;
+        self.page_rect = rect;
+        self.tabs.set_viewport(viewport, self.scale_factor);
+        if changed && send_resize {
+            self.tabs.resize_active();
+        }
+        self.rebuild_chrome();
+        self.request_redraw();
+    }
+
+    /// Reset per-tab transient chrome state when the active tab changes.
+    ///
+    /// Returns whether the find bar was open (so the page viewport changed).
+    fn prepare_active_tab_change(&mut self) -> bool {
+        let had_find = self.ui_state.find.take().is_some();
+        self.ui_state.status_url = None;
+        self.ui_state.omnibox.focused = false;
+        self.ui_state.omnibox.selection = None;
+        self.ui_state.omnibox.preedit = None;
+        self.ui_state.omnibox.selected_suggestion = None;
+        self.ui_state.omnibox.suggestions.clear();
+        if self.ui_state.panel == Panel::Suggestions {
+            self.ui_state.panel = Panel::None;
+        }
+        if had_find {
+            self.recompute_page_geometry(false);
+        }
+        had_find
+    }
+
+    fn mark_session_dirty(&mut self) {
+        self.session_dirty = true;
+        self.session_changed_at = Instant::now();
+    }
+
+    fn persist_session(&mut self) {
+        if !self.initialized {
+            return;
+        }
+        if self.tabs.slots.is_empty() {
+            return;
+        }
+        let rows = self.tabs.session_rows();
+        match lock_storage(&self.storage).save_session(&rows) {
+            Ok(()) => {
+                self.session_dirty = false;
+            }
+            Err(error) => {
+                warn!(%error, "failed to save session");
+            }
+        }
+    }
+
+    fn finish_exit_state(&mut self) {
+        self.persist_session();
+        if self.config.privacy.clear_history_on_exit {
+            if let Err(error) = lock_storage(&self.storage).clear_history() {
+                warn!(%error, "failed to clear history on exit");
+            }
+        }
+        self.tabs.shutdown_all();
+    }
+
+    // ------------------------------------------------------------------
+    // Startup
+    // ------------------------------------------------------------------
+
+    fn init_tabs(&mut self) {
+        if let Some(input) = self.cli.input.clone() {
+            let url = resolve_gui_input(&input, &self.config.general.search_engine_url);
+            self.tabs.spawn_tab(Some(url), None, false);
+            return;
+        }
+        let restored_rows = if self.config.general.restore_session {
+            match lock_storage(&self.storage).load_session() {
+                Ok(rows) if !rows.is_empty() => Some(rows),
+                Ok(_) => None,
+                Err(error) => {
+                    warn!(%error, "failed to load saved session");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let restored = restored_rows.and_then(|rows| self.tabs.restore_session(rows));
+        if restored.is_none() {
+            self.tabs.spawn_tab(None, None, false);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Input helpers
+    // ------------------------------------------------------------------
+
+    fn overlay_blocking(&self) -> bool {
+        self.ui_state.panel != Panel::None
+            || self.ui_state.omnibox.focused
+            || self.ui.layout().suggestions.is_some()
+    }
+
+    fn point_in_chrome(&self, point: Point) -> bool {
+        let layout = self.ui.layout();
+        layout.tab_bar.contains(point)
+            || layout.nav_bar.contains(point)
+            || layout.find_bar.is_some_and(|rect| rect.contains(point))
+            || layout
+                .panel
+                .as_ref()
+                .is_some_and(|panel| panel.rect.contains(point))
+            || layout
+                .suggestions
+                .as_ref()
+                .is_some_and(|dropdown| dropdown.rect.contains(point))
+    }
+
+    fn set_cursor_icon(&mut self, icon: WinitCursorIcon) {
+        if self.last_cursor_icon == Some(icon) {
+            return;
+        }
+        if let Some(window) = &self.window {
+            window.set_cursor(icon);
+        }
+        self.last_cursor_icon = Some(icon);
+    }
+
+    fn send_active(&self, make: impl FnOnce(TabId) -> UiToEngine) {
+        if let Some(slot) = self.tabs.slots.get(self.tabs.active) {
+            let _ = slot.send(make(slot.id));
+        }
+    }
+
+    fn navigate_active(&mut self, url: Url) {
+        if self.tabs.slots.is_empty() {
+            return;
+        }
+        let active = self.tabs.active;
+        if let Some(slot) = self.tabs.slots.get(active) {
+            if slot.worker.is_none() || slot.suspended {
+                self.tabs.restore_slot(active);
+            }
+        }
+        if let Some(slot) = self.tabs.slots.get_mut(active) {
+            slot.url = url.clone();
+            slot.loading = true;
+            slot.loading_progress = 0.05;
+            slot.crashed = false;
+            slot.blocked_count = 0;
+        }
+        self.ui_state.status_url = None;
+        let tab_id = self.tabs.slots[active].id;
+        let _ = self.tabs.slots[active].send(UiToEngine::Navigate {
+            tab_id,
+            url,
+            referrer: None,
+        });
+        self.mark_session_dirty();
+    }
+
+    fn open_downloads_dir(&mut self) {
+        if let Err(error) = dirs::ensure_dir(&self.download_dir) {
+            warn!(%error, path = %self.download_dir.display(), "failed to create download directory");
+        }
+        if let Err(error) = open_path(&self.download_dir) {
+            warn!(%error, path = %self.download_dir.display(), "failed to open downloads directory");
+        }
+    }
+
+    fn refresh_panel_data(&mut self) {
+        match self.ui_state.panel {
+            Panel::Menu => {
+                if self.ui_state.panel_state.menu.is_empty() {
+                    self.ui_state.panel_state.menu = PanelState::default_menu();
+                }
+            }
+            Panel::History => {
+                let rows = match lock_storage(&self.storage).list_recent_history(50) {
+                    Ok(entries) => entries
+                        .into_iter()
+                        .map(|entry| {
+                            let label = if entry.title.trim().is_empty() {
+                                entry.url.clone()
+                            } else {
+                                entry.title.clone()
+                            };
+                            let url = entry.url;
+                            PanelRow::new(label, url.clone(), UiAction::NavigateUrl(url.clone()))
+                                .with_delete(UiAction::DeleteHistory(url))
+                        })
+                        .collect(),
+                    Err(error) => {
+                        warn!(%error, "failed to load history panel");
+                        Vec::new()
+                    }
+                };
+                self.ui_state.panel_state.history = rows;
+            }
+            Panel::Bookmarks => {
+                let rows = match lock_storage(&self.storage).list_bookmarks() {
+                    Ok(bookmarks) => bookmarks
+                        .into_iter()
+                        .map(|bookmark| {
+                            let label = if bookmark.title.trim().is_empty() {
+                                bookmark.url.clone()
+                            } else {
+                                bookmark.title
+                            };
+                            let url = bookmark.url;
+                            PanelRow::new(label, url.clone(), UiAction::NavigateUrl(url))
+                        })
+                        .collect(),
+                    Err(error) => {
+                        warn!(%error, "failed to load bookmarks panel");
+                        Vec::new()
+                    }
+                };
+                self.ui_state.panel_state.bookmarks = rows;
+            }
+            Panel::Downloads => {
+                self.ui_state.panel_state.downloads = self.build_download_rows();
+            }
+            _ => {}
+        }
+    }
+
+    fn build_download_rows(&self) -> Vec<DownloadRow> {
+        let mut rows = Vec::new();
+        let active = self.downloads.list_active();
+        let mut active_urls: HashSet<String> = HashSet::new();
+        for snapshot in &active {
+            active_urls.insert(snapshot.url.as_str().to_string());
+            let row_id = ACTIVE_DOWNLOAD_ROW_BIT | snapshot.id.0;
+            let filename = download_display_name(&snapshot.file_path, &snapshot.url);
+            let progress = snapshot
+                .total_bytes
+                .filter(|total| *total > 0)
+                .map(|total| (snapshot.received_bytes as f32 / total as f32).clamp(0.0, 1.0));
+            let mut row = DownloadRow::new(
+                row_id,
+                filename,
+                progress,
+                "Downloading",
+                UiAction::OpenDownloadsDir,
+            );
+            row.cancel_action = Some(UiAction::DownloadAction {
+                id: row_id,
+                action: DownloadAction::Cancel,
+            });
+            rows.push(row);
+        }
+        match lock_storage(&self.storage).list_downloads(50) {
+            Ok(records) => {
+                for record in records {
+                    if record.status == DownloadStatus::InProgress
+                        && active_urls.contains(record.url.as_str())
+                    {
+                        continue;
+                    }
+                    let row_id = u64::try_from(record.id).unwrap_or(0);
+                    let path = PathBuf::from(&record.file_path);
+                    let url = Url::parse(&record.url).unwrap_or_else(|_| about_blank_url());
+                    let filename = download_display_name(&path, &url);
+                    let progress = match record.status {
+                        DownloadStatus::Completed => Some(1.0),
+                        _ => record.total_bytes.filter(|total| *total > 0).map(|total| {
+                            (record.received_bytes as f32 / total as f32).clamp(0.0, 1.0)
+                        }),
+                    };
+                    let status = match record.status {
+                        DownloadStatus::InProgress => "Interrupted",
+                        DownloadStatus::Completed => "Completed",
+                        DownloadStatus::Cancelled => "Cancelled",
+                        DownloadStatus::Failed => "Failed",
+                    };
+                    let click = if record.status == DownloadStatus::Completed {
+                        DownloadAction::Open
+                    } else {
+                        DownloadAction::ShowInFolder
+                    };
+                    let row = DownloadRow::new(
+                        row_id,
+                        filename,
+                        progress,
+                        status,
+                        UiAction::DownloadAction {
+                            id: row_id,
+                            action: click,
+                        },
+                    );
+                    rows.push(row);
+                }
+            }
+            Err(error) => warn!(%error, "failed to load downloads panel"),
+        }
+        rows
+    }
+
+    fn handle_download_action(&mut self, id: u64, action: DownloadAction) {
+        let active_row = id & ACTIVE_DOWNLOAD_ROW_BIT != 0;
+        let raw = id & !ACTIVE_DOWNLOAD_ROW_BIT;
+        if active_row {
+            let download_id = DownloadId(raw);
+            match action {
+                DownloadAction::Cancel => {
+                    self.downloads.cancel(download_id);
+                }
+                DownloadAction::Open | DownloadAction::ShowInFolder => {
+                    if let Some(snapshot) = self.downloads.status(download_id) {
+                        if !snapshot.file_path.as_os_str().is_empty() && snapshot.file_path.exists()
+                        {
+                            let result = if action == DownloadAction::Open {
+                                open_path(&snapshot.file_path)
+                            } else {
+                                reveal_dir(&snapshot.file_path)
+                            };
+                            if let Err(error) = result {
+                                warn!(%error, "failed to open download path");
+                            }
+                        } else {
+                            self.open_downloads_dir();
+                        }
+                    } else {
+                        self.open_downloads_dir();
+                    }
+                }
+            }
+            return;
+        }
+        let record_id = i64::try_from(raw).unwrap_or(i64::MAX);
+        let record = match lock_storage(&self.storage).get_download(record_id) {
+            Ok(record) => record,
+            Err(error) => {
+                warn!(%error, "failed to look up download record");
+                return;
+            }
+        };
+        let Some(record) = record else {
+            return;
+        };
+        let path = PathBuf::from(&record.file_path);
+        match action {
+            DownloadAction::Cancel => {
+                let active = self.downloads.list_active();
+                if let Some(snapshot) = active.iter().find(|item| item.url.as_str() == record.url) {
+                    self.downloads.cancel(snapshot.id);
+                }
+            }
+            DownloadAction::Open => {
+                if path.as_os_str().is_empty() {
+                    self.open_downloads_dir();
+                } else if let Err(error) = open_path(&path) {
+                    warn!(%error, path = %path.display(), "failed to open downloaded file");
+                }
+            }
+            DownloadAction::ShowInFolder => {
+                if path.exists() {
+                    if let Err(error) = reveal_dir(&path) {
+                        warn!(%error, path = %path.display(), "failed to reveal downloaded file");
+                    }
+                } else {
+                    self.open_downloads_dir();
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Engine events
+    // ------------------------------------------------------------------
+
+    fn handle_engine_event(&mut self, event: EngineToUi) {
+        match event {
+            EngineToUi::OpenNewTab { url, background } => {
+                if !background {
+                    let old_idx = self.tabs.active;
+                    let had_find = self.prepare_active_tab_change();
+                    if had_find {
+                        if let Some(slot) = self.tabs.slots.get(old_idx) {
+                            let _ = slot.send(UiToEngine::ClearFind { tab_id: slot.id });
+                        }
+                    }
+                }
+                self.tabs.spawn_tab(Some(url), None, background);
+                self.mark_session_dirty();
+                self.refresh_ui();
+                return;
+            }
+            EngineToUi::StartDownload {
+                url,
+                suggested_filename,
+            } => {
+                let active_id = self.tabs.slots.get(self.tabs.active).map(|slot| slot.id);
+                let source = self
+                    .tabs
+                    .slots
+                    .get(self.tabs.active)
+                    .map(|slot| slot.url.clone());
+                match self.downloads.start(url, suggested_filename, source) {
+                    Ok(download_id) => {
+                        if let Some(tab_id) = active_id {
+                            self.download_owners.insert(download_id, tab_id);
+                            let entry = self.tab_downloads.entry(tab_id).or_insert(0);
+                            *entry = entry.saturating_add(1);
+                        }
+                        self.refresh_ui_from_active();
+                        if self.ui_state.panel == Panel::Downloads {
+                            self.refresh_panel_data();
+                        }
+                        self.rebuild_chrome();
+                        self.request_redraw();
+                    }
+                    Err(error) => {
+                        warn!(%error, "failed to start download");
+                        self.ui_state.status_url = Some(format!("Download failed: {error}"));
+                        self.rebuild_chrome();
+                        self.request_redraw();
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        let Some(tab_id) = event_tab_id(&event) else {
+            return;
+        };
+        let Some(idx) = self.tabs.index_of(tab_id) else {
+            return;
+        };
+        let is_active = idx == self.tabs.active;
+
+        match event {
+            EngineToUi::LoadStarted { url, .. } => {
+                if let Some(slot) = self.tabs.slots.get_mut(idx) {
+                    slot.loading = true;
+                    slot.loading_progress = 0.05;
+                    slot.url = url;
+                    slot.crashed = false;
+                    slot.blocked_count = 0;
+                }
+                if is_active {
+                    self.ui_state.status_url = None;
+                }
+                self.refresh_ui_from_active();
+                self.rebuild_chrome();
+                self.request_redraw();
+                self.mark_session_dirty();
+            }
+            EngineToUi::LoadProgress { progress, .. } => {
+                let progress = if progress.is_finite() {
+                    progress.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if let Some(slot) = self.tabs.slots.get_mut(idx) {
+                    slot.loading_progress = progress;
+                    if progress < 1.0 {
+                        slot.loading = true;
+                    }
+                }
+                if is_active {
+                    self.ui_state.loading = true;
+                    self.ui_state.loading_progress = progress;
+                }
+                self.refresh_ui_from_active();
+                self.rebuild_chrome();
+                self.request_redraw();
+            }
+            EngineToUi::LoadFinished {
+                final_url,
+                security,
+                ..
+            } => {
+                if let Some(slot) = self.tabs.slots.get_mut(idx) {
+                    slot.loading = false;
+                    slot.loading_progress = 1.0;
+                    slot.url = final_url;
+                    slot.security = security;
+                    slot.crashed = false;
+                }
+                self.refresh_ui_from_active();
+                self.rebuild_chrome();
+                self.request_redraw();
+                self.mark_session_dirty();
+            }
+            EngineToUi::LoadFailed { url, error, .. } => {
+                let crashed = matches!(&error, LoadError::Other(message) if message.to_ascii_lowercase().contains("crash"));
+                if let Some(slot) = self.tabs.slots.get_mut(idx) {
+                    slot.loading = false;
+                    slot.loading_progress = 1.0;
+                    slot.url = url;
+                    slot.crashed = crashed;
+                }
+                self.refresh_ui_from_active();
+                self.rebuild_chrome();
+                self.request_redraw();
+                self.mark_session_dirty();
+            }
+            EngineToUi::TitleChanged { title, .. } => {
+                if let Some(slot) = self.tabs.slots.get_mut(idx) {
+                    slot.title = title;
+                }
+                self.refresh_ui_from_active();
+                self.rebuild_chrome();
+                self.request_redraw();
+                self.mark_session_dirty();
+            }
+            EngineToUi::FaviconChanged {
+                rgba,
+                width,
+                height,
+                ..
+            } => {
+                let expected = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|pixels| pixels.checked_mul(4));
+                if width > 0
+                    && height > 0
+                    && width <= 16_384
+                    && height <= 16_384
+                    && expected == Some(rgba.len())
+                {
+                    let image = ImageData {
+                        width,
+                        height,
+                        pixels: rgba,
+                    };
+                    if image.is_valid() {
+                        let image_id = ImageId(self.next_image_id);
+                        self.next_image_id = self.next_image_id.saturating_add(1).max(1);
+                        self.chrome_rasterizer.insert_image(image_id, image);
+                        if let Some(slot) = self.tabs.slots.get_mut(idx) {
+                            slot.favicon = Some(image_id);
+                        }
+                        self.refresh_ui_from_active();
+                        self.rebuild_chrome();
+                        self.request_redraw();
+                    }
+                }
+            }
+            EngineToUi::HistoryStateChanged {
+                can_go_back,
+                can_go_forward,
+                ..
+            } => {
+                if let Some(slot) = self.tabs.slots.get_mut(idx) {
+                    slot.can_go_back = can_go_back;
+                    slot.can_go_forward = can_go_forward;
+                }
+            }
+            EngineToUi::BlockedCountChanged { count, .. } => {
+                if let Some(slot) = self.tabs.slots.get_mut(idx) {
+                    slot.blocked_count = count;
+                }
+                if is_active {
+                    self.ui_state.blocked_count = count;
+                    self.rebuild_chrome();
+                    self.request_redraw();
+                }
+            }
+            EngineToUi::HoverUrlChanged { url, .. } => {
+                if is_active {
+                    self.ui_state.status_url = url.map(|url| url.to_string());
+                    self.rebuild_chrome();
+                    self.request_redraw();
+                }
+            }
+            EngineToUi::CursorChanged { cursor, .. } => {
+                if is_active {
+                    self.page_cursor = cursor;
+                    let page_hit = self.cursor_pos.is_some_and(|point| {
+                        self.page_rect.contains(point) && !self.overlay_blocking()
+                    });
+                    if page_hit {
+                        self.set_cursor_icon(map_cursor(cursor));
+                    }
+                }
+            }
+            EngineToUi::FindResults { current, total, .. } => {
+                if is_active {
+                    if let Some(find) = self.ui_state.find.as_mut() {
+                        find.total = total;
+                        find.current = if total == 0 {
+                            0
+                        } else {
+                            current.saturating_sub(1).min(total - 1)
+                        };
+                    }
+                    self.rebuild_chrome();
+                    self.request_redraw();
+                }
+            }
+            EngineToUi::FrameReady { frame, .. } => {
+                if is_active {
+                    if let Some(slot) = self.tabs.slots.get_mut(idx) {
+                        slot.frame = Some(frame);
+                    }
+                    self.request_redraw();
+                }
+                // Background frames are intentionally dropped to save memory;
+                // selecting the tab triggers a fresh repaint via SetVisibility.
+            }
+            EngineToUi::TabSuspended { snapshot, .. } => {
+                let was_active = idx == self.tabs.active;
+                self.tabs.finish_suspend(idx, snapshot);
+                if was_active {
+                    // Reselected while SuspendTab was in flight: immediately
+                    // restore from the just-received snapshot.
+                    self.tabs.restore_slot(idx);
+                } else {
+                    self.persist_session();
+                }
+                self.net.trim_memory();
+                mimalloc::collect(true);
+                self.refresh_ui();
+            }
+            EngineToUi::MemoryReport { stats, .. } => {
+                if let Some(slot) = self.tabs.slots.get_mut(idx) {
+                    slot.last_memory = stats;
+                }
+            }
+            EngineToUi::OpenNewTab { .. } | EngineToUi::StartDownload { .. } => {}
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // UI actions
+    // ------------------------------------------------------------------
+
+    fn handle_actions(&mut self, event_loop: &ActiveEventLoop, actions: Vec<UiAction>) {
+        if actions.is_empty() {
+            return;
+        }
+        for action in actions {
+            self.handle_action(event_loop, action);
+            if self.quit {
+                return;
+            }
+        }
+        self.refresh_ui();
+    }
+
+    fn handle_action(&mut self, event_loop: &ActiveEventLoop, action: UiAction) {
+        match action {
+            UiAction::NewTab { url } => {
+                let old_idx = self.tabs.active;
+                let had_find = self.prepare_active_tab_change();
+                if had_find {
+                    if let Some(slot) = self.tabs.slots.get(old_idx) {
+                        let _ = slot.send(UiToEngine::ClearFind { tab_id: slot.id });
+                    }
+                }
+                let target =
+                    url.map(|raw| parse_url_input(&raw, &self.config.general.search_engine_url));
+                self.tabs.spawn_tab(target, None, false);
+                self.mark_session_dirty();
+            }
+            UiAction::CloseTab(id) => {
+                if let Some(idx) = self.tabs.index_of(id) {
+                    self.close_tab_index(idx);
+                }
+            }
+            UiAction::SelectTab(id) => {
+                if let Some(idx) = self.tabs.index_of(id) {
+                    self.select_tab_index(idx);
+                }
+            }
+            UiAction::NextTab | UiAction::PrevTab => {
+                let len = self.tabs.slots.len();
+                if len > 1 {
+                    let forward = matches!(action, UiAction::NextTab);
+                    let idx = if forward {
+                        (self.tabs.active + 1) % len
+                    } else {
+                        (self.tabs.active + len - 1) % len
+                    };
+                    self.select_tab_index(idx);
+                }
+            }
+            UiAction::MoveTabTo(position) => {
+                if self.tabs.move_active_to(position) {
+                    self.mark_session_dirty();
+                }
+            }
+            UiAction::UndoCloseTab => {
+                if self.tabs.closed.is_empty() {
+                    return;
+                }
+                let old_idx = self.tabs.active;
+                let had_find = self.prepare_active_tab_change();
+                if had_find {
+                    if let Some(slot) = self.tabs.slots.get(old_idx) {
+                        let _ = slot.send(UiToEngine::ClearFind { tab_id: slot.id });
+                    }
+                }
+                if self.tabs.undo_close().is_some() {
+                    self.mark_session_dirty();
+                }
+            }
+            UiAction::PinTab(id, pinned) => {
+                if self.tabs.set_pinned(id, pinned) {
+                    self.mark_session_dirty();
+                }
+            }
+            UiAction::Navigate(raw) => {
+                self.ui_state.omnibox.focused = false;
+                self.ui_state.omnibox.suggestions.clear();
+                self.ui_state.omnibox.selected_suggestion = None;
+                if self.ui_state.panel == Panel::Suggestions {
+                    self.ui_state.panel = Panel::None;
+                }
+                let url = normalize_user_input(&raw, &self.config.general.search_engine_url);
+                self.navigate_active(url);
+            }
+            UiAction::NavigateUrl(raw) => {
+                self.ui_state.omnibox.focused = false;
+                self.ui_state.omnibox.suggestions.clear();
+                self.ui_state.omnibox.selected_suggestion = None;
+                if self.ui_state.panel == Panel::Suggestions {
+                    self.ui_state.panel = Panel::None;
+                }
+                let url = parse_url_input(&raw, &self.config.general.search_engine_url);
+                self.navigate_active(url);
+            }
+            UiAction::OpenUrlInNewTab { url, background } => {
+                if !background {
+                    let old_idx = self.tabs.active;
+                    let had_find = self.prepare_active_tab_change();
+                    if had_find {
+                        if let Some(slot) = self.tabs.slots.get(old_idx) {
+                            let _ = slot.send(UiToEngine::ClearFind { tab_id: slot.id });
+                        }
+                    }
+                }
+                let target = parse_url_input(&url, &self.config.general.search_engine_url);
+                self.tabs.spawn_tab(Some(target), None, background);
+                self.mark_session_dirty();
+            }
+            UiAction::Back => {
+                self.send_active(|tab_id| UiToEngine::GoBack { tab_id });
+            }
+            UiAction::Forward => {
+                self.send_active(|tab_id| UiToEngine::GoForward { tab_id });
+            }
+            UiAction::Reload => {
+                self.send_active(|tab_id| UiToEngine::Reload {
+                    tab_id,
+                    bypass_cache: false,
+                });
+            }
+            UiAction::ReloadIgnoringCache => {
+                self.send_active(|tab_id| UiToEngine::Reload {
+                    tab_id,
+                    bypass_cache: true,
+                });
+            }
+            UiAction::Stop => {
+                self.send_active(|tab_id| UiToEngine::Stop { tab_id });
+                if let Some(slot) = self.tabs.active_slot_mut() {
+                    slot.loading = false;
+                    slot.loading_progress = 0.0;
+                }
+            }
+            UiAction::FocusOmnibox => {
+                if self.ui_state.omnibox.text.is_empty() {
+                    if let Some(slot) = self.tabs.slots.get(self.tabs.active) {
+                        let url = slot.url.to_string();
+                        self.ui_state.omnibox.set_text(url);
+                    }
+                }
+                self.ui_state.omnibox.focused = true;
+            }
+            UiAction::BlurOmnibox => {
+                self.ui_state.omnibox.focused = false;
+                self.ui_state.omnibox.suggestions.clear();
+                self.ui_state.omnibox.selected_suggestion = None;
+                if self.ui_state.panel == Panel::Suggestions {
+                    self.ui_state.panel = Panel::None;
+                }
+            }
+            UiAction::ToggleBookmark => {
+                let Some(slot) = self.tabs.slots.get(self.tabs.active) else {
+                    return;
+                };
+                let url = slot.url.to_string();
+                let title = if slot.title.trim().is_empty() {
+                    url.clone()
+                } else {
+                    slot.title.clone()
+                };
+                let storage = self.storage.clone();
+                let bookmarked = {
+                    let guard = lock_storage(&storage);
+                    let currently = guard.is_bookmarked(&url).unwrap_or(false);
+                    if currently {
+                        if let Err(error) = guard.remove_bookmark(&url) {
+                            warn!(%error, "failed to remove bookmark");
+                        }
+                        false
+                    } else {
+                        match guard.add_bookmark(&url, &title, "", &[]) {
+                            Ok(_) => true,
+                            Err(error) => {
+                                warn!(%error, "failed to add bookmark");
+                                currently
+                            }
+                        }
+                    }
+                };
+                self.ui_state.bookmark_active = bookmarked;
+                if self.ui_state.panel == Panel::Bookmarks {
+                    self.refresh_panel_data();
+                }
+            }
+            UiAction::ToggleBlockerForHost => {
+                let Some(slot) = self.tabs.slots.get(self.tabs.active) else {
+                    return;
+                };
+                if slot.url.scheme() == "about" {
+                    return;
+                }
+                let Some(host) = slot.url.host_str().map(str::to_string) else {
+                    return;
+                };
+                let global = self.config.blocker.enabled;
+                let current = {
+                    let guard = lock_storage(&self.storage);
+                    guard
+                        .site_settings(&host)
+                        .ok()
+                        .flatten()
+                        .and_then(|settings| settings.blocker_enabled)
+                        .unwrap_or(global)
+                };
+                let new_value = !current;
+                let override_value = if new_value == global {
+                    None
+                } else {
+                    Some(new_value)
+                };
+                {
+                    let guard = lock_storage(&self.storage);
+                    if let Err(error) = guard.set_blocker_enabled(&host, override_value) {
+                        warn!(%error, host, "failed to persist blocker override");
+                    }
+                }
+                self.net.set_host_allowlisted(&host, !new_value);
+                self.send_active(|tab_id| UiToEngine::Reload {
+                    tab_id,
+                    bypass_cache: false,
+                });
+            }
+            UiAction::ToggleJsForHost => {
+                let Some(slot) = self.tabs.slots.get(self.tabs.active) else {
+                    return;
+                };
+                if slot.url.scheme() == "about" {
+                    return;
+                }
+                let Some(host) = slot.url.host_str().map(str::to_string) else {
+                    return;
+                };
+                let url = slot.url.clone();
+                let current = effective_js_enabled(&self.config, &self.storage, &url);
+                let new_value = !current;
+                let global_default = matches!(self.config.javascript.mode, JsMode::Enabled);
+                let override_value = if new_value == global_default {
+                    None
+                } else {
+                    Some(new_value)
+                };
+                {
+                    let guard = lock_storage(&self.storage);
+                    if let Err(error) = guard.set_js_enabled(&host, override_value) {
+                        warn!(%error, host, "failed to persist JavaScript override");
+                    }
+                }
+                if let Some(slot) = self.tabs.active_slot_mut() {
+                    slot.js_enabled = new_value;
+                }
+                self.ui_state.js_enabled = new_value;
+                self.send_active(|tab_id| UiToEngine::Reload {
+                    tab_id,
+                    bypass_cache: false,
+                });
+            }
+            UiAction::OpenFind => {
+                if self.ui_state.find.is_none() {
+                    self.ui_state.find = Some(FindUiState::new());
+                }
+                self.recompute_page_geometry(true);
+            }
+            UiAction::CloseFind => {
+                self.ui_state.find = None;
+                self.send_active(|tab_id| UiToEngine::ClearFind { tab_id });
+                self.recompute_page_geometry(true);
+            }
+            UiAction::FindQuery(query) => {
+                let Some(case_sensitive) =
+                    self.ui_state.find.as_ref().map(|find| find.case_sensitive)
+                else {
+                    return;
+                };
+                if let Some(find) = self.ui_state.find.as_mut() {
+                    find.query = query.clone();
+                }
+                self.send_active(|tab_id| UiToEngine::FindInPage {
+                    tab_id,
+                    query,
+                    case_sensitive,
+                });
+            }
+            UiAction::FindNext => {
+                if self.ui_state.find.is_some() {
+                    self.send_active(|_| UiToEngine::FindNext { forward: true });
+                }
+            }
+            UiAction::FindPrev => {
+                if self.ui_state.find.is_some() {
+                    self.send_active(|_| UiToEngine::FindNext { forward: false });
+                }
+            }
+            UiAction::FindToggleCase => {
+                let Some((query, case_sensitive)) = self
+                    .ui_state
+                    .find
+                    .as_ref()
+                    .map(|find| (find.query.clone(), find.case_sensitive))
+                else {
+                    return;
+                };
+                self.send_active(|tab_id| UiToEngine::FindInPage {
+                    tab_id,
+                    query,
+                    case_sensitive,
+                });
+            }
+            UiAction::ZoomIn => {
+                let Some(current) = self.tabs.active_slot().map(|slot| slot.zoom) else {
+                    return;
+                };
+                self.apply_zoom(zoom_in(current));
+            }
+            UiAction::ZoomOut => {
+                let Some(current) = self.tabs.active_slot().map(|slot| slot.zoom) else {
+                    return;
+                };
+                self.apply_zoom(zoom_out(current));
+            }
+            UiAction::ZoomReset => {
+                self.apply_zoom(zoom_reset());
+            }
+            UiAction::OpenPanel(panel) => {
+                if panel == Panel::None {
+                    self.ui_state.panel = Panel::None;
+                } else {
+                    self.ui_state.panel = panel;
+                    self.refresh_panel_data();
+                }
+            }
+            UiAction::ClosePanel => {
+                self.ui_state.panel = Panel::None;
+            }
+            UiAction::OpenSettings => {
+                let url =
+                    normalize_user_input("about:settings", &self.config.general.search_engine_url);
+                self.navigate_active(url);
+            }
+            UiAction::OpenMemory => {
+                let url =
+                    normalize_user_input("about:memory", &self.config.general.search_engine_url);
+                self.navigate_active(url);
+            }
+            UiAction::OpenDownloadsDir => {
+                self.open_downloads_dir();
+            }
+            UiAction::Quit => {
+                self.quit = true;
+                self.finish_exit_state();
+                event_loop.exit();
+            }
+            UiAction::CopyAddress => {
+                if let Some(slot) = self.tabs.active_slot() {
+                    let url = slot.url.to_string();
+                    if let Err(error) = browser_platform::clipboard::set_text(&url) {
+                        warn!(%error, "failed to copy address to clipboard");
+                    }
+                }
+            }
+            UiAction::SelectAllOmnibox => {
+                if self.ui_state.omnibox.focused {
+                    if self.ui_state.omnibox.text.is_empty() {
+                        if let Some(slot) = self.tabs.active_slot() {
+                            let url = slot.url.to_string();
+                            self.ui_state.omnibox.set_text(url);
+                        }
+                    }
+                    self.ui_state.omnibox.select_all();
+                }
+            }
+            UiAction::TabContextMenu(id, _point) => {
+                // Minimal context-menu substitute: right-click toggles pin.
+                if let Some(idx) = self.tabs.index_of(id) {
+                    let pinned = !self.tabs.slots[idx].pinned;
+                    if self.tabs.set_pinned(id, pinned) {
+                        self.mark_session_dirty();
+                    }
+                }
+            }
+            UiAction::OmniboxTextChanged(query) => {
+                if query.trim().is_empty() {
+                    self.ui_state.omnibox.suggestions.clear();
+                    self.ui_state.omnibox.selected_suggestion = None;
+                    if self.ui_state.panel == Panel::Suggestions {
+                        self.ui_state.panel = Panel::None;
+                    }
+                } else {
+                    match lock_storage(&self.storage).suggest(&query, 8) {
+                        Ok(items) => {
+                            self.ui_state.omnibox.suggestions =
+                                items.into_iter().map(SuggestionItem::from).collect();
+                            self.ui_state.omnibox.selected_suggestion = None;
+                            if self.ui_state.omnibox.focused {
+                                if self.ui_state.omnibox.suggestions.is_empty() {
+                                    if self.ui_state.panel == Panel::Suggestions {
+                                        self.ui_state.panel = Panel::None;
+                                    }
+                                } else {
+                                    self.ui_state.panel = Panel::Suggestions;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            warn!(%error, "failed to query omnibox suggestions");
+                        }
+                    }
+                }
+            }
+            UiAction::DownloadAction { id, action } => {
+                self.handle_download_action(id, action);
+                if self.ui_state.panel == Panel::Downloads {
+                    self.refresh_panel_data();
+                }
+            }
+            UiAction::DeleteHistory(url) => {
+                if let Err(error) = lock_storage(&self.storage).delete_history(&url) {
+                    warn!(%error, "failed to delete history entry");
+                }
+                self.refresh_panel_data();
+            }
+        }
+    }
+
+    fn apply_zoom(&mut self, requested: f32) {
+        let next = sanitize_zoom(requested);
+        if let Some(slot) = self.tabs.active_slot_mut() {
+            slot.zoom = next;
+        }
+        self.ui_state.zoom = next;
+        self.send_active(|tab_id| UiToEngine::SetZoom { tab_id, zoom: next });
+    }
+
+    fn select_tab_index(&mut self, idx: usize) {
+        if idx >= self.tabs.slots.len() || idx == self.tabs.active {
+            return;
+        }
+        let old_idx = self.tabs.active;
+        let had_find = self.ui_state.find.is_some();
+        if had_find {
+            if let Some(slot) = self.tabs.slots.get(old_idx) {
+                let _ = slot.send(UiToEngine::ClearFind { tab_id: slot.id });
+            }
+        }
+        self.prepare_active_tab_change();
+        self.tabs.select_tab(idx);
+        self.mark_session_dirty();
+    }
+
+    fn close_tab_index(&mut self, idx: usize) {
+        if idx >= self.tabs.slots.len() {
+            return;
+        }
+        let was_active = idx == self.tabs.active;
+        if was_active {
+            self.prepare_active_tab_change();
+        }
+        let outcome = self.tabs.close_slot(idx);
+        if outcome.emptied {
+            self.ui_state.find = None;
+            self.ui_state.panel = Panel::None;
+            self.tabs.spawn_tab(None, None, false);
+        }
+        self.mark_session_dirty();
+        mimalloc::collect(true);
+    }
+
+    // ------------------------------------------------------------------
+    // Timers / polling
+    // ------------------------------------------------------------------
+
+    fn poll_downloads(&mut self, now: Instant) {
+        if now.duration_since(self.last_download_poll) < DOWNLOAD_POLL_INTERVAL {
+            return;
+        }
+        self.last_download_poll = now;
+        let active = self.downloads.list_active();
+        let mut hasher = DefaultHasher::new();
+        for snapshot in &active {
+            snapshot.id.0.hash(&mut hasher);
+            snapshot.received_bytes.hash(&mut hasher);
+            snapshot.total_bytes.hash(&mut hasher);
+            snapshot.file_path.hash(&mut hasher);
+        }
+        let fingerprint = hasher.finish();
+        let active_ids: HashSet<DownloadId> = active.iter().map(|item| item.id).collect();
+        let finished: Vec<DownloadId> = self
+            .download_owners
+            .keys()
+            .copied()
+            .filter(|id| !active_ids.contains(id))
+            .collect();
+        for id in &finished {
+            if let Some(tab_id) = self.download_owners.remove(id) {
+                if let Some(count) = self.tab_downloads.get_mut(&tab_id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        self.tab_downloads.remove(&tab_id);
+                    }
+                }
+            }
+        }
+        let changed = fingerprint != self.last_download_fingerprint || !finished.is_empty();
+        if changed {
+            self.last_download_fingerprint = fingerprint;
+            let count = active.len();
+            self.ui_state.downloads_progress = if count > 0 {
+                Some((count, count))
+            } else {
+                None
+            };
+            self.rebuild_chrome();
+            self.request_redraw();
+        }
+        if self.ui_state.panel == Panel::Downloads && (changed || !active.is_empty()) {
+            self.refresh_panel_data();
+            self.rebuild_chrome();
+            self.request_redraw();
+        }
+    }
+
+    fn tab_suspend_eligible(&self, idx: usize) -> bool {
+        if idx == self.tabs.active {
+            return false;
+        }
+        let Some(slot) = self.tabs.slots.get(idx) else {
+            return false;
+        };
+        if slot.worker.is_none() || slot.suspended || slot.suspending {
+            return false;
+        }
+        if slot.pinned && !self.config.memory.suspend_pinned_tabs {
+            return false;
+        }
+        if slot.url.scheme() == "about" || slot.loading {
+            return false;
+        }
+        if self.tab_downloads.get(&slot.id).copied().unwrap_or(0) > 0 {
+            return false;
+        }
+        true
+    }
+
+    fn run_lifecycle(&mut self, now: Instant) {
+        if now.duration_since(self.last_lifecycle_check) < LIFECYCLE_INTERVAL {
+            return;
+        }
+        self.last_lifecycle_check = now;
+
+        // Warm trim (BackgroundWarm -> release tiles/frame buffers).
+        let warm_after = Duration::from_secs(self.config.memory.tab_warm_trim_after_secs);
+        let active = self.tabs.active;
+        for idx in 0..self.tabs.slots.len() {
+            if idx == active {
+                continue;
+            }
+            let slot = &mut self.tabs.slots[idx];
+            if slot.worker.is_none() || slot.suspended || slot.warm_trimmed || slot.loading {
+                continue;
+            }
+            if now.duration_since(slot.last_active) >= warm_after {
+                let tab_id = slot.id;
+                slot.warm_trimmed = true;
+                let _ = slot.send(UiToEngine::TrimMemory {
+                    tab_id,
+                    level: MemoryTrimLevel::Warm,
+                });
+            }
+        }
+
+        // Time-based suspend.
+        let suspend_after = Duration::from_secs(self.config.memory.tab_suspend_after_secs);
+        let mut to_suspend = Vec::new();
+        for idx in 0..self.tabs.slots.len() {
+            if !self.tab_suspend_eligible(idx) {
+                continue;
+            }
+            if now.duration_since(self.tabs.slots[idx].last_active) >= suspend_after {
+                to_suspend.push(idx);
+            }
+        }
+        for idx in to_suspend {
+            if self.tabs.suspend_slot(idx) {
+                debug!(tab = idx, "suspending idle background tab");
+            }
+        }
+
+        // Memory-pressure LRU suspend every 30 seconds.
+        if now.duration_since(self.last_lru_check) >= LRU_INTERVAL {
+            self.last_lru_check = now;
+            let limit = self.config.memory.soft_limit_mb.saturating_mul(1024 * 1024);
+            let mut total: u64 = 0;
+            for slot in &self.tabs.slots {
+                total = total.saturating_add(slot.last_memory.total_bytes() as u64);
+                if let Some(frame) = &slot.frame {
+                    total = total.saturating_add(frame.byte_len() as u64);
+                }
+            }
+            if limit > 0 && total > limit {
+                let mut candidates: Vec<(Instant, usize, u64)> = Vec::new();
+                for idx in 0..self.tabs.slots.len() {
+                    if !self.tab_suspend_eligible(idx) {
+                        continue;
+                    }
+                    let slot = &self.tabs.slots[idx];
+                    let mut estimated = slot.last_memory.total_bytes() as u64;
+                    if let Some(frame) = &slot.frame {
+                        estimated = estimated.saturating_add(frame.byte_len() as u64);
+                    }
+                    candidates.push((slot.last_active, idx, estimated));
+                }
+                candidates.sort_by_key(|(last_active, _, _)| *last_active);
+                let mut suspended_any = false;
+                for (_, idx, estimated) in candidates {
+                    if total <= limit {
+                        break;
+                    }
+                    if self.tabs.suspend_slot(idx) {
+                        total = total.saturating_sub(estimated.max(1));
+                        suspended_any = true;
+                    }
+                }
+                if suspended_any {
+                    self.net.trim_memory();
+                    self.chrome_rasterizer.trim_memory();
+                }
+            }
+        }
+    }
+
+    fn drain_worker_events(&mut self) {
+        let mut events: Vec<EngineToUi> = Vec::new();
+        for slot in &self.tabs.slots {
+            let Some(worker) = &slot.worker else {
+                continue;
+            };
+            for _ in 0..64 {
+                match worker.events.try_recv() {
+                    Ok(event) => {
+                        events.push(event);
+                        if events.len() >= 1024 {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if events.len() >= 1024 {
+                break;
+            }
+        }
+        for event in events {
+            self.handle_engine_event(event);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Window events
+    // ------------------------------------------------------------------
+
+    fn handle_resize(&mut self, size: PhysicalSize<u32>) {
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let logical = size.to_logical::<f32>(f64::from(self.scale_factor));
+        self.logical_size = Size::new(logical.width.max(1.0), logical.height.max(1.0));
+        self.recompute_page_geometry(true);
+        self.request_redraw();
+    }
+
+    fn handle_scale_change(&mut self, new_scale: f64) {
+        self.scale_factor = sanitize_scale(new_scale as f32);
+        if let Some(window) = &self.window {
+            let physical = window.inner_size();
+            if physical.width > 0 && physical.height > 0 {
+                let logical = physical.to_logical::<f32>(f64::from(self.scale_factor));
+                self.logical_size = Size::new(logical.width.max(1.0), logical.height.max(1.0));
+            }
+        }
+        self.recompute_page_geometry(true);
+        self.request_redraw();
+    }
+
+    fn handle_cursor_moved(&mut self, position: PhysicalPosition<f64>) {
+        let logical = position.to_logical::<f32>(f64::from(self.scale_factor));
+        let point = Point::new(logical.x, logical.y);
+        self.cursor_pos = Some(point);
+        let _ = self.ui.handle_pointer_move(point, &mut self.ui_state);
+        let page_hit = self.page_rect.contains(point) && !self.overlay_blocking();
+        let in_chrome = self.point_in_chrome(point);
+        if page_hit {
+            let x = point.x - self.page_rect.x;
+            let y = point.y - self.page_rect.y;
+            self.send_active(|tab_id| UiToEngine::PointerMove { tab_id, x, y });
+            self.set_cursor_icon(map_cursor(self.page_cursor));
+        } else {
+            self.set_cursor_icon(WinitCursorIcon::Default);
+        }
+        if in_chrome || self.cursor_in_chrome {
+            self.rebuild_chrome();
+            self.request_redraw();
+        }
+        self.cursor_in_chrome = in_chrome;
+    }
+
+    fn handle_scroll(&mut self, delta: MouseScrollDelta) {
+        let Some(point) = self.cursor_pos else {
+            return;
+        };
+        let lines_y = match delta {
+            MouseScrollDelta::LineDelta(_, y) => y,
+            MouseScrollDelta::PixelDelta(position) => (position.y / 40.0) as f32,
+        };
+        if self.ui.handle_scroll(lines_y, &mut self.ui_state) {
+            self.rebuild_chrome();
+            self.request_redraw();
+            return;
+        }
+        if !self.page_rect.contains(point) {
+            return;
+        }
+        let (delta_x, delta_y) = match delta {
+            MouseScrollDelta::LineDelta(x, y) => (-x * 40.0, -y * 40.0),
+            MouseScrollDelta::PixelDelta(position) => (-position.x as f32, -position.y as f32),
+        };
+        self.send_active(|tab_id| UiToEngine::Scroll {
+            tab_id,
+            delta_x,
+            delta_y,
+        });
+    }
+
+    fn handle_mouse_input(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        state: ElementState,
+        button: WinitMouseButton,
+    ) {
+        let Some(point) = self.cursor_pos else {
+            return;
+        };
+        let button_common = map_mouse_button(button);
+        let page_rect = self.page_rect;
+        let page_hit = page_rect.contains(point) && !self.overlay_blocking();
+        match state {
+            ElementState::Pressed => {
+                let actions = self.ui.handle_pointer_down(
+                    point,
+                    button_common,
+                    self.modifiers,
+                    &mut self.ui_state,
+                );
+                let had_actions = !actions.is_empty();
+                if had_actions {
+                    self.handle_actions(event_loop, actions);
+                } else {
+                    // The UI may have blurred a widget even without emitting an
+                    // action (e.g. clicking the page while find is focused).
+                    self.rebuild_chrome();
+                    self.request_redraw();
+                }
+                if self.quit {
+                    return;
+                }
+                if page_hit && !had_actions {
+                    let x = point.x - page_rect.x;
+                    let y = point.y - page_rect.y;
+                    let modifiers = self.modifiers;
+                    self.page_pointer_down = true;
+                    self.send_active(|tab_id| UiToEngine::PointerDown {
+                        tab_id,
+                        x,
+                        y,
+                        button: button_common,
+                        modifiers,
+                    });
+                }
+            }
+            ElementState::Released => {
+                if self.page_pointer_down {
+                    self.page_pointer_down = false;
+                    let x = point.x - page_rect.x;
+                    let y = point.y - page_rect.y;
+                    let modifiers = self.modifiers;
+                    self.send_active(|tab_id| UiToEngine::PointerUp {
+                        tab_id,
+                        x,
+                        y,
+                        button: button_common,
+                        modifiers,
+                    });
+                }
+            }
+        }
+    }
+
+    fn handle_keyboard(&mut self, event_loop: &ActiveEventLoop, event: &WinitKeyEvent) {
+        if event.state != ElementState::Pressed {
+            return;
+        }
+        let code = physical_code_string(&event.physical_key);
+        let key = logical_key_string(&event.logical_key);
+        let text = event
+            .text
+            .as_ref()
+            .map(ToString::to_string)
+            .filter(|value| !value.is_empty());
+        let key_event = KeyEvent::new(code, key, text.clone(), self.modifiers);
+        let had_text_focus = self.ui_state.omnibox.focused
+            || self.ui_state.find.as_ref().is_some_and(|find| find.focused);
+        let actions = self.ui.handle_key(&key_event, &mut self.ui_state);
+        let had_actions = !actions.is_empty();
+
+        if had_text_focus {
+            // Editing keys (Backspace, arrows, Enter, ...) are handled by the
+            // chrome UI; printable text is inserted via `handle_text`.
+            let mut changed = false;
+            if let Some(text) = text.as_deref() {
+                if is_printable_text(text)
+                    && !self.modifiers.ctrl
+                    && !self.modifiers.meta
+                    && !self.modifiers.alt
+                {
+                    let text_actions = self.ui.handle_text(text, &mut self.ui_state);
+                    if !text_actions.is_empty() {
+                        self.handle_actions(event_loop, text_actions);
+                        changed = true;
+                    }
+                }
+            }
+            if had_actions {
+                self.handle_actions(event_loop, actions);
+            } else if !changed {
+                // Cursor/selection/suggestion changes still need a repaint.
+                self.refresh_ui();
+            }
+            return;
+        }
+
+        self.handle_actions(event_loop, actions);
+        if self.quit || had_actions {
+            return;
+        }
+
+        let text = text.filter(|text| {
+            is_printable_text(text)
+                && !self.modifiers.ctrl
+                && !self.modifiers.meta
+                && !self.modifiers.alt
+        });
+        match text {
+            Some(text) => {
+                if key_is_space(&key_event) {
+                    // Space both scrolls the page and inserts into focused
+                    // inputs; the engine handles each case safely.
+                    let key_clone = key_event.clone();
+                    self.send_active(|tab_id| UiToEngine::KeyInput {
+                        tab_id,
+                        key: key_clone,
+                    });
+                    self.send_active(|tab_id| UiToEngine::TextInput { tab_id, text });
+                } else {
+                    self.send_active(|tab_id| UiToEngine::TextInput { tab_id, text });
+                }
+            }
+            None => {
+                self.send_active(|tab_id| UiToEngine::KeyInput {
+                    tab_id,
+                    key: key_event,
+                });
+            }
+        }
+    }
+
+    fn handle_ime(&mut self, event_loop: &ActiveEventLoop, ime: &Ime) {
+        let ui_text_focus = self.ui_state.omnibox.focused
+            || self.ui_state.find.as_ref().is_some_and(|find| find.focused);
+        match ime {
+            Ime::Preedit(text, _) => {
+                if ui_text_focus {
+                    let value = if text.is_empty() {
+                        None
+                    } else {
+                        Some(text.as_str())
+                    };
+                    self.ui.handle_ime_preedit(value, &mut self.ui_state);
+                    self.rebuild_chrome();
+                    self.request_redraw();
+                }
+            }
+            Ime::Commit(text) => {
+                if text.is_empty() {
+                    return;
+                }
+                if ui_text_focus {
+                    let actions = self.ui.handle_text(text, &mut self.ui_state);
+                    self.handle_actions(event_loop, actions);
+                } else {
+                    let text = text.clone();
+                    self.send_active(|tab_id| UiToEngine::TextInput { tab_id, text });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Rendering
+    // ------------------------------------------------------------------
+
+    fn redraw(&mut self) {
+        if !self.initialized {
+            return;
+        }
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let logical = self.logical_size;
+        let scale = self.scale_factor;
+        let Some((pw, ph)) = physical_size(logical, scale) else {
+            return;
+        };
+        let overlay = self.chrome_rasterizer.render(
+            &self.chrome_dl,
+            logical,
+            Point::ZERO,
+            scale,
+            Color::TRANSPARENT,
+        );
+        let base_bg = Palette::for_theme(self.ui.theme()).nav_bg;
+        let composed = {
+            let page_frame = self
+                .tabs
+                .slots
+                .get(self.tabs.active)
+                .and_then(|slot| slot.frame.as_ref());
+            compose_frame(
+                logical,
+                scale,
+                self.page_rect,
+                page_frame,
+                Some(&overlay),
+                base_bg,
+            )
+        };
+        if composed.len() != pw as usize * ph as usize * 4 {
+            return;
+        }
+        let (Some(nw), Some(nh)) = (NonZeroU32::new(pw), NonZeroU32::new(ph)) else {
+            return;
+        };
+        let Some(surface) = self.surface.as_mut() else {
+            return;
+        };
+        if let Err(error) = surface.resize(nw, nh) {
+            debug!(%error, "softbuffer surface resize failed");
+            return;
+        }
+        let mut buffer = match surface.buffer_mut() {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                debug!(%error, "softbuffer buffer_mut failed");
+                return;
+            }
+        };
+        {
+            let pixels: &mut [u32] = &mut buffer;
+            for (out, px) in pixels.iter_mut().zip(composed.chunks_exact(4)) {
+                *out = rgba_to_u32(px[0], px[1], px[2]);
+            }
+        }
+        window.pre_present_notify();
+        if let Err(error) = buffer.present() {
+            debug!(%error, "softbuffer present failed");
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.initialized {
+            return;
+        }
+        let size = self.cli.gui_window_size();
+        let attributes = Window::default_attributes()
+            .with_title(APP_NAME)
+            .with_inner_size(LogicalSize::new(
+                f64::from(size.width),
+                f64::from(size.height),
+            ))
+            .with_min_inner_size(LogicalSize::new(320.0, 240.0));
+        let window = match event_loop_create(event_loop, attributes) {
+            Ok(window) => Arc::new(window),
+            Err(error) => {
+                error!(%error, "failed to create window");
+                event_loop.exit();
+                return;
+            }
+        };
+        let context = match SoftContext::new(window.clone()) {
+            Ok(context) => context,
+            Err(error) => {
+                error!(%error, "failed to create softbuffer context");
+                event_loop.exit();
+                return;
+            }
+        };
+        let surface = match Surface::new(&context, window.clone()) {
+            Ok(surface) => surface,
+            Err(error) => {
+                error!(%error, "failed to create softbuffer surface");
+                event_loop.exit();
+                return;
+            }
+        };
+        window.set_ime_allowed(true);
+        self.scale_factor = sanitize_scale(window.scale_factor() as f32);
+        let physical = window.inner_size();
+        self.logical_size = if physical.width > 0 && physical.height > 0 {
+            let logical = physical.to_logical::<f32>(window.scale_factor());
+            Size::new(logical.width.max(1.0), logical.height.max(1.0))
+        } else {
+            Size::new(size.width as f32, size.height as f32)
+        };
+        self.window = Some(window);
+        self.context = Some(context);
+        self.surface = Some(surface);
+        self.initialized = true;
+        self.page_rect = content_viewport(self.logical_size, false);
+        let viewport = page_viewport_size(self.page_rect);
+        self.tabs.set_viewport(viewport, self.scale_factor);
+        self.init_tabs();
+        self.refresh_ui();
+        self.request_redraw();
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => {
+                self.finish_exit_state();
+                event_loop.exit();
+            }
+            WindowEvent::Resized(size) => {
+                if self.initialized {
+                    self.handle_resize(size);
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if self.initialized {
+                    self.handle_scale_change(scale_factor);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                self.redraw();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if self.initialized {
+                    self.handle_cursor_moved(position);
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor_pos = None;
+                self.page_pointer_down = false;
+                if self.cursor_in_chrome {
+                    self.cursor_in_chrome = false;
+                    let _ = self
+                        .ui
+                        .handle_pointer_move(Point::new(-1.0, -1.0), &mut self.ui_state);
+                    self.rebuild_chrome();
+                    self.request_redraw();
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if self.initialized {
+                    self.handle_scroll(delta);
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if self.initialized {
+                    self.handle_mouse_input(event_loop, state, button);
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
+                if self.initialized && !is_synthetic {
+                    self.handle_keyboard(event_loop, &event);
+                }
+            }
+            WindowEvent::Ime(ime) => {
+                if self.initialized {
+                    self.handle_ime(event_loop, &ime);
+                }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.update_modifiers(&modifiers);
+            }
+            WindowEvent::ThemeChanged(theme) if self.initialized => {
+                self.handle_theme_changed(theme);
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.initialized {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+        let now = Instant::now();
+        self.drain_worker_events();
+        self.poll_downloads(now);
+        self.run_lifecycle(now);
+        if self.session_dirty && now.duration_since(self.session_changed_at) >= SESSION_DEBOUNCE {
+            self.persist_session();
+        }
+        let has_workers = self.tabs.slots.iter().any(|slot| slot.worker.is_some());
+        let interval = if has_workers {
+            ACTIVE_POLL_MS
+        } else {
+            IDLE_POLL_MS
+        };
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            now + Duration::from_millis(interval),
+        ));
+    }
+}
+
+fn event_loop_create(
+    event_loop: &ActiveEventLoop,
+    attributes: winit::window::WindowAttributes,
+) -> Result<Window, winit::error::OsError> {
+    event_loop.create_window(attributes)
+}
+
+impl App {
+    fn update_modifiers(&mut self, modifiers: &WinitModifiers) {
+        let state: ModifiersState = modifiers.state();
+        self.modifiers = Modifiers::new(
+            state.shift_key(),
+            state.control_key(),
+            state.alt_key(),
+            state.super_key(),
+        );
+    }
+
+    fn handle_theme_changed(&mut self, theme: WinitTheme) {
+        if self.config.general.theme != ThemeMode::System {
+            return;
+        }
+        let next = match theme {
+            WinitTheme::Light => Theme::Light,
+            WinitTheme::Dark => Theme::Dark,
+        };
+        if next == self.browsing_theme {
+            return;
+        }
+        self.browsing_theme = next;
+        self.ui.set_theme(next);
+        self.tabs.prefers_dark = next == Theme::Dark;
+        self.rebuild_chrome();
+        self.request_redraw();
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.tabs.shutdown_all();
+    }
+}
