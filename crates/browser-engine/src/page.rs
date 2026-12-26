@@ -21,13 +21,13 @@ use browser_gfx::{
 };
 use browser_js::JsEngine;
 use browser_layout::{FindHighlight, FindMatch, LayoutContext, LayoutTree};
-use browser_net::{CancellationToken, CspPolicy, NetClient};
+use browser_net::{CancellationToken, CookieJar, CspPolicy, NetClient};
 use browser_storage::Storage;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::config::EngineConfig;
 use crate::forms;
-use crate::js_host::NavRequest;
+use crate::js_host::{ImportMap, NavRequest, ScrollRequest};
 use crate::util::{about_blank_url, unix_now_ms};
 
 /// Height of one row in the native `<select>` dropdown overlay (unzoomed CSS
@@ -528,8 +528,16 @@ pub struct PageEngine {
     pub(crate) last_built_generation: u64,
     pub(crate) timer_origin: Option<u64>,
     pub(crate) local_storage: FxHashMap<String, FxHashMap<String, String>>,
+    /// Per-page in-memory cookie jar used by `document.cookie`. Network
+    /// requests use `NetClient`'s cookie jar, which is not exposed for script
+    /// access; script cookies therefore do not persist to SQLite or
+    /// automatically attach to `fetch` requests.
+    pub(crate) cookies: CookieJar,
+    pub(crate) import_map: ImportMap,
     pub(crate) pending_js_nav: Vec<NavRequest>,
     pub(crate) pending_js_title: Option<String>,
+    pub(crate) pending_js_scroll: Vec<ScrollRequest>,
+    pub(crate) js_scrolled_during_load: bool,
     /// Script elements already executed/queued for the current document.
     pub(crate) handled_scripts: FxHashSet<NodeId>,
     /// Script elements that became connected and still need to be run.
@@ -657,8 +665,12 @@ impl PageEngine {
             last_built_generation: 0,
             timer_origin: None,
             local_storage: FxHashMap::default(),
+            cookies: CookieJar::new(),
+            import_map: ImportMap::default(),
             pending_js_nav: Vec::new(),
             pending_js_title: None,
+            pending_js_scroll: Vec::new(),
+            js_scrolled_during_load: false,
             handled_scripts: FxHashSet::default(),
             pending_dynamic_scripts: Vec::new(),
             pending_dynamic_images: Vec::new(),
@@ -1035,6 +1047,96 @@ impl PageEngine {
         self.cached_sheets = Some(sheets);
         self.cached_style_index = Some(index);
         self.pending_hover_generation = None;
+    }
+
+    /// Recompute styles for a geometry/media change (resize, zoom, visibility)
+    /// using the cached parsed stylesheets and compiled `StyleIndex` when the
+    /// DOM/style elements have not changed since the last full rebuild.
+    ///
+    /// Falls back to [`Self::rebuild_styles`] after DOM/style mutations, when
+    /// no cache exists, or when a `<style media>` element exists (its media
+    /// attribute is filtered while building sheets, so viewport changes need
+    /// a re-filtered build).
+    pub(crate) fn restyle_for_geometry(&mut self) {
+        let cache_valid = self.cached_sheets.is_some()
+            && self.cached_style_index.is_some()
+            && self.dom.generation() == self.last_built_generation
+            && !self.has_media_style_elements();
+        if !cache_valid {
+            self.rebuild_styles();
+            return;
+        }
+        let Some(sheets) = self.cached_sheets.take() else {
+            self.rebuild_styles();
+            return;
+        };
+        let Some(index) = self.cached_style_index.take() else {
+            self.cached_sheets = Some(sheets);
+            self.rebuild_styles();
+            return;
+        };
+        let media = self.media_context();
+        self.container_sizes.clear();
+        self.styles = browser_css::compute_styles_with_index_and_container_sizes(
+            &self.dom, &sheets, &media, &index, None,
+        );
+        self.cached_sheets = Some(sheets);
+        self.cached_style_index = Some(index);
+        self.pending_hover_generation = None;
+    }
+
+    fn has_media_style_elements(&self) -> bool {
+        self.dom.descendants(NodeId::ROOT).into_iter().any(|node| {
+            self.dom
+                .tag_name(node)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("style"))
+                && self.dom.has_attribute(node, "media")
+        })
+    }
+
+    /// Applies queued `window.scrollTo` / `scrollBy` requests without
+    /// painting. Returns `true` when the scroll offset changed.
+    pub(crate) fn apply_pending_js_scroll(&mut self) -> bool {
+        let requests = std::mem::take(&mut self.pending_js_scroll);
+        if requests.is_empty() {
+            return false;
+        }
+        // Any explicit script scroll request overrides fragment/history
+        // scroll restoration, even when the clamped result is unchanged.
+        self.js_scrolled_during_load = true;
+        let before = self.scroll;
+        let max = self.max_scroll();
+        let mut x = self.scroll.x;
+        let mut y = self.scroll.y;
+        for request in requests {
+            match request {
+                ScrollRequest::To { x: nx, y: ny } => {
+                    if nx.is_finite() {
+                        x = nx;
+                    }
+                    if ny.is_finite() {
+                        y = ny;
+                    }
+                }
+                ScrollRequest::By { dx, dy } => {
+                    if dx.is_finite() {
+                        x += dx;
+                    }
+                    if dy.is_finite() {
+                        y += dy;
+                    }
+                }
+            }
+            x = x.clamp(0.0, max.x);
+            y = y.clamp(0.0, max.y);
+        }
+        let next = Point::new(x, y);
+        if next == before {
+            return false;
+        }
+        self.scroll = next;
+        self.update_history_scroll();
+        true
     }
 
     /// Recompute styles from the cached parsed stylesheets (no CSS parsing or
@@ -1877,7 +1979,7 @@ impl PageEngine {
 
     pub(crate) fn relayout_and_paint(&mut self) -> RenderedFrame {
         forms::ensure_form_states(&mut self.dom);
-        self.rebuild_styles();
+        self.restyle_for_geometry();
         self.rebuild_layout();
         self.rebuild_display_list();
         self.paint_frame()

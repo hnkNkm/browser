@@ -2,11 +2,18 @@
 //! network client, CSP and per-origin in-memory `localStorage`.
 
 use browser_common::url::origin_of;
-use browser_common::{NodeId, ResourceType, Size, Url};
+use browser_common::{Color, NodeId, Point, Rect, ResourceType, Size, Url};
+use browser_css::{
+    AlignItems, BoxSizing, ComputedStyle, Cursor, Display, FlexDirection, FlexWrap, FontStyle,
+    JustifyContent, LengthValue, LineHeight, Overflow, Position, StyleTree, TextAlign,
+    TextTransform, Token, Visibility, WhiteSpace,
+};
 use browser_dom::{DomTree, FormControlState, Namespace, NodeData};
 use browser_js::{DomHostBridge, FetchBridgeRequest, FetchBridgeResponse};
-use browser_net::{CspPolicy, FetchRequest, NetClient};
+use browser_layout::LayoutTree;
+use browser_net::{Cookie, CookieJar, CspPolicy, FetchRequest, NetClient};
 use rustc_hash::FxHashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Navigation or history mutation requested by JavaScript, applied by the
 /// engine after the script/event dispatch returns.
@@ -17,6 +24,92 @@ pub(crate) enum NavRequest {
     ReplaceState(Url),
     Back,
     Forward,
+}
+
+/// Page scroll request queued by `window.scrollTo` / `window.scrollBy`.
+///
+/// Applied by `PageEngine` after the current JS callback returns so the host
+/// bridge remains synchronous and non-reentrant.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ScrollRequest {
+    To { x: f32, y: f32 },
+    By { dx: f32, dy: f32 },
+}
+
+/// Inline `<script type="importmap">` mapping resolved against the document
+/// base URL. Supports exact keys and trailing-`/` prefix keys.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ImportMap {
+    entries: Vec<(String, String)>,
+}
+
+impl ImportMap {
+    /// Parses all inline import-map scripts in document order.
+    pub(crate) fn parse(dom: &DomTree, base: &Url) -> Self {
+        let mut entries = Vec::new();
+        for node in dom.descendants(NodeId::ROOT) {
+            if !dom
+                .tag_name(node)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("script"))
+            {
+                continue;
+            }
+            let script_type = dom
+                .get_attribute(node, "type")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if script_type != "importmap" {
+                continue;
+            }
+            let text = dom.text_content(node);
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let Some(imports) = value.get("imports").and_then(|v| v.as_object()) else {
+                continue;
+            };
+            for (key, raw_target) in imports {
+                let Some(raw_target) = raw_target.as_str() else {
+                    continue;
+                };
+                let key = key.trim();
+                let raw_target = raw_target.trim();
+                if key.is_empty() || raw_target.is_empty() {
+                    continue;
+                }
+                let Ok(mut target) = Url::parse(raw_target).or_else(|_| base.join(raw_target))
+                else {
+                    continue;
+                };
+                if key.ends_with('/') && !target.path().ends_with('/') {
+                    target.set_path(&format!("{}/", target.path()));
+                }
+                entries.push((key.to_string(), target.to_string()));
+            }
+        }
+        Self { entries }
+    }
+
+    /// Resolves `specifier` using exact keys first, then the longest matching
+    /// trailing-`/` prefix key.
+    pub(crate) fn resolve(&self, specifier: &str) -> Option<String> {
+        let spec = specifier.trim();
+        if let Some((_, target)) = self.entries.iter().find(|(key, _)| key == spec) {
+            return Some(target.clone());
+        }
+        let mut best: Option<(&str, &str)> = None;
+        for (key, target) in &self.entries {
+            if !key.ends_with('/') || !spec.starts_with(key.as_str()) {
+                continue;
+            }
+            if best.is_none_or(|(best_key, _)| key.len() > best_key.len()) {
+                best = Some((key.as_str(), target.as_str()));
+            }
+        }
+        let (key, target) = best?;
+        Some(format!("{target}{}", &spec[key.len()..]))
+    }
 }
 
 /// Per-origin key for the engine's in-memory `localStorage` map.
@@ -33,12 +126,18 @@ pub(crate) struct JsHost<'a> {
     pub title: Option<String>,
     pub active: Option<NodeId>,
     pub local_storage: &'a mut FxHashMap<String, String>,
+    pub cookies: &'a mut CookieJar,
+    pub import_map: &'a ImportMap,
+    pub layout: &'a LayoutTree,
+    pub styles: &'a StyleTree,
     pub csp: Option<CspPolicy>,
     pub cancellation: Option<browser_net::CancellationToken>,
     pub viewport: Size,
     pub scale_factor: f32,
     pub zoom: f32,
     pub prefers_dark: bool,
+    pub scroll: Point,
+    pub scroll_requests: Vec<ScrollRequest>,
     /// Script elements that became connected during DOM mutations.
     pub dynamic_scripts: Vec<NodeId>,
     /// Image elements that became connected or had `src` updated.
@@ -184,6 +283,414 @@ fn style_declarations(style: &str) -> Vec<(String, String)> {
     out
 }
 
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn normalized_cookie_host(url: &Url) -> Option<String> {
+    let host = url.host_str()?.trim().to_ascii_lowercase();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(&host)
+        .trim_end_matches('.')
+        .to_string();
+    if host.is_empty() { None } else { Some(host) }
+}
+
+fn cookie_domain_matches(host: &str, domain: &str, host_only: bool) -> bool {
+    if host.is_empty() || domain.is_empty() {
+        return false;
+    }
+    if host == domain {
+        return true;
+    }
+    if host_only {
+        return false;
+    }
+    host.len() > domain.len()
+        && host.ends_with(domain)
+        && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+}
+
+fn cookie_path_matches(request_path: &str, cookie_path: &str) -> bool {
+    if request_path == cookie_path {
+        return true;
+    }
+    if !request_path.starts_with(cookie_path) {
+        return false;
+    }
+    cookie_path.ends_with('/') || request_path[cookie_path.len()..].starts_with('/')
+}
+
+fn format_number(value: f32) -> String {
+    if !value.is_finite() {
+        return "0".to_string();
+    }
+    if (value - value.round()).abs() < 0.0005 {
+        return format!("{}", value.round() as i64);
+    }
+    let text = format!("{value:.4}");
+    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn format_color(color: Color) -> String {
+    if color.a == 255 {
+        format!("rgb({}, {}, {})", color.r, color.g, color.b)
+    } else {
+        let alpha = f32::from(color.a) / 255.0;
+        format!(
+            "rgba({}, {}, {}, {})",
+            color.r,
+            color.g,
+            color.b,
+            format_number(alpha)
+        )
+    }
+}
+
+fn format_length(value: &LengthValue) -> Option<String> {
+    match value {
+        LengthValue::Auto => Some("auto".to_string()),
+        LengthValue::Px(px) => Some(format!("{}px", format_number(*px))),
+        LengthValue::Percent(percent) => Some(format!("{}%", format_number(*percent))),
+        LengthValue::Calc(calc) => Some(format!(
+            "calc({}px + {}%)",
+            format_number(calc.px),
+            format_number(calc.percent)
+        )),
+        LengthValue::Keyword(keyword) => Some(keyword.clone()),
+        LengthValue::Math(_) => None,
+    }
+}
+
+fn format_tokens(tokens: &[Token]) -> String {
+    let mut out = String::new();
+    for token in tokens {
+        match token {
+            Token::Ident(value) => out.push_str(value),
+            Token::Function(name) => {
+                out.push_str(name);
+                out.push('(');
+            }
+            Token::AtKeyword(name) => {
+                out.push('@');
+                out.push_str(name);
+            }
+            Token::Hash(value) => {
+                out.push('#');
+                out.push_str(value);
+            }
+            Token::String(value) => {
+                out.push('"');
+                out.push_str(value);
+                out.push('"');
+            }
+            Token::Url(value) => {
+                out.push_str("url(");
+                out.push_str(value);
+                out.push(')');
+            }
+            Token::Number(value) => out.push_str(&format_number(*value)),
+            Token::Percentage(value) => {
+                out.push_str(&format_number(*value));
+                out.push('%');
+            }
+            Token::Dimension(value, unit) => {
+                out.push_str(&format_number(*value));
+                out.push_str(unit);
+            }
+            Token::Delim(ch) => out.push(*ch),
+            Token::Whitespace => out.push(' '),
+            Token::Colon => out.push(':'),
+            Token::Semicolon => out.push(';'),
+            Token::Comma => out.push(','),
+            Token::LBracket => out.push('['),
+            Token::RBracket => out.push(']'),
+            Token::LParen => out.push('('),
+            Token::RParen => out.push(')'),
+            Token::LBrace => out.push('{'),
+            Token::RBrace => out.push('}'),
+            Token::Cdo | Token::Cdc | Token::Eof => {}
+        }
+    }
+    out.trim().to_string()
+}
+
+fn display_name(display: Display) -> &'static str {
+    match display {
+        Display::Block => "block",
+        Display::Inline => "inline",
+        Display::InlineBlock => "inline-block",
+        Display::Flex => "flex",
+        Display::InlineFlex => "inline-flex",
+        Display::Grid => "grid",
+        Display::InlineGrid => "inline-grid",
+        Display::None => "none",
+        Display::ListItem => "list-item",
+        Display::Table => "table",
+        Display::InlineTable => "inline-table",
+        Display::TableRow => "table-row",
+        Display::TableRowGroup => "table-row-group",
+        Display::TableHeaderGroup => "table-header-group",
+        Display::TableFooterGroup => "table-footer-group",
+        Display::TableCell => "table-cell",
+        Display::TableColumn => "table-column",
+        Display::TableColumnGroup => "table-column-group",
+        Display::TableCaption => "table-caption",
+        Display::FlowRoot => "flow-root",
+        Display::Contents => "contents",
+    }
+}
+
+fn position_name(position: Position) -> &'static str {
+    match position {
+        Position::Static => "static",
+        Position::Relative => "relative",
+        Position::Absolute => "absolute",
+        Position::Fixed => "fixed",
+        Position::Sticky => "sticky",
+    }
+}
+
+fn visibility_name(visibility: Visibility) -> &'static str {
+    match visibility {
+        Visibility::Visible => "visible",
+        Visibility::Hidden => "hidden",
+        Visibility::Collapse => "collapse",
+    }
+}
+
+fn overflow_name(overflow: Overflow) -> &'static str {
+    match overflow {
+        Overflow::Visible => "visible",
+        Overflow::Hidden => "hidden",
+        Overflow::Scroll => "scroll",
+        Overflow::Clip => "clip",
+        Overflow::Auto => "auto",
+    }
+}
+
+fn flex_direction_name(direction: FlexDirection) -> &'static str {
+    match direction {
+        FlexDirection::Row => "row",
+        FlexDirection::RowReverse => "row-reverse",
+        FlexDirection::Column => "column",
+        FlexDirection::ColumnReverse => "column-reverse",
+    }
+}
+
+fn flex_wrap_name(wrap: FlexWrap) -> &'static str {
+    match wrap {
+        FlexWrap::Nowrap => "nowrap",
+        FlexWrap::Wrap => "wrap",
+        FlexWrap::WrapReverse => "wrap-reverse",
+    }
+}
+
+fn justify_content_name(value: JustifyContent) -> &'static str {
+    match value {
+        JustifyContent::FlexStart => "flex-start",
+        JustifyContent::FlexEnd => "flex-end",
+        JustifyContent::Center => "center",
+        JustifyContent::SpaceBetween => "space-between",
+        JustifyContent::SpaceAround => "space-around",
+        JustifyContent::SpaceEvenly => "space-evenly",
+        JustifyContent::Start => "start",
+        JustifyContent::End => "end",
+        JustifyContent::Left => "left",
+        JustifyContent::Right => "right",
+    }
+}
+
+fn align_items_name(value: AlignItems) -> &'static str {
+    match value {
+        AlignItems::Stretch => "stretch",
+        AlignItems::FlexStart => "flex-start",
+        AlignItems::FlexEnd => "flex-end",
+        AlignItems::Center => "center",
+        AlignItems::Baseline => "baseline",
+        AlignItems::Start => "start",
+        AlignItems::End => "end",
+        AlignItems::SelfStart => "self-start",
+        AlignItems::SelfEnd => "self-end",
+    }
+}
+
+fn box_sizing_name(value: BoxSizing) -> &'static str {
+    match value {
+        BoxSizing::ContentBox => "content-box",
+        BoxSizing::BorderBox => "border-box",
+    }
+}
+
+fn font_style_name(value: FontStyle) -> &'static str {
+    match value {
+        FontStyle::Normal => "normal",
+        FontStyle::Italic => "italic",
+        FontStyle::Oblique => "oblique",
+    }
+}
+
+fn text_align_name(value: TextAlign) -> &'static str {
+    match value {
+        TextAlign::Start => "start",
+        TextAlign::End => "end",
+        TextAlign::Left => "left",
+        TextAlign::Right => "right",
+        TextAlign::Center => "center",
+        TextAlign::Justify => "justify",
+    }
+}
+
+fn text_transform_name(value: TextTransform) -> &'static str {
+    match value {
+        TextTransform::None => "none",
+        TextTransform::Uppercase => "uppercase",
+        TextTransform::Lowercase => "lowercase",
+        TextTransform::Capitalize => "capitalize",
+    }
+}
+
+fn white_space_name(value: WhiteSpace) -> &'static str {
+    match value {
+        WhiteSpace::Normal => "normal",
+        WhiteSpace::Nowrap => "nowrap",
+        WhiteSpace::Pre => "pre",
+        WhiteSpace::PreWrap => "pre-wrap",
+        WhiteSpace::PreLine => "pre-line",
+        WhiteSpace::BreakSpaces => "break-spaces",
+    }
+}
+
+fn cursor_name(value: Cursor) -> &'static str {
+    match value {
+        Cursor::Auto => "auto",
+        Cursor::Default => "default",
+        Cursor::Pointer => "pointer",
+        Cursor::Text => "text",
+        Cursor::Move => "move",
+        Cursor::Wait => "wait",
+        Cursor::Help => "help",
+        Cursor::Crosshair => "crosshair",
+        Cursor::NotAllowed => "not-allowed",
+        Cursor::Grab => "grab",
+        Cursor::Grabbing => "grabbing",
+        Cursor::Progress => "progress",
+        Cursor::VerticalText => "vertical-text",
+    }
+}
+
+fn computed_style_value_for(
+    style: &ComputedStyle,
+    layout_rect: Option<Rect>,
+    property: &str,
+) -> Option<String> {
+    let prop = property.trim().to_ascii_lowercase();
+    let box_model = &style.box_model;
+    match prop.as_str() {
+        "display" => Some(display_name(box_model.display).to_string()),
+        "position" => Some(position_name(box_model.position).to_string()),
+        "visibility" => Some(visibility_name(style.inherited.visibility).to_string()),
+        "overflow" => {
+            let x = overflow_name(box_model.overflow_x);
+            let y = overflow_name(box_model.overflow_y);
+            Some(if x == y {
+                x.to_string()
+            } else {
+                format!("{x} {y}")
+            })
+        }
+        "overflow-x" => Some(overflow_name(box_model.overflow_x).to_string()),
+        "overflow-y" => Some(overflow_name(box_model.overflow_y).to_string()),
+        "flex-direction" => Some(flex_direction_name(style.flex.direction).to_string()),
+        "flex-wrap" => Some(flex_wrap_name(style.flex.wrap).to_string()),
+        "justify-content" => Some(justify_content_name(style.flex.justify_content).to_string()),
+        "align-items" => Some(align_items_name(style.flex.align_items).to_string()),
+        "flex-grow" => Some(format_number(style.flex.grow)),
+        "flex-shrink" => Some(format_number(style.flex.shrink)),
+        "flex-basis" => format_length(&style.flex.basis),
+        "order" => Some(style.flex.order.to_string()),
+        "row-gap" => format_length(&style.flex.row_gap),
+        "column-gap" => format_length(&style.flex.column_gap),
+        "z-index" => Some(
+            box_model
+                .z_index
+                .map_or_else(|| "auto".to_string(), |value| value.to_string()),
+        ),
+        "opacity" => Some(format_number(box_model.opacity)),
+        "color" => Some(format_color(style.inherited.color)),
+        "background-color" => Some(format_color(box_model.background_color)),
+        "width" => layout_rect
+            .map(|rect| format!("{}px", format_number(rect.width)))
+            .or_else(|| format_length(&box_model.width)),
+        "height" => layout_rect
+            .map(|rect| format!("{}px", format_number(rect.height)))
+            .or_else(|| format_length(&box_model.height)),
+        "min-width" => format_length(&box_model.min_width),
+        "max-width" => format_length(&box_model.max_width),
+        "min-height" => format_length(&box_model.min_height),
+        "max-height" => format_length(&box_model.max_height),
+        "padding-top" => format_length(&box_model.padding.top),
+        "padding-right" => format_length(&box_model.padding.right),
+        "padding-bottom" => format_length(&box_model.padding.bottom),
+        "padding-left" => format_length(&box_model.padding.left),
+        "margin-top" => format_length(&box_model.margin.top),
+        "margin-right" => format_length(&box_model.margin.right),
+        "margin-bottom" => format_length(&box_model.margin.bottom),
+        "margin-left" => format_length(&box_model.margin.left),
+        "box-sizing" => Some(box_sizing_name(box_model.box_sizing).to_string()),
+        "font-size" => Some(format!("{}px", format_number(style.inherited.font_size))),
+        "font-weight" => Some(style.inherited.font_weight.to_string()),
+        "font-style" => Some(font_style_name(style.inherited.font_style).to_string()),
+        "font-family" => Some(style.inherited.font_family.join(", ")),
+        "line-height" => Some(match style.inherited.line_height {
+            LineHeight::Normal => "normal".to_string(),
+            LineHeight::Number(value) => format_number(value),
+            LineHeight::Px(value) => format!("{}px", format_number(value)),
+        }),
+        "text-align" => Some(text_align_name(style.inherited.text_align).to_string()),
+        "text-transform" => Some(text_transform_name(style.inherited.text_transform).to_string()),
+        "text-decoration" => {
+            let decoration = style.inherited.text_decoration;
+            if decoration.is_none() {
+                Some("none".to_string())
+            } else {
+                let mut parts = Vec::new();
+                if decoration.underline {
+                    parts.push("underline");
+                }
+                if decoration.overline {
+                    parts.push("overline");
+                }
+                if decoration.line_through {
+                    parts.push("line-through");
+                }
+                Some(parts.join(" "))
+            }
+        }
+        "white-space" => Some(white_space_name(style.inherited.white_space).to_string()),
+        "cursor" => Some(cursor_name(style.inherited.cursor).to_string()),
+        "pointer-events" => Some(
+            match box_model.pointer_events {
+                browser_css::PointerEvents::Auto => "auto",
+                browser_css::PointerEvents::None => "none",
+            }
+            .to_string(),
+        ),
+        _ if prop.starts_with("--") => style.inherited.custom_props.get(&prop).map(format_tokens),
+        _ => None,
+    }
+}
+
 impl JsHost<'_> {
     fn is_connected(&self, node: NodeId) -> bool {
         let mut current = node;
@@ -205,6 +712,35 @@ impl JsHost<'_> {
         self.dom
             .tag_name(node)
             .is_some_and(|tag| tag.eq_ignore_ascii_case(want))
+    }
+
+    fn max_scroll(&self) -> Point {
+        let viewport = self.layout.viewport();
+        let content = self.layout.content_size();
+        Point::new(
+            (content.width - viewport.width).max(0.0),
+            (content.height - viewport.height).max(0.0),
+        )
+    }
+
+    fn cookie_matches_url(&self, cookie: &Cookie, now: u64) -> bool {
+        if cookie.http_only || cookie.expires.is_some_and(|expires| expires <= now) {
+            return false;
+        }
+        let Some(host) = normalized_cookie_host(&self.current_url) else {
+            return false;
+        };
+        if cookie.secure && !self.current_url.scheme().eq_ignore_ascii_case("https") {
+            return false;
+        }
+        if !cookie_domain_matches(&host, &cookie.domain, cookie.host_only) {
+            return false;
+        }
+        let path = {
+            let path = self.current_url.path();
+            if path.is_empty() { "/" } else { path }
+        };
+        cookie_path_matches(path, &cookie.path)
     }
 
     /// Records `<script>`/`<img>` nodes that just became connected (or whose
@@ -361,6 +897,52 @@ impl DomHostBridge for JsHost<'_> {
                     .is_some_and(|value| value.split_whitespace().any(|token| token == want))
             })
             .collect()
+    }
+
+    fn node_rect(&mut self, node: NodeId) -> Option<Rect> {
+        if !self.is_connected(node) || self.dom.node(node).is_none() {
+            return None;
+        }
+        self.layout.node_rect(node)
+    }
+
+    fn node_client_rects(&mut self, node: NodeId) -> Vec<Rect> {
+        if !self.is_connected(node) || self.dom.node(node).is_none() {
+            return Vec::new();
+        }
+        let fragments = self.layout.node_fragments(node);
+        if fragments.is_empty() {
+            self.layout.node_rect(node).into_iter().collect()
+        } else {
+            fragments
+        }
+    }
+
+    fn scroll_offset(&mut self) -> (f32, f32) {
+        (self.scroll.x, self.scroll.y)
+    }
+
+    fn scroll_to(&mut self, x: f32, y: f32) -> bool {
+        let raw_x = if x.is_finite() { x } else { self.scroll.x };
+        let raw_y = if y.is_finite() { y } else { self.scroll.y };
+        let max = self.max_scroll();
+        self.scroll = Point::new(raw_x.clamp(0.0, max.x), raw_y.clamp(0.0, max.y));
+        // Queue the unclamped target: classic scripts run before initial
+        // layout, so the final clamp must happen when PageEngine applies it.
+        self.scroll_requests
+            .push(ScrollRequest::To { x: raw_x, y: raw_y });
+        true
+    }
+
+    fn scroll_by(&mut self, dx: f32, dy: f32) -> bool {
+        let dx = if dx.is_finite() { dx } else { 0.0 };
+        let dy = if dy.is_finite() { dy } else { 0.0 };
+        let max = self.max_scroll();
+        let x = (self.scroll.x + dx).clamp(0.0, max.x);
+        let y = (self.scroll.y + dy).clamp(0.0, max.y);
+        self.scroll = Point::new(x, y);
+        self.scroll_requests.push(ScrollRequest::By { dx, dy });
+        true
     }
 
     fn get_elements_by_tag_name(&mut self, tag: &str) -> Vec<NodeId> {
@@ -630,6 +1212,73 @@ impl DomHostBridge for JsHost<'_> {
 
     fn document_node(&mut self) -> NodeId {
         NodeId::ROOT
+    }
+
+    fn resolve_import_specifier(&mut self, specifier: &str, referrer: &str) -> Option<String> {
+        let spec = specifier.trim();
+        if spec.is_empty() {
+            return None;
+        }
+        if let Some(mapped) = self.import_map.resolve(spec) {
+            return Some(mapped);
+        }
+        let url_like = Url::parse(spec).is_ok()
+            || spec.starts_with('/')
+            || spec.starts_with('.')
+            || spec.starts_with('#');
+        if !url_like {
+            return None;
+        }
+        let base = Url::parse(referrer)
+            .ok()
+            .unwrap_or_else(|| self.current_url.clone());
+        base.join(spec).ok().map(|url| url.to_string())
+    }
+
+    fn get_document_cookie(&mut self) -> String {
+        if !matches!(self.current_url.scheme(), "http" | "https") {
+            return String::new();
+        }
+        let now = unix_now_secs();
+        let mut matched: Vec<&Cookie> = self
+            .cookies
+            .cookies()
+            .iter()
+            .filter(|cookie| self.cookie_matches_url(cookie, now))
+            .collect();
+        matched.sort_by_key(|cookie| std::cmp::Reverse(cookie.path.len()));
+        matched
+            .iter()
+            .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    fn set_document_cookie(&mut self, cookie: &str) -> bool {
+        if !matches!(self.current_url.scheme(), "http" | "https") {
+            return false;
+        }
+        let now = unix_now_secs();
+        let Some(mut parsed) = CookieJar::parse_set_cookie_at(cookie, &self.current_url, now)
+        else {
+            return false;
+        };
+        // `document.cookie` cannot create HttpOnly cookies; ignore the flag.
+        parsed.http_only = false;
+        self.cookies.store(parsed, now)
+    }
+
+    fn computed_style_value(&mut self, node: NodeId, property: &str) -> Option<String> {
+        if !self.dom.is_element(node) || self.dom.node(node).is_none() {
+            return None;
+        }
+        let style = self.styles.get(node)?;
+        let layout_rect = if self.is_connected(node) {
+            self.layout.node_content_rect(node)
+        } else {
+            None
+        };
+        computed_style_value_for(style, layout_rect, property)
     }
 
     fn fetch_module(&mut self, url: &str, source_url: &str) -> Result<FetchBridgeResponse, String> {

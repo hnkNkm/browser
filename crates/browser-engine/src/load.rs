@@ -15,7 +15,7 @@ use browser_net::{CancellationToken, FetchRequest, NetError};
 use browser_storage::JsMode;
 
 use crate::forms;
-use crate::js_host::{JsHost, NavRequest, local_storage_key};
+use crate::js_host::{ImportMap, JsHost, NavRequest, local_storage_key};
 use crate::page::{LoadMode, LoadedWebFont, PageEngine, PostRequest};
 use crate::util::{
     decode_text_bytes, escape_html, media_query_to_css, normalize_host, percent_decode, unix_now_ms,
@@ -299,6 +299,12 @@ impl PageEngine {
         self.timer_origin = None;
         self.pending_js_nav.clear();
         self.pending_js_title = None;
+        self.pending_js_scroll.clear();
+        self.js_scrolled_during_load = false;
+        self.import_map = ImportMap::default();
+        self.cached_sheets = None;
+        self.cached_style_index = None;
+        self.container_sizes.clear();
         self.handled_scripts.clear();
         self.pending_dynamic_scripts.clear();
         self.pending_dynamic_images.clear();
@@ -486,6 +492,7 @@ impl PageEngine {
         );
         self.dom = parsed.dom;
         self.resolve_base_url();
+        self.import_map = ImportMap::parse(&self.dom, &self.base_url);
         forms::ensure_form_states(&mut self.dom);
 
         let mut parsed_title = extract_title(&self.dom);
@@ -520,8 +527,11 @@ impl PageEngine {
                 }
             }
         }
-        let mut js_events = self.run_document_scripts(&final_url, &token);
-        js_events.extend(self.drain_dynamic_scripts(&final_url, Some(&token)));
+        // Classic scripts run while parsing/loading before initial layout.
+        // Module and `defer` scripts are held until after the first layout so
+        // they can observe real geometry (`getBoundingClientRect`, etc.).
+        let (mut js_events, deferred_scripts) =
+            self.run_classic_document_scripts(&final_url, &token);
         js_events.extend(self.load_dynamic_images(&final_url, Some(&token)));
         if let Some(script_title) = self.pending_js_title.take() {
             parsed_title = script_title;
@@ -541,7 +551,7 @@ impl PageEngine {
         self.load_background_images(&final_url, &token);
         let favicon = self.load_favicon(&final_url, &token);
 
-        // Layout and paint.
+        // Initial layout and paint.
         self.rebuild_layout();
         if let Some((index, scroll)) = preserved_history {
             if let Some(entry) = self.history.get_mut(index) {
@@ -551,9 +561,39 @@ impl PageEngine {
         }
         self.rebuild_display_list();
 
-        // Document lifecycle: readyState loading -> interactive
-        // (DOMContentLoaded at document) -> complete (load at window).
+        // Apply classic-script scroll requests against the initial layout so
+        // deferred/module scripts observe the requested scroll offset.
+        self.apply_pending_js_scroll();
+
+        // Document lifecycle: readyState loading -> interactive-ready
+        // (deferred/module scripts) -> interactive (DOMContentLoaded) ->
+        // complete (load at window).
         if self.js.is_some() && self.js_enabled && !self.js_disabled_for_load {
+            let ready = self.with_js_host(|js, host| {
+                js.dispatch_lifecycle(LifecyclePhase::InteractiveReady, host)
+            });
+            if let Some(Err(error)) = ready {
+                self.note_js_error(error);
+            }
+            if !deferred_scripts.is_empty() {
+                js_events.extend(self.run_deferred_document_scripts(
+                    deferred_scripts,
+                    &final_url,
+                    &token,
+                ));
+                js_events.extend(self.load_dynamic_images(&final_url, Some(&token)));
+                if let Some(script_title) = self.pending_js_title.take() {
+                    parsed_title = script_title;
+                }
+                script_navs.extend(std::mem::take(&mut self.pending_js_nav));
+                if self.dom.generation() != self.last_built_generation {
+                    forms::ensure_form_states(&mut self.dom);
+                    self.rebuild_styles();
+                    self.rebuild_layout();
+                    self.rebuild_display_list();
+                }
+                self.apply_pending_js_scroll();
+            }
             let interactive = self
                 .with_js_host(|js, host| js.dispatch_lifecycle(LifecyclePhase::Interactive, host));
             if let Some(Err(error)) = interactive {
@@ -571,6 +611,13 @@ impl PageEngine {
                 parsed_title = script_title;
             }
             script_navs.extend(std::mem::take(&mut self.pending_js_nav));
+            if self.dom.generation() != self.last_built_generation {
+                forms::ensure_form_states(&mut self.dom);
+                self.rebuild_styles();
+                self.rebuild_layout();
+                self.rebuild_display_list();
+            }
+            self.apply_pending_js_scroll();
             if self.js.is_some() && !self.js_disabled_for_load {
                 let complete = self
                     .with_js_host(|js, host| js.dispatch_lifecycle(LifecyclePhase::Complete, host));
@@ -597,6 +644,7 @@ impl PageEngine {
             self.rebuild_layout();
             self.rebuild_display_list();
         }
+        self.apply_pending_js_scroll();
 
         self.title = parsed_title;
 
@@ -653,8 +701,13 @@ impl PageEngine {
             }
             LoadMode::Restore => Point::ZERO,
         };
-        self.scroll = target_scroll;
+        if !self.js_scrolled_during_load {
+            self.scroll = target_scroll;
+        }
         self.clamp_scroll();
+        if self.apply_pending_js_scroll() {
+            self.clamp_scroll();
+        }
         self.rebuild_display_list();
 
         let frame = self.paint_frame();
@@ -1768,12 +1821,18 @@ impl PageEngine {
             title: None,
             active: self.focused,
             local_storage: storage_map,
+            cookies: &mut self.cookies,
+            import_map: &self.import_map,
+            layout: &self.layout,
+            styles: &self.styles,
             csp: self.csp.clone(),
             cancellation: self.cancellation.clone(),
             viewport: self.viewport,
             scale_factor: self.scale_factor,
             zoom: self.zoom,
             prefers_dark: self.cfg.prefers_dark,
+            scroll: self.scroll,
+            scroll_requests: Vec::new(),
             dynamic_scripts: Vec::new(),
             dynamic_images: Vec::new(),
         };
@@ -1782,12 +1841,14 @@ impl PageEngine {
         let title = host.title.take();
         let dynamic_scripts = std::mem::take(&mut host.dynamic_scripts);
         let dynamic_images = std::mem::take(&mut host.dynamic_images);
+        let scroll_requests = std::mem::take(&mut host.scroll_requests);
         self.pending_js_nav.extend(navs);
         if title.is_some() {
             self.pending_js_title = title;
         }
         self.pending_dynamic_scripts.extend(dynamic_scripts);
         self.pending_dynamic_images.extend(dynamic_images);
+        self.pending_js_scroll.extend(scroll_requests);
         Some(result)
     }
 
@@ -2027,14 +2088,26 @@ impl PageEngine {
         events
     }
 
-    fn run_document_scripts(
+    fn drain_script_work(&mut self, final_url: &Url, token: &CancellationToken) -> Vec<EngineToUi> {
+        let mut events = self.drain_dynamic_scripts(final_url, Some(token));
+        if self.js.is_some() && !self.js_disabled_for_load {
+            let micro = self.with_js_host(|js, host| js.run_microtasks(host));
+            if let Some(Err(error)) = micro {
+                self.note_js_error(error);
+            }
+            events.extend(self.drain_dynamic_scripts(final_url, Some(token)));
+        }
+        events
+    }
+
+    fn run_classic_document_scripts(
         &mut self,
         final_url: &Url,
         token: &CancellationToken,
-    ) -> Vec<EngineToUi> {
+    ) -> (Vec<EngineToUi>, Vec<(NodeId, bool, usize)>) {
         let mut events = Vec::new();
         if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
-            return events;
+            return (events, Vec::new());
         }
         let script_nodes: Vec<NodeId> = self
             .dom
@@ -2060,20 +2133,24 @@ impl PageEngine {
             }
             self.execute_initial_script(node, final_url, token, index, is_module);
         }
+        events.extend(self.drain_script_work(final_url, token));
+        (events, deferred)
+    }
+
+    fn run_deferred_document_scripts(
+        &mut self,
+        deferred: Vec<(NodeId, bool, usize)>,
+        final_url: &Url,
+        token: &CancellationToken,
+    ) -> Vec<EngineToUi> {
+        let mut events = Vec::new();
         for (node, is_module, index) in deferred {
             if self.js_disabled_for_load || self.js.is_none() || token.is_cancelled() {
                 break;
             }
             self.execute_initial_script(node, final_url, token, index, is_module);
         }
-        events.extend(self.drain_dynamic_scripts(final_url, Some(token)));
-        if self.js.is_some() && !self.js_disabled_for_load {
-            let micro = self.with_js_host(|js, host| js.run_microtasks(host));
-            if let Some(Err(error)) = micro {
-                self.note_js_error(error);
-            }
-            events.extend(self.drain_dynamic_scripts(final_url, Some(token)));
-        }
+        events.extend(self.drain_script_work(final_url, token));
         events
     }
 
@@ -2096,12 +2173,25 @@ impl PageEngine {
             }
         }
         let navs = std::mem::take(&mut self.pending_js_nav);
-        if navs.is_empty() {
-            return false;
+        if !navs.is_empty() {
+            // Navigation replaces the document, so queued scroll requests no
+            // longer apply to the current page.
+            self.pending_js_scroll.clear();
+            let mut produced = self.process_nav_requests(navs);
+            events.append(&mut produced);
+            return true;
         }
-        let mut produced = self.process_nav_requests(navs);
-        events.append(&mut produced);
-        true
+        if self.apply_pending_js_scroll()
+            && self.visible
+            && self.dom.generation() == self.last_built_generation
+        {
+            let frame = self.paint_scroll_frame();
+            events.push(EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            });
+        }
+        false
     }
 
     /// Dispatches an internal script/image event and leaves its title/nav

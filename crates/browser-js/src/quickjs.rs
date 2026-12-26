@@ -374,6 +374,10 @@ impl Resolver for BrowserModuleResolver {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<String> {
+        let mapped = with_host(|host| host.resolve_import_specifier(name, base)).flatten();
+        if let Some(resolved) = mapped {
+            return Ok(resolved);
+        }
         resolve_module_specifier(base, name).ok_or_else(|| {
             RqError::new_resolving_message(base, name, "unable to resolve module specifier")
         })
@@ -1004,6 +1008,39 @@ fn register_native<'js>(
     })?;
     native.set("eventParent", f)?;
 
+    // Layout geometry.
+    let f = Function::new(ctx.clone(), |node: u32| -> Vec<f64> {
+        host_or(Vec::new(), |h| {
+            h.node_rect(node_id(node))
+                .map(|rect| {
+                    vec![
+                        f64::from(rect.x),
+                        f64::from(rect.y),
+                        f64::from(rect.width),
+                        f64::from(rect.height),
+                    ]
+                })
+                .unwrap_or_default()
+        })
+    })?;
+    native.set("nodeRect", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> Vec<f64> {
+        host_or(Vec::new(), |h| {
+            let mut out = Vec::new();
+            for rect in h.node_client_rects(node_id(node)) {
+                out.extend_from_slice(&[
+                    f64::from(rect.x),
+                    f64::from(rect.y),
+                    f64::from(rect.width),
+                    f64::from(rect.height),
+                ]);
+            }
+            out
+        })
+    })?;
+    native.set("nodeRects", f)?;
+
     // Form control values.
     let f = Function::new(ctx.clone(), |node: u32| -> Option<String> {
         host_or(None, |h| h.get_value(node_id(node)))
@@ -1153,6 +1190,26 @@ fn register_native<'js>(
     native.set("viewportHeight", f)?;
 
     let f = Function::new(ctx.clone(), || -> f64 {
+        host_or(0.0, |h| f64::from(h.scroll_offset().0))
+    })?;
+    native.set("scrollX", f)?;
+
+    let f = Function::new(ctx.clone(), || -> f64 {
+        host_or(0.0, |h| f64::from(h.scroll_offset().1))
+    })?;
+    native.set("scrollY", f)?;
+
+    let f = Function::new(ctx.clone(), |x: f64, y: f64| -> bool {
+        host_or(false, |h| h.scroll_to(x as f32, y as f32))
+    })?;
+    native.set("scrollTo", f)?;
+
+    let f = Function::new(ctx.clone(), |dx: f64, dy: f64| -> bool {
+        host_or(false, |h| h.scroll_by(dx as f32, dy as f32))
+    })?;
+    native.set("scrollBy", f)?;
+
+    let f = Function::new(ctx.clone(), || -> f64 {
         host_or(1.0, |h| f64::from(h.device_pixel_ratio()))
     })?;
     native.set("devicePixelRatio", f)?;
@@ -1193,10 +1250,30 @@ fn register_native<'js>(
     let f = Function::new(
         ctx.clone(),
         |base: String, specifier: String| -> Option<String> {
-            resolve_module_specifier(&base, &specifier)
+            let mapped: Option<String> =
+                host_or(None, |h| h.resolve_import_specifier(&specifier, &base));
+            mapped.or_else(|| resolve_module_specifier(&base, &specifier))
         },
     )?;
     native.set("resolveModule", f)?;
+
+    let f = Function::new(ctx.clone(), || -> String {
+        host_or(String::new(), |h| h.get_document_cookie())
+    })?;
+    native.set("getCookie", f)?;
+
+    let f = Function::new(ctx.clone(), |value: String| -> bool {
+        host_or(false, |h| h.set_document_cookie(&value))
+    })?;
+    native.set("setCookie", f)?;
+
+    let f = Function::new(
+        ctx.clone(),
+        |node: u32, property: String| -> Option<String> {
+            host_or(None, |h| h.computed_style_value(node_id(node), &property))
+        },
+    )?;
+    native.set("computedStyle", f)?;
 
     let f = Function::new(
         ctx.clone(),

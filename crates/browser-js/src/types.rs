@@ -279,7 +279,10 @@ pub struct FetchBridgeResponse {
 /// `"complete"` and dispatches `load` at the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LifecyclePhase {
-    /// Parsing finished and deferred scripts have run (`DOMContentLoaded`).
+    /// Parsing finished: `document.readyState` becomes `"interactive"` before
+    /// deferred/module scripts run. Does not dispatch `DOMContentLoaded`.
+    InteractiveReady,
+    /// Deferred/module scripts have run (`DOMContentLoaded`).
     Interactive,
     /// Document and subresources finished loading (`load`).
     Complete,
@@ -289,6 +292,7 @@ impl LifecyclePhase {
     /// Lowercase wire name used by the bootstrap lifecycle hook.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::InteractiveReady => "interactive-ready",
             Self::Interactive => "interactive",
             Self::Complete => "complete",
         }

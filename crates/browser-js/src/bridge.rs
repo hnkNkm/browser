@@ -2,7 +2,7 @@
 //! networking, history and storage.
 
 use crate::{FetchBridgeRequest, FetchBridgeResponse};
-use browser_common::NodeId;
+use browser_common::{NodeId, Rect};
 
 /// Operations the JavaScript engine performs against the embedding browser.
 ///
@@ -273,5 +273,79 @@ pub trait DomHostBridge {
         } else {
             self.remove_attribute(node, "checked")
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // Layout geometry / scrolling
+    // ---------------------------------------------------------------------
+
+    /// Returns the border-box rectangle of `node` in unzoomed content CSS
+    /// pixels (the same coordinate space as `LayoutTree::node_rect`), or
+    /// `None` when the node is detached or has no layout box.
+    ///
+    /// The JS bootstrap converts this to viewport-relative coordinates by
+    /// subtracting [`DomHostBridge::scroll_offset`].
+    fn node_rect(&mut self, _node: NodeId) -> Option<Rect> {
+        None
+    }
+
+    /// Returns the border-box fragments of `node` in unzoomed content CSS
+    /// pixels. Inline elements may produce multiple line fragments. The
+    /// default exposes at most the single box from [`Self::node_rect`].
+    fn node_client_rects(&mut self, node: NodeId) -> Vec<Rect> {
+        self.node_rect(node).into_iter().collect()
+    }
+
+    /// Returns the current page scroll offset in unzoomed CSS pixels.
+    fn scroll_offset(&mut self) -> (f32, f32) {
+        (0.0, 0.0)
+    }
+
+    /// Queues a request to scroll the page to `(x, y)` in CSS pixels.
+    ///
+    /// The embedding engine applies the request after the current JS callback
+    /// returns so the bridge remains synchronous and non-reentrant. Returns
+    /// `true` when the request was accepted.
+    fn scroll_to(&mut self, _x: f32, _y: f32) -> bool {
+        false
+    }
+
+    /// Queues a relative scroll request in CSS pixels. Returns `true` when the
+    /// request was accepted.
+    fn scroll_by(&mut self, _dx: f32, _dy: f32) -> bool {
+        false
+    }
+
+    // ---------------------------------------------------------------------
+    // Module resolution / cookies / computed style
+    // ---------------------------------------------------------------------
+
+    /// Resolves a module specifier for `import` / `import.meta.resolve`.
+    ///
+    /// `referrer` is the importing module URL. Implementations consult the
+    /// document's import map first, then resolve URL-like/relative specifiers
+    /// against `referrer`. Returning `None` lets the engine's default resolver
+    /// handle the specifier (which rejects unmapped bare specifiers).
+    fn resolve_import_specifier(&mut self, _specifier: &str, _referrer: &str) -> Option<String> {
+        None
+    }
+
+    /// Returns the `document.cookie` string for the current document URL
+    /// (non-HttpOnly, non-expired cookies matching domain/path/secure rules).
+    fn get_document_cookie(&mut self) -> String {
+        String::new()
+    }
+
+    /// Applies a `document.cookie` assignment for the current document URL.
+    /// Returns `true` when the cookie was accepted or expired/deleted.
+    fn set_document_cookie(&mut self, _cookie: &str) -> bool {
+        false
+    }
+
+    /// Returns a computed CSS property value for `node` (for
+    /// `getComputedStyle`). Property names are lowercase CSS names, including
+    /// custom properties. Returns `None` when no computed style exists.
+    fn computed_style_value(&mut self, _node: NodeId, _property: &str) -> Option<String> {
+        None
     }
 }

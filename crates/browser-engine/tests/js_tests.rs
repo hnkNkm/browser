@@ -809,3 +809,217 @@ x.send();\
         layout_text(&engine)
     );
 }
+
+#[test]
+fn js_geometry_domrect_constructors_and_computed_style() {
+    let html = "<!doctype html><title>Geo</title><style>\
+html,body{margin:0}\
+#box{width:200px;height:50px;margin:10px;background-color:#010203;display:flex;position:relative;z-index:7;opacity:0.5;color:#ff0000}\
+</style><div id='box'></div><input id='inp'><iframe id='frame'></iframe><svg id='svg'></svg><span id='sp'></span>\
+<p id='out'>none</p><script type='module'>\
+const box = document.getElementById('box');\
+const r = box.getBoundingClientRect();\
+const rects = box.getClientRects();\
+const cs = getComputedStyle(box);\
+const checks = [\
+  box instanceof HTMLDivElement,\
+  box instanceof HTMLElement,\
+  box instanceof Element,\
+  box instanceof Node,\
+  document.getElementById('inp') instanceof HTMLInputElement,\
+  document.getElementById('frame') instanceof HTMLIFrameElement,\
+  document.getElementById('sp') instanceof HTMLSpanElement,\
+  document.createElementNS('http://www.w3.org/2000/svg', 'svg') instanceof SVGSVGElement,\
+  r instanceof DOMRect,\
+  rects.length >= 1 && rects[0] instanceof DOMRect && rects[0].width === r.width,\
+  cs.display === 'flex',\
+  cs.position === 'relative',\
+  cs.zIndex === '7',\
+  cs.opacity === '0.5',\
+  cs.getPropertyValue('background-color') === 'rgb(1, 2, 3)',\
+  cs.color === 'rgb(255, 0, 0)',\
+  cs.width === '200px',\
+  cs.height === '50px',\
+  r.x === 10 && r.y === 10 && r.width === 200 && r.height === 50,\
+  r.left === 10 && r.top === 10 && r.right === 210 && r.bottom === 60\
+];\
+document.getElementById('out').textContent = checks.every(Boolean) ? 'ok' : checks.map(function (v) { return v ? '1' : '0'; }).join('');\
+</script>";
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/js"), None);
+    let dom = engine.dump_dom();
+    assert!(dom.contains("id=\"out\">ok<"), "{dom}");
+}
+
+#[test]
+fn js_scroll_to_and_scroll_by_update_scroll_and_geometry() {
+    let html = "<!doctype html><title>Scroll</title><style>html,body{margin:0}#tall{height:2000px}</style>\
+<div id='tall'></div><p id='out'>none</p><script type='module'>\
+const before = scrollY;\
+scrollTo(0, 200);\
+const after = scrollY;\
+const r = document.getElementById('tall').getBoundingClientRect();\
+document.getElementById('out').textContent = before + '|' + after + '|' + r.y;\
+setTimeout(function () {\
+  scrollBy(0, 50);\
+  document.getElementById('out').textContent += '|' + scrollY;\
+}, 10);\
+</script>";
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/js"), None);
+    assert_eq!(engine.scroll().y, 200.0);
+    assert!(
+        engine.dump_dom().contains("id=\"out\">0|200|-200<"),
+        "{}",
+        engine.dump_dom()
+    );
+    let now = now_ms().saturating_add(100);
+    let events = engine.tick(now);
+    assert!(last_frame(&events).is_some(), "events: {events:?}");
+    assert_eq!(engine.scroll().y, 250.0);
+    assert!(
+        engine.dump_dom().contains("id=\"out\">0|200|-200|250<"),
+        "{}",
+        engine.dump_dom()
+    );
+}
+
+#[test]
+fn js_defer_and_module_scripts_see_layout_and_spec_lifecycle() {
+    let server = TestServer::start(|request| {
+        match request.path() {
+        "/order" => TestResponse::html(
+            "<!doctype html><title>Order</title><style>html,body{margin:0}#box{width:100px;height:40px}</style>\
+<div id='box'></div><p id='classic'>none</p><p id='defer'>none</p><p id='mod'>none</p><p id='dcl'>none</p>\
+<script>\
+document.getElementById('classic').textContent = document.readyState;\
+document.addEventListener('DOMContentLoaded', function () { document.getElementById('dcl').textContent = document.readyState; });\
+window.addEventListener('load', function () { document.body.setAttribute('data-load', document.readyState); });\
+</script>\
+<script defer src='/defer.js'></script>\
+<script type='module' src='/module.js'></script>",
+        ),
+        "/defer.js" => TestResponse::bytes(
+            b"document.getElementById('defer').textContent = document.readyState + ':' + document.getElementById('box').getBoundingClientRect().width;".to_vec(),
+            "text/javascript",
+        ),
+        "/module.js" => TestResponse::bytes(
+            b"document.getElementById('mod').textContent = document.readyState + ':' + document.getElementById('box').getBoundingClientRect().width + '|' + import.meta.url;".to_vec(),
+            "text/javascript",
+        ),
+        _ => TestResponse::not_found(),
+    }
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/order"), None);
+    let dom = engine.dump_dom();
+    assert!(dom.contains("id=\"classic\">loading<"), "{dom}");
+    assert!(dom.contains("id=\"defer\">interactive:100<"), "{dom}");
+    assert!(
+        dom.contains(&format!(
+            "id=\"mod\">interactive:100|{}",
+            server.url("/module.js")
+        )),
+        "{dom}"
+    );
+    assert!(dom.contains("id=\"dcl\">interactive<"), "{dom}");
+    assert!(dom.contains("data-load=\"complete\""), "{dom}");
+    assert_eq!(server.requests_for("/defer.js").len(), 1);
+    assert_eq!(server.requests_for("/module.js").len(), 1);
+}
+
+#[test]
+fn js_importmap_resolves_bare_specifiers_and_import_meta_resolve() {
+    let server = TestServer::start(|request| match request.path() {
+        "/map" => TestResponse::html(
+            r#"<!doctype html><title>Map</title><p id="out">none</p>
+<script type="importmap">{"imports":{"react":"/vendor/react.js","pkg/":"/vendor/pkg/"}}</script>
+<script type="module">
+import { value } from 'react';
+import { helper } from 'pkg/helper.js';
+document.getElementById('out').textContent = value + '|' + helper + '|' + import.meta.resolve('react') + '|' + import.meta.resolve('pkg/helper.js');
+</script>"#,
+        ),
+        "/vendor/react.js" => TestResponse::bytes(
+            b"export const value = 'react-ok';".to_vec(),
+            "text/javascript",
+        ),
+        "/vendor/pkg/helper.js" => TestResponse::bytes(
+            b"export const helper = 'helper-ok';".to_vec(),
+            "text/javascript",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/map"), None);
+    let dom = engine.dump_dom();
+    let expected = format!(
+        "id=\"out\">react-ok|helper-ok|{}|{}<",
+        server.url("/vendor/react.js"),
+        server.url("/vendor/pkg/helper.js")
+    );
+    assert!(dom.contains(&expected), "{dom}");
+    assert_eq!(server.requests_for("/vendor/react.js").len(), 1);
+    assert_eq!(server.requests_for("/vendor/pkg/helper.js").len(), 1);
+}
+
+#[test]
+fn js_range_selection_and_mutation_observer() {
+    let html = "<!doctype html><title>Range</title><style>html,body{margin:0}#box{width:120px;height:30px;margin:5px}</style>\
+<div id='box'>hello</div><p id='out'>none</p><script type='module'>\
+const box = document.getElementById('box');\
+const range = document.createRange();\
+range.selectNodeContents(box);\
+const rr = range.getBoundingClientRect();\
+const sel = getSelection();\
+sel.removeAllRanges();\
+sel.addRange(range);\
+const selected = sel.toString();\
+const observer = new MutationObserver(function (records) {\
+  const summary = records.map(function (r) {\
+    return r.type === 'attributes' ? 'attr:' + r.attributeName + ':' + r.oldValue : 'child:' + r.addedNodes.length;\
+  }).join(',');\
+  document.getElementById('out').textContent = selected + '|' + Math.round(rr.width) + '|' + summary;\
+});\
+observer.observe(box, { childList: true, subtree: true, attributes: true, attributeOldValue: true });\
+const span = document.createElement('span');\
+span.textContent = 'x';\
+box.appendChild(span);\
+box.setAttribute('data-x', '1');\
+box.setAttribute('data-x', '2');\
+</script>";
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/js"), None);
+    let dom = engine.dump_dom();
+    assert!(
+        dom.contains("id=\"out\">hello|120|child:1,attr:data-x:null,attr:data-x:1<"),
+        "{dom}"
+    );
+}
+
+#[test]
+fn js_document_cookie_get_set_overwrite_expiry_and_path() {
+    let html = "<!doctype html><title>Cookies</title><p id='out'>none</p><script>\
+document.cookie = 'a=1; Path=/';\
+var first = document.cookie;\
+document.cookie = 'a=2; Path=/';\
+document.cookie = 'b=3; Path=/';\
+var both = document.cookie;\
+document.cookie = 'a=; Path=/; Max-Age=0';\
+var afterDelete = document.cookie;\
+document.cookie = 'scoped=yes; Path=/sub';\
+var afterScope = document.cookie;\
+document.cookie = 'exp=1; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT';\
+var afterExpiry = document.cookie;\
+var hasBoth = both.indexOf('a=2') >= 0 && both.indexOf('b=3') >= 0;\
+document.getElementById('out').textContent = first + '|' + hasBoth + '|' + afterDelete + '|' + afterScope + '|' + afterExpiry;\
+</script>";
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/js"), None);
+    let dom = engine.dump_dom();
+    assert!(dom.contains("id=\"out\">a=1|true|b=3|b=3|b=3<"), "{dom}");
+}

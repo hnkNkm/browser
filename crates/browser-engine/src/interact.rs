@@ -155,7 +155,10 @@ impl PageEngine {
             }
             self.rebuild_layout();
             self.rebuild_display_list();
-            let frame = self.paint_frame_with_seed(!pending_hover);
+            // Seed scroll tiles after hover repaints too: rebuild_layout resets
+            // the tile cache, and skipping seeding made the first scroll after
+            // a hover pay a full viewport rasterization.
+            let frame = self.paint_frame_with_seed(true);
             events.push(EngineToUi::FrameReady {
                 tab_id: self.tab_id,
                 frame,
@@ -373,7 +376,7 @@ impl PageEngine {
             self.pending_hover_generation = None;
             if self.geometry_dirty || self.dom.generation() != self.last_built_generation {
                 forms::ensure_form_states(&mut self.dom);
-                self.rebuild_styles();
+                self.restyle_for_geometry();
                 self.rebuild_layout();
                 self.rebuild_display_list();
             } else if !self.display_list_valid {
