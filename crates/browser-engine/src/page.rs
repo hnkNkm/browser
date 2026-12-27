@@ -21,7 +21,7 @@ use browser_gfx::{
 };
 use browser_js::JsEngine;
 use browser_layout::{FindHighlight, FindMatch, LayoutContext, LayoutTree};
-use browser_net::{CancellationToken, CookieJar, CspPolicy, NetClient};
+use browser_net::{CancellationToken, CspPolicy, NetClient};
 use browser_storage::Storage;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -66,6 +66,8 @@ pub(crate) enum LoadMode {
     Normal,
     /// Reload: keep the history stack/index.
     Reload,
+    /// `location.replace`: keep the history stack/index, replacing the current entry.
+    Replace,
     /// Back/forward navigation to `index`, restoring `scroll`.
     History { index: usize, scroll: Point },
     /// Snapshot restoration (history/scroll/zoom applied afterwards).
@@ -528,11 +530,6 @@ pub struct PageEngine {
     pub(crate) last_built_generation: u64,
     pub(crate) timer_origin: Option<u64>,
     pub(crate) local_storage: FxHashMap<String, FxHashMap<String, String>>,
-    /// Per-page in-memory cookie jar used by `document.cookie`. Network
-    /// requests use `NetClient`'s cookie jar, which is not exposed for script
-    /// access; script cookies therefore do not persist to SQLite or
-    /// automatically attach to `fetch` requests.
-    pub(crate) cookies: CookieJar,
     pub(crate) import_map: ImportMap,
     pub(crate) pending_js_nav: Vec<NavRequest>,
     pub(crate) pending_js_title: Option<String>,
@@ -665,7 +662,6 @@ impl PageEngine {
             last_built_generation: 0,
             timer_origin: None,
             local_storage: FxHashMap::default(),
-            cookies: CookieJar::new(),
             import_map: ImportMap::default(),
             pending_js_nav: Vec::new(),
             pending_js_title: None,

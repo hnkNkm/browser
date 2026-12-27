@@ -192,10 +192,22 @@ impl PageEngine {
                     let referrer = Some(self.url.clone());
                     self.navigate(url, referrer)
                 }
+                NavRequest::Replace(url) => {
+                    let referrer = Some(self.url.clone());
+                    self.navigate_internal(url, referrer, false, None, LoadMode::Replace)
+                }
+                NavRequest::Reload => self.reload(false),
                 NavRequest::Back => self.go_back(),
                 NavRequest::Forward => self.go_forward(),
                 NavRequest::PushState(url) => self.apply_state_url(url, true),
                 NavRequest::ReplaceState(url) => self.apply_state_url(url, false),
+                NavRequest::OpenTab(url) => {
+                    events.push(EngineToUi::OpenNewTab {
+                        url,
+                        background: false,
+                    });
+                    Vec::new()
+                }
             };
             events.append(&mut produced);
         }
@@ -674,7 +686,7 @@ impl PageEngine {
                 }
                 fragment_scroll.unwrap_or(Point::ZERO)
             }
-            LoadMode::Reload => {
+            LoadMode::Reload | LoadMode::Replace => {
                 if self.history.is_empty() {
                     self.history.push(SessionHistoryEntry::new(
                         final_url.clone(),
@@ -1293,6 +1305,134 @@ impl PageEngine {
         Some(true)
     }
 
+    fn canvas_dimension_attr(&self, node: NodeId, name: &str, default: u32) -> u32 {
+        let raw = self.dom.get_attribute(node, name).unwrap_or("");
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return default;
+        }
+        match trimmed.parse::<u32>() {
+            Ok(value) => value,
+            Err(_) => default,
+        }
+    }
+
+    fn canvas_dimensions(&self, node: NodeId) -> (u32, u32) {
+        (
+            self.canvas_dimension_attr(node, "width", 300),
+            self.canvas_dimension_attr(node, "height", 150),
+        )
+    }
+
+    /// Ensure a canvas node has a registered image matching its current
+    /// width/height attributes. `reset` forces transparent pixels even when
+    /// the size already matches (used for attribute-driven resets).
+    fn ensure_canvas_image(&mut self, node: NodeId, reset: bool) -> bool {
+        if !self.tag_is_node(node, "canvas") {
+            return false;
+        }
+        let (width, height) = self.canvas_dimensions(node);
+        let valid = width > 0
+            && height > 0
+            && width <= browser_gfx::MAX_IMAGE_DIMENSION
+            && height <= browser_gfx::MAX_IMAGE_DIMENSION
+            && (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|count| count.checked_mul(4))
+                .is_some_and(|bytes| bytes <= browser_gfx::MAX_IMAGE_BYTES);
+        if !valid {
+            if let Some((id, _)) = self.images.remove(&node) {
+                self.rasterizer.image_cache_mut().remove(id);
+                return true;
+            }
+            return false;
+        }
+        let size = Size::new(width as f32, height as f32);
+        if let Some((id, existing)) = self.images.get(&node).copied() {
+            if !reset && existing.width == size.width && existing.height == size.height {
+                return false;
+            }
+            let pixels = vec![0u8; (width as usize) * (height as usize) * 4];
+            self.rasterizer.insert_image(
+                id,
+                browser_gfx::ImageData {
+                    width,
+                    height,
+                    pixels,
+                },
+            );
+            self.images.insert(node, (id, size));
+            return true;
+        }
+        let id = browser_common::ImageId(self.next_image_id.max(1));
+        self.next_image_id = id.0.wrapping_add(1).max(1);
+        let pixels = vec![0u8; (width as usize) * (height as usize) * 4];
+        self.rasterizer.insert_image(
+            id,
+            browser_gfx::ImageData {
+                width,
+                height,
+                pixels,
+            },
+        );
+        self.images.insert(node, (id, size));
+        true
+    }
+
+    fn apply_canvas_commits(&mut self, commits: Vec<(NodeId, u32, u32, Vec<u8>)>) {
+        if commits.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for (node, width, height, pixels) in commits {
+            if self.dom.node(node).is_none() || !self.tag_is_node(node, "canvas") {
+                continue;
+            }
+            if width == 0 || height == 0 {
+                if let Some((id, _)) = self.images.remove(&node) {
+                    self.rasterizer.image_cache_mut().remove(id);
+                    changed = true;
+                }
+                continue;
+            }
+            let Some(expected) = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|count| count.checked_mul(4))
+            else {
+                continue;
+            };
+            if pixels.len() != expected
+                || width > browser_gfx::MAX_IMAGE_DIMENSION
+                || height > browser_gfx::MAX_IMAGE_DIMENSION
+                || expected > browser_gfx::MAX_IMAGE_BYTES
+            {
+                continue;
+            }
+            let id = if let Some((id, _)) = self.images.get(&node).copied() {
+                id
+            } else {
+                let id = browser_common::ImageId(self.next_image_id.max(1));
+                self.next_image_id = id.0.wrapping_add(1).max(1);
+                id
+            };
+            self.rasterizer.insert_image(
+                id,
+                browser_gfx::ImageData {
+                    width,
+                    height,
+                    pixels,
+                },
+            );
+            self.images
+                .insert(node, (id, Size::new(width as f32, height as f32)));
+            changed = true;
+        }
+        if changed {
+            self.dom.bump_generation();
+            self.display_list_valid = false;
+        }
+    }
+
     fn load_document_images(&mut self, doc_url: &Url, token: &CancellationToken) {
         let nodes: Vec<NodeId> = self
             .dom
@@ -1300,7 +1440,8 @@ impl PageEngine {
             .into_iter()
             .filter(|node| {
                 self.dom.tag_name(*node).is_some_and(|tag| {
-                    tag.eq_ignore_ascii_case("img")
+                    tag.eq_ignore_ascii_case("canvas")
+                        || tag.eq_ignore_ascii_case("img")
                         || (tag.eq_ignore_ascii_case("svg") && !self.has_svg_ancestor(*node))
                         || (tag.eq_ignore_ascii_case("input")
                             && self
@@ -1314,6 +1455,12 @@ impl PageEngine {
         for node in nodes {
             if count >= MAX_IMAGES || token.is_cancelled() {
                 break;
+            }
+            if self.tag_is_node(node, "canvas") {
+                if self.ensure_canvas_image(node, false) {
+                    count += 1;
+                }
+                continue;
             }
             if self.images.contains_key(&node) {
                 continue;
@@ -1455,6 +1602,10 @@ impl PageEngine {
                 }
                 budget -= 1;
                 if self.dom.node(node).is_none() || !self.is_node_connected(node) {
+                    continue;
+                }
+                if self.tag_is_node(node, "canvas") {
+                    self.ensure_canvas_image(node, false);
                     continue;
                 }
                 if self.tag_is_node(node, "svg") {
@@ -1714,7 +1865,7 @@ impl PageEngine {
                     self.history_index = self.history.len().saturating_sub(1);
                 }
             }
-            LoadMode::Reload => {
+            LoadMode::Reload | LoadMode::Replace => {
                 if self.history.is_empty() {
                     self.history.push(SessionHistoryEntry::new(
                         url.clone(),
@@ -1822,7 +1973,6 @@ impl PageEngine {
             title: None,
             active: self.focused,
             local_storage: storage_map,
-            cookies: &mut self.cookies,
             import_map: &self.import_map,
             layout: &self.layout,
             styles: &self.styles,
@@ -1836,6 +1986,8 @@ impl PageEngine {
             scroll_requests: Vec::new(),
             dynamic_scripts: Vec::new(),
             dynamic_images: Vec::new(),
+            canvas_commits: Vec::new(),
+            history_length: self.history.len(),
         };
         let result = f(js.as_mut(), &mut host);
         let active = host.active;
@@ -1847,6 +1999,9 @@ impl PageEngine {
         let dynamic_scripts = std::mem::take(&mut host.dynamic_scripts);
         let dynamic_images = std::mem::take(&mut host.dynamic_images);
         let scroll_requests = std::mem::take(&mut host.scroll_requests);
+        let canvas_commits = std::mem::take(&mut host.canvas_commits);
+        drop(host);
+        self.apply_canvas_commits(canvas_commits);
         self.pending_js_nav.extend(navs);
         if title.is_some() {
             self.pending_js_title = title;
@@ -2179,12 +2334,19 @@ impl PageEngine {
         }
         let navs = std::mem::take(&mut self.pending_js_nav);
         if !navs.is_empty() {
-            // Navigation replaces the document, so queued scroll requests no
-            // longer apply to the current page.
-            self.pending_js_scroll.clear();
+            let has_document_nav = navs
+                .iter()
+                .any(|request| !matches!(request, NavRequest::OpenTab(_)));
+            if has_document_nav {
+                // Navigation replaces the document, so queued scroll requests no
+                // longer apply to the current page.
+                self.pending_js_scroll.clear();
+            }
             let mut produced = self.process_nav_requests(navs);
             events.append(&mut produced);
-            return true;
+            if has_document_nav {
+                return true;
+            }
         }
         if self.apply_pending_js_scroll() {
             self.settle_js_observers(1);
@@ -2292,6 +2454,7 @@ impl PageEngine {
             }
             if self.js.is_some() && !self.js_disabled_for_load {
                 events.extend(self.drain_dynamic_scripts(&final_url, None));
+                events.extend(self.load_dynamic_images(&final_url, None));
             }
         }
         events

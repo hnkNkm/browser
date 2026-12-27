@@ -237,29 +237,222 @@ fn js_timer_fires_on_tick_and_idle_tick_produces_nothing() {
 }
 
 #[test]
-fn js_fetch_same_origin_succeeds_and_cross_origin_is_blocked() {
-    let html = "<!doctype html><title>Fetch</title><p id='out'>none</p><p id='blocked'>no</p><script>\
-fetch('/data').then(function(r) { return r.text(); }).then(function(t) { document.getElementById('out').textContent = t; });\
-fetch('http://example.com/x').then(function() { document.getElementById('blocked').textContent = 'leaked'; }).catch(function() { document.getElementById('blocked').textContent = 'blocked'; });\
-</script>";
-    let server = serve_page(html.to_string());
-    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
-    let _ = engine.navigate(server.url("/fetch"), None);
-    assert_eq!(server.requests_for("/data").len(), 1);
-    assert!(
-        engine.dump_dom().contains("hello-fetch"),
-        "{}",
-        engine.dump_dom()
-    );
-    assert!(
-        engine.dump_dom().contains(">blocked<"),
-        "{}",
-        engine.dump_dom()
+fn js_fetch_cors_and_xhr_local_server_matrix() {
+    let asset_base = Arc::new(Mutex::new(String::new()));
+    let page_origin = Arc::new(Mutex::new(String::new()));
+    let page_origin_asset = Arc::clone(&page_origin);
+    let asset_server =
+        TestServer::start(
+            move |request| match (request.method.as_str(), request.path()) {
+                ("GET", "/plain") => TestResponse::bytes(b"plain".to_vec(), "text/plain"),
+                ("GET", "/wild") => TestResponse::bytes(b"wild".to_vec(), "text/plain")
+                    .with_header("Access-Control-Allow-Origin", "*"),
+                ("GET", "/exact") => {
+                    let origin = page_origin_asset
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .clone();
+                    TestResponse::bytes(b"exact".to_vec(), "text/plain")
+                        .with_header("Access-Control-Allow-Origin", origin)
+                }
+                ("GET", "/cred-wild") => TestResponse::bytes(b"bad".to_vec(), "text/plain")
+                    .with_header("Access-Control-Allow-Origin", "*")
+                    .with_header("Access-Control-Allow-Credentials", "true"),
+                ("GET", "/cred-ok") => {
+                    let origin = page_origin_asset
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .clone();
+                    TestResponse::bytes(b"cred-ok".to_vec(), "text/plain")
+                        .with_header("Access-Control-Allow-Origin", origin)
+                        .with_header("Access-Control-Allow-Credentials", "true")
+                }
+                ("OPTIONS", "/preflight") => {
+                    let origin = page_origin_asset
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .clone();
+                    TestResponse::bytes(Vec::new(), "text/plain")
+                        .with_header("Access-Control-Allow-Origin", origin)
+                        .with_header("Access-Control-Allow-Methods", "PUT")
+                        .with_header("Access-Control-Allow-Headers", "x-custom")
+                }
+                ("PUT", "/preflight") => {
+                    let origin = page_origin_asset
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .clone();
+                    TestResponse::bytes(
+                        format!("put:{}", request.body_string()).into_bytes(),
+                        "text/plain",
+                    )
+                    .with_header("Access-Control-Allow-Origin", origin)
+                }
+                ("OPTIONS", "/preflight-fail") => TestResponse::bytes(Vec::new(), "text/plain"),
+                ("PUT", "/preflight-fail") => {
+                    let origin = page_origin_asset
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .clone();
+                    TestResponse::bytes(b"should-not-run".to_vec(), "text/plain")
+                        .with_header("Access-Control-Allow-Origin", origin)
+                }
+                ("OPTIONS", "/xhr") => {
+                    let origin = page_origin_asset
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .clone();
+                    TestResponse::bytes(Vec::new(), "text/plain")
+                        .with_header("Access-Control-Allow-Origin", origin)
+                        .with_header("Access-Control-Allow-Credentials", "true")
+                        .with_header("Access-Control-Allow-Methods", "GET")
+                        .with_header("Access-Control-Allow-Headers", "x-custom")
+                }
+                ("GET", "/xhr") => {
+                    let origin = page_origin_asset
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .clone();
+                    TestResponse::bytes(b"xhr-body".to_vec(), "text/plain")
+                        .with_header("Access-Control-Allow-Origin", origin)
+                        .with_header("Access-Control-Allow-Credentials", "true")
+                        .with_header("Access-Control-Expose-Headers", "X-Test")
+                        .with_header("X-Test", "yes")
+                        .with_header("Set-Cookie", "hidden=1; Path=/")
+                }
+                _ => TestResponse::not_found(),
+            },
+        );
+    let base = asset_server
+        .url("/")
+        .as_str()
+        .trim_end_matches('/')
+        .to_string();
+    *asset_base
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = base.clone();
+    let asset_base_page = Arc::clone(&asset_base);
+    let page_server = TestServer::start(move |request| match request.path() {
+        "/fetch" => {
+            let base = asset_base_page
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone();
+            TestResponse::html(format!(
+                r#"<!doctype html><title>CORS</title><p id="out">none</p><script>
+document.cookie = 'sess=abc; Path=/';
+const base = '{base}';
+function result(url, options) {{
+  return fetch(url, options).then(function (r) {{
+    return r.text().then(function (t) {{ return r.status + ':' + r.type + ':' + t; }});
+  }}).catch(function () {{ return 'err'; }});
+}}
+const pending = [
+  result('/data'),
+  result(base + '/plain'),
+  result(base + '/plain', {{ mode: 'no-cors' }}),
+  result(base + '/wild'),
+  result(base + '/exact'),
+  result(base + '/cred-wild', {{ credentials: 'include' }}),
+  result(base + '/cred-ok', {{ credentials: 'include' }}),
+  result(base + '/preflight', {{ method: 'PUT', headers: {{ 'X-Custom': 'v' }}, body: 'body' }}),
+  result(base + '/preflight-fail', {{ method: 'PUT', headers: {{ 'X-Custom': 'v' }}, body: 'body' }})
+];
+let xhr;
+try {{
+  xhr = new XMLHttpRequest();
+  xhr.open('GET', base + '/xhr', false);
+  xhr.withCredentials = true;
+  xhr.setRequestHeader('X-Custom', 'xhr');
+  xhr.send();
+  var xhrHeaders = xhr.getAllResponseHeaders ? xhr.getAllResponseHeaders().toLowerCase() : '';
+  var xhrText = xhr.status + ':' + xhr.statusText + ':' + xhr.responseText + ':' +
+    xhr.getResponseHeader('x-test') + ':' + (xhrHeaders.indexOf('x-test: yes') >= 0) + ':' +
+    (xhrHeaders.indexOf('set-cookie') < 0);
+}} catch (e) {{
+  var xhrText = 'xhr-err:' + e.name + ':' + e.message;
+}}
+Promise.all(pending).then(function (values) {{
+  document.getElementById('out').textContent = values.join('|') + '|' + xhrText;
+}});
+</script>"#
+            ))
+        }
+        "/data" => TestResponse::bytes(b"same".to_vec(), "text/plain"),
+        _ => TestResponse::not_found(),
+    });
+    *page_origin
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = page_server
+        .url("/")
+        .as_str()
+        .trim_end_matches('/')
+        .to_string();
+    let mut engine = make_engine(js_config(JsMode::Enabled, 400));
+    let _ = engine.navigate(page_server.url("/fetch"), None);
+    let dom = engine.dump_dom();
+    let expected = "200:basic:same|err|0:opaque:|200:cors:wild|200:cors:exact|err|200:cors:cred-ok|200:cors:put:body|err|200:OK:xhr-body:yes:true:true";
+    assert!(dom.contains(&format!("id=\"out\">{expected}<")), "{dom}");
+    assert_eq!(page_server.requests_for("/data").len(), 1);
+    let plain = asset_server.requests_for("/plain");
+    assert_eq!(plain.len(), 2);
+    assert_eq!(
+        plain[0].header("origin"),
+        Some(page_server.url("/").as_str().trim_end_matches('/'))
     );
     assert_eq!(
-        server.requests().len(),
-        2,
-        "only /fetch and /data hit the server"
+        plain[1].header("origin"),
+        None,
+        "no-cors requests omit Origin"
+    );
+    assert_eq!(asset_server.requests_for("/wild").len(), 1);
+    assert_eq!(asset_server.requests_for("/exact").len(), 1);
+    assert_eq!(asset_server.requests_for("/cred-wild").len(), 1);
+    let cred_ok = asset_server.requests_for("/cred-ok");
+    assert_eq!(cred_ok.len(), 1);
+    assert!(
+        cred_ok[0]
+            .header("cookie")
+            .is_some_and(|value| value.contains("sess=abc")),
+        "credentialed request cookie header: {:?}",
+        cred_ok[0].headers
+    );
+    let preflight: Vec<_> = asset_server
+        .requests()
+        .into_iter()
+        .filter(|request| request.path() == "/preflight")
+        .collect();
+    assert_eq!(preflight.len(), 2, "OPTIONS + PUT expected: {preflight:?}");
+    assert_eq!(preflight[0].method, "OPTIONS");
+    assert_eq!(
+        preflight[0].header("access-control-request-method"),
+        Some("PUT")
+    );
+    assert!(
+        preflight[0]
+            .header("access-control-request-headers")
+            .is_some_and(|value| value.to_ascii_lowercase().contains("x-custom"))
+    );
+    assert_eq!(preflight[1].method, "PUT");
+    assert_eq!(preflight[1].body_string(), "body");
+    let failed_preflight: Vec<_> = asset_server
+        .requests()
+        .into_iter()
+        .filter(|request| request.path() == "/preflight-fail")
+        .collect();
+    assert_eq!(failed_preflight.len(), 1);
+    assert_eq!(failed_preflight[0].method, "OPTIONS");
+    let xhr: Vec<_> = asset_server
+        .requests_for("/xhr")
+        .into_iter()
+        .filter(|request| request.method == "GET")
+        .collect();
+    assert_eq!(xhr.len(), 1);
+    assert_eq!(xhr[0].header("x-custom"), Some("xhr"));
+    assert!(
+        xhr[0]
+            .header("cookie")
+            .is_some_and(|value| value.contains("sess=abc"))
     );
 }
 
@@ -812,6 +1005,205 @@ x.send();\
 }
 
 #[test]
+fn js_element_geometry_classlist_and_scroll_into_view() {
+    let html = r#"<!doctype html><title>Geometry</title><style>
+html,body{margin:0}
+#wrap{position:relative;margin:10px;padding:5px;border:2px solid black;width:200px;height:100px}
+#inner{margin:0 4px;padding:3px;border:1px solid black;width:50px;height:20px}
+#tall{height:2000px}
+</style>
+<div id="wrap"><div id="inner"></div></div>
+<div id="tall"></div>
+<p id="out">none</p>
+<script type="module">
+const wrap = document.getElementById('wrap');
+const inner = document.getElementById('inner');
+const flags = [
+  inner.offsetWidth, inner.offsetHeight, wrap.clientWidth, wrap.clientHeight,
+  inner.offsetParent === wrap, inner.offsetLeft, inner.offsetTop
+];
+const el = document.createElement('div');
+el.className = 'a b';
+el.classList.add('c');
+el.classList.remove('a');
+const toggle1 = el.classList.toggle('b');
+const toggle2 = el.classList.toggle('b');
+el.classList.replace('c', 'd');
+let badToken = '';
+try { el.classList.add('bad token'); } catch (e) { badToken = e.name; }
+let badSupport = '';
+try { el.classList.supports(''); } catch (e) { badSupport = e.name; }
+flags.push(el.className, badToken, badSupport, Array.from(el.classList).join(','),
+  el.classList.supports('x'), el.classList.length, toggle1, toggle2);
+document.getElementById('out').textContent = flags.join('|');
+document.getElementById('tall').scrollIntoView();
+</script>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/js"), None);
+    let text = layout_text(&engine);
+    assert!(
+        text.contains(
+            "58|28|210|110|true|11|7|d b|InvalidCharacterError|SyntaxError|d,b|true|2|false|true"
+        ),
+        "layout: {text}"
+    );
+    let tall = engine.dom().get_element_by_id("tall").unwrap();
+    let tall_rect = engine.layout().node_rect(tall).unwrap();
+    assert!(
+        (engine.scroll().y - tall_rect.y).abs() < 1.0,
+        "scroll {} tall {:?}",
+        engine.scroll().y,
+        tall_rect
+    );
+}
+
+#[test]
+fn js_history_length_state_location_replace_reload_and_window_open() {
+    let server = TestServer::start(|request| {
+        match request.path() {
+        "/history" => TestResponse::html(
+            "<!doctype html><title>History</title><p id='out'>none</p><script>\
+history.replaceState({a: 1}, '', '/history?state=1');\
+const before = JSON.stringify(history.state) + ':' + history.length;\
+history.pushState({a: 2}, '', '/history?state=2');\
+const after = JSON.stringify(history.state) + ':' + history.length;\
+window.open('/opened', '_blank');\
+document.getElementById('out').textContent = before + '|' + after;\
+</script>"
+            .to_string(),
+        ),
+        "/replace-start" => TestResponse::html(
+            "<!doctype html><title>ReplaceStart</title><script>location.replace('/replace-end');</script>"
+                .to_string(),
+        ),
+        "/replace-end" => TestResponse::html(
+            "<!doctype html><title>ReplaceEnd</title><p id='out'>none</p><script>\
+document.getElementById('out').textContent = 'len:' + history.length;\
+</script>"
+            .to_string(),
+        ),
+        "/reload" => TestResponse::html(
+            "<!doctype html><title>Reload</title><p id='out'>none</p><script>\
+const n = Number(localStorage.getItem('reload-n') || '0') + 1;\
+localStorage.setItem('reload-n', String(n));\
+if (n === 1) { location.reload(); }\
+document.getElementById('out').textContent = 'runs:' + n + '|len:' + history.length;\
+</script>"
+            .to_string(),
+        ),
+        "/go0" => TestResponse::html(
+            "<!doctype html><title>Go0</title><p id='out'>none</p><script>\
+const n = Number(localStorage.getItem('go0-n') || '0') + 1;\
+localStorage.setItem('go0-n', String(n));\
+if (n === 1) { history.go(0); }\
+document.getElementById('out').textContent = 'runs:' + n + '|len:' + history.length;\
+</script>"
+            .to_string(),
+        ),
+        _ => TestResponse::not_found(),
+    }
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let events = engine.navigate(server.url("/history"), None);
+    assert!(
+        layout_text(&engine).contains("{&quot;a&quot;:1}:1|{&quot;a&quot;:2}:2")
+            || layout_text(&engine).contains("{\"a\":1}:1|{\"a\":2}:2"),
+        "layout: {}",
+        layout_text(&engine)
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            EngineToUi::OpenNewTab { url, background: false } if url.path() == "/opened"
+        )),
+        "events: {events:?}"
+    );
+    let mut replace_engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = replace_engine.navigate(server.url("/replace-start"), None);
+    assert_eq!(replace_engine.url().path(), "/replace-end");
+    assert!(
+        layout_text(&replace_engine).contains("len:1"),
+        "{}",
+        layout_text(&replace_engine)
+    );
+    let mut reload_engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = reload_engine.navigate(server.url("/reload"), None);
+    assert_eq!(reload_engine.url().path(), "/reload");
+    assert!(
+        layout_text(&reload_engine).contains("runs:2|len:1"),
+        "{}",
+        layout_text(&reload_engine)
+    );
+    let mut go0_engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = go0_engine.navigate(server.url("/go0"), None);
+    assert_eq!(go0_engine.url().path(), "/go0");
+    assert!(
+        layout_text(&go0_engine).contains("runs:2|len:1"),
+        "{}",
+        layout_text(&go0_engine)
+    );
+}
+
+#[test]
+fn js_computed_style_expanded_properties_pseudo_and_box_sizing() {
+    let html = r#"<!doctype html><title>Computed</title><style>
+html,body{margin:0}
+#s{position:relative;top:5px;left:6px;margin:1px 2px 3px 4px;padding:5px 6px;border:2px solid rgb(1, 2, 3);border-radius:8px;background-color:#123456;background-image:none;background-repeat:no-repeat;background-position:10px 20px;background-size:30px 40px;float:left;clear:both;color:rgb(4, 5, 6);font-style:italic;font-weight:700;font-size:16px;line-height:24px;font-family:"DejaVu Sans";text-align:center;white-space:nowrap;letter-spacing:2px;word-spacing:3px;text-indent:4px;vertical-align:top;list-style-type:square;display:flex;flex-direction:column;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:7px 8px;flex-grow:2;flex-shrink:3;flex-basis:20px;order:4;opacity:0.5;z-index:9;overflow:auto;box-sizing:border-box;width:120px;height:60px;transform:translate(10px, 20px) rotate(90deg);transform-origin:0px 0px;box-shadow:1px 2px 3px 4px rgb(7, 8, 9);outline:2px dashed rgb(10, 11, 12);outline-offset:3px;object-fit:cover;text-overflow:ellipsis;container-type:inline-size;container-name:card;aspect-ratio:16 / 9;table-layout:fixed;border-collapse:collapse;border-spacing:2px 3px;}
+#s::before{content:"B";color:rgb(20, 30, 40);display:block}
+#g{display:grid;grid-template-columns:100px 1fr;grid-template-rows:40px;grid-auto-flow:row dense;grid-area:hero;grid-column-start:1;grid-column-end:3;grid-row-start:2;grid-row-end:4}
+#s2{box-sizing:content-box;width:100px;height:50px;padding:10px;border:5px solid black}
+#s3{box-sizing:border-box;width:120px;height:60px;padding:10px;border:5px solid black}
+</style>
+<div id="s"><span>x</span></div><div id="g"></div><div id="s2"></div><div id="s3"></div><p id="out">none</p>
+<script type="module">
+const s = document.getElementById('s');
+const cs = getComputedStyle(s);
+const parts = [
+  cs.position, cs.top, cs.left, cs.margin, cs.padding, cs.border, cs.borderRadius,
+  cs.backgroundColor, cs.backgroundImage, cs.backgroundRepeat, cs.backgroundPosition, cs.backgroundSize,
+  cs.float, cs.clear, cs.display, cs.flexDirection, cs.flexWrap, cs.alignItems, cs.justifyContent, cs.gap,
+  cs.flexGrow, cs.flexShrink, cs.flexBasis, cs.order, cs.opacity, cs.zIndex, cs.overflow,
+  cs.fontStyle, cs.fontWeight, cs.fontSize, cs.lineHeight, cs.fontFamily,
+  cs.letterSpacing, cs.wordSpacing, cs.textIndent, cs.whiteSpace, cs.textAlign, cs.verticalAlign,
+  cs.listStyleType, cs.transform, cs.transformOrigin, cs.boxShadow, cs.outline, cs.outlineOffset,
+  cs.objectFit, cs.textOverflow, cs.containerType, cs.containerName, cs.aspectRatio,
+  cs.tableLayout, cs.borderCollapse, cs.borderSpacing, cs.getPropertyValue('margin-top'),
+  cs.getPropertyValue('padding-left')
+];
+const before = getComputedStyle(s, '::before');
+parts.push('before:' + before.content + ':' + before.color);
+const g = getComputedStyle(document.getElementById('g'));
+parts.push('grid:' + [g.gridTemplateColumns, g.gridTemplateRows, g.gridAutoFlow,
+  g.gridColumnStart, g.gridColumnEnd, g.gridRowStart, g.gridRowEnd, g.gridArea].join('|'));
+const s2 = getComputedStyle(document.getElementById('s2'));
+const s3 = getComputedStyle(document.getElementById('s3'));
+parts.push('box:' + s2.width + '|' + s2.height + '|' + s3.width + '|' + s3.height);
+document.getElementById('out').textContent = parts.join(';');
+</script>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/js"), None);
+    let text = layout_text(&engine);
+    let expected = [
+        "relative;5px;6px;1px 2px 3px 4px;5px 6px;2px solid rgb(1, 2, 3);8px",
+        "rgb(18, 52, 86);none;no-repeat;10px 20px;30px 40px",
+        "left;both;flex;column;wrap;center;space-between;7px 8px",
+        "2;3;20px;4;0.5;9;auto",
+        "italic;700;16px;24px;DejaVu Sans",
+        "2px;3px;4px;nowrap;center;top",
+        "square;translate(10px, 20px) rotate(90deg);0px 0px;1px 2px 3px 4px rgb(7, 8, 9);2px dashed rgb(10, 11, 12);3px",
+        "cover;ellipsis;inline-size;card;1.7778",
+        "fixed;collapse;2px 3px;1px;6px",
+        "before:\"B\":rgb(20, 30, 40)",
+        "grid:100px 1fr|40px|row dense|1|3|2|4|hero",
+        "box:100px|50px|120px|60px",
+    ]
+    .join(";");
+    assert!(text.contains(&expected), "layout: {text}");
+}
+
+#[test]
 fn js_geometry_domrect_constructors_and_computed_style() {
     let html = "<!doctype html><title>Geo</title><style>\
 html,body{margin:0}\
@@ -967,6 +1359,93 @@ document.getElementById('out').textContent = value + '|' + helper + '|' + import
 }
 
 #[test]
+fn js_importmap_scopes_specificity_relative_keys_and_dynamic_import() {
+    let server = TestServer::start(|request| {
+        match request.path() {
+        "/app/page" => TestResponse::html(
+            r#"<!doctype html><title>Scopes</title><p id="out">none</p>
+<script type="importmap">{
+  "imports": {"pkg": "/top.js", "fallback": "/fallback.js", "onlytop": "/onlytop.js"},
+  "scopes": {
+    "/app/": {"pkg": "/app-pkg.js", "fallback": "/app-fallback.js", "sub/": "/app-sub/"},
+    "/app/deep/": {"pkg": "/deep-pkg.js"},
+    "./rel/": {"pkg": "/rel-pkg.js"}
+  }
+}</script>
+<script type="module">
+import { pkg as pagePkg } from 'pkg';
+const resolvedPkg = import.meta.resolve('pkg');
+Promise.all([
+  import('/app/entry.js'),
+  import('/app/deep/entry.js'),
+  import('/app/rel/entry.js'),
+  import('/other/entry.js')
+]).then(function (values) {
+  const flat = values.map(function (m) { return m.summary; }).join('|');
+  document.getElementById('out').textContent = pagePkg + '|' + resolvedPkg + '|' + flat;
+});
+</script>"#,
+        ),
+        "/top.js" => TestResponse::bytes(b"export const pkg = 'top';".to_vec(), "text/javascript"),
+        "/fallback.js" => {
+            TestResponse::bytes(b"export const fallback = 'top-fallback';".to_vec(), "text/javascript")
+        }
+        "/onlytop.js" => {
+            TestResponse::bytes(b"export const onlytop = 'only-top';".to_vec(), "text/javascript")
+        }
+        "/app-pkg.js" => {
+            TestResponse::bytes(b"export const pkg = 'app-pkg';".to_vec(), "text/javascript")
+        }
+        "/app-fallback.js" => TestResponse::bytes(
+            b"export const fallback = 'app-fallback';".to_vec(),
+            "text/javascript",
+        ),
+        "/deep-pkg.js" => {
+            TestResponse::bytes(b"export const pkg = 'deep-pkg';".to_vec(), "text/javascript")
+        }
+        "/rel-pkg.js" => {
+            TestResponse::bytes(b"export const pkg = 'rel-pkg';".to_vec(), "text/javascript")
+        }
+        "/app-sub/helper.js" => {
+            TestResponse::bytes(b"export const sub = 'sub-helper';".to_vec(), "text/javascript")
+        }
+        "/app/entry.js" => TestResponse::bytes(
+            b"import { pkg } from 'pkg'; import { fallback } from 'fallback'; import { sub } from 'sub/helper.js'; export const summary = [pkg, fallback, sub].join(',');".to_vec(),
+            "text/javascript",
+        ),
+        "/app/deep/entry.js" => TestResponse::bytes(
+            b"import { pkg } from 'pkg'; import { fallback } from 'fallback'; import { onlytop } from 'onlytop'; export const summary = [pkg, fallback, onlytop].join(',');".to_vec(),
+            "text/javascript",
+        ),
+        "/app/rel/entry.js" => TestResponse::bytes(
+            b"import { pkg } from 'pkg'; export const summary = 'rel:' + pkg;".to_vec(),
+            "text/javascript",
+        ),
+        "/other/entry.js" => TestResponse::bytes(
+            b"import { pkg } from 'pkg'; import { fallback } from 'fallback'; export const summary = [pkg, fallback].join(',');".to_vec(),
+            "text/javascript",
+        ),
+        _ => TestResponse::not_found(),
+    }
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 300));
+    let _ = engine.navigate(server.url("/app/page"), None);
+    let dom = engine.dump_dom();
+    let expected = format!(
+        "app-pkg|{}|app-pkg,app-fallback,sub-helper|deep-pkg,app-fallback,only-top|rel:rel-pkg|top,top-fallback",
+        server.url("/app-pkg.js")
+    );
+    assert!(dom.contains(&format!("id=\"out\">{expected}<")), "{dom}");
+    assert_eq!(server.requests_for("/top.js").len(), 1);
+    assert_eq!(server.requests_for("/app-pkg.js").len(), 1);
+    assert_eq!(server.requests_for("/app-fallback.js").len(), 1);
+    assert_eq!(server.requests_for("/deep-pkg.js").len(), 1);
+    assert_eq!(server.requests_for("/rel-pkg.js").len(), 1);
+    assert_eq!(server.requests_for("/onlytop.js").len(), 1);
+    assert_eq!(server.requests_for("/app-sub/helper.js").len(), 1);
+}
+
+#[test]
 fn js_range_selection_and_mutation_observer() {
     let html = "<!doctype html><title>Range</title><style>html,body{margin:0}#box{width:120px;height:30px;margin:5px}</style>\
 <div id='box'>hello</div><p id='out'>none</p><script type='module'>\
@@ -1051,6 +1530,112 @@ io.observe(document.getElementById('far'));\
         engine.dump_dom().contains("id=\"out\">500|yes|no<"),
         "{}",
         engine.dump_dom()
+    );
+}
+
+#[test]
+fn js_intersection_observer_root_margin_units_zero_area_and_edge_cases() {
+    let html = r#"<!doctype html><title>IO</title><style>
+html,body{margin:0}
+#root{position:absolute;left:0;top:0;width:200px;height:100px;overflow:hidden}
+#t{position:absolute;left:0;top:90px;width:100px;height:20px}
+#edge{position:absolute;left:220px;top:0;width:20px;height:20px}
+#out{position:absolute;left:300px;top:0;width:20px;height:20px}
+#zroot{position:absolute;left:0;top:200px;width:0;height:0}
+#zt{position:absolute;left:0;top:0;width:0;height:0}
+</style>
+<div id="root"><div id="t"></div><div id="edge"></div><div id="out"></div></div>
+<div id="zroot"><div id="zt"></div></div>
+<p id="result">none</p>
+<script type="module">
+let tRes = '', edgeRes = '', outRes = '', ztRes = '';
+const io = new IntersectionObserver(function (entries) {
+  for (const e of entries) {
+    const text = e.isIntersecting + ':' + e.intersectionRatio.toFixed(2);
+    if (e.target.id === 't') tRes = text;
+    else if (e.target.id === 'edge') edgeRes = text;
+    else if (e.target.id === 'out') outRes = text;
+  }
+}, { root: document.getElementById('root'), rootMargin: '10px 10% -5px 0px', threshold: [0, 0.25, 0.5, 1] });
+io.observe(document.getElementById('t'));
+io.observe(document.getElementById('edge'));
+io.observe(document.getElementById('out'));
+const zio = new IntersectionObserver(function (entries) {
+  for (const e of entries) ztRes = e.isIntersecting + ':' + e.intersectionRatio.toFixed(2);
+}, { root: document.getElementById('zroot'), rootMargin: '0px' });
+zio.observe(document.getElementById('zt'));
+const o2 = new IntersectionObserver(function () {}, { rootMargin: '10px 10% -5px' });
+const o3 = new IntersectionObserver(function () {}, { rootMargin: 'bogus 5px' });
+setTimeout(function () {
+  document.getElementById('result').textContent =
+    io.rootMargin + '|' + o2.rootMargin + '|' + o3.rootMargin + '|' +
+    [tRes, edgeRes, outRes, ztRes].join(',');
+}, 0);
+</script>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/js"), None);
+    let _ = engine.tick(now_ms().saturating_add(100));
+    let text = layout_text(&engine);
+    assert!(
+        text.contains(
+            "10px 10% -5px 0px|10px 10% -5px 10%|0px 5px 0px 5px|true:0.25,true:0.00,false:0.00,true:1.00"
+        ),
+        "layout: {text}"
+    );
+}
+
+#[test]
+fn js_observers_scroll_thresholds_and_dpr_resize() {
+    let html = r#"<!doctype html><title>Scroll IO</title><style>
+html,body{margin:0}
+#box{width:100%;height:100px}
+#far{width:100px;height:100px;margin-top:3000px}
+</style>
+<div id="box"></div><div id="far"></div><div style="height:1000px"></div><p id="out">none</p>
+<script type="module">
+const events = [];
+const io = new IntersectionObserver(function (entries) {
+  for (const e of entries) events.push(e.target.id + ':' + e.isIntersecting + ':' + e.intersectionRatio.toFixed(2));
+}, { threshold: [0, 0.5, 1] });
+io.observe(document.getElementById('far'));
+let roText = 'none';
+function publish() {
+  document.getElementById('out').textContent = events.join(',') + '|' + roText + '|' + Math.round(scrollY);
+}
+const ro = new ResizeObserver(function (entries) {
+  const e = entries[0];
+  const d = e.devicePixelContentBoxSize && e.devicePixelContentBoxSize[0];
+  roText = Math.round(e.contentRect.width) + '|' + (d ? Math.round(d.inlineSize) + 'x' + Math.round(d.blockSize) : 'none');
+  publish();
+});
+ro.observe(document.getElementById('box'));
+setTimeout(function () { scrollTo(0, 3150); }, 10);
+setTimeout(function () { scrollTo(0, 3100); }, 1000);
+setTimeout(function () { publish(); }, 2000);
+</script>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 300));
+    let _ = engine.navigate(server.url("/js"), None);
+    let base = now_ms();
+    let _ = engine.tick(base.saturating_add(100));
+    let _ = engine.tick(base.saturating_add(1100));
+    let _ = engine.tick(base.saturating_add(2100));
+    let text = layout_text(&engine);
+    assert!(
+        text.contains("far:false:0.00,far:true:0.50,far:true:1.00|1024|1024x100|3100"),
+        "layout: {text}"
+    );
+    let _ = engine.handle_command(UiToEngine::Resize {
+        tab_id: tab(),
+        width: 500,
+        height: 400,
+        scale_factor: 2.0,
+    });
+    let text = layout_text(&engine);
+    assert!(
+        text.contains("far:false:0.00,far:true:0.50,far:true:1.00|500|1000x200|3100"),
+        "layout after resize: {text}"
     );
 }
 
@@ -1162,6 +1747,56 @@ document.getElementById('out').textContent = first + '|' + hasBoth + '|' + after
 }
 
 #[test]
+fn js_document_cookie_httponly_and_cross_navigation_persistence() {
+    let server = TestServer::start(|request| match request.path() {
+        "/set" => TestResponse::html(
+            "<!doctype html><title>Set</title><p id='out'>none</p><script>\
+document.cookie = 'client=3; Path=/'; \
+document.cookie = 'none=1; SameSite=None; Path=/'; \
+var visible = document.cookie; \
+document.getElementById('out').textContent = visible; \
+</script>"
+                .to_string(),
+        )
+        .with_header("Set-Cookie", "server=1; Path=/; HttpOnly")
+        .with_header("Set-Cookie", "visible=2; Path=/"),
+        "/check" => TestResponse::html(
+            "<!doctype html><title>Check</title><p id='out'>none</p><script>\
+document.getElementById('out').textContent = document.cookie; \
+</script>"
+                .to_string(),
+        ),
+        "/other" => {
+            TestResponse::html("<!doctype html><title>Other</title><p>other</p>".to_string())
+        }
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/set"), None);
+    let text = layout_text(&engine);
+    assert!(
+        text.contains("client=3")
+            && text.contains("visible=2")
+            && !text.contains("server=1")
+            && !text.contains("none=1"),
+        "{text}"
+    );
+    let _ = engine.navigate(server.url("/check"), None);
+    let text = layout_text(&engine);
+    assert!(
+        text.contains("client=3") && text.contains("visible=2") && !text.contains("server=1"),
+        "{text}"
+    );
+    let _ = engine.navigate(server.url("/other"), None);
+    let _ = engine.navigate(server.url("/check"), None);
+    let text = layout_text(&engine);
+    assert!(
+        text.contains("client=3") && text.contains("visible=2") && !text.contains("server=1"),
+        "{text}"
+    );
+}
+
+#[test]
 fn js_custom_elements_template_defined_styles_and_callbacks() {
     let html = r#"<!doctype html><title>CE</title><style>
 x-early:not(:defined) { display: none; }
@@ -1263,4 +1898,90 @@ document.getElementById('out').textContent = flags.join(',');
         text.contains("hello,true,1,true,undefined,true,T,true,true,true,true,false"),
         "layout: {text}"
     );
+}
+
+#[test]
+fn js_canvas_2d_compositing_dimensions_and_to_data_url() {
+    let html = r#"<!doctype html><title>Canvas</title><style>
+html,body{margin:0}
+canvas{display:block}
+#css{width:60px;height:30px}
+</style>
+<canvas id="c" width="120" height="60"></canvas>
+<canvas id="default"></canvas>
+<canvas id="css" width="120" height="60"></canvas>
+<p id="out">none</p>
+<script>
+const c = document.getElementById('c');
+const ctx = c.getContext('2d');
+ctx.translate(5, 6);
+const transformed = ctx.getTransform().e === 5 && ctx.getTransform().f === 6;
+ctx.resetTransform();
+ctx.fillStyle = '#00ff00';
+ctx.fillRect(0, 0, 10, 10);
+ctx.reset();
+const resetOk = ctx.fillStyle === '#000000' && ctx.getTransform().a === 1;
+const src = document.createElement('canvas');
+src.width = 1;
+src.height = 1;
+const sctx = src.getContext('2d');
+sctx.fillStyle = '#00ff00';
+sctx.fillRect(0, 0, 1, 1);
+const patternOk = !!ctx.createPattern(src, 'repeat');
+ctx.fillStyle = '#ff0000';
+ctx.fillRect(0, 0, 120, 60);
+const path = new Path2D('M100 50 L120 50 L120 60 Z');
+const pathOk = path instanceof Path2D;
+ctx.fillStyle = '#00ff00';
+ctx.fill(path);
+const url = c.toDataURL('image/png');
+document.getElementById('out').textContent =
+  c.width + 'x' + c.height + '|' + url.slice(0, 22) + '|' + (url.indexOf('iVBOR') > 0) + '|' +
+  transformed + '|' + resetOk + '|' + patternOk + '|' + pathOk + '|' +
+  (document.getElementById('default').width + 'x' + document.getElementById('default').height);
+c.toBlob(function (blob) {
+  document.getElementById('out').textContent += '|' + blob.type + ':' + (blob.size > 0);
+});
+setTimeout(function () {
+  c.width = 80;
+  c.height = 40;
+  ctx.fillStyle = '#0000ff';
+  ctx.fillRect(0, 0, 80, 40);
+}, 10);
+</script>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let events = engine.navigate(server.url("/js"), None);
+    assert!(
+        engine.dump_dom()            .contains("id=\"out\">120x60|data:image/png;base64,|true|true|true|true|true|300x150|image/png:true<"),
+        "{}",
+        engine.dump_dom()
+    );
+    let frame = last_frame(&events).unwrap();
+    let c_node = engine.dom().get_element_by_id("c").unwrap();
+    let rect = engine.layout().node_rect(c_node).unwrap();
+    assert!((rect.width - 120.0).abs() < 0.5, "{rect:?}");
+    assert!((rect.height - 60.0).abs() < 0.5, "{rect:?}");
+    let red = support::pixel(&frame, rect.x as u32 + 10, rect.y as u32 + 10);
+    assert_eq!(red, [255, 0, 0, 255], "canvas pixel {red:?}");
+    let green = support::pixel(&frame, rect.x as u32 + 115, rect.y as u32 + 55);
+    assert_eq!(green, [0, 255, 0, 255], "path canvas pixel {green:?}");
+    let default_node = engine.dom().get_element_by_id("default").unwrap();
+    let default_rect = engine.layout().node_rect(default_node).unwrap();
+    assert!((default_rect.width - 300.0).abs() < 0.5, "{default_rect:?}");
+    assert!(
+        (default_rect.height - 150.0).abs() < 0.5,
+        "{default_rect:?}"
+    );
+    let css_node = engine.dom().get_element_by_id("css").unwrap();
+    let css_rect = engine.layout().node_rect(css_node).unwrap();
+    assert!((css_rect.width - 60.0).abs() < 0.5, "{css_rect:?}");
+    assert!((css_rect.height - 30.0).abs() < 0.5, "{css_rect:?}");
+    let refreshed = engine.tick(now_ms().saturating_add(1000));
+    let frame = last_frame(&refreshed).expect("canvas redraw frame");
+    let rect = engine.layout().node_rect(c_node).unwrap();
+    assert!((rect.width - 80.0).abs() < 0.5, "{rect:?}");
+    assert!((rect.height - 40.0).abs() < 0.5, "{rect:?}");
+    let blue = support::pixel(&frame, rect.x as u32 + 10, rect.y as u32 + 10);
+    assert_eq!(blue, [0, 0, 255, 255], "redrawn canvas pixel {blue:?}");
 }

@@ -354,9 +354,10 @@ impl<'a> BoxTreeBuilder<'a> {
                 b.clips = false;
             }
         }
-        // Inline `<svg>` is rendered as a replaced leaf from a decoded image;
-        // its SVG children must not leak into the HTML layout tree.
-        if tag == "svg" {
+        // Inline `<svg>` and `<canvas>` are rendered as replaced leaves from
+        // decoded/committed images; their fallback children must not leak
+        // into the HTML layout tree.
+        if tag == "svg" || tag == "canvas" {
             return vec![id];
         }
 

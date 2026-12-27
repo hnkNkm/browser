@@ -248,7 +248,9 @@ pub(crate) fn is_block_level_display(d: Display) -> bool {
 
 /// True for replaced image elements rendered from a decoded `ImageId`.
 pub(crate) fn is_image_tag(tag: &str) -> bool {
-    tag.eq_ignore_ascii_case("img") || tag.eq_ignore_ascii_case("svg")
+    tag.eq_ignore_ascii_case("img")
+        || tag.eq_ignore_ascii_case("svg")
+        || tag.eq_ignore_ascii_case("canvas")
 }
 
 /// True for out-of-flow positioned boxes.

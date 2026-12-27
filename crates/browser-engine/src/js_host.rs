@@ -2,16 +2,23 @@
 //! network client, CSP and per-origin in-memory `localStorage`.
 
 use browser_common::url::origin_of;
-use browser_common::{Color, NodeId, Point, Rect, ResourceType, Size, Url};
+use browser_common::{Color, EdgeSizes, NodeId, Point, Rect, ResourceType, Size, Url};
 use browser_css::{
-    AlignItems, BoxSizing, ComputedStyle, Cursor, Display, FlexDirection, FlexWrap, FontStyle,
-    JustifyContent, LengthValue, LineHeight, Overflow, Position, StyleTree, TextAlign,
-    TextTransform, Token, Visibility, WhiteSpace,
+    AlignContent, AlignItems, AlignSelf, BackgroundRepeat, BackgroundSize, BorderCollapse,
+    BorderStyle, BoxSizing, Clear, ComputedStyle, ContainerType, Content, ContentItem, Cursor,
+    Display, EdgeColors, EdgeLengths, EdgeStyles, FlexDirection, FlexWrap, Float, FontStyle,
+    GridAutoFlow, GridLine, GridTrack, JustifyContent, LengthValue, LineHeight, ListStyleType,
+    ObjectFit, Overflow, Position, PseudoElement, RepeatCount, StyleTree, TableLayout, TextAlign,
+    TextOverflow, TextTransform, Token, TransformFunction, TransformOrigin, VerticalAlign,
+    Visibility, WhiteSpace,
 };
 use browser_dom::{DomTree, FormControlState, Namespace, NodeData, QuirksMode};
 use browser_js::{DomHostBridge, FetchBridgeRequest, FetchBridgeResponse};
 use browser_layout::LayoutTree;
-use browser_net::{Cookie, CookieJar, CspPolicy, FetchRequest, NetClient};
+use browser_net::{
+    CorsMode, CorsRequest, CredentialsMode, CspPolicy, FetchRequest, HttpMethod, NetClient,
+    NetError,
+};
 use rustc_hash::FxHashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,10 +27,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Debug, Clone)]
 pub(crate) enum NavRequest {
     Navigate(Url),
+    Replace(Url),
+    Reload,
     PushState(Url),
     ReplaceState(Url),
     Back,
     Forward,
+    OpenTab(Url),
 }
 
 /// Page scroll request queued by `window.scrollTo` / `window.scrollBy`.
@@ -37,16 +47,69 @@ pub(crate) enum ScrollRequest {
 }
 
 /// Inline `<script type="importmap">` mapping resolved against the document
-/// base URL. Supports exact keys and trailing-`/` prefix keys.
+/// base URL. Supports top-level `imports` and scoped `scopes` with exact keys
+/// and trailing-`/` prefix keys.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ImportMap {
     entries: Vec<(String, String)>,
+    scopes: Vec<(String, Vec<(String, String)>)>,
 }
 
 impl ImportMap {
+    fn resolve_map_url(raw: &str, base: &Url, prefix: bool) -> Option<String> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let mut target = Url::parse(raw).or_else(|_| base.join(raw)).ok()?;
+        if prefix && !target.path().ends_with('/') {
+            target.set_path(&format!("{}/", target.path()));
+        }
+        Some(target.to_string())
+    }
+
+    fn parse_entries(
+        map: &serde_json::Map<String, serde_json::Value>,
+        base: &Url,
+    ) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (key, raw_target) in map {
+            let Some(raw_target) = raw_target.as_str() else {
+                continue;
+            };
+            let key = key.trim();
+            if key.is_empty() || raw_target.trim().is_empty() {
+                continue;
+            }
+            let Some(target) = Self::resolve_map_url(raw_target, base, key.ends_with('/')) else {
+                continue;
+            };
+            out.push((key.to_string(), target));
+        }
+        out
+    }
+
+    fn resolve_entries(entries: &[(String, String)], spec: &str) -> Option<String> {
+        if let Some((_, target)) = entries.iter().find(|(key, _)| key == spec) {
+            return Some(target.clone());
+        }
+        let mut best: Option<(&str, &str)> = None;
+        for (key, target) in entries {
+            if !key.ends_with('/') || !spec.starts_with(key.as_str()) {
+                continue;
+            }
+            if best.is_none_or(|(best_key, _)| key.len() > best_key.len()) {
+                best = Some((key.as_str(), target.as_str()));
+            }
+        }
+        let (key, target) = best?;
+        Some(format!("{target}{}", &spec[key.len()..]))
+    }
+
     /// Parses all inline import-map scripts in document order.
     pub(crate) fn parse(dom: &DomTree, base: &Url) -> Self {
         let mut entries = Vec::new();
+        let mut scopes = Vec::new();
         for node in dom.descendants(NodeId::ROOT) {
             if !dom
                 .tag_name(node)
@@ -66,49 +129,68 @@ impl ImportMap {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
                 continue;
             };
-            let Some(imports) = value.get("imports").and_then(|v| v.as_object()) else {
-                continue;
-            };
-            for (key, raw_target) in imports {
-                let Some(raw_target) = raw_target.as_str() else {
-                    continue;
-                };
-                let key = key.trim();
-                let raw_target = raw_target.trim();
-                if key.is_empty() || raw_target.is_empty() {
-                    continue;
+            if let Some(imports) = value.get("imports").and_then(|v| v.as_object()) {
+                entries.extend(Self::parse_entries(imports, base));
+            }
+            if let Some(scope_map) = value.get("scopes").and_then(|v| v.as_object()) {
+                for (raw_scope, value) in scope_map {
+                    let Some(scope_key) =
+                        Self::resolve_map_url(raw_scope, base, raw_scope.trim().ends_with('/'))
+                    else {
+                        continue;
+                    };
+                    let Some(map) = value.as_object() else {
+                        continue;
+                    };
+                    let scope_entries = Self::parse_entries(map, base);
+                    if !scope_entries.is_empty() {
+                        scopes.push((scope_key, scope_entries));
+                    }
                 }
-                let Ok(mut target) = Url::parse(raw_target).or_else(|_| base.join(raw_target))
-                else {
-                    continue;
-                };
-                if key.ends_with('/') && !target.path().ends_with('/') {
-                    target.set_path(&format!("{}/", target.path()));
-                }
-                entries.push((key.to_string(), target.to_string()));
             }
         }
-        Self { entries }
+        Self { entries, scopes }
     }
 
-    /// Resolves `specifier` using exact keys first, then the longest matching
-    /// trailing-`/` prefix key.
-    pub(crate) fn resolve(&self, specifier: &str) -> Option<String> {
+    fn normalize_referrer(referrer: &str) -> String {
+        let raw = referrer.trim();
+        if raw.is_empty() {
+            return String::new();
+        }
+        match Url::parse(raw) {
+            Ok(mut url) => {
+                url.set_fragment(None);
+                url.to_string()
+            }
+            Err(_) => raw.to_string(),
+        }
+    }
+
+    /// Resolves `specifier` using the most specific matching scope for
+    /// `referrer`, then top-level imports (exact key first, then longest
+    /// trailing-`/` prefix key).
+    pub(crate) fn resolve(&self, specifier: &str, referrer: &str) -> Option<String> {
         let spec = specifier.trim();
-        if let Some((_, target)) = self.entries.iter().find(|(key, _)| key == spec) {
-            return Some(target.clone());
+        if spec.is_empty() {
+            return None;
         }
-        let mut best: Option<(&str, &str)> = None;
-        for (key, target) in &self.entries {
-            if !key.ends_with('/') || !spec.starts_with(key.as_str()) {
-                continue;
-            }
-            if best.is_none_or(|(best_key, _)| key.len() > best_key.len()) {
-                best = Some((key.as_str(), target.as_str()));
+        let ref_norm = Self::normalize_referrer(referrer);
+        if !ref_norm.is_empty() {
+            let mut matching: Vec<&(String, Vec<(String, String)>)> = self
+                .scopes
+                .iter()
+                .filter(|(key, _)| {
+                    ref_norm == *key || (key.ends_with('/') && ref_norm.starts_with(key.as_str()))
+                })
+                .collect();
+            matching.sort_by_key(|(key, _)| std::cmp::Reverse(key.len()));
+            for (_, entries) in matching {
+                if let Some(target) = Self::resolve_entries(entries, spec) {
+                    return Some(target);
+                }
             }
         }
-        let (key, target) = best?;
-        Some(format!("{target}{}", &spec[key.len()..]))
+        Self::resolve_entries(&self.entries, spec)
     }
 }
 
@@ -126,7 +208,6 @@ pub(crate) struct JsHost<'a> {
     pub title: Option<String>,
     pub active: Option<NodeId>,
     pub local_storage: &'a mut FxHashMap<String, String>,
-    pub cookies: &'a mut CookieJar,
     pub import_map: &'a ImportMap,
     pub layout: &'a LayoutTree,
     pub styles: &'a StyleTree,
@@ -142,6 +223,10 @@ pub(crate) struct JsHost<'a> {
     pub dynamic_scripts: Vec<NodeId>,
     /// Image elements that became connected or had `src` updated.
     pub dynamic_images: Vec<NodeId>,
+    /// Canvas pixel buffers flushed by the JS runtime this turn.
+    pub canvas_commits: Vec<(NodeId, u32, u32, Vec<u8>)>,
+    /// Current session history length at host creation time.
+    pub history_length: usize,
 }
 
 fn namespace_from_str(namespace: &str) -> Namespace {
@@ -194,40 +279,68 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn normalized_cookie_host(url: &Url) -> Option<String> {
-    let host = url.host_str()?.trim().to_ascii_lowercase();
-    let host = host
-        .strip_prefix('[')
-        .and_then(|inner| inner.strip_suffix(']'))
-        .unwrap_or(&host)
-        .trim_end_matches('.')
-        .to_string();
-    if host.is_empty() { None } else { Some(host) }
+fn parse_http_method(raw: &str) -> Option<HttpMethod> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "GET" => Some(HttpMethod::Get),
+        "HEAD" => Some(HttpMethod::Head),
+        "POST" => Some(HttpMethod::Post),
+        "PUT" => Some(HttpMethod::Put),
+        "DELETE" => Some(HttpMethod::Delete),
+        "PATCH" => Some(HttpMethod::Patch),
+        "OPTIONS" => Some(HttpMethod::Options),
+        _ => None,
+    }
 }
 
-fn cookie_domain_matches(host: &str, domain: &str, host_only: bool) -> bool {
-    if host.is_empty() || domain.is_empty() {
-        return false;
+fn parse_cors_mode(raw: &str) -> CorsMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "no-cors" => CorsMode::NoCors,
+        "same-origin" => CorsMode::SameOrigin,
+        _ => CorsMode::Cors,
     }
-    if host == domain {
-        return true;
-    }
-    if host_only {
-        return false;
-    }
-    host.len() > domain.len()
-        && host.ends_with(domain)
-        && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
 }
 
-fn cookie_path_matches(request_path: &str, cookie_path: &str) -> bool {
-    if request_path == cookie_path {
-        return true;
+fn parse_credentials_mode(raw: &str) -> CredentialsMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "omit" => CredentialsMode::Omit,
+        "include" => CredentialsMode::Include,
+        _ => CredentialsMode::SameOrigin,
     }
-    if !request_path.starts_with(cookie_path) {
-        return false;
+}
+
+fn status_text_for(status: u16) -> &'static str {
+    match status {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        410 => "Gone",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "",
     }
-    cookie_path.ends_with('/') || request_path[cookie_path.len()..].starts_with('/')
 }
 
 fn format_number(value: f32) -> String {
@@ -243,6 +356,98 @@ fn format_number(value: f32) -> String {
         "0".to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+fn format_corner_radii(radii: browser_common::CornerRadii) -> String {
+    if (radii.x - radii.y).abs() <= 0.01 {
+        format!("{}px", format_number(radii.x))
+    } else {
+        format!("{}px {}px", format_number(radii.x), format_number(radii.y))
+    }
+}
+
+fn format_border_radius(radii: browser_common::BorderRadii) -> String {
+    let corners = [
+        radii.top_left,
+        radii.top_right,
+        radii.bottom_right,
+        radii.bottom_left,
+    ];
+    let first = corners[0];
+    if corners
+        .iter()
+        .all(|corner| corner.x == first.x && corner.y == first.y)
+    {
+        return format_corner_radii(first);
+    }
+    corners
+        .iter()
+        .map(|corner| format_corner_radii(*corner))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_edge_px(edges: EdgeSizes) -> String {
+    let top = format_number(edges.top);
+    let right = format_number(edges.right);
+    let bottom = format_number(edges.bottom);
+    let left = format_number(edges.left);
+    if top == right && top == bottom && top == left {
+        format!("{top}px")
+    } else if top == bottom && right == left {
+        format!("{top}px {right}px")
+    } else if right == left {
+        format!("{top}px {right}px {bottom}px")
+    } else {
+        format!("{top}px {right}px {bottom}px {left}px")
+    }
+}
+
+fn format_edge_color(edges: EdgeColors) -> String {
+    let top = format_color(edges.top);
+    let right = format_color(edges.right);
+    let bottom = format_color(edges.bottom);
+    let left = format_color(edges.left);
+    if top == right && top == bottom && top == left {
+        top
+    } else if top == bottom && right == left {
+        format!("{top} {right}")
+    } else if right == left {
+        format!("{top} {right} {bottom}")
+    } else {
+        format!("{top} {right} {bottom} {left}")
+    }
+}
+
+fn border_style_name(style: browser_css::BorderStyle) -> &'static str {
+    match style {
+        browser_css::BorderStyle::None => "none",
+        browser_css::BorderStyle::Hidden => "hidden",
+        browser_css::BorderStyle::Solid => "solid",
+        browser_css::BorderStyle::Dashed => "dashed",
+        browser_css::BorderStyle::Dotted => "dotted",
+        browser_css::BorderStyle::Double => "double",
+        browser_css::BorderStyle::Groove => "groove",
+        browser_css::BorderStyle::Ridge => "ridge",
+        browser_css::BorderStyle::Inset => "inset",
+        browser_css::BorderStyle::Outset => "outset",
+    }
+}
+
+fn format_edge_style(edges: EdgeStyles) -> String {
+    let top = border_style_name(edges.top);
+    let right = border_style_name(edges.right);
+    let bottom = border_style_name(edges.bottom);
+    let left = border_style_name(edges.left);
+    if top == right && top == bottom && top == left {
+        top.to_string()
+    } else if top == bottom && right == left {
+        format!("{top} {right}")
+    } else if right == left {
+        format!("{top} {right} {bottom}")
+    } else {
+        format!("{top} {right} {bottom} {left}")
     }
 }
 
@@ -274,6 +479,331 @@ fn format_length(value: &LengthValue) -> Option<String> {
         LengthValue::Keyword(keyword) => Some(keyword.clone()),
         LengthValue::Math(_) => None,
     }
+}
+
+fn format_edge_lengths(edges: &EdgeLengths) -> String {
+    let top = format_length(&edges.top).unwrap_or_else(|| "auto".to_string());
+    let right = format_length(&edges.right).unwrap_or_else(|| "auto".to_string());
+    let bottom = format_length(&edges.bottom).unwrap_or_else(|| "auto".to_string());
+    let left = format_length(&edges.left).unwrap_or_else(|| "auto".to_string());
+    if top == right && top == bottom && top == left {
+        top
+    } else if top == bottom && right == left {
+        format!("{top} {right}")
+    } else if right == left {
+        format!("{top} {right} {bottom}")
+    } else {
+        format!("{top} {right} {bottom} {left}")
+    }
+}
+
+fn format_edge_lengths_px(edges: &EdgeLengths) -> String {
+    format_edge_lengths(edges)
+}
+
+fn float_name(value: Float) -> &'static str {
+    match value {
+        Float::None => "none",
+        Float::Left => "left",
+        Float::Right => "right",
+    }
+}
+
+fn clear_name(value: Clear) -> &'static str {
+    match value {
+        Clear::None => "none",
+        Clear::Left => "left",
+        Clear::Right => "right",
+        Clear::Both => "both",
+    }
+}
+
+fn align_self_name(value: AlignSelf) -> &'static str {
+    match value {
+        AlignSelf::Auto => "auto",
+        AlignSelf::Stretch => "stretch",
+        AlignSelf::FlexStart => "flex-start",
+        AlignSelf::FlexEnd => "flex-end",
+        AlignSelf::Center => "center",
+        AlignSelf::Baseline => "baseline",
+        AlignSelf::Start => "start",
+        AlignSelf::End => "end",
+    }
+}
+
+fn align_content_name(value: AlignContent) -> &'static str {
+    match value {
+        AlignContent::Stretch => "stretch",
+        AlignContent::FlexStart => "flex-start",
+        AlignContent::FlexEnd => "flex-end",
+        AlignContent::Center => "center",
+        AlignContent::SpaceBetween => "space-between",
+        AlignContent::SpaceAround => "space-around",
+        AlignContent::SpaceEvenly => "space-evenly",
+        AlignContent::Start => "start",
+        AlignContent::End => "end",
+    }
+}
+
+fn grid_auto_flow_name(value: GridAutoFlow) -> &'static str {
+    match value {
+        GridAutoFlow::Row => "row",
+        GridAutoFlow::Column => "column",
+        GridAutoFlow::RowDense => "row dense",
+        GridAutoFlow::ColumnDense => "column dense",
+    }
+}
+
+fn format_grid_line(line: GridLine) -> String {
+    match line {
+        GridLine::Auto => "auto".to_string(),
+        GridLine::Line(n) => n.to_string(),
+        GridLine::Span(n) => format!("span {n}"),
+    }
+}
+
+fn format_grid_track(track: &GridTrack) -> String {
+    match track {
+        GridTrack::Px(px) => format!("{}px", format_number(*px)),
+        GridTrack::Percent(percent) => format!("{}%", format_number(*percent)),
+        GridTrack::Fr(fr) => format!("{}fr", format_number(*fr)),
+        GridTrack::Auto => "auto".to_string(),
+        GridTrack::MinContent => "min-content".to_string(),
+        GridTrack::MaxContent => "max-content".to_string(),
+        GridTrack::MinMax(min, max) => {
+            format!(
+                "minmax({}, {})",
+                format_grid_track(min),
+                format_grid_track(max)
+            )
+        }
+        GridTrack::Repeat { count, tracks } => {
+            let count_text = match count {
+                RepeatCount::Count(n) => n.to_string(),
+                RepeatCount::AutoFill => "auto-fill".to_string(),
+                RepeatCount::AutoFit => "auto-fit".to_string(),
+            };
+            let tracks_text = tracks
+                .iter()
+                .map(format_grid_track)
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("repeat({count_text}, {tracks_text})")
+        }
+    }
+}
+
+fn format_grid_tracks(tracks: &[GridTrack]) -> String {
+    if tracks.is_empty() {
+        "none".to_string()
+    } else {
+        tracks
+            .iter()
+            .map(format_grid_track)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+fn format_grid_areas(areas: &[Vec<Option<String>>]) -> String {
+    if areas.is_empty() {
+        return "none".to_string();
+    }
+    areas
+        .iter()
+        .map(|row| {
+            let names = row
+                .iter()
+                .map(|cell| cell.as_deref().unwrap_or("."))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("\"{names}\"")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_background_repeat(value: BackgroundRepeat) -> &'static str {
+    match value {
+        BackgroundRepeat::Repeat => "repeat",
+        BackgroundRepeat::RepeatX => "repeat-x",
+        BackgroundRepeat::RepeatY => "repeat-y",
+        BackgroundRepeat::NoRepeat => "no-repeat",
+    }
+}
+
+fn format_background_size(value: &BackgroundSize) -> String {
+    match value {
+        BackgroundSize::Auto => "auto".to_string(),
+        BackgroundSize::Cover => "cover".to_string(),
+        BackgroundSize::Contain => "contain".to_string(),
+        BackgroundSize::Explicit(x, y) => format!(
+            "{} {}",
+            format_length(x).unwrap_or_else(|| "auto".to_string()),
+            format_length(y).unwrap_or_else(|| "auto".to_string())
+        ),
+    }
+}
+
+fn format_background_position(value: &browser_css::BackgroundPosition) -> String {
+    format!(
+        "{} {}",
+        format_length(&value.x).unwrap_or_else(|| "0%".to_string()),
+        format_length(&value.y).unwrap_or_else(|| "0%".to_string())
+    )
+}
+
+fn format_transform(functions: &[TransformFunction]) -> String {
+    if functions.is_empty() {
+        return "none".to_string();
+    }
+    functions
+        .iter()
+        .map(|function| match function {
+            TransformFunction::TranslateX(x) => format!(
+                "translateX({})",
+                format_length(x).unwrap_or_else(|| "0px".to_string())
+            ),
+            TransformFunction::TranslateY(y) => format!(
+                "translateY({})",
+                format_length(y).unwrap_or_else(|| "0px".to_string())
+            ),
+            TransformFunction::Translate(x, y) => format!(
+                "translate({}, {})",
+                format_length(x).unwrap_or_else(|| "0px".to_string()),
+                format_length(y).unwrap_or_else(|| "0px".to_string())
+            ),
+            TransformFunction::Scale(x, y) => {
+                format!("scale({}, {})", format_number(*x), format_number(*y))
+            }
+            TransformFunction::Rotate(radians) => {
+                format!("rotate({}deg)", format_number(radians.to_degrees()))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_transform_origin(origin: &TransformOrigin) -> String {
+    format!(
+        "{} {}",
+        format_length(&origin.x).unwrap_or_else(|| "50%".to_string()),
+        format_length(&origin.y).unwrap_or_else(|| "50%".to_string())
+    )
+}
+
+fn format_box_shadows(shadows: &[browser_css::BoxShadow]) -> String {
+    if shadows.is_empty() {
+        return "none".to_string();
+    }
+    shadows
+        .iter()
+        .map(|shadow| {
+            let inset = if shadow.inset { "inset " } else { "" };
+            format!(
+                "{inset}{}px {}px {}px {}px {}",
+                format_number(shadow.offset_x),
+                format_number(shadow.offset_y),
+                format_number(shadow.blur),
+                format_number(shadow.spread),
+                format_color(shadow.color)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_content(content: &Content) -> String {
+    match content {
+        Content::Normal => "normal".to_string(),
+        Content::None => "none".to_string(),
+        Content::Text(text) => format!("\"{}\"", text.replace('"', "\\\"")),
+        Content::Attr(name) => format!("attr({name})"),
+        Content::Parts(items) => items
+            .iter()
+            .map(|item| match item {
+                ContentItem::Text(text) => format!("\"{}\"", text.replace('"', "\\\"")),
+                ContentItem::Attr(name) => format!("attr({name})"),
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+fn list_style_type_name(value: ListStyleType) -> &'static str {
+    match value {
+        ListStyleType::Disc => "disc",
+        ListStyleType::Circle => "circle",
+        ListStyleType::Square => "square",
+        ListStyleType::Decimal => "decimal",
+        ListStyleType::LowerAlpha => "lower-alpha",
+        ListStyleType::UpperAlpha => "upper-alpha",
+        ListStyleType::LowerRoman => "lower-roman",
+        ListStyleType::UpperRoman => "upper-roman",
+        ListStyleType::None => "none",
+    }
+}
+
+fn vertical_align_name(value: VerticalAlign) -> String {
+    match value {
+        VerticalAlign::Baseline => "baseline".to_string(),
+        VerticalAlign::Top => "top".to_string(),
+        VerticalAlign::Middle => "middle".to_string(),
+        VerticalAlign::Bottom => "bottom".to_string(),
+        VerticalAlign::TextTop => "text-top".to_string(),
+        VerticalAlign::TextBottom => "text-bottom".to_string(),
+        VerticalAlign::Sub => "sub".to_string(),
+        VerticalAlign::Super => "super".to_string(),
+        VerticalAlign::Length(px) => format!("{}px", format_number(px)),
+    }
+}
+
+fn table_layout_name(value: TableLayout) -> &'static str {
+    match value {
+        TableLayout::Auto => "auto",
+        TableLayout::Fixed => "fixed",
+    }
+}
+
+fn border_collapse_name(value: BorderCollapse) -> &'static str {
+    match value {
+        BorderCollapse::Separate => "separate",
+        BorderCollapse::Collapse => "collapse",
+    }
+}
+
+fn object_fit_name(value: ObjectFit) -> &'static str {
+    match value {
+        ObjectFit::Fill => "fill",
+        ObjectFit::Contain => "contain",
+        ObjectFit::Cover => "cover",
+        ObjectFit::None => "none",
+        ObjectFit::ScaleDown => "scale-down",
+    }
+}
+
+fn text_overflow_name(value: TextOverflow) -> &'static str {
+    match value {
+        TextOverflow::Clip => "clip",
+        TextOverflow::Ellipsis => "ellipsis",
+    }
+}
+
+fn container_type_name(value: ContainerType) -> &'static str {
+    match value {
+        ContainerType::Normal => "normal",
+        ContainerType::InlineSize => "inline-size",
+        ContainerType::Size => "size",
+    }
+}
+
+fn format_border_side(width: f32, style: BorderStyle, color: Color) -> String {
+    format!(
+        "{}px {} {}",
+        format_number(width),
+        border_style_name(style),
+        format_color(color)
+    )
 }
 
 fn format_tokens(tokens: &[Token]) -> String {
@@ -504,6 +1034,8 @@ fn computed_style_value_for(
     match prop.as_str() {
         "display" => Some(display_name(box_model.display).to_string()),
         "position" => Some(position_name(box_model.position).to_string()),
+        "float" => Some(float_name(box_model.float).to_string()),
+        "clear" => Some(clear_name(box_model.clear).to_string()),
         "visibility" => Some(visibility_name(style.inherited.visibility).to_string()),
         "overflow" => {
             let x = overflow_name(box_model.overflow_x);
@@ -518,14 +1050,82 @@ fn computed_style_value_for(
         "overflow-y" => Some(overflow_name(box_model.overflow_y).to_string()),
         "flex-direction" => Some(flex_direction_name(style.flex.direction).to_string()),
         "flex-wrap" => Some(flex_wrap_name(style.flex.wrap).to_string()),
+        "flex-flow" => Some(format!(
+            "{} {}",
+            flex_direction_name(style.flex.direction),
+            flex_wrap_name(style.flex.wrap)
+        )),
+        "flex" => Some(format!(
+            "{} {} {}",
+            format_number(style.flex.grow),
+            format_number(style.flex.shrink),
+            format_length(&style.flex.basis).unwrap_or_else(|| "auto".to_string())
+        )),
         "justify-content" => Some(justify_content_name(style.flex.justify_content).to_string()),
         "align-items" => Some(align_items_name(style.flex.align_items).to_string()),
+        "align-self" => Some(align_self_name(style.flex.align_self).to_string()),
+        "align-content" => Some(align_content_name(style.flex.align_content).to_string()),
         "flex-grow" => Some(format_number(style.flex.grow)),
         "flex-shrink" => Some(format_number(style.flex.shrink)),
         "flex-basis" => format_length(&style.flex.basis),
         "order" => Some(style.flex.order.to_string()),
         "row-gap" => format_length(&style.flex.row_gap),
         "column-gap" => format_length(&style.flex.column_gap),
+        "gap" => {
+            let row = format_length(&style.flex.row_gap).unwrap_or_else(|| "0px".to_string());
+            let column = format_length(&style.flex.column_gap).unwrap_or_else(|| "0px".to_string());
+            Some(if row == column {
+                row
+            } else {
+                format!("{row} {column}")
+            })
+        }
+        "grid-template-columns" => Some(format_grid_tracks(&style.grid.template_columns)),
+        "grid-template-rows" => Some(format_grid_tracks(&style.grid.template_rows)),
+        "grid-template-areas" => Some(format_grid_areas(&style.grid.template_areas)),
+        "grid-template" => {
+            let rows = format_grid_tracks(&style.grid.template_rows);
+            let columns = format_grid_tracks(&style.grid.template_columns);
+            let areas = format_grid_areas(&style.grid.template_areas);
+            Some(if areas != "none" {
+                format!("{areas} / {rows} / {columns}")
+            } else {
+                format!("{rows} / {columns}")
+            })
+        }
+        "grid-auto-flow" => Some(grid_auto_flow_name(style.grid.auto_flow).to_string()),
+        "grid-auto-rows" | "grid-auto-columns" => Some("auto".to_string()),
+        "grid-area" => Some(style.grid.area.clone().unwrap_or_else(|| {
+            let parts = [
+                format_grid_line(style.grid.row_start.unwrap_or(GridLine::Auto)),
+                format_grid_line(style.grid.column_start.unwrap_or(GridLine::Auto)),
+                format_grid_line(style.grid.row_end.unwrap_or(GridLine::Auto)),
+                format_grid_line(style.grid.column_end.unwrap_or(GridLine::Auto)),
+            ];
+            parts.join(" / ")
+        })),
+        "grid-row-start" => Some(format_grid_line(
+            style.grid.row_start.unwrap_or(GridLine::Auto),
+        )),
+        "grid-row-end" => Some(format_grid_line(
+            style.grid.row_end.unwrap_or(GridLine::Auto),
+        )),
+        "grid-column-start" => Some(format_grid_line(
+            style.grid.column_start.unwrap_or(GridLine::Auto),
+        )),
+        "grid-column-end" => Some(format_grid_line(
+            style.grid.column_end.unwrap_or(GridLine::Auto),
+        )),
+        "grid-row" => Some(format!(
+            "{} / {}",
+            format_grid_line(style.grid.row_start.unwrap_or(GridLine::Auto)),
+            format_grid_line(style.grid.row_end.unwrap_or(GridLine::Auto))
+        )),
+        "grid-column" => Some(format!(
+            "{} / {}",
+            format_grid_line(style.grid.column_start.unwrap_or(GridLine::Auto)),
+            format_grid_line(style.grid.column_end.unwrap_or(GridLine::Auto))
+        )),
         "z-index" => Some(
             box_model
                 .z_index
@@ -534,6 +1134,162 @@ fn computed_style_value_for(
         "opacity" => Some(format_number(box_model.opacity)),
         "color" => Some(format_color(style.inherited.color)),
         "background-color" => Some(format_color(box_model.background_color)),
+        "background" => Some(format!(
+            "{} {} {} {} / {}",
+            format_color(box_model.background_color),
+            box_model
+                .background_image
+                .clone()
+                .unwrap_or_else(|| "none".to_string()),
+            format_background_repeat(box_model.background_repeat),
+            format_background_position(&box_model.background_position),
+            format_background_size(&box_model.background_size)
+        )),
+        "background-image" => Some(
+            box_model
+                .background_image
+                .clone()
+                .unwrap_or_else(|| "none".to_string()),
+        ),
+        "background-repeat" => {
+            Some(format_background_repeat(box_model.background_repeat).to_string())
+        }
+        "background-size" => Some(format_background_size(&box_model.background_size)),
+        "background-position" => Some(format_background_position(&box_model.background_position)),
+        "border-radius" => Some(format_border_radius(box_model.border_radius)),
+        "border-top-left-radius" => Some(format_corner_radii(box_model.border_radius.top_left)),
+        "border-top-right-radius" => Some(format_corner_radii(box_model.border_radius.top_right)),
+        "border-bottom-right-radius" => {
+            Some(format_corner_radii(box_model.border_radius.bottom_right))
+        }
+        "border-bottom-left-radius" => {
+            Some(format_corner_radii(box_model.border_radius.bottom_left))
+        }
+        "border-top-width" => Some(format!("{}px", format_number(box_model.border_width.top))),
+        "border-right-width" => Some(format!("{}px", format_number(box_model.border_width.right))),
+        "border-bottom-width" => Some(format!(
+            "{}px",
+            format_number(box_model.border_width.bottom)
+        )),
+        "border-left-width" => Some(format!("{}px", format_number(box_model.border_width.left))),
+        "border-width" => Some(format_edge_px(box_model.border_width)),
+        "border-top-color" => Some(format_color(box_model.border_color.top)),
+        "border-right-color" => Some(format_color(box_model.border_color.right)),
+        "border-bottom-color" => Some(format_color(box_model.border_color.bottom)),
+        "border-left-color" => Some(format_color(box_model.border_color.left)),
+        "border-color" => Some(format_edge_color(box_model.border_color)),
+        "border-top-style" => Some(border_style_name(box_model.border_style.top).to_string()),
+        "border-right-style" => Some(border_style_name(box_model.border_style.right).to_string()),
+        "border-bottom-style" => Some(border_style_name(box_model.border_style.bottom).to_string()),
+        "border-left-style" => Some(border_style_name(box_model.border_style.left).to_string()),
+        "border-style" => Some(format_edge_style(box_model.border_style)),
+        "border-top" => Some(format_border_side(
+            box_model.border_width.top,
+            box_model.border_style.top,
+            box_model.border_color.top,
+        )),
+        "border-right" => Some(format_border_side(
+            box_model.border_width.right,
+            box_model.border_style.right,
+            box_model.border_color.right,
+        )),
+        "border-bottom" => Some(format_border_side(
+            box_model.border_width.bottom,
+            box_model.border_style.bottom,
+            box_model.border_color.bottom,
+        )),
+        "border-left" => Some(format_border_side(
+            box_model.border_width.left,
+            box_model.border_style.left,
+            box_model.border_color.left,
+        )),
+        "border" => Some(format_border_side(
+            box_model.border_width.top,
+            box_model.border_style.top,
+            box_model.border_color.top,
+        )),
+        "inset" => Some(format_edge_lengths(&EdgeLengths {
+            top: box_model.top.clone(),
+            right: box_model.right.clone(),
+            bottom: box_model.bottom.clone(),
+            left: box_model.left.clone(),
+        })),
+        "top" => format_length(&box_model.top),
+        "right" => format_length(&box_model.right),
+        "bottom" => format_length(&box_model.bottom),
+        "left" => format_length(&box_model.left),
+        "margin" => Some(format_edge_lengths_px(&box_model.margin)),
+        "padding" => Some(format_edge_lengths_px(&box_model.padding)),
+        "transform" => Some(format_transform(&box_model.transform)),
+        "transform-origin" => Some(format_transform_origin(&box_model.transform_origin)),
+        "translate" => Some(match &box_model.translate {
+            Some((x, y)) => format!(
+                "{} {}",
+                format_length(x).unwrap_or_else(|| "0px".to_string()),
+                format_length(y).unwrap_or_else(|| "0px".to_string())
+            ),
+            None => "none".to_string(),
+        }),
+        "rotate" => Some(match box_model.rotate {
+            Some(radians) => format!("{}deg", format_number(radians.to_degrees())),
+            None => "none".to_string(),
+        }),
+        "scale" => Some(match box_model.scale {
+            Some((x, y)) => format!("{} {}", format_number(x), format_number(y)),
+            None => "none".to_string(),
+        }),
+        "box-shadow" => Some(format_box_shadows(&box_model.box_shadows)),
+        "outline" => Some(format_border_side(
+            box_model.outline.width,
+            box_model.outline.style,
+            box_model.outline.color,
+        )),
+        "outline-width" => Some(format!("{}px", format_number(box_model.outline.width))),
+        "outline-style" => Some(border_style_name(box_model.outline.style).to_string()),
+        "outline-color" => Some(format_color(box_model.outline.color)),
+        "outline-offset" => Some(format!("{}px", format_number(box_model.outline.offset))),
+        "aspect-ratio" => Some(match box_model.aspect_ratio {
+            Some(ratio) if ratio.is_finite() && ratio > 0.0 => format_number(ratio),
+            _ => "auto".to_string(),
+        }),
+        "object-fit" => Some(object_fit_name(box_model.object_fit).to_string()),
+        "text-overflow" => Some(text_overflow_name(box_model.text_overflow).to_string()),
+        "content" => Some(format_content(&box_model.content)),
+        "container-type" => Some(container_type_name(box_model.container_type).to_string()),
+        "container-name" => Some(if box_model.container_name.is_empty() {
+            "none".to_string()
+        } else {
+            box_model.container_name.join(" ")
+        }),
+        "list-style-type" => {
+            Some(list_style_type_name(style.inherited.list_style_type).to_string())
+        }
+        "letter-spacing" => Some(format!(
+            "{}px",
+            format_number(style.inherited.letter_spacing)
+        )),
+        "word-spacing" => Some(format!("{}px", format_number(style.inherited.word_spacing))),
+        "text-indent" => format_length(&style.inherited.text_indent),
+        "vertical-align" => Some(vertical_align_name(box_model.vertical_align)),
+        "table-layout" => Some(table_layout_name(box_model.table_layout).to_string()),
+        "border-collapse" => Some(border_collapse_name(box_model.border_collapse).to_string()),
+        "border-spacing" => Some(format!(
+            "{}px {}px",
+            format_number(box_model.border_spacing.0),
+            format_number(box_model.border_spacing.1)
+        )),
+        "font" => Some(format!(
+            "{} {} {}px/{} {}",
+            font_style_name(style.inherited.font_style),
+            style.inherited.font_weight,
+            format_number(style.inherited.font_size),
+            match style.inherited.line_height {
+                LineHeight::Normal => "normal".to_string(),
+                LineHeight::Number(value) => format_number(value),
+                LineHeight::Px(value) => format!("{}px", format_number(value)),
+            },
+            style.inherited.font_family.join(", ")
+        )),
         "width" => layout_rect
             .map(|rect| format!("{}px", format_number(rect.width)))
             .or_else(|| format_length(&box_model.width)),
@@ -616,24 +1372,110 @@ impl JsHost<'_> {
         )
     }
 
-    fn cookie_matches_url(&self, cookie: &Cookie, now: u64) -> bool {
-        if cookie.http_only || cookie.expires.is_some_and(|expires| expires <= now) {
-            return false;
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_cors(
+        &mut self,
+        target: Url,
+        source: Url,
+        method: HttpMethod,
+        headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+        mode: CorsMode,
+        credentials: CredentialsMode,
+        redirect: &str,
+        resource_type: ResourceType,
+    ) -> Result<FetchBridgeResponse, String> {
+        let is_data = target.scheme() == "data";
+        let origin = origin_of(&source).unwrap_or_else(|| "null".to_string());
+        let cors = (!is_data).then(|| CorsRequest::new(mode, credentials, origin));
+        let mut request = FetchRequest::get(target.clone())
+            .with_method(method)
+            .with_resource_type(resource_type)
+            .with_source_url(source.clone())
+            .with_credentials(true);
+        if let Some(body) = body {
+            if method.allows_body() {
+                request = request.with_body(body);
+            }
         }
-        let Some(host) = normalized_cookie_host(&self.current_url) else {
-            return false;
-        };
-        if cookie.secure && !self.current_url.scheme().eq_ignore_ascii_case("https") {
-            return false;
+        for (name, value) in headers {
+            if name.trim().is_empty() {
+                continue;
+            }
+            request = request.with_header(name, value);
         }
-        if !cookie_domain_matches(&host, &cookie.domain, cookie.host_only) {
-            return false;
+        if let Some(cors) = cors {
+            request = request.with_cors(cors);
         }
-        let path = {
-            let path = self.current_url.path();
-            if path.is_empty() { "/" } else { path }
-        };
-        cookie_path_matches(path, &cookie.path)
+        if let Some(token) = &self.cancellation {
+            request = request.with_cancellation(token.clone());
+        }
+        match self.net.fetch_blocking(request) {
+            Ok(response) => {
+                let redirected = response.url.as_str() != target.as_str();
+                let redirect_mode = redirect.trim().to_ascii_lowercase();
+                if redirect_mode == "error" && redirected {
+                    return Err("Failed to fetch: redirect blocked by redirect mode".to_string());
+                }
+                if redirect_mode == "manual" && redirected {
+                    return Ok(FetchBridgeResponse {
+                        status: 0,
+                        status_text: String::new(),
+                        url: String::new(),
+                        content_type: None,
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                        ok: false,
+                        response_type: "opaqueredirect".to_string(),
+                        redirected: true,
+                    });
+                }
+                let same_origin = origin_of(&source)
+                    .zip(origin_of(&response.url))
+                    .is_some_and(|(left, right)| left.eq_ignore_ascii_case(&right));
+                let response_type = if is_data {
+                    "basic"
+                } else if mode == CorsMode::NoCors && !same_origin {
+                    "opaque"
+                } else if mode == CorsMode::Cors && !same_origin {
+                    "cors"
+                } else {
+                    "basic"
+                };
+                if response_type == "opaque" {
+                    return Ok(FetchBridgeResponse {
+                        status: 0,
+                        status_text: String::new(),
+                        url: String::new(),
+                        content_type: None,
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                        ok: false,
+                        response_type: response_type.to_string(),
+                        redirected,
+                    });
+                }
+                Ok(FetchBridgeResponse {
+                    status: response.status,
+                    status_text: status_text_for(response.status).to_string(),
+                    url: response.url.to_string(),
+                    content_type: response.header("content-type").map(str::to_string),
+                    headers: response.headers.clone(),
+                    body: response.body,
+                    ok: (200..300).contains(&response.status),
+                    response_type: response_type.to_string(),
+                    redirected,
+                })
+            }
+            Err(NetError::Cors(message)) => {
+                if message.to_ascii_lowercase().contains("cors") {
+                    Err(message)
+                } else {
+                    Err(format!("blocked by CORS policy: {message}"))
+                }
+            }
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     /// Records `<script>`/`<img>` nodes that just became connected (or whose
@@ -654,7 +1496,10 @@ impl JsHost<'_> {
             guard += 1;
             if self.tag_is(node, "script") {
                 scripts.push(node);
-            } else if self.tag_is(node, "img") || self.tag_is(node, "svg") {
+            } else if self.tag_is(node, "img")
+                || self.tag_is(node, "svg")
+                || self.tag_is(node, "canvas")
+            {
                 images.push(node);
             }
             for child in self.dom.child_ids(node) {
@@ -1039,6 +1884,27 @@ impl DomHostBridge for JsHost<'_> {
         self.dom.set_owner_document_recursive(node, doc)
     }
 
+    fn commit_canvas(&mut self, node: NodeId, width: u32, height: u32, pixels: Vec<u8>) -> bool {
+        if !self.dom.is_element(node) || !self.tag_is(node, "canvas") {
+            return false;
+        }
+        let Some(expected) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|count| count.checked_mul(4))
+        else {
+            return false;
+        };
+        if pixels.len() != expected {
+            return false;
+        }
+        self.canvas_commits.push((node, width, height, pixels));
+        true
+    }
+
+    fn encode_png(&mut self, width: u32, height: u32, pixels: &[u8]) -> Option<Vec<u8>> {
+        browser_gfx::encode_rgba_png(width, height, pixels).ok()
+    }
+
     fn set_active_element(&mut self, node: Option<NodeId>) -> bool {
         if let Some(target) = node {
             if !self.dom.is_element(target) || !self.dom.is_connected(target) {
@@ -1208,6 +2074,12 @@ impl DomHostBridge for JsHost<'_> {
         if name.eq_ignore_ascii_case("src") && self.tag_is(node, "img") && self.is_connected(node) {
             self.dynamic_images.push(node);
         }
+        if self.tag_is(node, "canvas")
+            && (name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height"))
+            && self.is_connected(node)
+        {
+            self.dynamic_images.push(node);
+        }
         true
     }
 
@@ -1216,6 +2088,12 @@ impl DomHostBridge for JsHost<'_> {
             return false;
         }
         self.dom.remove_attribute(node, name);
+        if self.tag_is(node, "canvas")
+            && (name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height"))
+            && self.is_connected(node)
+        {
+            self.dynamic_images.push(node);
+        }
         true
     }
 
@@ -1299,7 +2177,12 @@ impl DomHostBridge for JsHost<'_> {
         if spec.is_empty() {
             return None;
         }
-        if let Some(mapped) = self.import_map.resolve(spec) {
+        let referrer = if referrer.trim().is_empty() {
+            self.current_url.as_str()
+        } else {
+            referrer
+        };
+        if let Some(mapped) = self.import_map.resolve(spec, referrer) {
             return Some(mapped);
         }
         let url_like = Url::parse(spec).is_ok()
@@ -1316,36 +2199,12 @@ impl DomHostBridge for JsHost<'_> {
     }
 
     fn get_document_cookie(&mut self) -> String {
-        if !matches!(self.current_url.scheme(), "http" | "https") {
-            return String::new();
-        }
-        let now = unix_now_secs();
-        let mut matched: Vec<&Cookie> = self
-            .cookies
-            .cookies()
-            .iter()
-            .filter(|cookie| self.cookie_matches_url(cookie, now))
-            .collect();
-        matched.sort_by_key(|cookie| std::cmp::Reverse(cookie.path.len()));
-        matched
-            .iter()
-            .map(|cookie| format!("{}={}", cookie.name, cookie.value))
-            .collect::<Vec<_>>()
-            .join("; ")
+        self.net.document_cookie(&self.current_url, unix_now_secs())
     }
 
     fn set_document_cookie(&mut self, cookie: &str) -> bool {
-        if !matches!(self.current_url.scheme(), "http" | "https") {
-            return false;
-        }
-        let now = unix_now_secs();
-        let Some(mut parsed) = CookieJar::parse_set_cookie_at(cookie, &self.current_url, now)
-        else {
-            return false;
-        };
-        // `document.cookie` cannot create HttpOnly cookies; ignore the flag.
-        parsed.http_only = false;
-        self.cookies.store(parsed, now)
+        self.net
+            .set_document_cookie(&self.current_url, cookie, unix_now_secs())
     }
 
     fn computed_style_value(&mut self, node: NodeId, property: &str) -> Option<String> {
@@ -1354,11 +2213,38 @@ impl DomHostBridge for JsHost<'_> {
         }
         let style = self.styles.get(node)?;
         let layout_rect = if self.is_connected(node) {
-            self.layout.node_content_rect(node)
+            if style.box_sizing() == BoxSizing::BorderBox {
+                self.layout
+                    .node_border_rect(node)
+                    .or_else(|| self.layout.node_content_rect(node))
+            } else {
+                self.layout.node_content_rect(node)
+            }
         } else {
             None
         };
         computed_style_value_for(style, layout_rect, property)
+    }
+
+    fn computed_style_value_with_pseudo(
+        &mut self,
+        node: NodeId,
+        pseudo: Option<&str>,
+        property: &str,
+    ) -> Option<String> {
+        let Some(pseudo) = pseudo else {
+            return self.computed_style_value(node, property);
+        };
+        if !self.dom.is_element(node) || self.dom.node(node).is_none() {
+            return None;
+        }
+        let pseudo_kind = match pseudo.trim().to_ascii_lowercase().as_str() {
+            "::before" | ":before" => PseudoElement::Before,
+            "::after" | ":after" => PseudoElement::After,
+            _ => return None,
+        };
+        let style = self.styles.get_pseudo(node, pseudo_kind)?;
+        computed_style_value_for(style, None, property)
     }
 
     fn fetch_module(&mut self, url: &str, source_url: &str) -> Result<FetchBridgeResponse, String> {
@@ -1374,64 +2260,27 @@ impl DomHostBridge for JsHost<'_> {
         ) {
             return Err("blocked by same-origin policy".to_string());
         }
-        let mut cross_origin = false;
-        if matches!(source.scheme(), "http" | "https") {
-            if !matches!(target.scheme(), "http" | "https" | "data") {
-                return Err("blocked by same-origin policy".to_string());
-            }
-            if matches!(target.scheme(), "http" | "https") {
-                cross_origin = origin_of(&source) != origin_of(&target);
-            }
+        if matches!(source.scheme(), "http" | "https")
+            && !matches!(target.scheme(), "http" | "https" | "data")
+        {
+            return Err("blocked by same-origin policy".to_string());
         }
         if let Some(csp) = &self.csp {
             if !csp.allows(ResourceType::Script, &target, &source) {
                 return Err("blocked by Content-Security-Policy".to_string());
             }
         }
-        let mut request = FetchRequest::document(target.clone())
-            .with_resource_type(ResourceType::Script)
-            .with_source_url(source.clone());
-        if cross_origin {
-            // Module script fetches default to same-origin credentials; a
-            // cross-origin request must be made without credentials and must
-            // be explicitly authorized by CORS response headers.
-            request = request.with_credentials(false);
-        }
-        if let Some(token) = &self.cancellation {
-            request = request.with_cancellation(token.clone());
-        }
-        match self.net.fetch_blocking(request) {
-            Ok(response) => {
-                if cross_origin {
-                    let source_origin = origin_of(&source).unwrap_or_default();
-                    let allowed =
-                        response
-                            .header("access-control-allow-origin")
-                            .is_some_and(|value| {
-                                value.split(',').any(|candidate| {
-                                    let candidate = candidate.trim();
-                                    candidate == "*"
-                                        || (!source_origin.is_empty()
-                                            && candidate.eq_ignore_ascii_case(&source_origin))
-                                })
-                            });
-                    if !allowed {
-                        return Err(format!(
-                            "blocked by CORS policy: response for {} has no matching Access-Control-Allow-Origin header",
-                            response.url
-                        ));
-                    }
-                }
-                Ok(FetchBridgeResponse {
-                    status: response.status,
-                    url: response.url.to_string(),
-                    content_type: response.header("content-type").map(str::to_string),
-                    body: response.body,
-                    ok: (200..300).contains(&response.status),
-                })
-            }
-            Err(error) => Err(error.to_string()),
-        }
+        self.fetch_cors(
+            target,
+            source,
+            HttpMethod::Get,
+            Vec::new(),
+            None,
+            CorsMode::Cors,
+            CredentialsMode::SameOrigin,
+            "follow",
+            ResourceType::Script,
+        )
     }
 
     fn viewport_size(&mut self) -> (f32, f32) {
@@ -1483,48 +2332,39 @@ impl DomHostBridge for JsHost<'_> {
         ) {
             return Err("blocked by same-origin policy".to_string());
         }
-        if matches!(source.scheme(), "http" | "https") {
-            if !matches!(target.scheme(), "http" | "https" | "data") {
-                return Err("blocked by same-origin policy".to_string());
-            }
-            if matches!(target.scheme(), "http" | "https")
-                && origin_of(&source) != origin_of(&target)
-            {
-                return Err("blocked by same-origin policy".to_string());
-            }
+        if matches!(source.scheme(), "http" | "https")
+            && !matches!(target.scheme(), "http" | "https" | "data")
+        {
+            return Err("blocked by same-origin policy".to_string());
         }
         if let Some(csp) = &self.csp {
             if !csp.allows(ResourceType::Xhr, &target, &source) {
                 return Err("blocked by Content-Security-Policy".to_string());
             }
         }
-        let method = req.method.trim().to_ascii_uppercase();
-        let mut request = match method.as_str() {
-            "GET" | "HEAD" => FetchRequest::get(target.clone()),
-            "POST" => FetchRequest::post(
-                target.clone(),
-                req.body.clone().unwrap_or_default(),
-                req.content_type
-                    .as_deref()
-                    .unwrap_or("application/x-www-form-urlencoded"),
-            ),
-            other => return Err(format!("unsupported fetch method: {other}")),
+        let Some(method) = parse_http_method(&req.method) else {
+            return Err(format!("unsupported fetch method: {}", req.method));
+        };
+        let mut headers = req.headers.clone();
+        if let Some(content_type) = &req.content_type {
+            if !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            {
+                headers.push(("content-type".to_string(), content_type.clone()));
+            }
         }
-        .with_resource_type(ResourceType::Xhr)
-        .with_source_url(source);
-        if let Some(token) = &self.cancellation {
-            request = request.with_cancellation(token.clone());
-        }
-        match self.net.fetch_blocking(request) {
-            Ok(response) => Ok(FetchBridgeResponse {
-                status: response.status,
-                url: response.url.to_string(),
-                content_type: response.header("content-type").map(str::to_string),
-                body: response.body,
-                ok: (200..300).contains(&response.status),
-            }),
-            Err(error) => Err(error.to_string()),
-        }
+        self.fetch_cors(
+            target,
+            source,
+            method,
+            headers,
+            req.body.clone(),
+            parse_cors_mode(&req.mode),
+            parse_credentials_mode(&req.credentials),
+            &req.redirect,
+            ResourceType::Xhr,
+        )
     }
 
     fn navigate(&mut self, url: &str) -> bool {
@@ -1587,6 +2427,52 @@ impl DomHostBridge for JsHost<'_> {
 
     fn history_forward(&mut self) -> bool {
         self.nav_requests.push(NavRequest::Forward);
+        true
+    }
+
+    fn history_length(&mut self) -> usize {
+        self.history_length.max(1)
+    }
+
+    fn reload_document(&mut self) -> bool {
+        self.nav_requests.push(NavRequest::Reload);
+        true
+    }
+
+    fn replace_location(&mut self, url: &str) -> bool {
+        let Some(target) = resolve_against(&self.current_url, url) else {
+            return false;
+        };
+        if matches!(target.scheme(), "javascript" | "blob" | "filesystem") {
+            return false;
+        }
+        if matches!(self.current_url.scheme(), "http" | "https")
+            && matches!(target.scheme(), "file" | "about")
+        {
+            return false;
+        }
+        if !matches!(
+            target.scheme(),
+            "http" | "https" | "file" | "about" | "data"
+        ) {
+            return false;
+        }
+        self.current_url = target.clone();
+        self.nav_requests.push(NavRequest::Replace(target));
+        true
+    }
+
+    fn open_new_tab(&mut self, url: &str) -> bool {
+        let Some(target) = resolve_against(&self.current_url, url) else {
+            return false;
+        };
+        if !matches!(
+            target.scheme(),
+            "http" | "https" | "file" | "about" | "data"
+        ) {
+            return false;
+        }
+        self.nav_requests.push(NavRequest::OpenTab(target));
         true
     }
 

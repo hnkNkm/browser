@@ -438,26 +438,40 @@
     }
   }
 
+  function validateDomToken(token, method) {
+    if (typeof token !== 'string') {
+      throw new TypeError("Failed to execute '" + method + "' on 'DOMTokenList': The token provided must be a string.");
+    }
+    if (token === '') {
+      throw new DOMException("Failed to execute '" + method + "' on 'DOMTokenList': The token provided must not be empty.", 'SyntaxError');
+    }
+    if (/[\t\n\f\r ]/.test(token)) {
+      throw new DOMException("Failed to execute '" + method + "' on 'DOMTokenList': The token provided contains HTML space characters.", 'InvalidCharacterError');
+    }
+    return token;
+  }
+
   function makeClassList(id) {
     const list = {
       add(...tokens) {
+        const values = tokens.map(function (t) { return validateDomToken(String(t), 'add'); });
         const cur = readClasses(id);
-        for (let i = 0; i < tokens.length; i++) {
-          const t = String(tokens[i]);
-          if (t && cur.indexOf(t) < 0) cur.push(t);
+        for (let i = 0; i < values.length; i++) {
+          if (cur.indexOf(values[i]) < 0) cur.push(values[i]);
         }
         writeClasses(id, cur);
       },
       remove(...tokens) {
-        const drop = tokens.map(String);
-        const cur = readClasses(id).filter(function (t) { return drop.indexOf(t) < 0; });
+        const values = tokens.map(function (t) { return validateDomToken(String(t), 'remove'); });
+        const cur = readClasses(id).filter(function (t) { return values.indexOf(t) < 0; });
         writeClasses(id, cur);
       },
       contains(token) {
-        return readClasses(id).indexOf(String(token)) >= 0;
+        const t = validateDomToken(String(token), 'contains');
+        return readClasses(id).indexOf(t) >= 0;
       },
       toggle(token, force) {
-        const t = String(token);
+        const t = validateDomToken(String(token), 'toggle');
         const cur = readClasses(id);
         const idx = cur.indexOf(t);
         if (force === undefined) {
@@ -484,22 +498,29 @@
         return false;
       },
       replace(oldToken, newToken) {
+        const oldValue = validateDomToken(String(oldToken), 'replace');
+        const newValue = validateDomToken(String(newToken), 'replace');
         const cur = readClasses(id);
-        const idx = cur.indexOf(String(oldToken));
+        const idx = cur.indexOf(oldValue);
         if (idx < 0) return false;
-        cur[idx] = String(newToken);
+        if (cur.indexOf(newValue) < 0) cur[idx] = newValue;
+        else cur.splice(idx, 1);
         writeClasses(id, cur);
         return true;
       },
       item(index) {
         const cur = readClasses(id);
-        return index >= 0 && index < cur.length ? cur[index] : null;
+        const i = Number(index) || 0;
+        return i >= 0 && i < cur.length ? cur[i] : null;
       },
       get length() {
         return readClasses(id).length;
       },
       get value() {
         return readClasses(id).join(' ');
+      },
+      set value(value) {
+        writeClasses(id, String(value).split(/\s+/).filter(Boolean));
       },
       toString() {
         return readClasses(id).join(' ');
@@ -509,10 +530,17 @@
         for (let i = 0; i < cur.length; i++) cb.call(thisArg, cur[i], i, list);
       },
       supports(token) {
-        if (typeof token !== 'string') {
-          throw new TypeError("Failed to execute 'supports' on 'DOMTokenList': The token provided must be a string.");
-        }
+        validateDomToken(String(token), 'supports');
         return true;
+      },
+      keys() {
+        return readClasses(id).keys();
+      },
+      values() {
+        return readClasses(id).values();
+      },
+      entries() {
+        return readClasses(id).entries();
       },
       [Symbol.iterator]() {
         return readClasses(id)[Symbol.iterator]();
@@ -592,11 +620,11 @@
     });
   }
 
-  function makeComputedStyle(id) {
+  function makeComputedStyle(id, pseudo) {
     const base = {
       getPropertyValue(name) {
         if (name === undefined || name === null) return '';
-        const value = __native.computedStyle(id, String(name));
+        const value = __native.computedStyle(id, pseudo || '', String(name));
         return value === undefined || value === null ? '' : String(value);
       },
       getPropertyPriority(_name) {
@@ -623,12 +651,19 @@
     });
   }
 
-  function getComputedStyleFn(element, _pseudoElement) {
+  function getComputedStyleFn(element, pseudoElement) {
     if (!element || typeof element !== 'object' || typeof element.__nodeId !== 'number' ||
         element.__nodeId < 0 || element.nodeType !== 1) {
       throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.");
     }
-    return makeComputedStyle(element.__nodeId);
+    let pseudo = '';
+    if (pseudoElement !== undefined && pseudoElement !== null) {
+      const raw = String(pseudoElement).trim().toLowerCase();
+      if (raw === '::before' || raw === ':before') pseudo = '::before';
+      else if (raw === '::after' || raw === ':after') pseudo = '::after';
+      else pseudo = raw;
+    }
+    return makeComputedStyle(element.__nodeId, pseudo);
   }
 
   function dataAttr(name) {
@@ -1669,18 +1704,39 @@
     this._pending = [];
   };
 
+  function parseRootMarginEntry(part) {
+    const match = /^([+-]?(?:\d+\.?\d*|\.\d+))(%|px)?$/i.exec(String(part).trim());
+    if (!match) return { value: 0, unit: 'px' };
+    const value = parseFloat(match[1]);
+    if (!isFinite(value)) return { value: 0, unit: 'px' };
+    const unit = match[2] && match[2] === '%' ? '%' : 'px';
+    return { value: value, unit: unit };
+  }
+
+  function zeroRootMargin() {
+    return [
+      { value: 0, unit: 'px' }, { value: 0, unit: 'px' },
+      { value: 0, unit: 'px' }, { value: 0, unit: 'px' },
+    ];
+  }
+
   function parseRootMargin(value) {
-    if (value === undefined || value === null) return [0, 0, 0, 0];
+    if (value === undefined || value === null) return zeroRootMargin();
     const parts = String(value).trim().split(/\s+/).filter(Boolean);
-    if (parts.length === 0) return [0, 0, 0, 0];
-    const nums = parts.map(function (part) {
-      const n = parseFloat(part);
-      return isFinite(n) ? n : 0;
-    });
-    if (nums.length === 1) return [nums[0], nums[0], nums[0], nums[0]];
-    if (nums.length === 2) return [nums[0], nums[1], nums[0], nums[1]];
-    if (nums.length === 3) return [nums[0], nums[1], nums[2], nums[1]];
-    return [nums[0], nums[1], nums[2], nums[3]];
+    if (parts.length === 0 || parts.length > 4) return zeroRootMargin();
+    const entries = parts.map(parseRootMarginEntry);
+    if (entries.length === 1) return [entries[0], entries[0], entries[0], entries[0]];
+    if (entries.length === 2) return [entries[0], entries[1], entries[0], entries[1]];
+    if (entries.length === 3) return [entries[0], entries[1], entries[2], entries[1]];
+    return [entries[0], entries[1], entries[2], entries[3]];
+  }
+
+  function serializeRootMargin(margin) {
+    return margin.map(function (entry) {
+      const value = entry && typeof entry.value === 'number' && isFinite(entry.value) ? entry.value : 0;
+      const unit = entry && entry.unit === '%' ? '%' : 'px';
+      return String(value) + unit;
+    }).join(' ');
   }
 
   function normalizeThresholds(value) {
@@ -1727,7 +1783,7 @@
   });
   Object.defineProperty(IntersectionObserver.prototype, 'rootMargin', {
     configurable: true, enumerable: true,
-    get: function () { return this._rootMargin.map(function (n) { return n + 'px'; }).join(' '); },
+    get: function () { return serializeRootMargin(this._rootMargin); },
   });
   Object.defineProperty(IntersectionObserver.prototype, 'thresholds', {
     configurable: true, enumerable: true, get: function () { return this._thresholds.slice(); },
@@ -1760,34 +1816,59 @@
   function computeIntersection(observer, target) {
     const margin = observer._rootMargin;
     let rootRect;
-    if (observer._root && typeof observer._root.getBoundingClientRect === 'function') {
+    if (observer._root && observer._root.nodeType === 1 &&
+        typeof observer._root.getBoundingClientRect === 'function') {
       rootRect = observer._root.getBoundingClientRect();
     } else {
       rootRect = new DOMRect(0, 0, windowObj.innerWidth || 0, windowObj.innerHeight || 0);
     }
+    const resolveMargin = function (entry, basis) {
+      if (!entry) return 0;
+      return entry.unit === '%' ? entry.value * basis / 100 : entry.value;
+    };
+    const top = resolveMargin(margin[0], rootRect.height);
+    const right = resolveMargin(margin[1], rootRect.width);
+    const bottom = resolveMargin(margin[2], rootRect.height);
+    const left = resolveMargin(margin[3], rootRect.width);
     const rootBounds = new DOMRect(
-      rootRect.x - margin[3],
-      rootRect.y - margin[0],
-      Math.max(0, rootRect.width + margin[3] + margin[1]),
-      Math.max(0, rootRect.height + margin[0] + margin[2])
+      rootRect.x - left,
+      rootRect.y - top,
+      rootRect.width + left + right,
+      rootRect.height + top + bottom
     );
     const targetRect = target.getBoundingClientRect();
+    const connected = target.isConnected !== false;
     const x0 = Math.max(rootBounds.left, targetRect.left);
     const y0 = Math.max(rootBounds.top, targetRect.top);
     const x1 = Math.min(rootBounds.right, targetRect.right);
     const y1 = Math.min(rootBounds.bottom, targetRect.bottom);
-    const iw = Math.max(0, x1 - x0);
-    const ih = Math.max(0, y1 - y0);
-    const intersectionRect = new DOMRect(x0, y0, iw, ih);
-    const targetArea = Math.max(0, targetRect.width) * Math.max(0, targetRect.height);
-    const ratio = targetArea > 0 ? Math.max(0, Math.min(1, (iw * ih) / targetArea)) : 0;
-    const isIntersecting = iw > 0 && ih > 0 && target.isConnected !== false;
+    const targetW = Math.max(0, targetRect.width);
+    const targetH = Math.max(0, targetRect.height);
+    const rootW = Math.max(0, rootBounds.width);
+    const rootH = Math.max(0, rootBounds.height);
+    const touching = connected && rootBounds.width >= 0 && rootBounds.height >= 0 &&
+      targetRect.width >= 0 && targetRect.height >= 0 && x0 <= x1 && y0 <= y1;
+    const iw = touching ? Math.max(0, x1 - x0) : 0;
+    const ih = touching ? Math.max(0, y1 - y0) : 0;
+    const intersectionRect = touching
+      ? new DOMRect(x0, y0, iw, ih)
+      : new DOMRect(0, 0, 0, 0);
+    const targetArea = targetW * targetH;
+    const rootArea = rootW * rootH;
+    let ratio = 0;
+    if (connected && touching) {
+      if (targetArea > 0) {
+        ratio = Math.max(0, Math.min(1, (iw * ih) / targetArea));
+      } else if (rootArea === 0) {
+        ratio = 1;
+      }
+    }
     return {
       target: target,
       boundingClientRect: targetRect,
       intersectionRect: intersectionRect,
       rootBounds: rootBounds,
-      isIntersecting: isIntersecting,
+      isIntersecting: touching,
       intersectionRatio: ratio,
       time: performanceObj.now(),
     };
@@ -1801,6 +1882,10 @@
       for (let j = 0; j < observer._targets.length; j++) {
         const entry = observer._targets[j];
         if (!entry.target || typeof entry.target.__nodeId !== 'number') continue;
+        if (entry.target.isConnected === false) {
+          entry.has = false;
+          continue;
+        }
         const rect = nodeContentRectViewport(entry.target);
         const width = Math.max(0, rect.width);
         const height = Math.max(0, rect.height);
@@ -1809,12 +1894,13 @@
           entry.width = width;
           entry.height = height;
           const border = nodeBorderRectViewport(entry.target);
+          const dpr = Number(windowObj.devicePixelRatio) || 1;
           observer._pending.push({
             target: entry.target,
             contentRect: rect,
             borderBoxSize: [{ inlineSize: Math.max(0, border.width), blockSize: Math.max(0, border.height) }],
             contentBoxSize: [{ inlineSize: width, blockSize: height }],
-            devicePixelContentBoxSize: [{ inlineSize: width, blockSize: height }],
+            devicePixelContentBoxSize: [{ inlineSize: width * dpr, blockSize: height * dpr }],
           });
           queued = true;
         }
@@ -2923,6 +3009,41 @@
   SVG_TAG_PROTOTYPES['polyline'] = SVGGeometryElement.prototype;
   SVG_TAG_PROTOTYPES['rect'] = SVGGeometryElement.prototype;
 
+  function elementRectOf(node) {
+    if (!node || typeof node.__nodeId !== 'number') return null;
+    const raw = __native.nodeRect(node.__nodeId);
+    if (!raw || raw.length < 4) return null;
+    return { x: Number(raw[0]) || 0, y: Number(raw[1]) || 0, width: Number(raw[2]) || 0, height: Number(raw[3]) || 0 };
+  }
+
+  function elementContentRectOf(node) {
+    if (!node || typeof node.__nodeId !== 'number') return null;
+    const raw = __native.nodeContentRect(node.__nodeId);
+    if (!raw || raw.length < 4) return null;
+    return { x: Number(raw[0]) || 0, y: Number(raw[1]) || 0, width: Number(raw[2]) || 0, height: Number(raw[3]) || 0 };
+  }
+
+  function elementPaddingPx(node) {
+    try {
+      const style = getComputedStyleFn(node);
+      return {
+        left: parseFloat(style.paddingLeft) || 0,
+        right: parseFloat(style.paddingRight) || 0,
+        top: parseFloat(style.paddingTop) || 0,
+        bottom: parseFloat(style.paddingBottom) || 0,
+      };
+    } catch (_e) {
+      return { left: 0, right: 0, top: 0, bottom: 0 };
+    }
+  }
+
+  function isScrollingElement(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const doc = node.ownerDocument;
+    if (!doc) return false;
+    return node === doc.documentElement || node === doc.body;
+  }
+
   Object.defineProperties(Element.prototype, {
     shadowRoot: {
       configurable: true, enumerable: true,
@@ -2931,6 +3052,153 @@
     assignedSlot: {
       configurable: true, enumerable: true,
       get: function () { return null; },
+    },
+    offsetParent: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const id = nodeIdOf(this);
+        if (id < 0) return null;
+        let cur = this.parentElement;
+        while (cur) {
+          const style = getComputedStyleFn(cur);
+          const position = style.position;
+          if (position && position !== 'static') return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+    },
+    offsetWidth: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const rect = elementRectOf(this);
+        return rect ? Math.round(rect.width) : 0;
+      },
+    },
+    offsetHeight: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const rect = elementRectOf(this);
+        return rect ? Math.round(rect.height) : 0;
+      },
+    },
+    offsetLeft: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const rect = elementRectOf(this);
+        if (!rect) return 0;
+        const parent = this.offsetParent;
+        const prect = parent ? elementRectOf(parent) : null;
+        return Math.round(rect.x - (prect ? prect.x : 0));
+      },
+    },
+    offsetTop: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const rect = elementRectOf(this);
+        if (!rect) return 0;
+        const parent = this.offsetParent;
+        const prect = parent ? elementRectOf(parent) : null;
+        return Math.round(rect.y - (prect ? prect.y : 0));
+      },
+    },
+    clientWidth: {
+      configurable: true, enumerable: true,
+      get: function () {
+        if (getComputedStyleFn(this).display === 'inline') return 0;
+        const rect = elementContentRectOf(this);
+        if (!rect) return 0;
+        const pad = elementPaddingPx(this);
+        return Math.round(rect.width + pad.left + pad.right);
+      },
+    },
+    clientHeight: {
+      configurable: true, enumerable: true,
+      get: function () {
+        if (getComputedStyleFn(this).display === 'inline') return 0;
+        const rect = elementContentRectOf(this);
+        if (!rect) return 0;
+        const pad = elementPaddingPx(this);
+        return Math.round(rect.height + pad.top + pad.bottom);
+      },
+    },
+    clientLeft: {
+      configurable: true, enumerable: true,
+      get: function () { return 0; },
+    },
+    clientTop: {
+      configurable: true, enumerable: true,
+      get: function () { return 0; },
+    },
+    scrollWidth: {
+      configurable: true, enumerable: true,
+      get: function () { return this.clientWidth; },
+    },
+    scrollHeight: {
+      configurable: true, enumerable: true,
+      get: function () { return this.clientHeight; },
+    },
+    scrollLeft: {
+      configurable: true, enumerable: true,
+      get: function () {
+        if (isScrollingElement(this)) return Math.round(Number(__native.scrollX()) || 0);
+        return Number(this.__scrollLeft) || 0;
+      },
+      set: function (value) {
+        const next = Number(value) || 0;
+        if (isScrollingElement(this)) {
+          __native.scrollTo(next, Number(__native.scrollY()) || 0);
+        } else {
+          this.__scrollLeft = next;
+        }
+      },
+    },
+    scrollTop: {
+      configurable: true, enumerable: true,
+      get: function () {
+        if (isScrollingElement(this)) return Math.round(Number(__native.scrollY()) || 0);
+        return Number(this.__scrollTop) || 0;
+      },
+      set: function (value) {
+        const next = Number(value) || 0;
+        if (isScrollingElement(this)) {
+          __native.scrollTo(Number(__native.scrollX()) || 0, next);
+        } else {
+          this.__scrollTop = next;
+        }
+      },
+    },
+    scrollIntoView: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (options) {
+        const rect = this.getBoundingClientRect();
+        const vw = Number(windowObj.innerWidth) || 0;
+        const vh = Number(windowObj.innerHeight) || 0;
+        let block = 'start';
+        let inline = 'nearest';
+        if (options === false) block = 'end';
+        else if (options && typeof options === 'object') {
+          if (options.block !== undefined) block = String(options.block);
+          if (options.inline !== undefined) inline = String(options.inline);
+        }
+        let dy = 0;
+        if (block === 'start') dy = rect.top;
+        else if (block === 'center') dy = rect.top + rect.height / 2 - vh / 2;
+        else if (block === 'end') dy = rect.bottom - vh;
+        else if (block === 'nearest') {
+          if (rect.top < 0) dy = rect.top;
+          else if (rect.bottom > vh) dy = rect.bottom - vh;
+        }
+        let dx = 0;
+        if (inline === 'start') dx = rect.left;
+        else if (inline === 'center') dx = rect.left + rect.width / 2 - vw / 2;
+        else if (inline === 'end') dx = rect.right - vw;
+        else if (inline === 'nearest') {
+          if (rect.left < 0) dx = rect.left;
+          else if (rect.right > vw) dx = rect.right - vw;
+        }
+        if (dx !== 0 || dy !== 0) __native.scrollBy(dx, dy);
+      },
     },
     outerHTML: {
       configurable: true, enumerable: true,
@@ -3247,7 +3515,7 @@
   }
 
   function parseCanvasColor(value) {
-    if (value && typeof value === 'object' && value._isGradient) return value;
+    if (value && typeof value === 'object' && (value._isGradient || value._isPattern)) return value;
     const key = String(value === undefined || value === null ? '' : value).trim().toLowerCase();
     const cached = CANVAS_COLOR_CACHE.get(key);
     if (cached) return cached;
@@ -3382,12 +3650,58 @@
     return this._colorAt((dist - r0) / span);
   };
 
+  function isCanvasSolidPaint(paint) {
+    return !(paint && typeof paint === 'object' && (paint._isGradient || paint._isPattern));
+  }
+
   function sampleCanvasPaint(paint, inverse, deviceX, deviceY) {
     if (paint && typeof paint === 'object' && paint._isGradient) {
       return paint._sample(deviceX, deviceY, inverse);
     }
+    if (paint && typeof paint === 'object' && paint._isPattern) {
+      return paint._sample(deviceX, deviceY, inverse);
+    }
     return paint;
   }
+
+  function CanvasPattern(source, repetition) {
+    defineHidden(this, '_isPattern', true, false);
+    defineHidden(this, '_source', source, false);
+    defineHidden(this, '_repetition', repetition, false);
+  }
+  CanvasPattern.prototype._sample = function (deviceX, deviceY, inverse) {
+    const src = this._source;
+    if (!src || !src.pixels || src.width <= 0 || src.height <= 0) {
+      return { r: 0, g: 0, b: 0, a: 0 };
+    }
+    let x = deviceX;
+    let y = deviceY;
+    if (inverse) {
+      const p = canvasMatrixApply(inverse, deviceX, deviceY);
+      x = p[0];
+      y = p[1];
+    }
+    const rep = this._repetition;
+    const w = src.width, h = src.height;
+    if (rep === 'no-repeat') {
+      if (x < 0 || y < 0 || x >= w || y >= h) return { r: 0, g: 0, b: 0, a: 0 };
+    } else {
+      if (rep === 'repeat' || rep === 'repeat-x') x = ((x % w) + w) % w;
+      else if (x < 0 || x >= w) return { r: 0, g: 0, b: 0, a: 0 };
+      if (rep === 'repeat' || rep === 'repeat-y') y = ((y % h) + h) % h;
+      else if (y < 0 || y >= h) return { r: 0, g: 0, b: 0, a: 0 };
+    }
+    const ix = Math.max(0, Math.min(w - 1, Math.floor(x)));
+    const iy = Math.max(0, Math.min(h - 1, Math.floor(y)));
+    const idx = (iy * w + ix) * 4;
+    const px = src.pixels;
+    return {
+      r: px[idx] / 255,
+      g: px[idx + 1] / 255,
+      b: px[idx + 2] / 255,
+      a: px[idx + 3] / 255,
+    };
+  };
 
   function ImageData(dataOrWidth, widthOrHeight, height) {
     if (!(this instanceof ImageData)) {
@@ -3523,7 +3837,44 @@
     this._stack = [];
     this._path = [];
     this._currentSubpath = null;
+    markCanvasDirty(this.canvas);
   };
+
+  const dirtyCanvases = new Set();
+  const CANVAS_MAX_DIMENSION = 16384;
+  const CANVAS_MAX_BYTES = 64 * 1024 * 1024;
+
+  function markCanvasDirty(canvas) {
+    if (!canvas || typeof canvas !== 'object') return;
+    const ctx = canvas.__context2d;
+    if (ctx && ctx._dirty) return;
+    if (ctx) ctx._dirty = true;
+    dirtyCanvases.add(canvas);
+  }
+
+  function flushDirtyCanvases() {
+    if (dirtyCanvases.size === 0) return;
+    const pending = Array.from(dirtyCanvases);
+    dirtyCanvases.clear();
+    if (typeof __native.commitCanvas !== 'function') return;
+    for (let i = 0; i < pending.length; i++) {
+      const canvas = pending[i];
+      if (!canvas || typeof canvas !== 'object') continue;
+      const ctx = canvas.__context2d;
+      if (!ctx) continue;
+      ctx._dirty = false;
+      ctx._ensureSize();
+      const id = nodeIdOf(canvas);
+      if (id < 0) continue;
+      if (ctx._width <= 0 || ctx._height <= 0 ||
+          ctx._width > CANVAS_MAX_DIMENSION || ctx._height > CANVAS_MAX_DIMENSION ||
+          ctx._width * ctx._height * 4 > CANVAS_MAX_BYTES) {
+        continue;
+      }
+      const bytes = new Uint8Array(ctx._pixels.buffer, ctx._pixels.byteOffset, ctx._pixels.byteLength);
+      __native.commitCanvas(id, ctx._width, ctx._height, bytesToBase64(bytes));
+    }
+  }
 
   CanvasRenderingContext2D.prototype._ensureSize = function () {
     const width = readCanvasDimension(this.canvas, 'width', 300);
@@ -3667,6 +4018,40 @@
         return ctx;
       },
     },
+    toDataURL: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (_type, _quality) {
+        const ctx = this.__context2d || this.getContext('2d');
+        if (!ctx) return 'data:,';
+        ctx._ensureSize();
+        if (ctx._width <= 0 || ctx._height <= 0) return 'data:,';
+        if (ctx._width > CANVAS_MAX_DIMENSION || ctx._height > CANVAS_MAX_DIMENSION ||
+            ctx._width * ctx._height * 4 > CANVAS_MAX_BYTES) return 'data:,';
+        if (typeof __native.encodePng !== 'function') return 'data:,';
+        const b64 = __native.encodePng(ctx._width, ctx._height, bytesToBase64(ctx._pixels));
+        if (!b64) return 'data:,';
+        return 'data:image/png;base64,' + String(b64);
+      },
+    },
+    toBlob: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (callback, type, quality) {
+        if (typeof callback !== 'function') {
+          throw new TypeError("Failed to execute 'toBlob' on 'HTMLCanvasElement': The callback provided as parameter 1 is not a function.");
+        }
+        const dataUrl = this.toDataURL(type, quality);
+        let bytes;
+        if (dataUrl.indexOf('base64,') >= 0) {
+          const binary = atobFn(dataUrl.slice(dataUrl.indexOf('base64,') + 7));
+          bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i) & 0xFF;
+        } else {
+          bytes = new Uint8Array(0);
+        }
+        const blob = new Blob([bytes], { type: type === undefined || type === null ? 'image/png' : String(type) });
+        Promise.resolve().then(function () { callback(blob); });
+      },
+    },
   });
 
   const CANVAS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
@@ -3762,7 +4147,7 @@
       if (iy1 > this._height) iy1 = this._height;
     }
     if (ix1 <= ix0 || iy1 <= iy0) return;
-    const solid = !(paint && typeof paint === 'object' && paint._isGradient);
+    const solid = isCanvasSolidPaint(paint);
     if (solid && alpha * paint.a >= 0.999 && this._state.globalCompositeOperation !== 'lighter') {
       const packed = packedOpaqueCanvasColor(paint);
       for (let y = iy0; y < iy1; y++) {
@@ -3770,7 +4155,7 @@
       }
       return;
     }
-    const inverse = paint && paint._isGradient ? canvasMatrixInvert(this._state.transform) : null;
+    const inverse = solid ? null : canvasMatrixInvert(this._state.transform);
     for (let y = iy0; y < iy1; y++) {
       const cy = y + 0.5;
       for (let x = ix0; x < ix1; x++) {
@@ -3804,7 +4189,7 @@
     const yStart = Math.max(clip[1], Math.floor(minY));
     const yEnd = Math.min(clip[3], Math.ceil(maxY));
     if (yEnd <= yStart) return;
-    const solid = !(paint && typeof paint === 'object' && paint._isGradient);
+    const solid = isCanvasSolidPaint(paint);
     const inverse = solid ? null : canvasMatrixInvert(this._state.transform);
     const packed = solid && alpha * paint.a >= 0.999 && this._state.globalCompositeOperation !== 'lighter'
       ? packedOpaqueCanvasColor(paint)
@@ -3842,7 +4227,7 @@
     if (segments.length === 0) return;
     const clip = this._clipBounds();
     const half = Math.max(0.5, lineWidth * 0.5);
-    const solid = !(paint && typeof paint === 'object' && paint._isGradient);
+    const solid = isCanvasSolidPaint(paint);
     const inverse = solid ? null : canvasMatrixInvert(this._state.transform);
     for (let s = 0; s < segments.length; s++) {
       const seg = segments[s];
@@ -3884,11 +4269,12 @@
     return out;
   };
 
-  CanvasRenderingContext2D.prototype._pathBoundsDevice = function () {
+  CanvasRenderingContext2D.prototype._pathBoundsDevice = function (subpaths) {
     const m = this._state.transform;
+    const paths = subpaths || this._path;
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    for (let i = 0; i < this._path.length; i++) {
-      const pts = this._path[i].points;
+    for (let i = 0; i < paths.length; i++) {
+      const pts = paths[i].points;
       for (let j = 0; j < pts.length; j++) {
         const p = canvasMatrixApply(m, pts[j][0], pts[j][1]);
         if (!isFinite(p[0]) || !isFinite(p[1])) continue;
@@ -3902,11 +4288,25 @@
     return [minX, minY, maxX, maxY];
   };
 
+  CanvasRenderingContext2D.prototype.getTransform = function () {
+    const m = this._state.transform;
+    return {
+      a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5],
+      m11: m[0], m12: m[1], m21: m[2], m22: m[3], m41: m[4], m42: m[5],
+      m13: 0, m14: 0, m23: 0, m24: 0, m31: 0, m32: 0, m33: 1, m34: 0, m43: 0, m44: 1,
+      is2D: true,
+      isIdentity: m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0,
+    };
+  };
   CanvasRenderingContext2D.prototype.setTransform = function (a, b, c, d, e, f) {
     this._state.transform = [Number(a) || 0, Number(b) || 0, Number(c) || 0, Number(d) || 0, Number(e) || 0, Number(f) || 0];
   };
   CanvasRenderingContext2D.prototype.resetTransform = function () {
     this._state.transform = [1, 0, 0, 1, 0, 0];
+  };
+  CanvasRenderingContext2D.prototype.reset = function () {
+    this._ensureSize();
+    this._resizeBuffer(this._width, this._height);
   };
   CanvasRenderingContext2D.prototype.transform = function (a, b, c, d, e, f) {
     this._state.transform = canvasMatrixMultiply(this._state.transform, [
@@ -3947,6 +4347,7 @@
     for (let py = minY; py < maxY; py++) {
       this._u32.fill(0, py * this._width + minX, py * this._width + maxX);
     }
+    markCanvasDirty(this.canvas);
   };
 
   CanvasRenderingContext2D.prototype.fillRect = function (x, y, w, h) {
@@ -3980,7 +4381,7 @@
         if (iy1 > this._height) iy1 = this._height;
       }
       if (ix1 <= ix0 || iy1 <= iy0) return;
-      if (!(paint && typeof paint === 'object' && paint._isGradient) &&
+      if (isCanvasSolidPaint(paint) &&
           alpha * paint.a >= 0.999 && state.globalCompositeOperation !== 'lighter') {
         const packed = packedOpaqueCanvasColor(paint);
         const u32 = this._u32;
@@ -3993,9 +4394,11 @@
         } else {
           for (let y = iy0; y < iy1; y++) u32.fill(packed, y * width + ix0, y * width + ix1);
         }
+        markCanvasDirty(this.canvas);
         return;
       }
       this._fillDeviceRect(ix0, iy0, ix1, iy1, paint, alpha);
+      markCanvasDirty(this.canvas);
       return;
     }
     const p0 = canvasMatrixApply(m, x0, y0);
@@ -4003,6 +4406,7 @@
     const p2 = canvasMatrixApply(m, x0 + ww, y0 + hh);
     const p3 = canvasMatrixApply(m, x0, y0 + hh);
     this._fillPolygonsDevice([[p0, p1, p2, p3]], paint, alpha);
+    markCanvasDirty(this.canvas);
   };
 
   CanvasRenderingContext2D.prototype.strokeRect = function (x, y, w, h) {
@@ -4145,8 +4549,9 @@
       this.lineTo(b0 * p0x + b1 * c1x + b2 * c2x + b3 * p1x, b0 * p0y + b1 * c1y + b2 * c2y + b3 * p1y);
     }
   };
-  CanvasRenderingContext2D.prototype.clip = function () {
-    const bounds = this._pathBoundsDevice();
+  CanvasRenderingContext2D.prototype.clip = function (path) {
+    const subpaths = path && path._subpaths ? path._subpaths : this._path;
+    const bounds = this._pathBoundsDevice(subpaths);
     if (!bounds) return;
     const clip = this._state.clip || [0, 0, this._width, this._height];
     this._state.clip = [
@@ -4156,17 +4561,20 @@
       Math.min(clip[3], Math.ceil(bounds[3])),
     ];
   };
-  CanvasRenderingContext2D.prototype.fill = function () {
-    const polygons = this._transformSubpaths(this._path);
+  CanvasRenderingContext2D.prototype.fill = function (path) {
+    const subpaths = path && path._subpaths ? path._subpaths : this._path;
+    const polygons = this._transformSubpaths(subpaths);
     this._fillPolygonsDevice(polygons, this._state.fillPaint, this._state.globalAlpha);
+    markCanvasDirty(this.canvas);
   };
-  CanvasRenderingContext2D.prototype.stroke = function () {
+  CanvasRenderingContext2D.prototype.stroke = function (path) {
     const m = this._state.transform;
     const det = Math.abs(m[0] * m[3] - m[1] * m[2]);
     const scale = Math.sqrt(det);
     const segments = [];
-    for (let i = 0; i < this._path.length; i++) {
-      const sub = this._path[i];
+    const subpaths = path && path._subpaths ? path._subpaths : this._path;
+    for (let i = 0; i < subpaths.length; i++) {
+      const sub = subpaths[i];
       const pts = sub.points;
       if (pts.length === 0) continue;
       const transformed = [];
@@ -4185,6 +4593,16 @@
       }
     }
     this._strokeSegmentsDevice(segments, this._state.strokePaint, this._state.globalAlpha, this._state.lineWidth * scale);
+    markCanvasDirty(this.canvas);
+  };
+  CanvasRenderingContext2D.prototype.createPattern = function (image, repetition) {
+    const rep = repetition === undefined || repetition === null ? 'repeat' : String(repetition);
+    if (rep !== 'repeat' && rep !== 'repeat-x' && rep !== 'repeat-y' && rep !== 'no-repeat') {
+      throw new TypeError("Failed to execute 'createPattern' on 'CanvasRenderingContext2D': The provided value is not a valid enum value of type CanvasFillRule.");
+    }
+    const src = canvasSourcePixels(image);
+    if (!src || src.width <= 0 || src.height <= 0) return null;
+    return new CanvasPattern(src, rep);
   };
   CanvasRenderingContext2D.prototype.setLineDash = function (segments) {
     if (!Array.isArray(segments)) throw new TypeError('setLineDash requires an array');
@@ -4314,6 +4732,7 @@
         this._blendPixel(x, y, color, alpha);
       }
     }
+    markCanvasDirty(this.canvas);
   };
 
   function parseCanvasFontSize(font) {
@@ -4441,14 +4860,11 @@
           const py0 = Math.floor(baseY + row * unit);
           const px1 = Math.max(px0 + 1, Math.ceil(gx + (col + 1) * unit));
           const py1 = Math.max(py0 + 1, Math.ceil(baseY + (row + 1) * unit));
-          if (paint && typeof paint === 'object' && paint._isGradient) {
-            ctx._fillDeviceRect(px0, py0, px1, py1, paint, alpha);
-          } else {
-            ctx._fillDeviceRect(px0, py0, px1, py1, paint, alpha);
-          }
+          ctx._fillDeviceRect(px0, py0, px1, py1, paint, alpha);
         }
       }
     }
+    markCanvasDirty(ctx.canvas);
   }
 
   CanvasRenderingContext2D.prototype.fillText = function (text, x, y) {
@@ -4508,7 +4924,226 @@
         this._pixels[di + 3] = data[si + 3];
       }
     }
+    markCanvasDirty(this.canvas);
   };
+
+  windowObj.__browser_flush_canvases = function () {
+    flushDirtyCanvases();
+  };
+
+  function Path2D(init) {
+    if (!(this instanceof Path2D)) {
+      throw new TypeError("Failed to construct 'Path2D': Please use the 'new' operator.");
+    }
+    defineHidden(this, '_subpaths', [], true);
+    defineHidden(this, '_current', null, true);
+    if (typeof init === 'string') parsePath2DData(this, init);
+    else if (init && init._subpaths) this.addPath(init);
+  }
+  Path2D.prototype.moveTo = function (x, y) {
+    const sub = { points: [[Number(x) || 0, Number(y) || 0]], closed: false };
+    this._subpaths.push(sub);
+    this._current = sub;
+  };
+  Path2D.prototype.lineTo = function (x, y) {
+    if (!this._current) {
+      this.moveTo(x, y);
+      return;
+    }
+    this._current.points.push([Number(x) || 0, Number(y) || 0]);
+  };
+  Path2D.prototype.closePath = function () {
+    if (this._current) this._current.closed = true;
+  };
+  Path2D.prototype.rect = function (x, y, w, h) {
+    const x0 = Number(x) || 0, y0 = Number(y) || 0, ww = Number(w) || 0, hh = Number(h) || 0;
+    const sub = {
+      points: [[x0, y0], [x0 + ww, y0], [x0 + ww, y0 + hh], [x0, y0 + hh]],
+      closed: true,
+    };
+    this._subpaths.push(sub);
+    this._current = sub;
+  };
+  Path2D.prototype.roundRect = function (x, y, w, h, radii) {
+    const x0 = Number(x) || 0, y0 = Number(y) || 0, ww = Number(w) || 0, hh = Number(h) || 0;
+    let r = Array.isArray(radii) ? Number(radii[0]) || 0 : Number(radii) || 0;
+    r = Math.max(0, Math.min(Math.abs(ww) / 2, Math.abs(hh) / 2, r));
+    if (r <= 0) {
+      this.rect(x0, y0, ww, hh);
+      return;
+    }
+    const sub = { points: [], closed: true };
+    const corners = [
+      [x0 + ww - r, y0 + r, -Math.PI / 2, 0],
+      [x0 + ww - r, y0 + hh - r, 0, Math.PI / 2],
+      [x0 + r, y0 + hh - r, Math.PI / 2, Math.PI],
+      [x0 + r, y0 + r, Math.PI, Math.PI * 1.5],
+    ];
+    for (let c = 0; c < corners.length; c++) {
+      const corner = corners[c];
+      for (let i = 0; i <= 6; i++) {
+        const a = corner[2] + (corner[3] - corner[2]) * (i / 6);
+        sub.points.push([corner[0] + Math.cos(a) * r, corner[1] + Math.sin(a) * r]);
+      }
+    }
+    this._subpaths.push(sub);
+    this._current = sub;
+  };
+  Path2D.prototype.arc = function (cx, cy, r, start, end, ccw) {
+    const x = Number(cx) || 0, y = Number(cy) || 0, radius = Math.max(0, Number(r) || 0);
+    let a0 = Number(start) || 0, a1 = Number(end) || 0;
+    const anticlockwise = !!ccw;
+    let sweep = a1 - a0;
+    if (!anticlockwise && sweep < 0) sweep += Math.PI * 2;
+    if (anticlockwise && sweep > 0) sweep -= Math.PI * 2;
+    if (sweep === 0) sweep = Math.PI * 2;
+    const steps = Math.max(8, Math.ceil(Math.abs(sweep) / (Math.PI / 12)));
+    if (!this._current) this.moveTo(x + Math.cos(a0) * radius, y + Math.sin(a0) * radius);
+    for (let i = 1; i <= steps; i++) {
+      const a = a0 + sweep * (i / steps);
+      this.lineTo(x + Math.cos(a) * radius, y + Math.sin(a) * radius);
+    }
+  };
+  Path2D.prototype.ellipse = function (cx, cy, rx, ry, rotation, start, end, ccw) {
+    const x = Number(cx) || 0, y = Number(cy) || 0;
+    const rx0 = Number(rx) || 0, ry0 = Number(ry) || 0, rot = Number(rotation) || 0;
+    let a0 = Number(start) || 0, a1 = Number(end) || 0;
+    const anticlockwise = !!ccw;
+    let sweep = a1 - a0;
+    if (!anticlockwise && sweep < 0) sweep += Math.PI * 2;
+    if (anticlockwise && sweep > 0) sweep -= Math.PI * 2;
+    if (sweep === 0) sweep = Math.PI * 2;
+    const steps = Math.max(8, Math.ceil(Math.abs(sweep) / (Math.PI / 12)));
+    const cosR = Math.cos(rot), sinR = Math.sin(rot);
+    if (!this._current) {
+      this.moveTo(x + Math.cos(a0) * rx0 * cosR - Math.sin(a0) * ry0 * sinR,
+        y + Math.cos(a0) * rx0 * sinR + Math.sin(a0) * ry0 * cosR);
+    }
+    for (let i = 1; i <= steps; i++) {
+      const a = a0 + sweep * (i / steps);
+      const px = Math.cos(a) * rx0, py = Math.sin(a) * ry0;
+      this.lineTo(x + px * cosR - py * sinR, y + px * sinR + py * cosR);
+    }
+  };
+  Path2D.prototype.arcTo = function (x1, y1, x2, y2) {
+    this.lineTo(Number(x1) || 0, Number(y1) || 0);
+    this.lineTo(Number(x2) || 0, Number(y2) || 0);
+  };
+  Path2D.prototype.quadraticCurveTo = function (cpx, cpy, x, y) {
+    const cur = this._current && this._current.points.length
+      ? this._current.points[this._current.points.length - 1]
+      : [0, 0];
+    const p0x = cur[0], p0y = cur[1];
+    const c1x = Number(cpx) || 0, c1y = Number(cpy) || 0;
+    const p1x = Number(x) || 0, p1y = Number(y) || 0;
+    for (let i = 1; i <= 16; i++) {
+      const t = i / 16, u = 1 - t;
+      this.lineTo(u * u * p0x + 2 * u * t * c1x + t * t * p1x,
+        u * u * p0y + 2 * u * t * c1y + t * t * p1y);
+    }
+  };
+  Path2D.prototype.bezierCurveTo = function (cp1x, cp1y, cp2x, cp2y, x, y) {
+    const cur = this._current && this._current.points.length
+      ? this._current.points[this._current.points.length - 1]
+      : [0, 0];
+    const p0x = cur[0], p0y = cur[1];
+    const c1x = Number(cp1x) || 0, c1y = Number(cp1y) || 0;
+    const c2x = Number(cp2x) || 0, c2y = Number(cp2y) || 0;
+    const p1x = Number(x) || 0, p1y = Number(y) || 0;
+    for (let i = 1; i <= 16; i++) {
+      const t = i / 16, u = 1 - t;
+      const b0 = u * u * u, b1 = 3 * u * u * t, b2 = 3 * u * t * t, b3 = t * t * t;
+      this.lineTo(b0 * p0x + b1 * c1x + b2 * c2x + b3 * p1x,
+        b0 * p0y + b1 * c1y + b2 * c2y + b3 * p1y);
+    }
+  };
+  Path2D.prototype.addPath = function (path, transform) {
+    if (!path || !path._subpaths) return;
+    const m = transform && typeof transform === 'object'
+      ? [Number(transform.a ?? transform.m11 ?? 1) || 0, Number(transform.b ?? transform.m12 ?? 0) || 0,
+         Number(transform.c ?? transform.m21 ?? 0) || 0, Number(transform.d ?? transform.m22 ?? 1) || 0,
+         Number(transform.e ?? transform.m41 ?? 0) || 0, Number(transform.f ?? transform.m42 ?? 0) || 0]
+      : null;
+    for (let i = 0; i < path._subpaths.length; i++) {
+      const src = path._subpaths[i];
+      const pts = [];
+      for (let j = 0; j < src.points.length; j++) {
+        const p = src.points[j];
+        pts.push(m ? [m[0] * p[0] + m[2] * p[1] + m[4], m[1] * p[0] + m[3] * p[1] + m[5]] : [p[0], p[1]]);
+      }
+      const sub = { points: pts, closed: src.closed };
+      this._subpaths.push(sub);
+      this._current = sub;
+    }
+  };
+
+  function parsePath2DData(path, data) {
+    const tokens = String(data).match(/[a-zA-Z]|[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?/g) || [];
+    let i = 0;
+    let cmd = '';
+    let cx = 0, cy = 0, sx = 0, sy = 0;
+    const num = function () {
+      const value = Number(tokens[i]);
+      i++;
+      return isFinite(value) ? value : 0;
+    };
+    while (i < tokens.length) {
+      if (/^[a-zA-Z]$/.test(tokens[i])) {
+        cmd = tokens[i];
+        i++;
+      } else if (!cmd) {
+        break;
+      }
+      const relative = cmd === cmd.toLowerCase();
+      const upper = cmd.toUpperCase();
+      if (upper === 'M') {
+        let x = num(), y = num();
+        if (relative) { x += cx; y += cy; }
+        path.moveTo(x, y);
+        cx = x; cy = y; sx = x; sy = y;
+        cmd = relative ? 'l' : 'L';
+      } else if (upper === 'L') {
+        let x = num(), y = num();
+        if (relative) { x += cx; y += cy; }
+        path.lineTo(x, y);
+        cx = x; cy = y;
+      } else if (upper === 'H') {
+        let x = num();
+        if (relative) x += cx;
+        path.lineTo(x, cy);
+        cx = x;
+      } else if (upper === 'V') {
+        let y = num();
+        if (relative) y += cy;
+        path.lineTo(cx, y);
+        cy = y;
+      } else if (upper === 'C') {
+        let x1 = num(), y1 = num(), x2 = num(), y2 = num(), x = num(), y = num();
+        if (relative) { x1 += cx; y1 += cy; x2 += cx; y2 += cy; x += cx; y += cy; }
+        path.bezierCurveTo(x1, y1, x2, y2, x, y);
+        cx = x; cy = y;
+      } else if (upper === 'Q') {
+        let x1 = num(), y1 = num(), x = num(), y = num();
+        if (relative) { x1 += cx; y1 += cy; x += cx; y += cy; }
+        path.quadraticCurveTo(x1, y1, x, y);
+        cx = x; cy = y;
+      } else if (upper === 'A') {
+        num(); num(); num(); num(); num();
+        let x = num(), y = num();
+        if (relative) { x += cx; y += cy; }
+        path.lineTo(x, y);
+        cx = x; cy = y;
+      } else if (upper === 'Z') {
+        path.closePath();
+        cx = sx; cy = sy;
+        cmd = '';
+      } else {
+        if (i < tokens.length && !/^[a-zA-Z]$/.test(tokens[i])) i++;
+        else cmd = '';
+      }
+    }
+  }
+  windowObj.Path2D = Path2D;
 
   // -------------------------------------------------------------------
   // document
@@ -5473,10 +6108,18 @@
       __native.navigate(String(url));
     },
     replace(url) {
-      __native.navigate(String(url));
+      if (typeof __native.replaceLocation === 'function') {
+        __native.replaceLocation(String(url));
+      } else {
+        __native.navigate(String(url));
+      }
     },
     reload() {
-      __native.navigate(__native.currentUrl());
+      if (typeof __native.reloadPage === 'function') {
+        __native.reloadPage();
+      } else {
+        __native.navigate(__native.currentUrl());
+      }
     },
     toString() {
       return __native.currentUrl();
@@ -5484,6 +6127,13 @@
   };
 
   let historyState = null;
+  let historyPendingPushes = 0;
+  let historyLastNativeLength = -1;
+
+  function nativeHistoryLength() {
+    if (typeof __native.historyLength !== 'function') return 1;
+    return Math.max(1, Number(__native.historyLength()) || 1);
+  }
 
   function historyArgs(state) {
     let json;
@@ -5501,14 +6151,24 @@
       return historyState;
     },
     get length() {
-      return 1;
+      const nativeLen = nativeHistoryLength();
+      if (historyLastNativeLength === -1) {
+        historyLastNativeLength = nativeLen;
+      } else if (nativeLen !== historyLastNativeLength) {
+        historyLastNativeLength = nativeLen;
+        historyPendingPushes = 0;
+      }
+      return Math.max(1, nativeLen + historyPendingPushes);
     },
     pushState(state, _title, url) {
       const ok = __native.pushState(
         historyArgs(state),
         url === undefined || url === null ? undefined : String(url)
       );
-      if (ok) historyState = state === undefined ? null : state;
+      if (ok) {
+        historyState = state === undefined ? null : state;
+        historyPendingPushes += 1;
+      }
     },
     replaceState(state, _title, url) {
       const ok = __native.replaceState(
@@ -5518,13 +6178,21 @@
       if (ok) historyState = state === undefined ? null : state;
     },
     back() {
+      historyPendingPushes = 0;
       __native.historyBack();
     },
     forward() {
+      historyPendingPushes = 0;
       __native.historyForward();
     },
     go(delta) {
       const d = Number(delta) || 0;
+      historyPendingPushes = 0;
+      if (d === 0) {
+        if (typeof __native.reloadPage === 'function') __native.reloadPage();
+        else __native.navigate(__native.currentUrl());
+        return;
+      }
       if (d < 0) {
         for (let i = 0; i < -d; i++) __native.historyBack();
       } else if (d > 0) {
@@ -7030,16 +7698,64 @@
   // fetch
   // -------------------------------------------------------------------
 
-  function nativeFetchRaw(url, method, bodyBytes, contentType) {
+  function headersToFlat(headers) {
+    const flat = [];
+    if (!headers) return flat;
+    if (headers instanceof Headers) {
+      headers.forEach(function (value, name) {
+        flat.push(String(name));
+        flat.push(String(value));
+      });
+      return flat;
+    }
+    if (Array.isArray(headers)) {
+      for (let i = 0; i < headers.length; i++) {
+        const pair = headers[i];
+        if (pair && pair.length >= 2) {
+          flat.push(String(pair[0]));
+          flat.push(String(pair[1]));
+        }
+      }
+      return flat;
+    }
+    if (typeof headers === 'object') {
+      const keys = Object.keys(headers);
+      for (let i = 0; i < keys.length; i++) {
+        flat.push(String(keys[i]));
+        flat.push(String(headers[keys[i]]));
+      }
+    }
+    return flat;
+  }
+
+  function headersFromFlat(flat) {
+    const headers = new Headers();
+    if (Array.isArray(flat)) {
+      for (let i = 0; i + 1 < flat.length; i += 2) {
+        headers.append(String(flat[i]), String(flat[i + 1]));
+      }
+    }
+    return headers;
+  }
+
+  function nativeFetchRaw(url, method, bodyBytes, headers, credentials, mode, redirect) {
     let body = null;
     if (bodyBytes !== null && bodyBytes !== undefined) {
       body = bytesToBase64(bodyBytes);
     }
+    const flatHeaders = headersToFlat(headers);
+    const packedHeaders = [];
+    for (let i = 0; i + 1 < flatHeaders.length; i += 2) {
+      packedHeaders.push(flatHeaders[i] + '\x1f' + flatHeaders[i + 1]);
+    }
+    const packedOptions = String(credentials || 'same-origin') + '\x1f' +
+      String(mode || 'cors') + '\x1f' + String(redirect || 'follow');
     const raw = __native.fetch(
       String(url),
       String(method || 'GET'),
       body,
-      contentType === undefined || contentType === null ? null : String(contentType)
+      packedHeaders.join('\x1e'),
+      packedOptions
     );
     if (raw.error !== undefined && raw.error !== null) {
       return { error: String(raw.error) };
@@ -7047,10 +7763,14 @@
     return {
       ok: !!raw.ok,
       status: Number(raw.status) || 0,
+      statusText: raw.statusText === undefined || raw.statusText === null ? '' : String(raw.statusText),
       url: raw.url === undefined || raw.url === null ? '' : String(raw.url),
       contentType: raw.contentType === undefined || raw.contentType === null || raw.contentType === ''
         ? null
         : String(raw.contentType),
+      headers: Array.isArray(raw.headers) ? raw.headers : [],
+      type: raw.type === undefined || raw.type === null || raw.type === '' ? 'basic' : String(raw.type),
+      redirected: !!raw.redirected,
       body: raw.body,
       text: raw.text === undefined || raw.text === null ? '' : String(raw.text),
     };
@@ -7060,13 +7780,15 @@
     const bytes = raw.body instanceof ArrayBuffer
       ? new Uint8Array(raw.body)
       : new Uint8Array(0);
-    const headers = new Headers();
-    if (raw.contentType) headers.set('content-type', raw.contentType);
+    const headers = headersFromFlat(raw.headers);
+    if (raw.contentType && !headers.has('content-type')) headers.set('content-type', raw.contentType);
     const response = new Response(null, {
       status: raw.status,
+      statusText: raw.statusText || '',
       headers: headers,
       url: raw.url,
-      type: 'basic',
+      type: raw.type || 'basic',
+      redirected: !!raw.redirected,
     });
     defineHidden(response, '_bodyBytes', copyBytes(bytes), true);
     return response;
@@ -7086,7 +7808,10 @@
       request.url,
       request.method,
       request._bodyBytes,
-      request.headers.get('content-type')
+      request.headers,
+      request.credentials,
+      request.mode,
+      request.redirect
     );
     if (raw.error !== undefined) {
       return Promise.reject(new TypeError(raw.error || 'Failed to fetch'));
@@ -7120,6 +7845,7 @@
     defineHidden(this, '_responseType', '', true);
     defineHidden(this, '_responseURL', '', true);
     defineHidden(this, '_contentType', null, true);
+    defineHidden(this, '_responseHeaders', new Headers(), true);
     defineHidden(this, '_requestBodyBytes', null, true);
     defineHidden(this, '_requestContentType', null, true);
     this.timeout = 0;
@@ -7226,6 +7952,7 @@
     this._response = null;
     this._responseURL = '';
     this._contentType = null;
+    this._responseHeaders = new Headers();
     this._requestBodyBytes = null;
     this._requestContentType = null;
     this._setState(1);
@@ -7296,13 +8023,30 @@
   XMLHttpRequest.prototype._performSend = function () {
     if (this._aborted || !this._sendFlag) return;
     this._dispatchUpload('loadstart', 0, this._requestBodyBytes ? this._requestBodyBytes.length : 0);
-    const raw = nativeFetchRaw(this._url, this._method, this._requestBodyBytes, this._requestContentType);
+    const requestHeaders = new Headers();
+    for (let i = 0; i < this._requestHeaders.length; i++) {
+      requestHeaders.append(this._requestHeaders[i][0], this._requestHeaders[i][1]);
+    }
+    if (this._requestContentType && !requestHeaders.has('content-type')) {
+      requestHeaders.set('content-type', this._requestContentType);
+    }
+    const credentials = this.withCredentials ? 'include' : 'same-origin';
+    const raw = nativeFetchRaw(
+      this._url,
+      this._method,
+      this._requestBodyBytes,
+      requestHeaders,
+      credentials,
+      'cors',
+      'follow'
+    );
     if (this._aborted) return;
     if (raw.error !== undefined) {
       this._status = 0;
       this._statusText = '';
       this._responseText = '';
       this._response = null;
+      this._responseHeaders = new Headers();
       this._sendFlag = false;
       this._setState(4);
       this._dispatchUpload('error', 0, 0);
@@ -7311,9 +8055,13 @@
       return;
     }
     this._status = raw.status;
-    this._statusText = '';
+    this._statusText = raw.statusText || '';
     this._responseURL = raw.url;
     this._contentType = raw.contentType;
+    this._responseHeaders = headersFromFlat(raw.headers);
+    if (raw.contentType && !this._responseHeaders.has('content-type')) {
+      this._responseHeaders.set('content-type', raw.contentType);
+    }
     const total = raw.body instanceof ArrayBuffer ? raw.body.byteLength : 0;
     this._setState(2);
     this._setState(3);
@@ -7370,13 +8118,15 @@
   };
   XMLHttpRequest.prototype.getResponseHeader = function (name) {
     if (this._readyState < 2) return null;
-    const want = String(name).toLowerCase();
-    if (want === 'content-type' && this._contentType) return this._contentType;
-    return null;
+    return this._responseHeaders.get(String(name));
   };
   XMLHttpRequest.prototype.getAllResponseHeaders = function () {
-    if (this._readyState < 2 || !this._contentType) return '';
-    return 'content-type: ' + this._contentType + '\r\n';
+    if (this._readyState < 2) return '';
+    const lines = [];
+    this._responseHeaders.forEach(function (value, name) {
+      lines.push(String(name).toLowerCase() + ': ' + String(value));
+    });
+    return lines.length > 0 ? lines.join('\r\n') + '\r\n' : '';
   };
 
   // -------------------------------------------------------------------
@@ -7655,6 +8405,12 @@
     scrollCoordinates(args, true);
   };
   windowObj.scroll = windowObj.scrollTo;
+
+  windowObj.open = function (url, _target, _features) {
+    const target = url === undefined || url === null || String(url) === '' ? 'about:blank' : String(url);
+    if (typeof __native.openNewTab === 'function') __native.openNewTab(target);
+    return null;
+  };
 
   function CustomElementRegistry() {
     throw new TypeError('Illegal constructor');

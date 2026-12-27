@@ -663,10 +663,14 @@ impl DomHostBridge for MockHost {
         }
         Ok(FetchBridgeResponse {
             status: 200,
+            status_text: "OK".to_string(),
             url: self.resolve_url(&req.url),
             content_type: Some("text/plain".to_string()),
+            headers: vec![("content-type".to_string(), "text/plain".to_string())],
             body: format!("echo:{}:{}", req.method, req.url).into_bytes(),
             ok: true,
+            response_type: "basic".to_string(),
+            redirected: false,
         })
     }
 
@@ -950,10 +954,14 @@ fn fetch_bridge_types_and_timer_kind() {
     assert_eq!(post.body.as_deref(), Some(&b"abc"[..]));
     let resp = FetchBridgeResponse {
         status: 200,
+        status_text: "OK".into(),
         url: "/api".into(),
         content_type: Some("text/plain".into()),
+        headers: vec![("content-type".into(), "text/plain".into())],
         body: b"ok".to_vec(),
         ok: true,
+        response_type: "basic".into(),
+        redirected: false,
     };
     assert!(resp.ok);
     assert_ne!(TimerKind::Timeout, TimerKind::Interval);
@@ -1355,20 +1363,28 @@ requestAnimationFrame(t => seen.push('raf' + t));
             "https://example.test/hello".into(),
             Ok(FetchBridgeResponse {
                 status: 200,
+                status_text: "OK".into(),
                 url: "https://example.test/hello".into(),
                 content_type: Some("text/plain".into()),
+                headers: vec![("content-type".into(), "text/plain".into())],
                 body: b"hello body".to_vec(),
                 ok: true,
+                response_type: "basic".into(),
+                redirected: false,
             }),
         );
         host.responses.insert(
             "https://example.test/json".into(),
             Ok(FetchBridgeResponse {
                 status: 201,
+                status_text: "Created".into(),
                 url: "https://example.test/json".into(),
                 content_type: Some("application/json".into()),
+                headers: vec![("content-type".into(), "application/json".into())],
                 body: br#"{"name":"browser","n":3}"#.to_vec(),
                 ok: true,
+                response_type: "basic".into(),
+                redirected: false,
             }),
         );
         host.responses.insert(
@@ -1558,10 +1574,14 @@ console.log('destroyed3', g.parentNode === null ? 'null' : 'bad', g.appendChild(
             "https://example.test/dep.js".into(),
             Ok(FetchBridgeResponse {
                 status: 200,
+                status_text: "OK".into(),
                 url: "https://example.test/dep.js".into(),
                 content_type: Some("text/javascript".into()),
+                headers: vec![("content-type".into(), "text/javascript".into())],
                 body: b"export const value = 41; export const depUrl = import.meta.url;".to_vec(),
                 ok: true,
+                response_type: "basic".into(),
+                redirected: false,
             }),
         );
         let mut engine = new_engine(JsLimits::default());
@@ -1822,20 +1842,28 @@ console.log('navigator', navigator.language, navigator.onLine, navigator.platfor
             "https://example.test/data".into(),
             Ok(FetchBridgeResponse {
                 status: 200,
+                status_text: "OK".into(),
                 url: "https://example.test/data".into(),
                 content_type: Some("application/json".into()),
+                headers: vec![("content-type".into(), "application/json".into())],
                 body: br#"{"n":5}"#.to_vec(),
                 ok: true,
+                response_type: "basic".into(),
+                redirected: false,
             }),
         );
         host.responses.insert(
             "https://example.test/text".into(),
             Ok(FetchBridgeResponse {
                 status: 200,
+                status_text: "OK".into(),
                 url: "https://example.test/text".into(),
                 content_type: Some("text/plain".into()),
+                headers: vec![("content-type".into(), "text/plain".into())],
                 body: b"hello xhr".to_vec(),
                 ok: true,
+                response_type: "basic".into(),
+                redirected: false,
             }),
         );
         host.responses.insert(

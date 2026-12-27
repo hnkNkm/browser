@@ -206,14 +206,22 @@ impl DomEvent {
 pub struct FetchBridgeRequest {
     /// Request URL as written by the page (may be relative).
     pub url: String,
-    /// HTTP method, normally `"GET"` or `"POST"`.
+    /// HTTP method (`GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `PATCH`, `OPTIONS`).
     pub method: String,
+    /// Request headers in wire order.
+    pub headers: Vec<(String, String)>,
     /// Optional request body bytes.
     pub body: Option<Vec<u8>>,
-    /// Optional `Content-Type` header for the request body.
+    /// Optional `Content-Type` header for the request body (legacy convenience).
     pub content_type: Option<String>,
     /// Document URL used to resolve relative URLs and check same-origin rules.
     pub source_url: Option<String>,
+    /// Credentials mode: `"omit"`, `"same-origin"` or `"include"`.
+    pub credentials: String,
+    /// Request mode: `"cors"`, `"no-cors"` or `"same-origin"`.
+    pub mode: String,
+    /// Redirect mode: `"follow"`, `"error"` or `"manual"`.
+    pub redirect: String,
 }
 
 impl Default for FetchBridgeRequest {
@@ -221,9 +229,13 @@ impl Default for FetchBridgeRequest {
         Self {
             url: String::new(),
             method: "GET".to_string(),
+            headers: Vec::new(),
             body: None,
             content_type: None,
             source_url: None,
+            credentials: "same-origin".to_string(),
+            mode: "cors".to_string(),
+            redirect: "follow".to_string(),
         }
     }
 }
@@ -233,10 +245,8 @@ impl FetchBridgeRequest {
     pub fn get(url: impl Into<String>, source_url: Option<String>) -> Self {
         Self {
             url: url.into(),
-            method: "GET".to_string(),
-            body: None,
-            content_type: None,
             source_url,
+            ..Self::default()
         }
     }
 
@@ -247,12 +257,18 @@ impl FetchBridgeRequest {
         content_type: Option<String>,
         source_url: Option<String>,
     ) -> Self {
+        let mut headers = Vec::new();
+        if let Some(content_type) = &content_type {
+            headers.push(("content-type".to_string(), content_type.clone()));
+        }
         Self {
             url: url.into(),
             method: "POST".to_string(),
+            headers,
             body: Some(body),
             content_type,
             source_url,
+            ..Self::default()
         }
     }
 }
@@ -260,16 +276,24 @@ impl FetchBridgeRequest {
 /// Response returned by [`crate::DomHostBridge::fetch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchBridgeResponse {
-    /// HTTP status code.
+    /// HTTP status code (0 for opaque/network-error responses).
     pub status: u16,
+    /// HTTP reason phrase (e.g. `"OK"`).
+    pub status_text: String,
     /// Final URL after redirects.
     pub url: String,
     /// Value of the `Content-Type` header, if any.
     pub content_type: Option<String>,
+    /// Response headers after CORS filtering (never includes `Set-Cookie`).
+    pub headers: Vec<(String, String)>,
     /// Raw response body bytes.
     pub body: Vec<u8>,
     /// Whether the request succeeded (2xx).
     pub ok: bool,
+    /// Response type: `"basic"`, `"cors"`, `"opaque"`, `"opaqueredirect"` or `"error"`.
+    pub response_type: String,
+    /// Whether at least one redirect was followed.
+    pub redirected: bool,
 }
 
 /// Document lifecycle transition driven by the embedding engine.

@@ -433,8 +433,17 @@ fn fetch_result_object<'js>(
         Ok(response) => {
             obj.set("ok", response.ok)?;
             obj.set("status", i32::from(response.status))?;
+            obj.set("statusText", response.status_text)?;
             obj.set("url", response.url)?;
             obj.set("contentType", response.content_type)?;
+            let mut flat_headers = Vec::with_capacity(response.headers.len() * 2);
+            for (name, value) in &response.headers {
+                flat_headers.push(name.clone());
+                flat_headers.push(value.clone());
+            }
+            obj.set("headers", flat_headers)?;
+            obj.set("type", response.response_type)?;
+            obj.set("redirected", response.redirected)?;
             let text = String::from_utf8_lossy(&response.body).into_owned();
             obj.set("text", text)?;
             let buffer = ArrayBuffer::new(ctx.clone(), response.body)?;
@@ -445,6 +454,14 @@ fn fetch_result_object<'js>(
         }
     }
     Ok(obj)
+}
+
+fn parse_packed_headers(raw: &str) -> Vec<(String, String)> {
+    raw.split(char::from(0x1e))
+        .filter(|entry| !entry.is_empty())
+        .filter_map(|entry| entry.split_once(char::from(0x1f)))
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
@@ -475,6 +492,33 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        let b1 = bytes.get(i + 1).copied();
+        let b2 = bytes.get(i + 2).copied();
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1.unwrap_or(0) >> 4)) as usize] as char);
+        if b1.is_some() {
+            out.push(
+                TABLE[(((b1.unwrap_or(0) & 0x0f) << 2) | (b2.unwrap_or(0) >> 6)) as usize] as char,
+            );
+        } else {
+            out.push('=');
+        }
+        if b2.is_some() {
+            out.push(TABLE[(b2.unwrap_or(0) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
 }
 
 fn parse_url_parts(input: &str, base: Option<&str>) -> Option<Vec<String>> {
@@ -524,7 +568,10 @@ impl JsEngine for QuickJsEngine {
             options.strict = false;
             options.filename = Some(filename.to_string());
             match ctx.eval_with_options::<(), _>(source, options) {
-                Ok(()) => drain_jobs(&ctx, &interrupted),
+                Ok(()) => {
+                    drain_jobs(&ctx, &interrupted)?;
+                    flush_canvas_hook(&ctx, &interrupted)
+                }
                 Err(err) => Err(map_eval_error(&ctx, err, interrupted.get())),
             }
         });
@@ -562,7 +609,8 @@ impl JsEngine for QuickJsEngine {
                 Err(err) => return Err(map_eval_error(&ctx, err, interrupted.get())),
             }
             let _ = module;
-            drain_jobs(&ctx, &interrupted)
+            drain_jobs(&ctx, &interrupted)?;
+            flush_canvas_hook(&ctx, &interrupted)
         });
         self.reclassify_oom(result)
     }
@@ -582,7 +630,10 @@ impl JsEngine for QuickJsEngine {
                 .get("__browser_lifecycle")
                 .map_err(|err| map_eval_error(&ctx, err, interrupted.get()))?;
             match hook.call::<_, ()>((phase.as_str(),)) {
-                Ok(()) => drain_jobs(&ctx, &interrupted),
+                Ok(()) => {
+                    drain_jobs(&ctx, &interrupted)?;
+                    flush_canvas_hook(&ctx, &interrupted)
+                }
                 Err(err) => Err(map_eval_error(&ctx, err, interrupted.get())),
             }
         });
@@ -617,10 +668,11 @@ impl JsEngine for QuickJsEngine {
                 Err(_) => return Ok(()),
             };
             match hook.call::<_, bool>(()) {
-                Ok(true) => drain_jobs(&ctx, &interrupted),
-                Ok(false) => Ok(()),
-                Err(err) => Err(map_eval_error(&ctx, err, interrupted.get())),
+                Ok(true) => drain_jobs(&ctx, &interrupted)?,
+                Ok(false) => {}
+                Err(err) => return Err(map_eval_error(&ctx, err, interrupted.get())),
             }
+            flush_canvas_hook(&ctx, &interrupted)
         })
     }
 
@@ -648,7 +700,9 @@ impl JsEngine for QuickJsEngine {
                 event.cancelable,
                 detail,
             ));
-            result.map_err(|err| map_eval_error(&ctx, err, interrupted.get()))
+            let prevented = result.map_err(|err| map_eval_error(&ctx, err, interrupted.get()))?;
+            flush_canvas_hook(&ctx, &interrupted)?;
+            Ok(prevented)
         })
     }
 
@@ -657,7 +711,10 @@ impl JsEngine for QuickJsEngine {
         let _guard = self.begin_execution();
         let interrupted = self.interrupted.clone();
         let context = self.context.clone();
-        context.with(|ctx| drain_jobs(&ctx, &interrupted))
+        context.with(|ctx| {
+            drain_jobs(&ctx, &interrupted)?;
+            flush_canvas_hook(&ctx, &interrupted)
+        })
     }
 
     fn run_due_timers(&mut self, now_ms: u64, host: &mut dyn DomHostBridge) -> Result<(), JsError> {
@@ -671,7 +728,8 @@ impl JsEngine for QuickJsEngine {
                 .get("__browser_run_timers")
                 .map_err(|err| map_eval_error(&ctx, err, interrupted.get()))?;
             hook.call::<_, ()>((now_ms as f64,))
-                .map_err(|err| map_eval_error(&ctx, err, interrupted.get()))
+                .map_err(|err| map_eval_error(&ctx, err, interrupted.get()))?;
+            flush_canvas_hook(&ctx, &interrupted)
         })
     }
 
@@ -698,6 +756,17 @@ fn map_setup_error(err: RqError) -> JsError {
     match err {
         RqError::Allocation => JsError::OutOfMemory,
         other => JsError::Runtime(other.to_string()),
+    }
+}
+
+fn flush_canvas_hook<'js>(ctx: &Ctx<'js>, interrupted: &Rc<Cell<bool>>) -> Result<(), JsError> {
+    let hook: Function = match ctx.globals().get("__browser_flush_canvases") {
+        Ok(hook) => hook,
+        Err(_) => return Ok(()),
+    };
+    match hook.call::<_, ()>(()) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(map_eval_error(ctx, err, interrupted.get())),
     }
 }
 
@@ -1133,6 +1202,26 @@ fn register_native<'js>(
     })?;
     native.set("historyForward", f)?;
 
+    let f = Function::new(ctx.clone(), || -> u32 {
+        host_or(1, |h| h.history_length().min(u32::MAX as usize) as u32)
+    })?;
+    native.set("historyLength", f)?;
+
+    let f = Function::new(ctx.clone(), || -> bool {
+        host_or(false, |h| h.reload_document())
+    })?;
+    native.set("reloadPage", f)?;
+
+    let f = Function::new(ctx.clone(), |url: String| -> bool {
+        host_or(false, |h| h.replace_location(&url))
+    })?;
+    native.set("replaceLocation", f)?;
+
+    let f = Function::new(ctx.clone(), |url: String| -> bool {
+        host_or(false, |h| h.open_new_tab(&url))
+    })?;
+    native.set("openNewTab", f)?;
+
     let f = Function::new(ctx.clone(), |key: String| -> Option<String> {
         host_or(None, |h| h.local_storage_get(&key))
     })?;
@@ -1174,7 +1263,8 @@ fn register_native<'js>(
          url: String,
          method: String,
          body_base64: Option<String>,
-         content_type: Option<String>|
+         packed_headers: String,
+         packed_options: String|
          -> rquickjs::Result<Object<'js>> {
             let body = match body_base64 {
                 Some(encoded) => match decode_base64(&encoded) {
@@ -1185,14 +1275,27 @@ fn register_native<'js>(
                 },
                 None => None,
             };
+            let headers = parse_packed_headers(&packed_headers);
+            let mut options = packed_options.split(char::from(0x1f));
+            let credentials = options.next().unwrap_or("same-origin").to_string();
+            let mode = options.next().unwrap_or("cors").to_string();
+            let redirect = options.next().unwrap_or("follow").to_string();
+            let content_type = headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                .map(|(_, value)| value.clone());
             let result = host_or(Err("host bridge unavailable".to_string()), |h| {
                 let source_url = h.current_url();
                 let request = FetchBridgeRequest {
                     url,
                     method,
+                    headers,
                     body,
                     content_type,
                     source_url: Some(source_url),
+                    credentials,
+                    mode,
+                    redirect,
                 };
                 h.fetch(&request)
             });
@@ -1303,8 +1406,16 @@ fn register_native<'js>(
 
     let f = Function::new(
         ctx.clone(),
-        |node: u32, property: String| -> Option<String> {
-            host_or(None, |h| h.computed_style_value(node_id(node), &property))
+        |node: u32, pseudo: String, property: String| -> Option<String> {
+            let pseudo = pseudo.trim();
+            let pseudo = if pseudo.is_empty() {
+                None
+            } else {
+                Some(pseudo)
+            };
+            host_or(None, |h| {
+                h.computed_style_value_with_pseudo(node_id(node), pseudo, &property)
+            })
         },
     )?;
     native.set("computedStyle", f)?;
@@ -1497,6 +1608,29 @@ fn register_native<'js>(
         host_or(false, |h| h.set_active_element(target))
     })?;
     native.set("setActiveElement", f)?;
+
+    let f = Function::new(
+        ctx.clone(),
+        |node: u32, width: u32, height: u32, pixels_base64: String| -> bool {
+            let Ok(pixels) = decode_base64(&pixels_base64) else {
+                return false;
+            };
+            host_or(false, |h| {
+                h.commit_canvas(node_id(node), width, height, pixels)
+            })
+        },
+    )?;
+    native.set("commitCanvas", f)?;
+
+    let f = Function::new(
+        ctx.clone(),
+        |width: u32, height: u32, pixels_base64: String| -> Option<String> {
+            let pixels = decode_base64(&pixels_base64).ok()?;
+            let encoded = host_or(None, |h| h.encode_png(width, height, &pixels))?;
+            Some(encode_base64(&encoded))
+        },
+    )?;
+    native.set("encodePng", f)?;
 
     Ok(())
 }

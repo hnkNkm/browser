@@ -134,6 +134,13 @@ impl PageEngine {
             if navigated {
                 return events;
             }
+            self.notify_js_observers();
+            let mut observer_side = Vec::new();
+            let navigated = self.process_js_side_effects(&mut observer_side);
+            events.append(&mut observer_side);
+            if navigated {
+                return events;
+            }
         }
         if self.dom.generation() != self.last_built_generation {
             // Hidden tabs keep JS/DOM state current but defer layout and
@@ -205,8 +212,13 @@ impl PageEngine {
         let max = self.max_scroll();
         let x = if x.is_finite() { x } else { self.scroll.x };
         let y = if y.is_finite() { y } else { self.scroll.y };
-        self.scroll = Point::new(x.clamp(0.0, max.x), y.clamp(0.0, max.y));
+        let next = Point::new(x.clamp(0.0, max.x), y.clamp(0.0, max.y));
+        if next.x == self.scroll.x && next.y == self.scroll.y {
+            return;
+        }
+        self.scroll = next;
         self.update_history_scroll();
+        self.notify_js_observers();
     }
 
     pub(crate) fn resize(&mut self, width: u32, height: u32, scale_factor: f32) -> Vec<EngineToUi> {
@@ -261,7 +273,14 @@ impl PageEngine {
             return Vec::new();
         }
         self.zoom = zoom;
+        let before_generation = self.dom.generation();
         let frame = self.relayout_and_paint_with_seed(false);
+        self.settle_js_observers(2);
+        let frame = if self.dom.generation() != before_generation {
+            self.paint_frame()
+        } else {
+            frame
+        };
         vec![
             EngineToUi::FrameReady {
                 tab_id: self.tab_id,
@@ -287,6 +306,10 @@ impl PageEngine {
         self.find_current = None;
         self.refresh_find_matches();
         self.scroll_current_match_into_view();
+        if self.dom.generation() != self.last_built_generation {
+            self.rebuild_styles();
+            self.rebuild_layout();
+        }
         self.rebuild_display_list();
         let frame = self.paint_frame();
         let (current, total) = self.find_counts();
@@ -316,6 +339,10 @@ impl PageEngine {
         };
         self.find_current = Some(next);
         self.scroll_current_match_into_view();
+        if self.dom.generation() != self.last_built_generation {
+            self.rebuild_styles();
+            self.rebuild_layout();
+        }
         self.rebuild_display_list();
         let frame = self.paint_frame();
         let (current, total) = self.find_counts();
@@ -395,6 +422,7 @@ impl PageEngine {
             } else if !self.display_list_valid {
                 self.rebuild_display_list();
             }
+            self.settle_js_observers(2);
             let frame = self.paint_frame();
             vec![
                 EngineToUi::FrameReady {
@@ -1349,28 +1377,10 @@ impl PageEngine {
                 self.scroll_by(0.0, page_height)
             }
         } else if key_name.eq_ignore_ascii_case("Home") {
-            let previous = self.scroll;
-            self.scroll_to(self.scroll.x, 0.0);
-            if self.scroll.x == previous.x && self.scroll.y == previous.y {
-                return false;
-            }
-            let frame = self.paint_scroll_frame();
-            vec![EngineToUi::FrameReady {
-                tab_id: self.tab_id,
-                frame,
-            }]
+            self.scroll_by(0.0, -self.scroll.y)
         } else if key_name.eq_ignore_ascii_case("End") {
             let y = self.max_scroll().y;
-            let previous = self.scroll;
-            self.scroll_to(self.scroll.x, y);
-            if self.scroll.x == previous.x && self.scroll.y == previous.y {
-                return false;
-            }
-            let frame = self.paint_scroll_frame();
-            vec![EngineToUi::FrameReady {
-                tab_id: self.tab_id,
-                frame,
-            }]
+            self.scroll_by(0.0, y - self.scroll.y)
         } else {
             Vec::new()
         };

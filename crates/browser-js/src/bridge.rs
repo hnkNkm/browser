@@ -261,6 +261,23 @@ pub trait DomHostBridge {
         false
     }
 
+    /// Commits a rendered canvas pixel buffer (`width * height * 4` RGBA8
+    /// bytes) to the embedding engine for compositing.
+    fn commit_canvas(
+        &mut self,
+        _node: NodeId,
+        _width: u32,
+        _height: u32,
+        _pixels: Vec<u8>,
+    ) -> bool {
+        false
+    }
+
+    /// Encodes straight RGBA8 pixels as PNG bytes (for `canvas.toDataURL`).
+    fn encode_png(&mut self, _width: u32, _height: u32, _pixels: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Appends `child` to `parent`, detaching it from any previous parent.
     /// Returns `true` on success.
     fn append_child(&mut self, parent: NodeId, child: NodeId) -> bool;
@@ -413,6 +430,26 @@ pub trait DomHostBridge {
     /// Navigates one entry forward in session history.
     fn history_forward(&mut self) -> bool;
 
+    /// Number of entries in the current tab's session history (at least 1).
+    fn history_length(&mut self) -> usize {
+        1
+    }
+
+    /// Reloads the current document without pushing a new history entry.
+    fn reload_document(&mut self) -> bool {
+        false
+    }
+
+    /// Navigates to `url`, replacing the current history entry.
+    fn replace_location(&mut self, _url: &str) -> bool {
+        false
+    }
+
+    /// Opens `url` in a new tab.
+    fn open_new_tab(&mut self, _url: &str) -> bool {
+        false
+    }
+
     /// Reads a persistent `localStorage` value.
     fn local_storage_get(&mut self, key: &str) -> Option<String>;
 
@@ -554,5 +591,19 @@ pub trait DomHostBridge {
     /// custom properties. Returns `None` when no computed style exists.
     fn computed_style_value(&mut self, _node: NodeId, _property: &str) -> Option<String> {
         None
+    }
+
+    /// Computed value for an element or a `::before`/`::after` pseudo-element.
+    fn computed_style_value_with_pseudo(
+        &mut self,
+        node: NodeId,
+        pseudo: Option<&str>,
+        property: &str,
+    ) -> Option<String> {
+        if pseudo.is_some() {
+            None
+        } else {
+            self.computed_style_value(node, property)
+        }
     }
 }
