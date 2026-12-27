@@ -95,10 +95,38 @@ pub(crate) fn initial_state_for(
     }
 }
 
+/// Preorder traversal of the document plus connected/disconnected shadow
+/// trees (shadow root children before the host's light children).
+pub(crate) fn shadow_including_descendants(dom: &DomTree) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut stack = dom.child_ids(NodeId::ROOT);
+    stack.reverse();
+    let mut guard = 0usize;
+    let limit = dom.len().saturating_mul(2).saturating_add(16);
+    while let Some(id) = stack.pop() {
+        if guard >= limit {
+            break;
+        }
+        guard += 1;
+        out.push(id);
+        let kids = dom.child_ids(id);
+        for child in kids.into_iter().rev() {
+            stack.push(child);
+        }
+        if let Some(shadow) = dom.shadow_root(id) {
+            let shadow_kids = dom.child_ids(shadow);
+            for child in shadow_kids.into_iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
+    out
+}
+
 /// Initialise `ElementData::form_state` for every input/textarea/select that
 /// does not have state yet. Existing state is preserved.
 pub(crate) fn ensure_form_states(dom: &mut DomTree) {
-    let nodes = dom.descendants(NodeId::ROOT);
+    let nodes = shadow_including_descendants(dom);
     for node in nodes {
         if !dom.is_element(node) || dom.form_state(node).is_some() {
             continue;
@@ -115,7 +143,7 @@ pub(crate) fn ensure_form_states(dom: &mut DomTree) {
 /// All form control elements (`input`, `textarea`, `select`) in document
 /// order.
 pub(crate) fn form_controls_in_order(dom: &DomTree) -> Vec<NodeId> {
-    dom.descendants(NodeId::ROOT)
+    shadow_including_descendants(dom)
         .into_iter()
         .filter(|node| {
             dom.tag_name(*node).is_some_and(|tag| {
@@ -394,7 +422,8 @@ pub(crate) fn owning_form(dom: &DomTree, node: NodeId) -> Option<NodeId> {
         }
         if is_form_associated(tag) {
             if let Some(form_id) = dom.get_attribute(node, "form") {
-                return dom.get_element_by_id(form_id).filter(|target| {
+                let scope = dom.tree_root(node).unwrap_or(NodeId::ROOT);
+                return dom.get_element_by_id_in(scope, form_id).filter(|target| {
                     dom.tag_name(*target)
                         .is_some_and(|tag| tag.eq_ignore_ascii_case("form"))
                 });
@@ -410,7 +439,7 @@ pub(crate) fn owning_form(dom: &DomTree, node: NodeId) -> Option<NodeId> {
 /// Form controls (`input`, `textarea`, `select`, `button`) whose form owner is
 /// `form`, in document order, with lowercased tag names.
 fn form_associated_elements(dom: &DomTree, form: NodeId) -> Vec<(NodeId, String)> {
-    dom.descendants(NodeId::ROOT)
+    shadow_including_descendants(dom)
         .into_iter()
         .filter_map(|node| {
             if !dom.is_element(node) {
@@ -460,7 +489,7 @@ fn tabindex_value(dom: &DomTree, node: NodeId) -> Option<i32> {
 pub(crate) fn focusable_elements(dom: &DomTree) -> Vec<NodeId> {
     let mut positive: Vec<(i32, NodeId)> = Vec::new();
     let mut natural: Vec<NodeId> = Vec::new();
-    for node in dom.descendants(NodeId::ROOT) {
+    for node in shadow_including_descendants(dom) {
         if !is_focusable(dom, node) {
             continue;
         }

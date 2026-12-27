@@ -82,7 +82,7 @@
       if (kind === 9) {
         proto = Document.prototype;
       } else if (kind === 11) {
-        proto = DocumentFragment.prototype;
+        proto = isShadowRootId(key) ? ShadowRoot.prototype : DocumentFragment.prototype;
       } else if (kind === 1) {
         const ns = __native.namespaceURI(key);
         if (ns !== undefined && ns !== null && ns !== 'http://www.w3.org/1999/xhtml') {
@@ -127,6 +127,11 @@
         for (let i = 0; i < kids.length; i++) stack.push(kids[i]);
       }
     }
+    const shadowId = shadowRootOfId(rootId);
+    if (shadowId >= 0) {
+      const kids = __native.childNodes(shadowId);
+      for (let i = 0; i < kids.length; i++) stack.push(kids[i]);
+    }
     let guard = 0;
     while (stack.length > 0 && guard++ < 200000) {
       const id = stack.pop();
@@ -143,6 +148,11 @@
           for (let i = 0; i < tkids.length; i++) stack.push(tkids[i]);
         }
       }
+      const shadow = shadowRootOfId(id);
+      if (shadow >= 0) {
+        const skids = __native.childNodes(shadow);
+        for (let i = 0; i < skids.length; i++) stack.push(skids[i]);
+      }
     }
   }
 
@@ -157,6 +167,53 @@
       cur = __native.parentNode(cur);
     }
     return false;
+  }
+
+  function isShadowRootId(id) {
+    return typeof __native.isShadowRoot === 'function' && !!__native.isShadowRoot(id);
+  }
+
+  function shadowRootOfId(id) {
+    if (typeof __native.shadowRootOf === 'function') {
+      const root = Number(__native.shadowRootOf(id));
+      return root >= 0 ? root : -1;
+    }
+    if (typeof __native.shadowRoot === 'function') {
+      const root = Number(__native.shadowRoot(id));
+      return root >= 0 ? root : -1;
+    }
+    return -1;
+  }
+
+  function shadowHostId(rootId) {
+    if (typeof __native.shadowHost === 'function') {
+      const host = Number(__native.shadowHost(rootId));
+      return host >= 0 ? host : -1;
+    }
+    return -1;
+  }
+
+  function assignedSlotId(id) {
+    if (typeof __native.assignedSlot === 'function') {
+      const slot = Number(__native.assignedSlot(id));
+      return slot >= 0 ? slot : -1;
+    }
+    return -1;
+  }
+
+  function treeRootId(id) {
+    if (typeof __native.treeRoot === 'function') {
+      const root = Number(__native.treeRoot(id));
+      if (root >= 0) return root;
+    }
+    let cur = id;
+    let guard = 0;
+    while (cur >= 0 && guard++ < 200000) {
+      const parent = Number(__native.parentNode(cur));
+      if (parent < 0 || parent === cur) break;
+      cur = parent;
+    }
+    return cur;
   }
 
   // -------------------------------------------------------------------
@@ -199,6 +256,17 @@
     customCandidateMap = new Map();
     const all = __native.getElementsByTagName('*');
     for (let i = 0; i < all.length; i++) addCustomCandidate(all[i]);
+    if (typeof __native.shadowRoots === 'function') {
+      const roots = __native.shadowRoots();
+      for (let r = 0; r < roots.length; r++) {
+        const shadow = Number(roots[r]);
+        if (shadow < 0) continue;
+        const shadowElements = typeof __native.getElementsByTagNameIn === 'function'
+          ? __native.getElementsByTagNameIn(shadow, '*')
+          : [];
+        for (let i = 0; i < shadowElements.length; i++) addCustomCandidate(shadowElements[i]);
+      }
+    }
   }
 
   function customDefForElement(id) {
@@ -232,6 +300,7 @@
     __native.setAttribute(id, key, next);
     notifyAttributeMutation(id, key, old);
     callAttributeChanged(id, key, old, next);
+    maybeScheduleSlotRefreshForKey(id, key);
   }
 
   function removeAttributeById(id, name) {
@@ -241,6 +310,7 @@
     __native.removeAttribute(id, key);
     notifyAttributeMutation(id, key, old);
     callAttributeChanged(id, key, old, null);
+    maybeScheduleSlotRefreshForKey(id, key);
   }
 
   function walkElements(rootId, includeSelf, visit) {
@@ -253,7 +323,14 @@
     let guard = 0;
     while (stack.length > 0 && guard++ < 200000) {
       const id = stack.pop();
-      if (__native.isElement(id)) visit(id);
+      if (__native.isElement(id)) {
+        visit(id);
+        const shadow = shadowRootOfId(id);
+        if (shadow >= 0) {
+          const skids = __native.childNodes(shadow);
+          for (let i = skids.length - 1; i >= 0; i--) stack.push(skids[i]);
+        }
+      }
       const kids = __native.childNodes(id);
       for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
     }
@@ -346,6 +423,7 @@
   function upgradeSubtree(rootId) {
     const ids = [];
     walkElements(rootId, true, function (id) {
+      addCustomCandidate(id);
       if (!isHtmlElementId(id)) return;
       if (tagLowerOf(id).indexOf('-') < 0) return;
       if (__native.isDefined && __native.isDefined(id)) return;
@@ -360,6 +438,7 @@
     if (!isConnectedId(rootId)) return;
     const ids = [];
     walkElements(rootId, true, function (id) {
+      addCustomCandidate(id);
       if (!isHtmlElementId(id)) return;
       if (tagLowerOf(id).indexOf('-') < 0) return;
       ids.push(id);
@@ -392,10 +471,97 @@
   function onNodeInserted(parentId, childId) {
     walkElements(childId, true, function (id) { addCustomCandidate(id); });
     if (isConnectedId(parentId)) connectSubtree(childId);
+    scheduleSlotRefresh();
   }
 
   function onNodeRemoving(parentId, childId) {
     if (isConnectedId(parentId)) disconnectSubtree(childId);
+    scheduleSlotRefresh();
+  }
+
+  const slotAssignmentState = new Map();
+  let slotRefreshScheduled = false;
+
+  function maybeScheduleSlotRefreshForKey(id, name) {
+    const key = String(name).toLowerCase();
+    if (key === 'slot') {
+      scheduleSlotRefresh();
+      return;
+    }
+    if (key === 'name' && isHtmlElementId(id) && tagLowerOf(id) === 'slot') {
+      scheduleSlotRefresh();
+    }
+  }
+
+  function scheduleSlotRefresh() {
+    if (slotRefreshScheduled) return;
+    if (typeof __native.shadowRoots !== 'function') return;
+    slotRefreshScheduled = true;
+    Promise.resolve().then(function () {
+      slotRefreshScheduled = false;
+      refreshSlotAssignments();
+    });
+  }
+
+  function queueSlotChange(slotId) {
+    const event = new Event('slotchange', { bubbles: true, cancelable: false });
+    event.isTrusted = true;
+    dispatchEventObject(slotId, event, true);
+  }
+
+  function refreshSlotAssignments() {
+    if (typeof __native.shadowRoots !== 'function') return;
+    const roots = __native.shadowRoots();
+    for (let r = 0; r < roots.length; r++) {
+      const rootId = Number(roots[r]);
+      if (rootId < 0 || !isConnectedId(rootId)) continue;
+      const stack = __native.childNodes(rootId).slice();
+      let guard = 0;
+      while (stack.length > 0 && guard++ < 200000) {
+        const id = stack.pop();
+        if (isHtmlElementId(id) && tagLowerOf(id) === 'slot' && treeRootId(id) === rootId) {
+          const current = __native.assignedNodes ? __native.assignedNodes(id).map(Number) : [];
+          const prev = slotAssignmentState.get(id);
+          if (prev === undefined) {
+            slotAssignmentState.set(id, current);
+            if (current.length > 0) queueSlotChange(id);
+          } else if (prev.length !== current.length || prev.some(function (v, i) { return v !== current[i]; })) {
+            slotAssignmentState.set(id, current);
+            queueSlotChange(id);
+          }
+        }
+        const kids = __native.childNodes(id);
+        for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+      }
+    }
+  }
+
+  function collectSlotAssignedIds(slotId, flatten, depth, out) {
+    if (depth > 64) return;
+    const raw = typeof __native.assignedNodes === 'function'
+      ? __native.assignedNodes(slotId).map(Number)
+      : [];
+    if (raw.length === 0) {
+      if (!flatten) return;
+      const kids = __native.childNodes(slotId);
+      for (let i = 0; i < kids.length; i++) {
+        const id = kids[i];
+        if (isHtmlElementId(id) && tagLowerOf(id) === 'slot') {
+          collectSlotAssignedIds(id, true, depth + 1, out);
+        } else {
+          out.push(id);
+        }
+      }
+      return;
+    }
+    for (let i = 0; i < raw.length; i++) {
+      const id = raw[i];
+      if (flatten && isHtmlElementId(id) && tagLowerOf(id) === 'slot') {
+        collectSlotAssignedIds(id, true, depth + 1, out);
+      } else {
+        out.push(id);
+      }
+    }
   }
 
   // -------------------------------------------------------------------
@@ -946,7 +1112,44 @@
       this._immediateStopped = true;
     }
     composedPath() {
-      return this._path ? this._path.slice() : [];
+      if (!this._path) return [];
+      const path = this._path;
+      if (typeof __native.shadowRootMode !== 'function') return path.slice();
+      let currentId = -1;
+      const ct = this.currentTarget;
+      if (ct === windowObj) currentId = WINDOW_TARGET;
+      else if (ct && typeof ct.__nodeId === 'number') currentId = ct.__nodeId;
+      const insideClosed = function (rootId) {
+        let id = currentId;
+        let guard = 0;
+        while (id >= 0 && guard++ < 200000) {
+          if (id === rootId) return true;
+          if (isShadowRootId(id)) {
+            const host = shadowHostId(id);
+            if (host < 0) return false;
+            id = host;
+            continue;
+          }
+          const parent = Number(__native.parentNode(id));
+          if (parent < 0 || parent === id) return false;
+          id = parent;
+        }
+        return false;
+      };
+      const out = [];
+      for (let i = 0; i < path.length; i++) {
+        const entry = path[i];
+        const id = entry && typeof entry.__nodeId === 'number' ? entry.__nodeId : -1;
+        if (id >= 0) {
+          const root = treeRootId(id);
+          if (isShadowRootId(root) && __native.shadowRootMode(root) === 'closed' &&
+              !insideClosed(root)) {
+            continue;
+          }
+        }
+        out.push(entry);
+      }
+      return out;
     }
     initEvent(type, bubbles, cancelable) {
       this.type = String(type);
@@ -1219,21 +1422,52 @@
     if (idx >= 0) list.splice(idx, 1);
   }
 
-  function eventPath(targetId) {
+  function eventPath(targetId, composed) {
     const path = [];
     let cur = targetId;
     let guard = 0;
+    const firstRoot = treeRootId(targetId);
     while (cur >= 0 && guard++ < 200000) {
       path.push(cur);
-      const parent = __native.eventParent(cur);
+      if (isShadowRootId(cur)) {
+        if (!composed && firstRoot === cur) break;
+        const host = shadowHostId(cur);
+        if (host < 0) break;
+        cur = host;
+        continue;
+      }
+      const slot = assignedSlotId(cur);
+      if (slot >= 0 && slot !== cur) {
+        cur = slot;
+        continue;
+      }
+      const parent = Number(__native.eventParent(cur));
       if (parent < 0 || parent === cur) break;
       cur = parent;
     }
     const last = path[path.length - 1];
-    if (DOCUMENT_TARGET >= 0 && last !== DOCUMENT_TARGET && __native.parentNode(last) === DOCUMENT_TARGET) {
+    if (DOCUMENT_TARGET >= 0 && last !== DOCUMENT_TARGET && Number(__native.parentNode(last)) === DOCUMENT_TARGET) {
       path.push(DOCUMENT_TARGET);
     }
     return path;
+  }
+
+  function retargetId(targetId, currentKey) {
+    if (typeof targetId !== 'number' || targetId < 0) return targetId;
+    let current = targetId;
+    let guard = 0;
+    while (guard++ < 100) {
+      const root = treeRootId(current);
+      if (!isShadowRootId(root)) break;
+      if (typeof currentKey === 'number' && currentKey >= 0) {
+        if (currentKey === root) break;
+        if (treeRootId(currentKey) === root) break;
+      }
+      const host = shadowHostId(root);
+      if (host < 0) break;
+      current = host;
+    }
+    return current;
   }
 
   function wrapKey(key) {
@@ -1322,6 +1556,7 @@
     let path = [];
     let connected = false;
     let targetWrap = null;
+    let retargetTarget = null;
     if (domId === WINDOW_TARGET) {
       path = [WINDOW_TARGET];
       targetWrap = windowObj;
@@ -1330,10 +1565,12 @@
         path = [DOCUMENT_TARGET];
         connected = true;
         targetWrap = documentObj;
+        retargetTarget = DOCUMENT_TARGET;
       } else {
-        path = eventPath(domId);
+        path = eventPath(domId, !!event.composed);
         connected = path.indexOf(DOCUMENT_TARGET) >= 0;
         targetWrap = wrapNode(domId);
+        retargetTarget = domId;
       }
     } else {
       path = [generic];
@@ -1353,6 +1590,14 @@
       if (event._immediateStopped) return;
       const handlerTarget = wrapKey(key);
       event.currentTarget = handlerTarget;
+      if (retargetTarget !== null) {
+        const seenTarget = retargetId(retargetTarget, key);
+        event.target = seenTarget >= 0 ? wrapNode(seenTarget) : targetWrap;
+        event.srcElement = event.target;
+      } else {
+        event.target = targetWrap;
+        event.srcElement = targetWrap;
+      }
       const isTarget = key === targetKey;
       event.eventPhase = isTarget ? 2 : (capture ? 1 : 3);
       const list = bucket(key, event.type, capture, false);
@@ -1422,6 +1667,14 @@
     }
     event.eventPhase = 0;
     event.currentTarget = null;
+    if (retargetTarget !== null) {
+      const finalTarget = retargetId(retargetTarget, -1);
+      event.target = finalTarget >= 0 ? wrapNode(finalTarget) : targetWrap;
+      event.srcElement = event.target;
+    } else {
+      event.target = targetWrap;
+      event.srcElement = targetWrap;
+    }
     event._dispatching = false;
     event._passive = false;
     return !!event.defaultPrevented;
@@ -1430,6 +1683,21 @@
   function dispatchInternal(targetId, type, bubbles, cancelable, detail) {
     const event = createNativeEvent(String(type), !!bubbles, !!cancelable, detail);
     event.isTrusted = true;
+    const typeName = String(type);
+    if (typeName === 'click' || typeName === 'dblclick' ||
+        typeName === 'mousedown' || typeName === 'mouseup' || typeName === 'mousemove' ||
+        typeName === 'mouseover' || typeName === 'mouseout' || typeName === 'mouseenter' ||
+        typeName === 'mouseleave' || typeName === 'wheel' ||
+        typeName === 'keydown' || typeName === 'keyup' || typeName === 'keypress' ||
+        typeName === 'input' || typeName === 'change' || typeName === 'submit' ||
+        typeName === 'reset' || typeName === 'focus' || typeName === 'blur' ||
+        typeName === 'focusin' || typeName === 'focusout' || typeName === 'scroll' ||
+        typeName === 'pointerdown' || typeName === 'pointerup' || typeName === 'pointermove' ||
+        typeName === 'pointerover' || typeName === 'pointerout' || typeName === 'pointerenter' ||
+        typeName === 'pointerleave' || typeName === 'touchstart' || typeName === 'touchmove' ||
+        typeName === 'touchend' || typeName === 'touchcancel') {
+      event.composed = true;
+    }
     return dispatchEventObject(targetId, event, true);
   }
 
@@ -1945,7 +2213,9 @@
   function isFragment(value) {
     if (!value || typeof value !== 'object') return false;
     if (value.__fragment === true) return true;
-    return typeof value.__nodeId === 'number' && value.__nodeId >= 0 && nodeKindOf(value.__nodeId) === 11;
+    if (typeof value.__nodeId !== 'number' || value.__nodeId < 0) return false;
+    if (nodeKindOf(value.__nodeId) !== 11) return false;
+    return !isShadowRootId(value.__nodeId);
   }
 
   function detachWrapper(wrapper) {
@@ -1979,6 +2249,7 @@
           previousSibling: prev,
           nextSibling: next,
         });
+        scheduleSlotRefresh();
         return true;
       }
     }
@@ -2134,6 +2405,11 @@
           nextSibling: null,
         });
         if (wasConnected) connectSubtree(targetId);
+        else if (kind === 11 && isShadowRootId(targetId) &&
+                 ownerDocumentIdOf(targetId) === DOCUMENT_TARGET) {
+          upgradeSubtree(targetId);
+        }
+        scheduleSlotRefresh();
       } else if (kind === 3 || kind === 8) {
         const old = attrOrNull(__native.textContent(id)) || '';
         __native.setTextContent(id, text);
@@ -2188,7 +2464,11 @@
         } else if (kind === 1 && tagLowerOf(id) !== 'template' &&
                    ownerDocumentIdOf(id) === DOCUMENT_TARGET) {
           upgradeSubtree(id);
+        } else if (kind === 11 && isShadowRootId(id) &&
+                   ownerDocumentIdOf(id) === DOCUMENT_TARGET) {
+          upgradeSubtree(id);
         }
+        scheduleSlotRefresh();
       }
     },
     get parentNode() {
@@ -2352,6 +2632,7 @@
           previousSibling: prev,
           nextSibling: next,
         });
+        scheduleSlotRefresh();
         return child;
       }
       return null;
@@ -2470,14 +2751,16 @@
     },
     getRootNode(options) {
       const id = nodeIdOf(this);
-      if (typeof __native.treeRoot === 'function') {
-        const root = Number(__native.treeRoot(id));
-        if (root >= 0) return wrapNode(root);
+      let root = treeRootId(id);
+      if (options && typeof options === 'object' && options.composed) {
+        let guard = 0;
+        while (root >= 0 && isShadowRootId(root) && guard++ < 100) {
+          const host = shadowHostId(root);
+          if (host < 0) break;
+          root = treeRootId(host);
+        }
       }
-      let cur = this;
-      let guard = 0;
-      while (cur && cur.parentNode && guard++ < 200000) cur = cur.parentNode;
-      return cur;
+      return root >= 0 ? wrapNode(root) : this;
     },
     cloneNode(deep) {
       const id = nodeIdOf(this);
@@ -2631,6 +2914,7 @@
       const event = new MouseEvent('click', {
         bubbles: true,
         cancelable: true,
+        composed: true,
         clientX: 0,
         clientY: 0,
         button: 0,
@@ -2990,11 +3274,23 @@
   Object.defineProperties(HTMLSlotElement.prototype, {
     assignedNodes: {
       configurable: true, writable: true, enumerable: true,
-      value: function () { return []; },
+      value: function (options) {
+        const id = nodeIdOf(this);
+        const flatten = !!(options && typeof options === 'object' && options.flatten);
+        const out = [];
+        collectSlotAssignedIds(id, flatten, 0, out);
+        return out.map(wrapNode);
+      },
     },
     assignedElements: {
       configurable: true, writable: true, enumerable: true,
-      value: function () { return []; },
+      value: function (options) {
+        const id = nodeIdOf(this);
+        const flatten = !!(options && typeof options === 'object' && options.flatten);
+        const out = [];
+        collectSlotAssignedIds(id, flatten, 0, out);
+        return out.filter(function (nodeId) { return __native.isElement(nodeId); }).map(wrapNode);
+      },
     },
   });
   const SVG_TAG_PROTOTYPES = Object.create(null);
@@ -3045,13 +3341,48 @@
   }
 
   Object.defineProperties(Element.prototype, {
+    attachShadow: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (init) {
+        if (init === null || init === undefined || typeof init !== 'object') {
+          throw new TypeError("Failed to execute 'attachShadow' on 'Element': parameter 1 is not of type 'ShadowRootInit'.");
+        }
+        const mode = init.mode;
+        if (mode !== 'open' && mode !== 'closed') {
+          throw new TypeError("Failed to execute 'attachShadow' on 'Element': The provided value '" + String(mode) + "' is not a valid enum value of type ShadowRootMode.");
+        }
+        const id = nodeIdOf(this);
+        const rootId = typeof __native.attachShadow === 'function'
+          ? Number(__native.attachShadow(id, mode))
+          : -1;
+        if (rootId < 0) {
+          throw new DOMException("Failed to execute 'attachShadow' on 'Element': Shadow root cannot be created on this host.", 'NotSupportedError');
+        }
+        const root = wrapNode(rootId);
+        defineHidden(root, '__delegatesFocus', !!init.delegatesFocus, true);
+        defineHidden(root, '__slotAssignment', init.slotAssignment === 'manual' ? 'manual' : 'named', true);
+        defineHidden(root, '__clonable', !!init.clonable, true);
+        defineHidden(root, '__serializable', !!init.serializable, true);
+        scheduleSlotRefresh();
+        return root;
+      },
+    },
     shadowRoot: {
       configurable: true, enumerable: true,
-      get: function () { return null; },
+      get: function () {
+        const id = nodeIdOf(this);
+        if (typeof __native.shadowRoot !== 'function') return null;
+        const root = Number(__native.shadowRoot(id));
+        return root >= 0 ? wrapNode(root) : null;
+      },
     },
     assignedSlot: {
       configurable: true, enumerable: true,
-      get: function () { return null; },
+      get: function () {
+        const id = nodeIdOf(this);
+        const slot = assignedSlotId(id);
+        return slot >= 0 ? wrapNode(slot) : null;
+      },
     },
     offsetParent: {
       configurable: true, enumerable: true,
@@ -3297,6 +3628,14 @@
     throw new TypeError('Illegal constructor');
   }
   Text.prototype = Object.create(NODE_PROTO);
+  Object.defineProperty(Text.prototype, 'assignedSlot', {
+    configurable: true, enumerable: true,
+    get: function () {
+      const id = nodeIdOf(this);
+      const slot = assignedSlotId(id);
+      return slot >= 0 ? wrapNode(slot) : null;
+    },
+  });
   Object.defineProperty(Text.prototype, 'constructor', {
     value: Text, writable: true, enumerable: false, configurable: true,
   });
@@ -3457,6 +3796,62 @@
   DocumentFragment.prototype = Object.create(NODE_PROTO);
   Object.defineProperty(DocumentFragment.prototype, 'constructor', {
     value: DocumentFragment, writable: true, enumerable: false, configurable: true,
+  });
+
+  function ShadowRoot() {
+    throw new TypeError('Illegal constructor');
+  }
+  ShadowRoot.prototype = Object.create(DocumentFragment.prototype);
+  Object.defineProperty(ShadowRoot.prototype, 'constructor', {
+    value: ShadowRoot, writable: true, enumerable: false, configurable: true,
+  });
+  Object.defineProperties(ShadowRoot.prototype, {
+    host: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const id = nodeIdOf(this);
+        const host = typeof __native.shadowHost === 'function' ? Number(__native.shadowHost(id)) : -1;
+        return host >= 0 ? wrapNode(host) : null;
+      },
+    },
+    mode: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const id = nodeIdOf(this);
+        const mode = typeof __native.shadowRootMode === 'function' ? __native.shadowRootMode(id) : null;
+        return mode === null || mode === undefined ? 'open' : String(mode);
+      },
+    },
+    delegatesFocus: {
+      configurable: true, enumerable: true,
+      get: function () { return this.__delegatesFocus === true; },
+    },
+    slotAssignment: {
+      configurable: true, enumerable: true,
+      get: function () { return this.__slotAssignment || 'named'; },
+    },
+    clonable: {
+      configurable: true, enumerable: true,
+      get: function () { return this.__clonable === true; },
+    },
+    serializable: {
+      configurable: true, enumerable: true,
+      get: function () { return this.__serializable === true; },
+    },
+    activeElement: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const rootId = nodeIdOf(this);
+        if (typeof __native.activeElement !== 'function') return null;
+        const focused = Number(__native.activeElement());
+        if (focused < 0) return null;
+        return treeRootId(focused) === rootId ? wrapNode(focused) : null;
+      },
+    },
+    toString: {
+      configurable: true, writable: true, enumerable: false,
+      value: function () { return '[object ShadowRoot]'; },
+    },
   });
   Object.defineProperties(DocumentFragment.prototype, {
     getElementById: {
@@ -5894,8 +6289,18 @@
     },
     get activeElement() {
       if (nodeIdOf(this) !== DOCUMENT_TARGET) return null;
-      const found = __native.activeElement();
-      return found >= 0 ? wrapNode(found) : this.body;
+      const found = Number(__native.activeElement());
+      if (found < 0) return this.body;
+      let id = found;
+      let guard = 0;
+      while (guard++ < 100) {
+        const root = treeRootId(id);
+        if (!isShadowRootId(root)) break;
+        const host = shadowHostId(root);
+        if (host < 0) break;
+        id = host;
+      }
+      return wrapNode(id);
     },
     get location() {
       return nodeIdOf(this) === DOCUMENT_TARGET ? locationObj : null;
@@ -8674,6 +9079,7 @@
   windowObj.Text = Text;
   windowObj.Document = Document;
   windowObj.DocumentFragment = DocumentFragment;
+  windowObj.ShadowRoot = ShadowRoot;
   windowObj.Image = Image;
   for (let i = 0; i < HTML_TAG_CONSTRUCTORS.length; i++) {
     const ctor = HTML_TAG_CONSTRUCTORS[i][1];

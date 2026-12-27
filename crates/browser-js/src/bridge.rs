@@ -122,8 +122,54 @@ pub trait DomHostBridge {
         None
     }
 
+    /// Attaches a shadow root (`mode` is `"open"` or `"closed"`).
+    fn attach_shadow(&mut self, _host: NodeId, _mode: &str) -> Option<NodeId> {
+        None
+    }
+
+    /// Returns the open shadow root of `host` (closed roots are hidden from JS).
+    fn shadow_root(&mut self, _host: NodeId) -> Option<NodeId> {
+        None
+    }
+
+    /// Returns any attached shadow root of `host` (open or closed), for
+    /// internal tree maintenance such as purging wrappers.
+    fn shadow_root_of(&mut self, host: NodeId) -> Option<NodeId> {
+        self.shadow_root(host)
+    }
+
+    /// Returns the host element of a shadow root.
+    fn shadow_host(&mut self, _root: NodeId) -> Option<NodeId> {
+        None
+    }
+
+    /// Returns `"open"` or `"closed"` for a shadow root.
+    fn shadow_root_mode(&mut self, _root: NodeId) -> Option<String> {
+        None
+    }
+
+    /// Returns all shadow roots (open and closed) for slotchange bookkeeping.
+    fn shadow_roots(&mut self) -> Vec<NodeId> {
+        Vec::new()
+    }
+
+    /// Whether `node` is a shadow root.
+    fn is_shadow_root(&mut self, _node: NodeId) -> bool {
+        false
+    }
+
+    /// Light-tree nodes assigned to a `<slot>` element.
+    fn assigned_nodes(&mut self, _slot: NodeId) -> Vec<NodeId> {
+        Vec::new()
+    }
+
+    /// Slot element in the shadow tree of `node`'s host, if any.
+    fn assigned_slot(&mut self, _node: NodeId) -> Option<NodeId> {
+        None
+    }
+
     /// Returns the node kind code: 1 element, 3 text, 8 comment, 9 document,
-    /// 10 doctype, 11 document fragment.
+    /// 10 doctype, 11 document fragment / shadow root.
     fn node_kind(&mut self, node: NodeId) -> u8 {
         if node == self.document_node() {
             9

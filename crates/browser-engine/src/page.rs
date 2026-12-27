@@ -1056,13 +1056,18 @@ impl PageEngine {
 
     pub(crate) fn rebuild_styles(&mut self) {
         let media = self.media_context();
-        let sheets = browser_css::build_document_stylesheets_with_bases(
+        let mut sheets = browser_css::build_document_stylesheets_with_bases(
             &self.dom,
             &self.external_css,
             &self.blocker_css,
             &media,
             Some(self.base_url.as_str()),
         );
+        sheets.extend(browser_css::build_shadow_stylesheets(
+            &self.dom,
+            &media,
+            Some(self.base_url.as_str()),
+        ));
         let index = browser_css::StyleIndex::new(&sheets);
         // Any full style rebuild (navigation, resize, DOM mutation, snapshot
         // restore) invalidates cached container dimensions; rebuild_layout
@@ -1125,11 +1130,14 @@ impl PageEngine {
     }
 
     fn has_media_style_elements(&self) -> bool {
-        self.dom.descendants(NodeId::ROOT).into_iter().any(|node| {
-            self.dom
-                .tag_name(node)
-                .is_some_and(|tag| tag.eq_ignore_ascii_case("style"))
-                && self.dom.has_attribute(node, "media")
+        let roots = std::iter::once(NodeId::ROOT).chain(self.dom.shadow_roots());
+        roots.into_iter().any(|root| {
+            self.dom.descendants(root).into_iter().any(|node| {
+                self.dom
+                    .tag_name(node)
+                    .is_some_and(|tag| tag.eq_ignore_ascii_case("style"))
+                    && self.dom.has_attribute(node, "media")
+            })
         })
     }
 
@@ -1309,35 +1317,38 @@ impl PageEngine {
 
     fn collect_container_sizes(&self, layout: &LayoutTree) -> browser_css::ContainerSizeMap {
         let mut sizes = browser_css::ContainerSizeMap::default();
-        for node in self.dom.descendants(NodeId::ROOT) {
-            if !self.dom.is_element(node) {
-                continue;
-            }
-            let Some(style) = self.styles.get(node) else {
-                continue;
-            };
-            let container_type = style.container_type();
-            if container_type == browser_css::ContainerType::Normal {
-                continue;
-            }
-            let Some(rect) = layout.node_content_rect(node) else {
-                continue;
-            };
-            let width = if rect.width.is_finite() {
-                rect.width.max(0.0)
-            } else {
-                0.0
-            };
-            let height = if container_type == browser_css::ContainerType::Size {
-                Some(if rect.height.is_finite() {
-                    rect.height.max(0.0)
+        let roots = std::iter::once(NodeId::ROOT).chain(self.dom.shadow_roots());
+        for root in roots {
+            for node in self.dom.descendants(root) {
+                if !self.dom.is_element(node) {
+                    continue;
+                }
+                let Some(style) = self.styles.get(node) else {
+                    continue;
+                };
+                let container_type = style.container_type();
+                if container_type == browser_css::ContainerType::Normal {
+                    continue;
+                }
+                let Some(rect) = layout.node_content_rect(node) else {
+                    continue;
+                };
+                let width = if rect.width.is_finite() {
+                    rect.width.max(0.0)
                 } else {
                     0.0
-                })
-            } else {
-                None
-            };
-            sizes.insert(node, browser_css::ContainerSize { width, height });
+                };
+                let height = if container_type == browser_css::ContainerType::Size {
+                    Some(if rect.height.is_finite() {
+                        rect.height.max(0.0)
+                    } else {
+                        0.0
+                    })
+                } else {
+                    None
+                };
+                sizes.insert(node, browser_css::ContainerSize { width, height });
+            }
         }
         sizes
     }

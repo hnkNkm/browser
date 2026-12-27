@@ -1901,6 +1901,243 @@ document.getElementById('out').textContent = flags.join(',');
 }
 
 #[test]
+fn js_shadow_dom_css_slots_layout_and_slotchange() {
+    let html = r#"<!doctype html><title>ShadowSlots</title><style>
+html, body { margin: 0; }
+#host { display: block; color: rgb(10, 20, 30); }
+#host #light { color: rgb(200, 100, 0); }
+#host .inner { color: rgb(255, 0, 0); }
+</style><body>
+<div id="host" style="--accent: rgb(7, 8, 9)"><span id="light" slot="named">LIGHT</span><span id="plain">PLAIN</span><b id="unslotted" slot="missing">HIDDEN</b></div>
+<p id="out">pending</p><p id="slots">SLOTS:0</p>
+<script>
+const host = document.getElementById('host');
+const root = host.attachShadow({mode:'open'});
+root.innerHTML = '<style>:host { color: rgb(1, 2, 3); } .inner { color: rgb(0, 128, 0); } #inherit { color: inherit; } .accent { color: var(--accent); } ::slotted(#light) { color: rgb(0, 0, 255); font-weight: 700; } slot { display: contents; }</style><div id="inner" class="inner">INNER</div><div id="inherit">INHERIT</div><div id="accent" class="accent">ACCENT</div><slot id="named" name="named"><em id="fb">FALLBACK</em></slot><slot id="default"><i id="dfb">DEF-FB</i></slot>';
+const named = root.getElementById('named');
+const defslot = root.getElementById('default');
+const light = document.getElementById('light');
+const plain = document.getElementById('plain');
+const inner = root.getElementById('inner');
+const inherit = root.getElementById('inherit');
+const accent = root.getElementById('accent');
+const slotOut = document.getElementById('slots');
+let slotChanges = 0;
+function onSlot() { slotChanges++; slotOut.textContent = 'SLOTS:' + slotChanges; }
+named.addEventListener('slotchange', onSlot);
+defslot.addEventListener('slotchange', onSlot);
+const flags = [];
+flags.push(root instanceof ShadowRoot);
+flags.push(root instanceof DocumentFragment);
+flags.push(root.nodeType === 11);
+flags.push(root.mode === 'open');
+flags.push(root.host === host);
+flags.push(host.shadowRoot === root);
+flags.push(inner.getRootNode() === root);
+flags.push(inner.getRootNode({composed:true}) === document);
+flags.push(light.getRootNode() === document);
+flags.push(light.assignedSlot === named);
+flags.push(plain.assignedSlot === defslot);
+flags.push(named.assignedNodes().length === 1);
+flags.push(named.assignedNodes()[0] === light);
+flags.push(named.assignedElements().length === 1);
+flags.push(defslot.assignedElements()[0] === plain);
+flags.push(root.querySelector('.inner') === inner);
+flags.push(document.querySelector('.inner') === null);
+flags.push(root.querySelector('#light') === null);
+flags.push(inner.matches('.inner'));
+flags.push(!inner.matches('#host .inner'));
+flags.push(root.getElementById('inherit') === inherit);
+const closedHost = document.createElement('div');
+const closedRoot = closedHost.attachShadow({mode:'closed'});
+let imgThrew = false;
+try { document.createElement('img').attachShadow({mode:'open'}); } catch (e) { imgThrew = e.name === 'NotSupportedError'; }
+let twiceThrew = false;
+try { host.attachShadow({mode:'open'}); } catch (e) { twiceThrew = e.name === 'NotSupportedError'; }
+let badModeThrew = false;
+try { document.createElement('div').attachShadow({mode:'bogus'}); } catch (e) { badModeThrew = e.name === 'TypeError'; }
+flags.push(closedHost.shadowRoot === null);
+flags.push(closedRoot.mode === 'closed');
+flags.push(closedRoot.host === closedHost);
+flags.push(imgThrew);
+flags.push(twiceThrew);
+flags.push(badModeThrew);
+setTimeout(function () {
+  const cs = function (el) { return getComputedStyle(el); };
+  flags.push(cs(host).color === 'rgb(10, 20, 30)');
+  flags.push(cs(inner).color === 'rgb(0, 128, 0)');
+  flags.push(cs(light).color === 'rgb(200, 100, 0)');
+  flags.push(cs(light).fontWeight === '700');
+  flags.push(cs(inherit).color === 'rgb(10, 20, 30)');
+  flags.push(cs(accent).color === 'rgb(7, 8, 9)');
+  slotChanges = 0;
+  slotOut.textContent = 'SLOTS:0';
+  light.removeAttribute('slot');
+  const moved = light.assignedSlot === defslot && defslot.assignedNodes().length === 2;
+  light.remove();
+  plain.remove();
+  const namedFlat = named.assignedNodes({flatten:true});
+  const namedFlatEls = named.assignedElements({flatten:true});
+  const defFlat = defslot.assignedNodes({flatten:true});
+  const after = [
+    moved,
+    named.assignedNodes().length === 0,
+    namedFlat.length === 1 && namedFlat[0].id === 'fb',
+    namedFlatEls.length === 1 && namedFlatEls[0].id === 'fb',
+    defFlat.length === 1 && defFlat[0].id === 'dfb',
+    root.getElementById('fb') !== null
+  ];
+  document.getElementById('out').textContent =
+    'FLAGS:' + flags.map(function (v) { return v ? '1' : '0'; }).join('') +
+    '|AFTER:' + after.map(function (v) { return v ? '1' : '0'; }).join('');
+}, 20);
+</script></body>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = engine.navigate(server.url("/"), None);
+    let initial = layout_text(&engine);
+    assert!(
+        initial.contains("INNER INHERIT ACCENT LIGHT PLAIN"),
+        "{initial}"
+    );
+    assert!(!initial.contains("HIDDEN"), "{initial}");
+    assert!(!initial.contains("FALLBACK"), "{initial}");
+    let events = engine.tick(now_ms().saturating_add(200));
+    assert!(last_frame(&events).is_some(), "events: {events:?}");
+    let text = layout_text(&engine);
+    assert!(
+        text.contains(&format!("FLAGS:{}|AFTER:111111", "1".repeat(33))),
+        "layout: {text}"
+    );
+    assert!(text.contains("SLOTS:2"), "slotchange count: {text}");
+    assert!(
+        text.contains("INNER INHERIT ACCENT FALLBACK DEF-FB"),
+        "fallback layout: {text}"
+    );
+}
+
+#[test]
+fn js_shadow_dom_events_retargeting_and_custom_elements() {
+    let html = r#"<!doctype html><title>ShadowEvents</title><style>html,body{margin:0}</style><body>
+<x-shadow id="ce" data-x="1"><button id="lightbtn" slot="s">LIGHTBTN</button></x-shadow>
+<p id="out">pending</p>
+<script>
+window.__log = [];
+class XShadow extends HTMLElement {
+  static get observedAttributes() { return ['data-x']; }
+  constructor() {
+    super();
+    window.__log.push('ctor');
+    const root = this.attachShadow({mode:'open'});
+    root.innerHTML = '<button id="sb">SB</button><slot name="s"></slot><x-child id="child"></x-child>';
+  }
+  connectedCallback() { window.__log.push('connected'); }
+  disconnectedCallback() { window.__log.push('disconnected'); }
+  attributeChangedCallback(n, o, v) { window.__log.push('attr:' + n + ':' + o + ':' + v); }
+}
+class XChild extends HTMLElement {
+  connectedCallback() { window.__log.push('child-connected'); }
+  disconnectedCallback() { window.__log.push('child-disconnected'); }
+}
+customElements.define('x-shadow', XShadow);
+customElements.define('x-child', XChild);
+const ce = document.getElementById('ce');
+const root = ce.shadowRoot;
+const sb = root.getElementById('sb');
+const slot = root.querySelector('slot');
+const lightbtn = document.getElementById('lightbtn');
+const child = root.getElementById('child');
+const path = [];
+const ev = new CustomEvent('ping', {bubbles:true, composed:true, detail:7});
+sb.addEventListener('ping', function (e) { path.push('sb:' + (e.target === sb)); });
+root.addEventListener('ping', function (e) {
+  path.push('root:' + (e.target === sb) + ':' + (e.composedPath().indexOf(root) >= 0));
+});
+ce.addEventListener('ping', function (e) {
+  path.push('ce:' + (e.target === ce) + ':' + (e.composedPath().indexOf(root) >= 0));
+});
+document.addEventListener('ping', function (e) { path.push('doc:' + (e.target === ce)); });
+sb.dispatchEvent(ev);
+path.push('after:' + (ev.target === ce));
+let hostPong = false;
+let rootPong = false;
+ce.addEventListener('pong', function () { hostPong = true; });
+root.addEventListener('pong', function () { rootPong = true; });
+sb.dispatchEvent(new CustomEvent('pong', {bubbles:true}));
+path.push('pong:' + hostPong + ':' + rootPong);
+let clickLog = '';
+ce.addEventListener('click', function (e) { clickLog = 'ce:' + (e.target === ce); });
+document.addEventListener('click', function (e) { clickLog += '|doc:' + (e.target === ce); });
+sb.click();
+path.push('click:' + clickLog);
+const slotPath = [];
+slot.addEventListener('slotping', function (e) { slotPath.push('slot:' + (e.target === lightbtn)); });
+root.addEventListener('slotping', function (e) {
+  slotPath.push('root:' + (e.target === lightbtn) + ':' + (e.composedPath().indexOf(slot) >= 0));
+});
+ce.addEventListener('slotping', function (e) { slotPath.push('ce:' + (e.target === lightbtn)); });
+lightbtn.dispatchEvent(new CustomEvent('slotping', {bubbles:true, composed:true}));
+path.push('slotted:' + slotPath.join('+'));
+ce.remove();
+path.push('removed:' + ce.isConnected + ':' + child.isConnected + ':' + sb.isConnected);
+document.body.appendChild(ce);
+ce.setAttribute('data-x', '2');
+sb.focus();
+path.push('focus:' + (document.activeElement === ce) + ':' + (root.activeElement === sb));
+lightbtn.focus();
+path.push('focuslight:' + (document.activeElement === lightbtn) + ':' + (root.activeElement === null));
+const temp = document.createElement('div');
+const tr = temp.attachShadow({mode:'open'});
+tr.innerHTML = '<span>A</span>';
+tr.textContent = 'B';
+const html1 = tr.childNodes.length === 1 && tr.textContent === 'B' && tr.innerHTML === 'B';
+tr.innerHTML = '<b>C</b>';
+const html2 = tr.querySelector('b') !== null && tr.querySelector('b').textContent === 'C';
+path.push('html:' + html1 + ':' + html2);
+const ch = document.createElement('div');
+const cr = ch.attachShadow({mode:'closed'});
+cr.innerHTML = '<span id="cs">X</span>';
+document.body.appendChild(ch);
+const cs = cr.getElementById('cs');
+let closedSaw = false;
+let closedHidden = false;
+ch.addEventListener('cping', function (e) {
+  closedSaw = e.target === ch;
+  const cp = e.composedPath();
+  closedHidden = cp.indexOf(cs) < 0 && cp.indexOf(cr) < 0 && cp.indexOf(ch) >= 0;
+});
+cs.dispatchEvent(new CustomEvent('cping', {bubbles:true, composed:true}));
+path.push('closed:' + closedSaw + ':' + closedHidden);
+const ce2 = document.createElement('x-shadow');
+path.push('created:' + (ce2 instanceof XShadow) + ':' + (ce2.shadowRoot !== null) + ':' + ce2.isConnected);
+document.body.appendChild(ce2);
+path.push('ce2conn:' + ce2.isConnected);
+document.getElementById('out').textContent = path.join('|') + '|LOG:' + window.__log.join('+');
+</script></body>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = engine.navigate(server.url("/"), None);
+    let out_node = engine.dom().get_element_by_id("out").unwrap();
+    let text = engine.dom().text_content(out_node);
+    let expected = concat!(
+        "sb:true|root:true:true|ce:true:true|doc:true|after:true|",
+        "pong:false:true|click:ce:true|doc:true|",
+        "slotted:slot:true+root:true:true+ce:true|",
+        "removed:false:false:false|focus:true:true|focuslight:true:true|",
+        "html:true:true|closed:true:true|created:true:true:false|ce2conn:true|",
+        "LOG:ctor+attr:data-x:null:1+connected+child-connected+",
+        "disconnected+child-disconnected+connected+child-connected+",
+        "attr:data-x:1:2+ctor+connected+child-connected"
+    );
+    assert!(
+        text.contains(expected),
+        "out text: {text}\nexpected: {expected}"
+    );
+    let layout = layout_text(&engine);
+    assert!(layout.contains("LIGHTBTN"), "slotted light text: {layout}");
+}
+
+#[test]
 fn js_canvas_2d_compositing_dimensions_and_to_data_url() {
     let html = r#"<!doctype html><title>Canvas</title><style>
 html,body{margin:0}

@@ -31,15 +31,16 @@ pub use media::{
 pub use parser::{
     Declaration, FontFace, FontFaceSource, MAX_RULES, Origin, PropertyRegistration, PropertySyntax,
     StyleRule, StyleSheet, build_document_stylesheets, build_document_stylesheets_with_bases,
-    default_ua_css, eval_supports, is_supported_property, parse_declaration_list, parse_stylesheet,
-    parse_stylesheet_with_base,
+    build_shadow_stylesheets, default_ua_css, eval_supports, is_supported_property,
+    parse_declaration_list, parse_stylesheet, parse_stylesheet_with_base,
 };
 pub use selector::{
     AttrOp, AttrSelector, Combinator, ComplexSelector, CompoundSelector, Nth, PseudoClass,
     RelativeSelector, SelectorKey, SelectorList, Specificity, TypeSelector,
-    matches_complex_ignoring_pseudo_element, matches_compound, matches_selector,
-    matches_selector_list, parse_nth, parse_selector_list, query_selector, query_selector_all,
-    query_selector_all_in, query_selector_in,
+    matches_complex_ignoring_pseudo_element, matches_complex_scoped, matches_compound,
+    matches_selector, matches_selector_list, matches_selector_list_scoped, matches_selector_scoped,
+    parse_nth, parse_selector_list, query_selector, query_selector_all, query_selector_all_in,
+    query_selector_in,
 };
 pub use style::{
     AlignContent, AlignItems, AlignSelf, BackgroundImage, BackgroundPosition, BackgroundRepeat,

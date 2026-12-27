@@ -77,6 +77,8 @@ pub struct ComplexSelector {
     /// `combinators[i]` connects `compounds[i]` to `compounds[i + 1]`.
     pub combinators: Vec<Combinator>,
     pub pseudo_element: Option<PseudoElement>,
+    /// `::slotted(<selector-list>)` argument, when present.
+    pub slotted: Option<SelectorList>,
     pub specificity: Specificity,
 }
 
@@ -166,6 +168,8 @@ pub enum PseudoClass {
     Target,
     /// `:defined` (built-in elements and upgraded custom elements).
     Defined,
+    /// `:host` / `:host(<selector-list>)` (shadow host matching).
+    Host(Option<SelectorList>),
     Unknown(String),
 }
 
@@ -214,6 +218,9 @@ impl ComplexSelector {
     /// The bucket key for this selector: the strongest simple selector in the
     /// rightmost compound (id > class > tag > universal).
     pub fn rightmost_key(&self) -> SelectorKey {
+        if self.slotted.is_some() {
+            return SelectorKey::Universal;
+        }
         if let Some(compound) = self.compounds.last() {
             if let Some(id) = &compound.id {
                 return SelectorKey::Id(id.clone());
@@ -300,14 +307,25 @@ impl<'a> SelParser<'a> {
         let mut combinators = Vec::new();
         let mut specificities = Vec::new();
         let mut pseudo_element = None;
+        let mut slotted = None;
         loop {
             self.skip_ws();
-            let (compound, spec, pe) = self.parse_compound()?;
+            let (compound, spec, pe, sl) = self.parse_compound()?;
             compounds.push(compound);
             specificities.push(spec);
+            if sl.is_some() {
+                slotted = sl;
+            }
             if let Some(pe) = pe {
                 pseudo_element = Some(pe);
                 // Pseudo-elements may only appear at the end of a selector.
+                self.skip_ws();
+                if self.peek().is_some() {
+                    return None;
+                }
+                break;
+            }
+            if slotted.is_some() {
                 self.skip_ws();
                 if self.peek().is_some() {
                     return None;
@@ -343,21 +361,33 @@ impl<'a> SelParser<'a> {
         for s in specificities {
             specificity = specificity + s;
         }
-        if pseudo_element.is_some() {
+        if let Some(list) = &slotted {
+            specificity = specificity + list.max_specificity();
+        }
+        if pseudo_element.is_some() || slotted.is_some() {
             specificity.tag = specificity.tag.saturating_add(1);
         }
         Some(ComplexSelector {
             compounds,
             combinators,
             pseudo_element,
+            slotted,
             specificity,
         })
     }
 
-    fn parse_compound(&mut self) -> Option<(CompoundSelector, Specificity, Option<PseudoElement>)> {
+    fn parse_compound(
+        &mut self,
+    ) -> Option<(
+        CompoundSelector,
+        Specificity,
+        Option<PseudoElement>,
+        Option<SelectorList>,
+    )> {
         let mut compound = CompoundSelector::new();
         let mut spec = Specificity::ZERO;
         let mut pseudo_element = None;
+        let mut slotted = None;
 
         // Optional type selector or universal, or `*|`.
         match self.peek() {
@@ -408,10 +438,29 @@ impl<'a> SelParser<'a> {
                         self.bump();
                     }
                     if double {
-                        let name = self.take_ident()?;
+                        let (name, args) = match self.peek().cloned() {
+                            Some(Token::Ident(name)) => {
+                                self.bump();
+                                (name, None)
+                            }
+                            Some(Token::Function(name)) => {
+                                self.bump();
+                                (name, Some(self.take_function_args()?))
+                            }
+                            _ => return None,
+                        };
                         match name.to_ascii_lowercase().as_str() {
-                            "before" => pseudo_element = Some(PseudoElement::Before),
-                            "after" => pseudo_element = Some(PseudoElement::After),
+                            "before" if args.is_none() => {
+                                pseudo_element = Some(PseudoElement::Before)
+                            }
+                            "after" if args.is_none() => {
+                                pseudo_element = Some(PseudoElement::After)
+                            }
+                            "slotted" => {
+                                let args = args?;
+                                let list = parse_selector_list_tokens(&args).ok()?;
+                                slotted = Some(list);
+                            }
                             _ => return None,
                         }
                         any = true;
@@ -457,7 +506,7 @@ impl<'a> SelParser<'a> {
         if !any {
             return None;
         }
-        Some((compound, spec, pseudo_element))
+        Some((compound, spec, pseudo_element, slotted))
     }
 
     fn take_ident(&mut self) -> Option<String> {
@@ -521,6 +570,15 @@ impl<'a> SelParser<'a> {
                     .max()
                     .unwrap_or(Specificity::ZERO);
                 Some((PseudoClass::Has(list), spec))
+            }
+            "host" => {
+                let list = parse_selector_list_tokens(args).ok()?;
+                let spec = Specificity {
+                    id: 0,
+                    class: 1,
+                    tag: 0,
+                } + list.max_specificity();
+                Some((PseudoClass::Host(Some(list)), spec))
             }
             "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
                 // Strip an optional `of <selector>` (unsupported for matching; reject).
@@ -668,6 +726,7 @@ fn simple_pseudo_class(name: &str) -> Option<PseudoClass> {
         "empty" => PseudoClass::Empty,
         "target" => PseudoClass::Target,
         "defined" => PseudoClass::Defined,
+        "host" => PseudoClass::Host(None),
         _ => PseudoClass::Unknown(lower),
     })
 }
@@ -681,6 +740,17 @@ fn pseudo_specificity(pc: &PseudoClass) -> Specificity {
             .map(|relative| relative.selector.specificity)
             .max()
             .unwrap_or(Specificity::ZERO),
+        PseudoClass::Host(list) => {
+            let base = Specificity {
+                id: 0,
+                class: 1,
+                tag: 0,
+            };
+            match list {
+                Some(list) => base + list.max_specificity(),
+                None => base,
+            }
+        }
         PseudoClass::Unknown(_) => Specificity::ZERO,
         _ => Specificity {
             id: 0,
@@ -735,6 +805,7 @@ fn pseudo_uses_has(pc: &PseudoClass) -> bool {
         PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
             selector_list_uses_has(list)
         }
+        PseudoClass::Host(Some(list)) => selector_list_uses_has(list),
         _ => false,
     }
 }
@@ -743,6 +814,7 @@ pub(crate) fn complex_selector_uses_has(sel: &ComplexSelector) -> bool {
     sel.compounds
         .iter()
         .any(|compound| compound.pseudos.iter().any(pseudo_uses_has))
+        || sel.slotted.as_ref().is_some_and(selector_list_uses_has)
 }
 
 /// Whether any selector in `list` contains `:has()`.
@@ -759,6 +831,7 @@ fn pseudo_uses_hover(pc: &PseudoClass) -> bool {
         PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
             selector_list_uses_hover(list)
         }
+        PseudoClass::Host(Some(list)) => selector_list_uses_hover(list),
         _ => false,
     }
 }
@@ -767,6 +840,7 @@ pub(crate) fn complex_selector_uses_hover(sel: &ComplexSelector) -> bool {
     sel.compounds
         .iter()
         .any(|compound| compound.pseudos.iter().any(pseudo_uses_hover))
+        || sel.slotted.as_ref().is_some_and(selector_list_uses_hover)
 }
 
 /// Whether any selector in `list` contains `:hover`.
@@ -912,14 +986,21 @@ fn parse_signed_int(s: &str) -> Option<(i32, usize)> {
 /// caches repeated `:has()` evaluations for the same subject/selector pair.
 pub(crate) struct MatchState {
     has_budget: u32,
-    has_cache: FxHashMap<(NodeId, usize), bool>,
+    has_cache: FxHashMap<(NodeId, usize, Option<NodeId>), bool>,
+    /// Shadow root scope (`None` = document/light tree).
+    pub(crate) scope: Option<NodeId>,
 }
 
 impl MatchState {
     pub(crate) fn new() -> Self {
+        Self::with_scope(None)
+    }
+
+    pub(crate) fn with_scope(scope: Option<NodeId>) -> Self {
         Self {
             has_budget: 250_000,
             has_cache: FxHashMap::default(),
+            scope,
         }
     }
 }
@@ -934,7 +1015,17 @@ fn consume_has_budget(state: &mut MatchState) -> bool {
 
 /// Check whether any selector in `list` matches `node`.
 pub fn matches_selector_list(dom: &DomTree, node: NodeId, list: &SelectorList) -> bool {
-    let mut state = MatchState::new();
+    matches_selector_list_scoped(dom, node, list, None)
+}
+
+/// Check whether any selector in `list` matches `node` in a shadow scope.
+pub fn matches_selector_list_scoped(
+    dom: &DomTree,
+    node: NodeId,
+    list: &SelectorList,
+    scope: Option<NodeId>,
+) -> bool {
+    let mut state = MatchState::with_scope(scope);
     matches_selector_list_state(dom, node, list, &mut state)
 }
 
@@ -952,8 +1043,81 @@ pub(crate) fn matches_selector_list_state(
 /// Match a single complex selector against an element (pseudo-elements never
 /// match the element itself).
 pub fn matches_complex(dom: &DomTree, node: NodeId, sel: &ComplexSelector) -> bool {
-    let mut state = MatchState::new();
+    matches_complex_scoped(dom, node, sel, None)
+}
+
+/// Match a complex selector in an explicit shadow scope.
+pub fn matches_complex_scoped(
+    dom: &DomTree,
+    node: NodeId,
+    sel: &ComplexSelector,
+    scope: Option<NodeId>,
+) -> bool {
+    let mut state = MatchState::with_scope(scope);
     matches_complex_state(dom, node, sel, &mut state)
+}
+
+fn compound_uses_host(compound: &CompoundSelector) -> bool {
+    compound.pseudos.iter().any(pseudo_uses_host)
+}
+
+fn pseudo_uses_host(pc: &PseudoClass) -> bool {
+    match pc {
+        PseudoClass::Host(_) => true,
+        PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
+            selector_list_uses_host(list)
+        }
+        PseudoClass::Has(list) => list
+            .iter()
+            .any(|relative| complex_selector_uses_host(&relative.selector)),
+        _ => false,
+    }
+}
+
+fn selector_list_uses_host(list: &SelectorList) -> bool {
+    list.selectors.iter().any(complex_selector_uses_host)
+}
+
+fn complex_selector_uses_host(sel: &ComplexSelector) -> bool {
+    sel.compounds.iter().any(compound_uses_host)
+        || sel.slotted.as_ref().is_some_and(selector_list_uses_host)
+}
+
+fn candidate_in_scope(
+    dom: &DomTree,
+    node: NodeId,
+    sel: &ComplexSelector,
+    scope: Option<NodeId>,
+) -> bool {
+    match scope {
+        None => !dom.is_in_shadow_tree(node),
+        Some(root) => {
+            if dom.tree_root(node) == Some(root) {
+                return true;
+            }
+            dom.shadow_host(root) == Some(node) && complex_selector_uses_host(sel)
+        }
+    }
+}
+
+fn parent_for_selector(
+    dom: &DomTree,
+    node: NodeId,
+    sel: &ComplexSelector,
+    next_idx: usize,
+    state: &MatchState,
+) -> Option<NodeId> {
+    let parent = dom.parent(node)?;
+    if dom.is_element(parent) {
+        return Some(parent);
+    }
+    if dom.is_shadow_root(parent)
+        && state.scope == Some(parent)
+        && sel.compounds.get(next_idx).is_some_and(compound_uses_host)
+    {
+        return dom.shadow_host(parent);
+    }
+    None
 }
 
 pub(crate) fn matches_complex_state(
@@ -965,10 +1129,57 @@ pub(crate) fn matches_complex_state(
     if sel.pseudo_element.is_some() || sel.compounds.is_empty() {
         return false;
     }
+    if sel.slotted.is_some() {
+        return matches_complex_slotted_state(dom, node, sel, state);
+    }
     if !dom.is_element(node) {
         return false;
     }
+    if !candidate_in_scope(dom, node, sel, state.scope) {
+        return false;
+    }
     match_from_state(dom, node, sel, sel.compounds.len() - 1, state)
+}
+
+/// Match a `::slotted(<selector-list>)` rule against a light node assigned to
+/// a slot inside `state.scope`'s shadow tree.
+pub(crate) fn matches_complex_slotted_state(
+    dom: &DomTree,
+    node: NodeId,
+    sel: &ComplexSelector,
+    state: &mut MatchState,
+) -> bool {
+    let Some(inner) = &sel.slotted else {
+        return false;
+    };
+    let Some(root) = state.scope else {
+        return false;
+    };
+    if !dom.is_element(node) {
+        return false;
+    }
+    let Some(slot) = dom.assigned_slot(node) else {
+        return false;
+    };
+    if dom.tree_root(slot) != Some(root) {
+        return false;
+    }
+    if let Some(compound) = sel.compounds.last() {
+        let has_constraints = compound.type_selector.is_some()
+            || compound.id.is_some()
+            || !compound.classes.is_empty()
+            || !compound.attrs.is_empty()
+            || !compound.pseudos.is_empty();
+        if has_constraints {
+            let mut slot_state = MatchState::with_scope(Some(root));
+            if !matches_compound_state(dom, slot, compound, &mut slot_state) {
+                return false;
+            }
+        }
+    }
+    let outer_scope = dom.tree_root(node).filter(|r| dom.is_shadow_root(*r));
+    let mut inner_state = MatchState::with_scope(outer_scope);
+    matches_selector_list_state(dom, node, inner, &mut inner_state)
 }
 
 /// Match a complex selector's element part, ignoring any trailing
@@ -988,7 +1199,11 @@ pub(crate) fn matches_complex_ignoring_pseudo_element_state(
     sel: &ComplexSelector,
     state: &mut MatchState,
 ) -> bool {
-    if sel.compounds.is_empty() || !dom.is_element(node) {
+    if sel.compounds.is_empty()
+        || sel.slotted.is_some()
+        || !dom.is_element(node)
+        || !candidate_in_scope(dom, node, sel, state.scope)
+    {
         return false;
     }
     match_from_state(dom, node, sel, sel.compounds.len() - 1, state)
@@ -1009,17 +1224,17 @@ fn match_from_state(
     }
     let comb = sel.combinators[idx - 1];
     match comb {
-        Combinator::Child => match dom.parent(node) {
+        Combinator::Child => match parent_for_selector(dom, node, sel, idx - 1, state) {
             Some(p) if dom.is_element(p) => match_from_state(dom, p, sel, idx - 1, state),
             _ => false,
         },
         Combinator::Descendant => {
-            let mut cur = dom.parent(node);
+            let mut cur = parent_for_selector(dom, node, sel, idx - 1, state);
             while let Some(p) = cur {
                 if dom.is_element(p) && match_from_state(dom, p, sel, idx - 1, state) {
                     return true;
                 }
-                cur = dom.parent(p);
+                cur = parent_for_selector(dom, p, sel, idx - 1, state);
             }
             false
         }
@@ -1493,7 +1708,7 @@ fn matches_pseudo_state(
         }
         PseudoClass::Has(list) => {
             for relative in list {
-                let key = (node, std::ptr::from_ref(relative) as usize);
+                let key = (node, std::ptr::from_ref(relative) as usize, state.scope);
                 if let Some(&matched) = state.has_cache.get(&key) {
                     if matched {
                         return true;
@@ -1555,16 +1770,42 @@ fn matches_pseudo_state(
         }
         PseudoClass::Target => false,
         PseudoClass::Defined => dom.is_defined(node),
+        PseudoClass::Host(inner) => {
+            let Some(root) = state.scope else {
+                return false;
+            };
+            if dom.shadow_host(root) != Some(node) {
+                return false;
+            }
+            match inner {
+                None => true,
+                Some(list) => {
+                    let outer_scope = dom.tree_root(node).filter(|r| dom.is_shadow_root(*r));
+                    let mut outer_state = MatchState::with_scope(outer_scope);
+                    matches_selector_list_state(dom, node, list, &mut outer_state)
+                }
+            }
+        }
         PseudoClass::Unknown(_) => false,
     }
 }
 
 /// Returns whether `node` matches a CSS selector string.
 pub fn matches_selector(dom: &DomTree, node: NodeId, selector: &str) -> bool {
+    matches_selector_scoped(dom, node, selector, None)
+}
+
+/// Match a selector string against `node` in an explicit shadow scope.
+pub fn matches_selector_scoped(
+    dom: &DomTree,
+    node: NodeId,
+    selector: &str,
+    scope: Option<NodeId>,
+) -> bool {
     let Ok(list) = parse_selector_list(selector) else {
         return false;
     };
-    matches_selector_list(dom, node, &list)
+    matches_selector_list_scoped(dom, node, &list, scope)
 }
 
 /// Find the first element matching `selector` in document order.
@@ -1577,7 +1818,8 @@ pub fn query_selector_in(dom: &DomTree, root: NodeId, selector: &str) -> Option<
     let Ok(list) = parse_selector_list(selector) else {
         return None;
     };
-    let mut state = MatchState::new();
+    let scope = dom.tree_root(root).filter(|r| dom.is_shadow_root(*r));
+    let mut state = MatchState::with_scope(scope);
     dom.descendants(root).into_iter().find(|&node| {
         dom.is_element(node) && matches_selector_list_state(dom, node, &list, &mut state)
     })
@@ -1593,7 +1835,8 @@ pub fn query_selector_all_in(dom: &DomTree, root: NodeId, selector: &str) -> Vec
     let Ok(list) = parse_selector_list(selector) else {
         return Vec::new();
     };
-    let mut state = MatchState::new();
+    let scope = dom.tree_root(root).filter(|r| dom.is_shadow_root(*r));
+    let mut state = MatchState::with_scope(scope);
     let mut out = Vec::new();
     for node in dom.descendants(root) {
         if dom.is_element(node) && matches_selector_list_state(dom, node, &list, &mut state) {

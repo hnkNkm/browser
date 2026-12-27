@@ -621,6 +621,117 @@ fn malformed_selectors_are_lenient() {
 }
 
 #[test]
+fn shadow_host_slotted_and_scope_isolation_selectors() {
+    use browser_dom::ShadowRootMode;
+    let mut dom = DomTree::new();
+    let host = dom.create_element("div");
+    dom.set_attribute(host, "class", "host");
+    dom.append_child(NodeId::ROOT, host);
+    let light = dom.create_element("span");
+    dom.set_attribute(light, "class", "light");
+    dom.set_attribute(light, "slot", "s");
+    dom.append_child(host, light);
+    let root = dom.attach_shadow(host, ShadowRootMode::Open).unwrap();
+    let slot = dom.create_element("slot");
+    dom.set_attribute(slot, "name", "s");
+    dom.append_child(root, slot);
+    let inner = dom.create_element("div");
+    dom.set_attribute(inner, "class", "inner");
+    dom.append_child(root, inner);
+    let deep = dom.create_element("span");
+    dom.set_attribute(deep, "class", "deep");
+    dom.append_child(inner, deep);
+
+    // Shadow scope normal selectors match shadow tree only.
+    assert!(matches_selector_scoped(&dom, inner, ".inner", Some(root)));
+    assert!(!matches_selector_scoped(&dom, inner, ".inner", None));
+    assert!(!matches_selector(&dom, inner, ".inner"));
+    assert!(matches_selector_scoped(
+        &dom,
+        deep,
+        ".inner .deep",
+        Some(root)
+    ));
+    assert!(!matches_selector_scoped(
+        &dom,
+        deep,
+        ".host .deep",
+        Some(root)
+    ));
+
+    // :host matches the shadow host; outer document scope cannot use :host.
+    assert!(matches_selector_scoped(&dom, host, ":host", Some(root)));
+    assert!(matches_selector_scoped(
+        &dom,
+        host,
+        ":host(.host)",
+        Some(root)
+    ));
+    assert!(!matches_selector_scoped(
+        &dom,
+        host,
+        ":host(.missing)",
+        Some(root)
+    ));
+    assert!(!matches_selector(&dom, host, ":host"));
+    assert!(matches_selector_scoped(
+        &dom,
+        deep,
+        ":host .deep",
+        Some(root)
+    ));
+    assert!(matches_selector_scoped(
+        &dom,
+        inner,
+        ":host > .inner",
+        Some(root)
+    ));
+    assert!(!matches_selector_scoped(&dom, host, ".inner", Some(root)));
+
+    // ::slotted matches assigned light nodes only in the owning shadow scope.
+    assert!(matches_selector_scoped(
+        &dom,
+        light,
+        "::slotted(.light)",
+        Some(root)
+    ));
+    assert!(matches_selector_scoped(
+        &dom,
+        light,
+        "::slotted(span)",
+        Some(root)
+    ));
+    assert!(matches_selector_scoped(
+        &dom,
+        light,
+        "slot::slotted(.light)",
+        Some(root)
+    ));
+    assert!(!matches_selector_scoped(
+        &dom,
+        light,
+        "::slotted(.missing)",
+        Some(root)
+    ));
+    assert!(!matches_selector_scoped(&dom, light, ".light", Some(root)));
+    assert!(!matches_selector_scoped(
+        &dom,
+        light,
+        "::slotted(.light)",
+        None
+    ));
+
+    // Scoped queries.
+    assert_eq!(query_selector_in(&dom, root, ".inner"), Some(inner));
+    assert_eq!(query_selector_in(&dom, root, ".deep"), Some(deep));
+    assert_eq!(query_selector_in(&dom, root, ".light"), None);
+    assert_eq!(query_selector(&dom, ".inner"), None);
+    assert_eq!(query_selector(&dom, ".host"), Some(host));
+    assert_eq!(query_selector_in(&dom, host, ".inner"), None);
+    assert_eq!(query_selector_all_in(&dom, root, ".inner, .deep").len(), 2);
+}
+
+#[test]
 fn defined_pseudo_class_and_scoped_queries() {
     let mut dom = DomTree::new();
     let div = dom.create_element("div");

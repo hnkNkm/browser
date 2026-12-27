@@ -232,7 +232,7 @@ impl DomTree {
                             out.push_str(text);
                             out.push_str("-->");
                         }
-                        NodeData::DocumentFragment => {
+                        NodeData::DocumentFragment | NodeData::ShadowRoot(_) => {
                             let mut children = self.child_ids(id);
                             children.reverse();
                             for child in children {
@@ -305,7 +305,9 @@ impl DomTree {
                         continue;
                     };
                     match &node.data {
-                        NodeData::Document { .. } | NodeData::DocumentFragment => {
+                        NodeData::Document { .. }
+                        | NodeData::DocumentFragment
+                        | NodeData::ShadowRoot(_) => {
                             let mut children = self.child_ids(id);
                             children.reverse();
                             for child in children {
@@ -412,6 +414,14 @@ impl DomTree {
                 NodeData::DocumentFragment => {
                     out.push_str("#document-fragment");
                 }
+                NodeData::ShadowRoot(data) => {
+                    out.push_str("#shadow-root (");
+                    out.push_str(match data.mode {
+                        crate::ShadowRootMode::Open => "open",
+                        crate::ShadowRootMode::Closed => "closed",
+                    });
+                    out.push(')');
+                }
                 NodeData::Element(el) => {
                     out.push('<');
                     out.push_str(self.resolve(el.tag));
@@ -443,6 +453,13 @@ impl DomTree {
                     el.template_contents
                         .map(|fragment| self.child_ids(fragment))
                         .unwrap_or_default()
+                }
+                NodeData::Element(el) => {
+                    let mut out = self.child_ids(id);
+                    if let Some(root) = el.shadow_root {
+                        out.push(root);
+                    }
+                    out
                 }
                 _ => self.child_ids(id),
             };

@@ -1509,6 +1509,53 @@ fn register_native<'js>(
     })?;
     native.set("templateContent", f)?;
 
+    let f = Function::new(ctx.clone(), |host: u32, mode: String| -> i32 {
+        host_or(-1, |h| {
+            id_or_none_opt(h.attach_shadow(node_id(host), &mode))
+        })
+    })?;
+    native.set("attachShadow", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> i32 {
+        host_or(-1, |h| id_or_none_opt(h.shadow_root(node_id(node))))
+    })?;
+    native.set("shadowRoot", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> i32 {
+        host_or(-1, |h| id_or_none_opt(h.shadow_root_of(node_id(node))))
+    })?;
+    native.set("shadowRootOf", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> i32 {
+        host_or(-1, |h| id_or_none_opt(h.shadow_host(node_id(node))))
+    })?;
+    native.set("shadowHost", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> Option<String> {
+        host_or(None, |h| h.shadow_root_mode(node_id(node)))
+    })?;
+    native.set("shadowRootMode", f)?;
+
+    let f = Function::new(ctx.clone(), || -> Vec<u32> {
+        host_or(Vec::new(), |h| ids(h.shadow_roots()))
+    })?;
+    native.set("shadowRoots", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> bool {
+        host_or(false, |h| h.is_shadow_root(node_id(node)))
+    })?;
+    native.set("isShadowRoot", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> Vec<u32> {
+        host_or(Vec::new(), |h| ids(h.assigned_nodes(node_id(node))))
+    })?;
+    native.set("assignedNodes", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> i32 {
+        host_or(-1, |h| id_or_none_opt(h.assigned_slot(node_id(node))))
+    })?;
+    native.set("assignedSlot", f)?;
+
     let f = Function::new(ctx.clone(), |node: u32| -> bool {
         host_or(false, |h| h.is_defined(node_id(node)))
     })?;

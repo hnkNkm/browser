@@ -539,3 +539,107 @@ fn template_contents_fragments_owner_defined_and_compare() {
     assert!(dom.node(content2).is_none());
     assert!(dom.node(span).is_none());
 }
+
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+fn shadow_roots_flat_tree_slots_and_destruction() {
+    use crate::ShadowRootMode;
+    let mut dom = DomTree::new();
+    let host = dom.create_element("div");
+    dom.append_child(NodeId::ROOT, host);
+    let root = dom
+        .attach_shadow(host, ShadowRootMode::Open)
+        .expect("shadow root");
+    assert_eq!(dom.shadow_root(host), Some(root));
+    assert_eq!(dom.shadow_host(root), Some(host));
+    assert_eq!(dom.shadow_root_mode(root), Some(ShadowRootMode::Open));
+    assert!(dom.attach_shadow(host, ShadowRootMode::Closed).is_none());
+    let img = dom.create_element("img");
+    assert!(dom.attach_shadow(img, ShadowRootMode::Open).is_none());
+    assert!(dom.is_shadow_root(root));
+    assert!(dom.is_connected(root));
+    assert_eq!(dom.tree_root(root), Some(root));
+    assert_eq!(dom.owner_document_of(root), Some(NodeId::ROOT));
+    assert!(dom.to_html().contains("<div></div>"));
+
+    let slot = dom.create_element("slot");
+    dom.append_child(root, slot);
+    let fallback = dom.create_element("em");
+    dom.append_child(slot, fallback);
+    assert!(dom.is_connected(slot));
+    assert_eq!(dom.tree_root(slot), Some(root));
+    assert_eq!(dom.flat_child_ids(host), vec![slot]);
+    assert_eq!(dom.flat_child_ids(slot), vec![fallback]);
+
+    let light_a = dom.create_element("span");
+    dom.set_attribute(light_a, "slot", "title");
+    let light_b = dom.create_element("b");
+    dom.set_attribute(light_b, "slot", "body");
+    let light_c = dom.create_text("default text");
+    dom.append_child(host, light_a);
+    dom.append_child(host, light_b);
+    dom.append_child(host, light_c);
+    let slot_title = dom.create_element("slot");
+    dom.set_attribute(slot_title, "name", "title");
+    let slot_body = dom.create_element("slot");
+    dom.set_attribute(slot_body, "name", "body");
+    let slot_default = dom.create_element("slot");
+    dom.append_child(root, slot_title);
+    dom.append_child(root, slot_body);
+    dom.append_child(root, slot_default);
+    assert_eq!(dom.assigned_nodes(slot_title), vec![light_a]);
+    assert_eq!(dom.assigned_nodes(slot_body), vec![light_b]);
+    assert!(dom.assigned_nodes(slot_default).is_empty());
+    assert_eq!(dom.assigned_nodes(slot), vec![light_c]);
+    assert_eq!(dom.assigned_slot(light_a), Some(slot_title));
+    assert_eq!(dom.assigned_slot(light_b), Some(slot_body));
+    assert_eq!(dom.assigned_slot(light_c), Some(slot));
+    assert_eq!(dom.flat_child_ids(slot_title), vec![light_a]);
+    assert_eq!(dom.flat_child_ids(slot), vec![light_c]);
+    assert!(dom.flat_child_ids(slot_default).is_empty());
+
+    // Duplicate named slots: only the first receives assignment.
+    let slot_title2 = dom.create_element("slot");
+    dom.set_attribute(slot_title2, "name", "title");
+    let fallback2 = dom.create_element("i");
+    dom.append_child(slot_title2, fallback2);
+    dom.append_child(root, slot_title2);
+    assert!(dom.assigned_nodes(slot_title2).is_empty());
+    assert_eq!(dom.flat_child_ids(slot_title2), vec![fallback2]);
+
+    // Changing slot attribute updates assignment dynamically.
+    dom.set_attribute(light_a, "slot", "body");
+    assert!(dom.assigned_nodes(slot_title).is_empty());
+    assert_eq!(dom.assigned_nodes(slot_body), vec![light_a, light_b]);
+
+    // Shadow IDs are scoped, not in the main document index.
+    dom.set_attribute(slot_title, "id", "dup");
+    let light_dup = dom.create_element("span");
+    dom.set_attribute(light_dup, "id", "dup");
+    dom.append_child(NodeId::ROOT, light_dup);
+    assert_eq!(dom.get_element_by_id("dup"), Some(light_dup));
+    assert_eq!(dom.get_element_by_id_in(root, "dup"), Some(slot_title));
+
+    // Shadow subtree is serialized by innerHTML/dump and reclaimed on destroy.
+    assert!(
+        dom.inner_html(root)
+            .unwrap()
+            .contains("<slot name=\"title\">")
+    );
+    let dump = dom.dump_indented(1000);
+    assert!(dump.contains("#shadow-root (open)"));
+    let count_before = dom.len();
+    dom.destroy_subtree(host);
+    assert!(dom.node(host).is_none());
+    assert!(dom.node(root).is_none());
+    assert!(dom.node(slot_title2).is_none());
+    assert!(dom.node(light_a).is_none() || dom.parent(light_a).is_none());
+    assert!(dom.len() >= count_before);
+
+    // Closed mode is retained internally.
+    let host2 = dom.create_element("span");
+    dom.append_child(NodeId::ROOT, host2);
+    let closed = dom.attach_shadow(host2, ShadowRootMode::Closed).unwrap();
+    assert_eq!(dom.shadow_root_mode(closed), Some(ShadowRootMode::Closed));
+    assert!(dom.shadow_root(host2).is_some());
+}

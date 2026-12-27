@@ -246,6 +246,8 @@ pub struct ElementData {
     pub form_state: Option<Box<FormControlState>>,
     /// Template contents fragment for HTML `<template>` elements.
     pub template_contents: Option<NodeId>,
+    /// Attached shadow root, if any.
+    pub shadow_root: Option<NodeId>,
 }
 
 impl ElementData {
@@ -259,6 +261,25 @@ impl ElementData {
             .find(|a| a.name == STYLE_ATOM)
             .map(|a| a.value.as_str())
     }
+}
+
+/// Shadow root mode (`attachShadow({ mode })`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ShadowRootMode {
+    /// `mode: "open"` — `Element.shadowRoot` exposes the root.
+    #[default]
+    Open,
+    /// `mode: "closed"` — `Element.shadowRoot` is `null`.
+    Closed,
+}
+
+/// Shadow root payload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShadowRootData {
+    /// Host element this shadow root is attached to.
+    pub host: NodeId,
+    /// Open or closed visibility mode.
+    pub mode: ShadowRootMode,
 }
 
 /// Node payload.
@@ -282,6 +303,8 @@ pub enum NodeData {
     Comment(String),
     /// Document fragment (template contents, `createDocumentFragment`, ...).
     DocumentFragment,
+    /// Shadow root attached to an element.
+    ShadowRoot(ShadowRootData),
 }
 
 /// Arena node.
@@ -353,6 +376,7 @@ pub(crate) fn form_state_bytes(state: &FormControlState) -> usize {
 pub(crate) fn node_payload_bytes(node: &Node) -> usize {
     match &node.data {
         NodeData::Document { .. } | NodeData::DocumentFragment => 0,
+        NodeData::ShadowRoot(_) => std::mem::size_of::<ShadowRootData>(),
         NodeData::Doctype { name } => string_bytes(name),
         NodeData::Text(t) | NodeData::Comment(t) => string_bytes(t),
         NodeData::Element(el) => {

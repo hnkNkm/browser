@@ -65,6 +65,76 @@ fn approx(a: f32, b: f32) {
 }
 
 #[test]
+fn shadow_host_slotted_cascade_inheritance_and_scope_isolation() {
+    use browser_dom::ShadowRootMode;
+    let (mut dom, _html, body) = make_dom();
+    let host = add(
+        &mut dom,
+        body,
+        "div",
+        &[("class", "host"), ("style", "--accent: rgb(10, 20, 30)")],
+    );
+    let light = add(&mut dom, host, "span", &[("class", "light"), ("slot", "s")]);
+    let plain = add(&mut dom, host, "span", &[("class", "plain")]);
+    let custom_light = add(&mut dom, host, "span", &[("class", "custom")]);
+    let root = dom.attach_shadow(host, ShadowRootMode::Open).unwrap();
+    let slot = add(&mut dom, root, "slot", &[("name", "s")]);
+    let _fallback = add(&mut dom, slot, "em", &[]);
+    let default_slot = add(&mut dom, root, "slot", &[]);
+    let _ = default_slot;
+    let inner = add(&mut dom, root, "div", &[("class", "inner")]);
+    let inherit = add(&mut dom, root, "div", &[("class", "inherit")]);
+    let custom_shadow = add(&mut dom, root, "div", &[("class", "custom-shadow")]);
+
+    let media = MediaContext::default();
+    let doc_sheet = parse_stylesheet(
+        "host { color: rgb(100, 0, 0); } .host { color: rgb(110, 0, 0); } .light { color: rgb(200, 100, 0); } .inner { color: rgb(255, 0, 255); }",
+        Origin::Author,
+    );
+    let mut shadow_sheet = parse_stylesheet(
+        ":host { color: rgb(0, 100, 0); } :host(.host) { background-color: rgb(1, 2, 3); } .inner { color: rgb(0, 128, 0); } ::slotted(.light) { font-weight: 700; color: rgb(0, 0, 255); } ::slotted(.custom) { color: var(--accent); } slot { color: rgb(4, 5, 6); } .inherit { color: inherit; } .custom-shadow { color: var(--accent); }",
+        Origin::Author,
+    );
+    shadow_sheet.scope = Some(root);
+    let mut sheets = vec![doc_sheet];
+    sheets.extend(build_shadow_stylesheets(&dom, &media, None));
+    sheets.push(shadow_sheet);
+    let styles = compute_styles(&dom, &sheets, &media);
+
+    let host_style = styles.get(host).unwrap();
+    // Outer document normal rules win over shadow :host normal rules in the tree-context cascade.
+    assert_eq!(host_style.color(), Color::rgb(110, 0, 0));
+    assert_eq!(host_style.background_color(), Color::rgb(1, 2, 3));
+
+    // Shadow child uses shadow styles only; document .inner cannot cross into shadow tree.
+    let inner_style = styles.get(inner).unwrap();
+    assert_eq!(inner_style.color(), Color::rgb(0, 128, 0));
+    // Inheritance follows flat tree (host -> shadow child).
+    assert_eq!(styles.get(inherit).unwrap().color(), host_style.color());
+    assert_eq!(
+        styles.get(custom_shadow).unwrap().color(),
+        Color::rgb(10, 20, 30)
+    );
+
+    // Slotted light node gets outer document rules + shadow ::slotted rules;
+    // outer normal rule wins color, shadow rule supplies font weight.
+    let light_style = styles.get(light).unwrap();
+    assert_eq!(light_style.color(), Color::rgb(200, 100, 0));
+    assert_eq!(light_style.font_weight(), 700);
+    let plain_style = styles.get(plain).unwrap();
+    // Light node inherits color through the slot (slot color), not directly from host.
+    assert_eq!(plain_style.color(), Color::rgb(4, 5, 6));
+    // Custom property inherits through host -> slot -> slotted node.
+    let custom_style = styles.get(custom_light).unwrap();
+    assert_eq!(custom_style.color(), Color::rgb(10, 20, 30));
+
+    // Shadow slot UA rule is display: contents.
+    let slot_style = styles.get(slot).unwrap();
+    assert_eq!(slot_style.display(), Display::Contents);
+    let _ = (plain, inherit, custom_light, custom_shadow, body);
+}
+
+#[test]
 fn ua_defaults_for_common_elements() {
     let (mut dom, html, body) = make_dom();
     let h1 = add(&mut dom, body, "h1", &[]);

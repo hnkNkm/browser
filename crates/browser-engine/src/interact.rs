@@ -786,12 +786,13 @@ impl PageEngine {
                 dom.tag_name(id)
                     .is_some_and(|tag| tag.eq_ignore_ascii_case("label"))
             }) {
+                let label_scope = self.dom.tree_root(label).unwrap_or(NodeId::ROOT);
                 let control = self
                     .dom
                     .get_attribute(label, "for")
                     .map(str::trim)
                     .filter(|id| !id.is_empty())
-                    .and_then(|id| self.dom.get_element_by_id(id))
+                    .and_then(|id| self.dom.get_element_by_id_in(label_scope, id))
                     .or_else(|| {
                         self.dom.descendants(label).into_iter().find(|node| {
                             self.dom.tag_name(*node).is_some_and(|tag| {

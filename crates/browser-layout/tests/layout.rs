@@ -2116,3 +2116,89 @@ fn math_functions_env_and_modern_units_in_layout() {
     let e = rect_of(&f, "e");
     approx(e.x, 12.0);
 }
+
+#[test]
+fn shadow_root_slots_fallback_and_flat_layout_order() {
+    use browser_dom::ShadowRootMode;
+    let mut dom = parse_document(
+        "<!doctype html><html><body id=\"page\"><div id=\"host\"><span id=\"light1\">L1</span><span id=\"light2\" slot=\"s\">L2</span><b id=\"hidden\" slot=\"none\">Hidden</b></div></body></html>",
+    );
+    let host = dom.get_element_by_id("host").unwrap();
+    let root = dom.attach_shadow(host, ShadowRootMode::Open).unwrap();
+    let style = dom.create_element("style");
+    dom.append_child(root, style);
+    let style_text = dom.create_text(
+        ":host { display: block; } slot { display: contents; } ::slotted(*) { display: block; color: red; }",
+    );
+    dom.append_child(style, style_text);
+    let title = dom.create_element("div");
+    dom.set_attribute(title, "id", "title");
+    dom.append_child(root, title);
+    let title_text = dom.create_text("Title");
+    dom.append_child(title, title_text);
+    let default_slot = dom.create_element("slot");
+    dom.set_attribute(default_slot, "id", "default-slot");
+    dom.append_child(root, default_slot);
+    let named_slot = dom.create_element("slot");
+    dom.set_attribute(named_slot, "id", "named-slot");
+    dom.set_attribute(named_slot, "name", "s");
+    dom.append_child(root, named_slot);
+    let fallback = dom.create_element("em");
+    dom.set_attribute(fallback, "id", "fallback");
+    dom.append_child(named_slot, fallback);
+    let fallback_text = dom.create_text("Fallback");
+    dom.append_child(fallback, fallback_text);
+
+    let media = browser_css::MediaContext {
+        viewport_width: 800.0,
+        viewport_height: 600.0,
+        prefers_dark: false,
+        prefers_reduced_motion: false,
+    };
+    let mut sheets = build_document_stylesheets(&dom, &[], "", &media);
+    sheets.extend(browser_css::build_shadow_stylesheets(&dom, &media, None));
+    let styles = compute_styles(&dom, &sheets, &media);
+    let mut text = TextEngine::new();
+    let ctx = LayoutContext {
+        viewport: Size::new(800.0, 600.0),
+        zoom: 1.0,
+        media,
+    };
+    let layout = LayoutTree::layout(&dom, &styles, &ctx, &mut text, &NoImages);
+    let rendered: Vec<String> = layout
+        .text_fragments()
+        .iter()
+        .filter(|f| f.visible)
+        .map(|f| f.text.clone())
+        .collect();
+    assert_eq!(rendered, vec!["Title", "L1", "L2"]);
+    assert!(
+        layout
+            .node_rect(dom.get_element_by_id("hidden").unwrap())
+            .is_none()
+    );
+    assert!(layout.node_rect(fallback).is_none());
+    assert!(layout.node_rect(default_slot).is_none());
+    let title_rect = layout.node_rect(title).unwrap();
+    let l1_rect = layout
+        .node_rect(dom.get_element_by_id("light1").unwrap())
+        .unwrap();
+    let l2_rect = layout
+        .node_rect(dom.get_element_by_id("light2").unwrap())
+        .unwrap();
+    assert!(title_rect.y < l1_rect.y && l1_rect.y < l2_rect.y);
+
+    // Removing the named light child makes the slot fallback render.
+    dom.detach(dom.get_element_by_id("light2").unwrap());
+    let mut text = TextEngine::new();
+    let layout = LayoutTree::layout(&dom, &styles, &ctx, &mut text, &NoImages);
+    let rendered: Vec<String> = layout
+        .text_fragments()
+        .iter()
+        .filter(|f| f.visible)
+        .map(|f| f.text.clone())
+        .collect();
+    assert_eq!(rendered, vec!["Title", "L1", "Fallback"]);
+    assert!(layout.node_rect(fallback).is_some());
+    let _ = root;
+}

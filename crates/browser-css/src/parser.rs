@@ -4,6 +4,7 @@
 //! Parsing is total: malformed input is recovered at the declaration or rule
 //! boundary and never panics.
 
+use browser_common::NodeId;
 use browser_dom::DomTree;
 
 use crate::error::CssError;
@@ -125,6 +126,8 @@ pub struct StyleSheet {
     pub properties: Vec<PropertyRegistration>,
     /// Base URL of the source stylesheet (used to resolve relative `url()`s).
     pub base_url: Option<String>,
+    /// Shadow root scope (`None` = document/light tree stylesheet).
+    pub scope: Option<NodeId>,
     /// Non-fatal parse errors encountered.
     pub errors: Vec<CssError>,
 }
@@ -1551,11 +1554,7 @@ pub fn build_document_stylesheets_with_bases(
     inline_base: Option<&str>,
 ) -> Vec<StyleSheet> {
     let mut sheets = Vec::new();
-    // UA sheet (cached).
-    static UA: std::sync::LazyLock<std::sync::Arc<StyleSheet>> = std::sync::LazyLock::new(|| {
-        std::sync::Arc::new(parse_stylesheet(default_ua_css(), Origin::UserAgent))
-    });
-    sheets.push((**UA).clone());
+    sheets.push(ua_stylesheet());
 
     // Blocker cosmetic sheet.
     if !blocker_css.trim().is_empty() {
@@ -1591,6 +1590,60 @@ pub fn build_document_stylesheets_with_bases(
                 Origin::Author,
                 inline_base,
             ));
+        }
+    }
+    sheets
+}
+
+fn ua_stylesheet() -> StyleSheet {
+    static UA: std::sync::LazyLock<std::sync::Arc<StyleSheet>> = std::sync::LazyLock::new(|| {
+        std::sync::Arc::new(parse_stylesheet(default_ua_css(), Origin::UserAgent))
+    });
+    (**UA).clone()
+}
+
+/// Builds scoped UA + author stylesheets for every connected shadow root.
+///
+/// Each returned sheet has `scope = Some(shadow_root)`. Document stylesheets
+/// are intentionally excluded so shadow selectors cannot match outer nodes.
+pub fn media_attr_matches_for_shadow(dom: &DomTree, node: NodeId, media: &MediaContext) -> bool {
+    let Some(media_attr) = dom.get_attribute(node, "media") else {
+        return true;
+    };
+    let toks = tokenize(media_attr);
+    parse_media_query_list(&toks).is_none_or(|mq| mq.matches(media))
+}
+
+pub fn build_shadow_stylesheets(
+    dom: &DomTree,
+    media: &MediaContext,
+    inline_base: Option<&str>,
+) -> Vec<StyleSheet> {
+    let mut sheets = Vec::new();
+    for root in dom.shadow_roots() {
+        if !dom.is_connected(root) {
+            continue;
+        }
+        let mut ua = ua_stylesheet();
+        ua.scope = Some(root);
+        sheets.push(ua);
+        for node in dom.descendants(root) {
+            if !dom
+                .tag_name(node)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("style"))
+            {
+                continue;
+            }
+            if !media_attr_matches_for_shadow(dom, node, media) {
+                continue;
+            }
+            let css = dom.text_content(node);
+            if css.trim().is_empty() {
+                continue;
+            }
+            let mut sheet = parse_stylesheet_with_base(&css, Origin::Author, inline_base);
+            sheet.scope = Some(root);
+            sheets.push(sheet);
         }
     }
     sheets

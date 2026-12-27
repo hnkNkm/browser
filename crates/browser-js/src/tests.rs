@@ -316,6 +316,51 @@ impl DomHostBridge for MockHost {
         self.dom.template_content(node)
     }
 
+    fn attach_shadow(&mut self, host: NodeId, mode: &str) -> Option<NodeId> {
+        let mode = match mode {
+            "open" => browser_dom::ShadowRootMode::Open,
+            "closed" => browser_dom::ShadowRootMode::Closed,
+            _ => return None,
+        };
+        self.dom.attach_shadow(host, mode)
+    }
+
+    fn shadow_root(&mut self, host: NodeId) -> Option<NodeId> {
+        let root = self.dom.shadow_root(host)?;
+        (self.dom.shadow_root_mode(root) == Some(browser_dom::ShadowRootMode::Open)).then_some(root)
+    }
+
+    fn shadow_root_of(&mut self, host: NodeId) -> Option<NodeId> {
+        self.dom.shadow_root(host)
+    }
+
+    fn shadow_host(&mut self, root: NodeId) -> Option<NodeId> {
+        self.dom.shadow_host(root)
+    }
+
+    fn shadow_root_mode(&mut self, root: NodeId) -> Option<String> {
+        self.dom.shadow_root_mode(root).map(|mode| match mode {
+            browser_dom::ShadowRootMode::Open => "open".to_string(),
+            browser_dom::ShadowRootMode::Closed => "closed".to_string(),
+        })
+    }
+
+    fn shadow_roots(&mut self) -> Vec<NodeId> {
+        self.dom.shadow_roots()
+    }
+
+    fn is_shadow_root(&mut self, node: NodeId) -> bool {
+        self.dom.is_shadow_root(node)
+    }
+
+    fn assigned_nodes(&mut self, slot: NodeId) -> Vec<NodeId> {
+        self.dom.assigned_nodes(slot)
+    }
+
+    fn assigned_slot(&mut self, node: NodeId) -> Option<NodeId> {
+        self.dom.assigned_slot(node)
+    }
+
     fn node_kind(&mut self, node: NodeId) -> u8 {
         match self.dom.node(node).map(|n| &n.data) {
             Some(NodeData::Element(_)) => 1,
@@ -323,7 +368,7 @@ impl DomHostBridge for MockHost {
             Some(NodeData::Comment(_)) => 8,
             Some(NodeData::Document { .. }) => 9,
             Some(NodeData::Doctype { .. }) => 10,
-            Some(NodeData::DocumentFragment) => 11,
+            Some(NodeData::DocumentFragment | NodeData::ShadowRoot(_)) => 11,
             None => 0,
         }
     }

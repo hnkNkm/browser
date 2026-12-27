@@ -8,7 +8,7 @@ use browser_common::{Atom, NodeId};
 use crate::interner::{CLASS_ATOM, ID_ATOM, StringInterner};
 use crate::{
     Attribute, ElementData, FormControlState, MAX_DEPTH, Namespace, Node, NodeData, NodeFlags,
-    QuirksMode,
+    QuirksMode, ShadowRootData, ShadowRootMode,
 };
 
 /// Arena-backed DOM document.
@@ -162,6 +162,7 @@ impl DomTree {
                 attrs: Vec::new(),
                 form_state: None,
                 template_contents: None,
+                shadow_root: None,
             }),
             Some(owner),
         );
@@ -253,6 +254,233 @@ impl DomTree {
         true
     }
 
+    /// Attaches a new shadow root to `host`.
+    ///
+    /// Returns `None` when `host` is not a valid shadow host, already has a
+    /// shadow root, or is not an element.
+    pub fn attach_shadow(&mut self, host: NodeId, mode: ShadowRootMode) -> Option<NodeId> {
+        let tag = {
+            let el = self.element_data(host)?;
+            if el.shadow_root.is_some() {
+                return None;
+            }
+            if el.namespace != Namespace::Html {
+                return None;
+            }
+            self.resolve(el.tag).to_ascii_lowercase()
+        };
+        let valid_host = tag.contains('-')
+            || matches!(
+                tag.as_str(),
+                "article"
+                    | "aside"
+                    | "blockquote"
+                    | "body"
+                    | "div"
+                    | "footer"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "header"
+                    | "main"
+                    | "nav"
+                    | "p"
+                    | "section"
+                    | "span"
+            );
+        if !valid_host {
+            return None;
+        }
+        let doc = self.owner_document_of(host).unwrap_or(NodeId::ROOT);
+        let root = self.alloc_node_owned(
+            NodeData::ShadowRoot(ShadowRootData { host, mode }),
+            Some(doc),
+        );
+        if let Some(NodeData::Element(el)) = self.node_mut(host).map(|n| &mut n.data) {
+            el.shadow_root = Some(root);
+        }
+        self.bump_generation();
+        Some(root)
+    }
+
+    /// Returns the shadow root attached to `host`, if any.
+    pub fn shadow_root(&self, host: NodeId) -> Option<NodeId> {
+        let root = self.element_data(host)?.shadow_root?;
+        match self.node(root).map(|n| &n.data) {
+            Some(NodeData::ShadowRoot(data)) if data.host == host => Some(root),
+            _ => None,
+        }
+    }
+
+    /// Returns the host element of a shadow root.
+    pub fn shadow_host(&self, root: NodeId) -> Option<NodeId> {
+        match self.node(root).map(|n| &n.data) {
+            Some(NodeData::ShadowRoot(data)) => Some(data.host),
+            _ => None,
+        }
+    }
+
+    /// Returns the mode of a shadow root.
+    pub fn shadow_root_mode(&self, root: NodeId) -> Option<ShadowRootMode> {
+        match self.node(root).map(|n| &n.data) {
+            Some(NodeData::ShadowRoot(data)) => Some(data.mode),
+            _ => None,
+        }
+    }
+
+    /// Returns true when `id` is a shadow root node.
+    pub fn is_shadow_root(&self, id: NodeId) -> bool {
+        matches!(
+            self.node(id).map(|n| &n.data),
+            Some(NodeData::ShadowRoot(_))
+        )
+    }
+
+    /// Returns all attached shadow roots (open and closed), in allocation
+    /// order. Detached/inert roots are included; callers can filter with
+    /// [`DomTree::is_connected`].
+    pub fn shadow_roots(&self) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        for idx in 0..self.nodes.len() {
+            let id = NodeId(idx as u32);
+            if self.is_shadow_root(id) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    /// Returns all `<slot>` elements in every tree, in allocation order.
+    pub fn slot_elements(&self) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        for idx in 0..self.nodes.len() {
+            let id = NodeId(idx as u32);
+            if self
+                .tag_name(id)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("slot"))
+            {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    /// Returns true when `id` lives inside a shadow tree (including a shadow
+    /// root itself).
+    pub fn is_in_shadow_tree(&self, id: NodeId) -> bool {
+        self.tree_root(id)
+            .is_some_and(|root| self.is_shadow_root(root))
+    }
+
+    /// Flat-tree children of `node`.
+    ///
+    /// A host with a shadow root exposes its shadow root's children; a slot in
+    /// a shadow tree exposes its assigned light nodes or its fallback children;
+    /// all other nodes expose their regular DOM children.
+    pub fn flat_child_ids(&self, node: NodeId) -> Vec<NodeId> {
+        if let Some(el) = self.element_data(node) {
+            if let Some(root) = el.shadow_root {
+                if self.is_shadow_root(root) {
+                    return self.child_ids(root);
+                }
+            }
+        }
+        if self
+            .tag_name(node)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("slot"))
+            && self
+                .tree_root(node)
+                .is_some_and(|root| self.is_shadow_root(root))
+        {
+            let assigned = self.assigned_nodes(node);
+            if !assigned.is_empty() {
+                return assigned;
+            }
+        }
+        self.child_ids(node)
+    }
+
+    /// Light-tree nodes assigned to a `<slot>` in a shadow tree.
+    pub fn assigned_nodes(&self, slot: NodeId) -> Vec<NodeId> {
+        if !self
+            .tag_name(slot)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("slot"))
+        {
+            return Vec::new();
+        }
+        let Some(root) = self.tree_root(slot) else {
+            return Vec::new();
+        };
+        let Some(host) = self.shadow_host(root) else {
+            return Vec::new();
+        };
+        let name = self.get_attribute(slot, "name").unwrap_or("");
+        // Only the first slot in tree order with a given name receives
+        // assignment; later same-named slots use their fallback content.
+        let first_slot = self.descendants(root).into_iter().find(|&candidate| {
+            self.tag_name(candidate)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("slot"))
+                && self.get_attribute(candidate, "name").unwrap_or("") == name
+        });
+        if first_slot != Some(slot) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for child in self.child_ids(host) {
+            match self.node(child).map(|n| &n.data) {
+                Some(NodeData::Element(_)) => {
+                    if self.get_attribute(child, "slot").unwrap_or("") == name {
+                        out.push(child);
+                    }
+                }
+                Some(NodeData::Text(_)) if name.is_empty() => out.push(child),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Slot in the shadow tree of `node`'s host to which `node` is assigned.
+    pub fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {
+        let parent = self.parent(node)?;
+        let root = self.shadow_root(parent)?;
+        if !matches!(
+            self.node(node).map(|n| &n.data),
+            Some(NodeData::Element(_) | NodeData::Text(_))
+        ) {
+            return None;
+        }
+        self.descendants(root).into_iter().find(|&slot| {
+            self.tag_name(slot)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("slot"))
+                && self.assigned_nodes(slot).contains(&node)
+        })
+    }
+
+    /// Preorder traversal of the flat tree rooted at `root`.
+    pub fn flat_descendants(&self, root: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        if self.node(root).is_none() {
+            return out;
+        }
+        let mut stack = self.flat_child_ids(root);
+        stack.reverse();
+        let limit = self.nodes.len().saturating_mul(2).saturating_add(16);
+        while let Some(node) = stack.pop() {
+            if out.len() >= limit {
+                break;
+            }
+            out.push(node);
+            let mut children = self.flat_child_ids(node);
+            children.reverse();
+            stack.extend(children);
+        }
+        out
+    }
+
     /// Whether an element is `:defined`: built-in HTML elements are always
     /// defined; hyphenated custom elements only after being marked.
     pub fn is_defined(&self, id: NodeId) -> bool {
@@ -288,8 +516,26 @@ impl DomTree {
     fn can_have_children(&self, id: NodeId) -> bool {
         matches!(
             self.node(id).map(|n| &n.data),
-            Some(NodeData::Document { .. } | NodeData::Element(_) | NodeData::DocumentFragment)
+            Some(
+                NodeData::Document { .. }
+                    | NodeData::Element(_)
+                    | NodeData::DocumentFragment
+                    | NodeData::ShadowRoot(_)
+            )
         )
+    }
+
+    fn would_create_shadow_cycle(&self, parent: NodeId, child: NodeId) -> bool {
+        if self.is_shadow_root(child) {
+            return true;
+        }
+        let Some(root) = self.tree_root(parent) else {
+            return false;
+        };
+        let Some(host) = self.shadow_host(root) else {
+            return false;
+        };
+        self.is_ancestor_or_self(child, host)
     }
 
     fn is_ancestor_or_self(&self, ancestor: NodeId, mut node: NodeId) -> bool {
@@ -319,7 +565,10 @@ impl DomTree {
         if self.node(parent).is_none() || self.node(child).is_none() {
             return;
         }
-        if !self.can_have_children(parent) || self.is_ancestor_or_self(child, parent) {
+        if !self.can_have_children(parent)
+            || self.is_ancestor_or_self(child, parent)
+            || self.would_create_shadow_cycle(parent, child)
+        {
             return;
         }
         self.detach(child);
@@ -361,7 +610,10 @@ impl DomTree {
         {
             return;
         }
-        if !self.can_have_children(parent) || self.is_ancestor_or_self(child, parent) {
+        if !self.can_have_children(parent)
+            || self.is_ancestor_or_self(child, parent)
+            || self.would_create_shadow_cycle(parent, child)
+        {
             return;
         }
         if self.parent(reference) != Some(parent) {
@@ -398,6 +650,9 @@ impl DomTree {
         let Some(node) = self.node(child) else {
             return;
         };
+        if matches!(node.data, NodeData::ShadowRoot(_)) {
+            return;
+        }
         let Some(parent) = node.parent else {
             return;
         };
@@ -470,9 +725,19 @@ impl DomTree {
             let mut children = self.child_ids(id);
             children.reverse();
             stack.extend(children);
+            if let Some(host) = self.shadow_host(id) {
+                if let Some(NodeData::Element(el)) = self.node_mut(host).map(|n| &mut n.data) {
+                    if el.shadow_root == Some(id) {
+                        el.shadow_root = None;
+                    }
+                }
+            }
             if let Some(NodeData::Element(el)) = self.node(id).map(|n| &n.data) {
                 if let Some(fragment) = el.template_contents {
                     stack.push(fragment);
+                }
+                if let Some(shadow) = el.shadow_root {
+                    stack.push(shadow);
                 }
             }
         }
@@ -521,7 +786,8 @@ impl DomTree {
         let Some(norm_name) = self.normalize_attr_name(elem, name) else {
             return;
         };
-        let index_global_id = self.owner_document_of(elem) == Some(NodeId::ROOT);
+        let index_global_id =
+            self.owner_document_of(elem) == Some(NodeId::ROOT) && !self.is_in_shadow_tree(elem);
         let atom = self.intern(&norm_name);
         let new_id_atom = if atom == ID_ATOM && !value.is_empty() {
             Some(self.intern(value))
@@ -756,8 +1022,12 @@ impl DomTree {
     pub fn text_content(&self, id: NodeId) -> String {
         match self.node(id).map(|n| &n.data) {
             Some(NodeData::Text(t)) => return t.clone(),
-            Some(NodeData::Document { .. } | NodeData::Element(_) | NodeData::DocumentFragment) => {
-            }
+            Some(
+                NodeData::Document { .. }
+                | NodeData::Element(_)
+                | NodeData::DocumentFragment
+                | NodeData::ShadowRoot(_),
+            ) => {}
             _ => return String::new(),
         }
         let mut out = String::new();
@@ -774,25 +1044,34 @@ impl DomTree {
         matches!(self.node(id).map(|n| &n.data), Some(NodeData::Element(_)))
     }
 
-    /// Returns true when `id` is connected to the main document root.
+    /// Returns true when `id` is connected to the main document root,
+    /// including nodes inside connected shadow trees.
     pub fn is_connected(&self, mut id: NodeId) -> bool {
         let mut steps = 0usize;
         loop {
-            if self.node(id).is_none() {
+            let Some(node) = self.node(id) else {
                 return false;
-            }
+            };
             if id == NodeId::ROOT {
                 return true;
             }
-            let Some(parent) = self.parent(id) else {
+            if let NodeData::ShadowRoot(data) = &node.data {
+                id = data.host;
+            } else if let Some(parent) = node.parent {
+                id = parent;
+            } else {
                 return false;
-            };
-            id = parent;
+            }
             steps += 1;
-            if steps > self.nodes.len() {
+            if steps > self.nodes.len().saturating_mul(2).saturating_add(16) {
                 return false;
             }
         }
+    }
+
+    /// Whether `id` is in a document tree (including connected shadow trees).
+    pub fn is_in_document_tree(&self, id: NodeId) -> bool {
+        self.is_connected(id)
     }
 
     /// Returns the top-most node of the tree containing `id` (the document
@@ -826,6 +1105,11 @@ impl DomTree {
         let node = self.node(id)?;
         if matches!(node.data, NodeData::Document { .. }) {
             return Some(id);
+        }
+        if let NodeData::ShadowRoot(data) = &node.data {
+            if let Some(doc) = self.resolve_owner_document(data.host, depth + 1) {
+                return Some(doc);
+            }
         }
         if let Some(owner) = node.owner {
             if let Some(doc) = self.resolve_owner_document(owner, depth + 1) {
@@ -874,6 +1158,10 @@ impl DomTree {
                 }
                 stack.extend(self.child_ids(fragment));
             }
+            let shadow_root = self.element_data(id).and_then(|el| el.shadow_root);
+            if let Some(root) = shadow_root {
+                stack.push(root);
+            }
             stack.extend(self.child_ids(id));
         }
         self.bump_generation();
@@ -886,7 +1174,10 @@ impl DomTree {
             return None;
         }
         if let Some(&elem) = self.id_index.get(id) {
-            if self.is_connected(elem) && self.get_attribute(elem, "id") == Some(id) {
+            if self.tree_root(elem) == Some(NodeId::ROOT)
+                && self.is_connected(elem)
+                && self.get_attribute(elem, "id") == Some(id)
+            {
                 return Some(elem);
             }
         }

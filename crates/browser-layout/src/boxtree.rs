@@ -279,7 +279,7 @@ impl<'a> BoxTreeBuilder<'a> {
             rb.bfc_root = true;
         }
         let mut children = Vec::new();
-        for child in self.dom.children(NodeId::ROOT) {
+        for child in self.dom.flat_child_ids(NodeId::ROOT) {
             match self.dom.node(child).map(|n| &n.data) {
                 Some(NodeData::Element(_)) => {
                     children.extend(self.build_element(child, 0));
@@ -339,7 +339,7 @@ impl<'a> BoxTreeBuilder<'a> {
         }
         if matches!(display, Display::Contents) {
             let mut out = Vec::new();
-            for child in self.dom.children(node) {
+            for child in self.dom.flat_child_ids(node) {
                 out.extend(self.build_dom_child(child, &style, depth + 1));
             }
             return out;
@@ -392,7 +392,7 @@ impl<'a> BoxTreeBuilder<'a> {
             children.push(ps);
         }
 
-        let drop_ws = self.dom.children(node).iter().any(|&c| {
+        let drop_ws = self.dom.flat_child_ids(node).iter().any(|&c| {
             self.dom.tag_name(c).is_some_and(|t| {
                 let s = self.style_of(c);
                 let d = s.display();
@@ -411,7 +411,7 @@ impl<'a> BoxTreeBuilder<'a> {
             })
         });
 
-        for child in self.dom.children(node) {
+        for child in self.dom.flat_child_ids(node) {
             match self.dom.node(child).map(|n| &n.data) {
                 Some(NodeData::Text(t)) => {
                     if drop_ws && t.chars().all(|c| c.is_whitespace()) {
@@ -607,7 +607,7 @@ impl<'a> BoxTreeBuilder<'a> {
                     _ => {
                         let mut label = String::new();
                         let mut first = String::new();
-                        for d in self.dom.descendants(node) {
+                        for d in self.dom.flat_descendants(node) {
                             if let Some(t) = self.dom.tag_name(d) {
                                 if t.eq_ignore_ascii_case("option") {
                                     let text = self.dom.text_content(d);
@@ -687,7 +687,7 @@ impl<'a> BoxTreeBuilder<'a> {
                 let start = index;
                 let count = self
                     .dom
-                    .children(p)
+                    .flat_child_ids(p)
                     .iter()
                     .filter(|&&c| {
                         self.dom
@@ -697,7 +697,7 @@ impl<'a> BoxTreeBuilder<'a> {
                     .count() as i32;
                 let top = start.max(1) + count - 1;
                 let mut pos = 0;
-                for c in self.dom.children(p) {
+                for c in self.dom.flat_child_ids(p) {
                     if self
                         .dom
                         .tag_name(c)
@@ -710,7 +710,7 @@ impl<'a> BoxTreeBuilder<'a> {
                     }
                 }
             } else {
-                for c in self.dom.children(p) {
+                for c in self.dom.flat_child_ids(p) {
                     if self
                         .dom
                         .tag_name(c)

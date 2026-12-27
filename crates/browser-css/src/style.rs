@@ -57,7 +57,8 @@ use crate::parser::{Declaration, MAX_RULES, Origin, PropertyRegistration, StyleR
 use crate::selector::{
     ComplexSelector, CompoundSelector, MatchState, PseudoClass, Specificity, TypeSelector,
     complex_selector_uses_has, complex_selector_uses_hover,
-    matches_complex_ignoring_pseudo_element_state, matches_complex_state,
+    matches_complex_ignoring_pseudo_element_state, matches_complex_slotted_state,
+    matches_complex_state,
 };
 use crate::tokenizer::Token;
 use crate::values::{LengthValue, ResolveContext, trim_ws};
@@ -1530,6 +1531,9 @@ pub(crate) struct Priority {
     tier: u8,
     inline: u8,
     layer: i32,
+    /// Tree-context order: normal declarations favor outer trees; important
+    /// declarations favor inner (shadow) trees.
+    context: i32,
     specificity: Specificity,
     source_order: u64,
 }
@@ -1631,6 +1635,9 @@ fn compound_bucket_keys(
 }
 
 fn selector_bucket_keys(selector: &ComplexSelector) -> Vec<RuleBucketKey> {
+    if selector.slotted.is_some() {
+        return vec![RuleBucketKey::Universal];
+    }
     let mut keys = Vec::new();
     if let Some(last) = selector.compounds.last() {
         if !compound_bucket_keys(last, &mut keys, 0) {
@@ -1802,6 +1809,44 @@ fn insert_decl(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn shadow_scope_depth(dom: &DomTree, scope: Option<NodeId>) -> i32 {
+    let mut depth = 0i32;
+    let mut cur = scope;
+    let mut guard = 0usize;
+    while let Some(root) = cur {
+        if !dom.is_shadow_root(root) || guard > 1024 {
+            break;
+        }
+        depth += 1;
+        guard += 1;
+        cur = dom
+            .shadow_host(root)
+            .and_then(|host| dom.tree_root(host))
+            .filter(|root| dom.is_shadow_root(*root));
+    }
+    depth
+}
+
+fn applicable_scopes(dom: &DomTree, node: NodeId) -> Vec<Option<NodeId>> {
+    let mut out = Vec::new();
+    let own = dom.tree_root(node).filter(|root| dom.is_shadow_root(*root));
+    out.push(own);
+    if let Some(root) = dom.shadow_root(node) {
+        if !out.contains(&Some(root)) {
+            out.push(Some(root));
+        }
+    }
+    if let Some(slot) = dom.assigned_slot(node) {
+        if let Some(root) = dom.tree_root(slot).filter(|root| dom.is_shadow_root(*root)) {
+            if !out.contains(&Some(root)) {
+                out.push(Some(root));
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cascade_element(
     dom: &DomTree,
     node: NodeId,
@@ -1818,6 +1863,9 @@ fn cascade_element(
     let Some(elem) = dom.element_data(node) else {
         return (prop_map, pseudo_maps);
     };
+    let scopes = applicable_scopes(dom, node);
+    let node_scope = dom.tree_root(node).filter(|root| dom.is_shadow_root(*root));
+    let node_depth = shadow_scope_depth(dom, node_scope);
 
     // Collect candidate references from buckets.
     let mut candidates: Vec<&Candidate> = Vec::new();
@@ -1861,6 +1909,9 @@ fn cascade_element(
 
     for cand in candidates {
         let sheet = &sheets[cand.sheet];
+        if !scopes.contains(&sheet.scope) {
+            continue;
+        }
         let rule: &StyleRule = &sheet.rules[cand.rule];
         if !media_active[cand.sheet][cand.rule] {
             continue;
@@ -1877,13 +1928,18 @@ fn cascade_element(
         else {
             continue;
         };
-        let matched = match cand.pseudo {
-            Some(_) => matches_complex_ignoring_pseudo_element_state(dom, node, sel, match_state),
-            None => matches_complex_state(dom, node, sel, match_state),
+        match_state.scope = sheet.scope;
+        let matched = if sel.slotted.is_some() {
+            matches_complex_slotted_state(dom, node, sel, match_state)
+        } else if cand.pseudo.is_some() {
+            matches_complex_ignoring_pseudo_element_state(dom, node, sel, match_state)
+        } else {
+            matches_complex_state(dom, node, sel, match_state)
         };
         if !matched {
             continue;
         }
+        let scope_depth = shadow_scope_depth(dom, sheet.scope);
         let base_order = cand.sheet as u64 * (MAX_RULES as u64 + 1) + rule.source_order as u64;
         for (decl_idx, decl) in rule.declarations.iter().enumerate() {
             let tier = tier_for(rule.origin, decl.important);
@@ -1892,6 +1948,11 @@ fn cascade_element(
                 tier,
                 inline: 0,
                 layer,
+                context: if decl.important {
+                    scope_depth
+                } else {
+                    -scope_depth
+                },
                 specificity: sel.specificity,
                 source_order: (base_order << 16) | (decl_idx as u64 & 0xFFFF),
             };
@@ -1923,6 +1984,7 @@ fn cascade_element(
             tier: TIER_AUTHOR_NORMAL,
             inline: 0,
             layer: -1,
+            context: -node_depth,
             specificity: Specificity::ZERO,
             source_order: i as u64 & 0xFFFF,
         };
@@ -1947,6 +2009,11 @@ fn cascade_element(
                 tier,
                 inline: 1,
                 layer: 0,
+                context: if decl.important {
+                    node_depth
+                } else {
+                    -node_depth
+                },
                 specificity: Specificity::ZERO,
                 source_order: (base << 16) | (i as u64 & 0xFFFF),
             };
@@ -2665,11 +2732,12 @@ pub fn compute_styles_with_index_and_container_sizes(
     let mut match_state = MatchState::new();
     let mut container_map: FxHashMap<NodeId, Vec<ContainerInfo>> = FxHashMap::default();
 
-    for node in dom.descendants(NodeId::ROOT) {
-        if !dom.is_element(node) {
-            continue;
-        }
-        let parent_node = nearest_element_ancestor(dom, node);
+    let compute_node = |node: NodeId,
+                        parent_node: Option<NodeId>,
+                        tree: &mut StyleTree,
+                        container_map: &mut FxHashMap<NodeId, Vec<ContainerInfo>>,
+                        root_font_size: &mut f32,
+                        match_state: &mut MatchState| {
         let parent_style = parent_node.and_then(|p| tree.get(p).map(Arc::clone));
         let containers = parent_node
             .and_then(|p| container_map.get(&p).cloned())
@@ -2678,7 +2746,7 @@ pub fn compute_styles_with_index_and_container_sizes(
         let (container_width, container_height) = container_dimensions(&containers, media);
         let env = ComputeEnv {
             parent: parent_style.as_deref(),
-            root_font_size,
+            root_font_size: *root_font_size,
             is_root,
             viewport_width: media.viewport_width,
             viewport_height: media.viewport_height,
@@ -2693,7 +2761,7 @@ pub fn compute_styles_with_index_and_container_sizes(
             &rule_media_active,
             media,
             &containers,
-            &mut match_state,
+            match_state,
         );
         let style = Arc::new(compute_style_from_decls(
             &prop_map,
@@ -2702,7 +2770,7 @@ pub fn compute_styles_with_index_and_container_sizes(
             None,
         ));
         if is_root {
-            root_font_size = style.inherited.font_size;
+            *root_font_size = style.inherited.font_size;
         }
         let mut self_containers = containers;
         if style.container_type() != ContainerType::Normal {
@@ -2715,13 +2783,11 @@ pub fn compute_styles_with_index_and_container_sizes(
                 },
             );
         }
-        // Pseudo-elements inherit from the element and see it as a query
-        // container when applicable.
         let elem_style_ref = Some(&*style);
         let (pseudo_cw, pseudo_ch) = container_dimensions(&self_containers, media);
         let env_pseudo = ComputeEnv {
             parent: elem_style_ref,
-            root_font_size,
+            root_font_size: *root_font_size,
             is_root: false,
             viewport_width: media.viewport_width,
             viewport_height: media.viewport_height,
@@ -2742,19 +2808,65 @@ pub fn compute_styles_with_index_and_container_sizes(
         }
         container_map.insert(node, self_containers);
         tree.set(node, style);
+    };
+
+    let mut visited: FxHashSet<NodeId> = FxHashSet::default();
+    let mut flat_stack: Vec<(NodeId, Option<NodeId>)> = dom
+        .flat_child_ids(NodeId::ROOT)
+        .into_iter()
+        .rev()
+        .map(|node| (node, None))
+        .collect();
+    while let Some((node, parent)) = flat_stack.pop() {
+        if !dom.is_element(node) || !visited.insert(node) {
+            continue;
+        }
+        compute_node(
+            node,
+            parent,
+            &mut tree,
+            &mut container_map,
+            &mut root_font_size,
+            &mut match_state,
+        );
+        let children = dom.flat_child_ids(node);
+        for child in children.into_iter().rev() {
+            flat_stack.push((child, Some(node)));
+        }
+    }
+
+    // Style non-rendered light children (for example light children hidden by
+    // a shadow root and not assigned to any slot) using real-tree inheritance.
+    let mut real_stack: Vec<(NodeId, Option<NodeId>)> = dom
+        .child_ids(NodeId::ROOT)
+        .into_iter()
+        .rev()
+        .map(|node| (node, None))
+        .collect();
+    while let Some((node, parent)) = real_stack.pop() {
+        if !dom.is_element(node) {
+            continue;
+        }
+        if visited.insert(node) {
+            compute_node(
+                node,
+                parent,
+                &mut tree,
+                &mut container_map,
+                &mut root_font_size,
+                &mut match_state,
+            );
+        }
+        if let Some(root) = dom.shadow_root(node) {
+            for child in dom.child_ids(root).into_iter().rev() {
+                real_stack.push((child, Some(node)));
+            }
+        }
+        for child in dom.child_ids(node).into_iter().rev() {
+            real_stack.push((child, Some(node)));
+        }
     }
     tree
-}
-
-fn nearest_element_ancestor(dom: &DomTree, node: NodeId) -> Option<NodeId> {
-    let mut cur = dom.parent(node);
-    while let Some(p) = cur {
-        if dom.is_element(p) {
-            return Some(p);
-        }
-        cur = dom.parent(p);
-    }
-    None
 }
 
 /// Parse declarations from source text (used for inline style and tests).
