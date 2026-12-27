@@ -14,7 +14,7 @@
 //! - [`decode_html_bytes`]: charset sniffing + decoding via `encoding_rs`.
 
 use browser_common::{NodeId, ResourceType};
-use browser_dom::{DomTree, MAX_DEPTH, MAX_NODES};
+use browser_dom::{DomTree, MAX_DEPTH, MAX_NODES, QuirksMode};
 
 mod decode;
 mod entities;
@@ -22,8 +22,10 @@ mod entities;
 mod tests;
 mod tokenizer;
 mod treebuilder;
+mod xml;
 
 pub use decode::decode_html_bytes;
+pub use xml::parse_xml_document;
 
 /// Parser configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,7 +80,7 @@ pub fn parse_document(html: &str) -> DomTree {
 pub fn parse_document_with_options(html: &str, opts: &ParseOptions) -> ParseOutput {
     let mut dom = DomTree::new();
     let mut resources = Vec::new();
-    treebuilder::parse_document_into(&mut dom, html, opts, &mut resources);
+    treebuilder::parse_document_into(&mut dom, NodeId::ROOT, html, opts, &mut resources);
     ParseOutput { dom, resources }
 }
 
@@ -89,8 +91,19 @@ pub fn parse_document_full(
     discovered: &mut Vec<DiscoveredResource>,
 ) -> DomTree {
     let mut dom = DomTree::new();
-    treebuilder::parse_document_into(&mut dom, html, opts, discovered);
+    treebuilder::parse_document_into(&mut dom, NodeId::ROOT, html, opts, discovered);
     dom
+}
+
+/// Parses an inert HTML document into a detached `Document` node inside `dom`
+/// (used by `DOMParser`). Scripts are never executed by the caller; parsing
+/// uses the non-scripting HTML rules and returns the new document node.
+pub fn parse_inert_html_document(dom: &mut DomTree, html: &str) -> NodeId {
+    let root = dom.create_document(QuirksMode::NoQuirks);
+    let opts = ParseOptions::default();
+    let mut resources = Vec::new();
+    treebuilder::parse_document_into(dom, root, html, &opts, &mut resources);
+    root
 }
 
 /// Parses `html` as a fragment and **replaces** the existing children of

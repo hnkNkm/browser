@@ -2762,3 +2762,26 @@ pub fn parse_inline_declarations(style: &str) -> Vec<Declaration> {
     let toks = crate::tokenizer::tokenize(style);
     crate::parser::parse_declaration_list(&toks)
 }
+
+/// Conservative `CSS.supports(property, value)` check for the engine's
+/// supported property set. Custom properties always support non-empty values.
+pub fn supports_declaration(property: &str, value: &str) -> bool {
+    let prop = property.trim();
+    let value = value.trim();
+    if prop.is_empty() || value.is_empty() {
+        return false;
+    }
+    if prop.contains([';', '{', '}']) || value.contains([';', '{', '}']) {
+        return false;
+    }
+    if !crate::parser::is_supported_property(prop) {
+        return false;
+    }
+    if prop.starts_with("--") {
+        return true;
+    }
+    let decls = parse_inline_declarations(&format!("{prop}: {value}"));
+    decls
+        .iter()
+        .any(|decl| decl.name.eq_ignore_ascii_case(prop))
+}

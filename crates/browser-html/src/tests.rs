@@ -4,7 +4,8 @@ use browser_dom::{DomTree, FormControlState, Namespace, NodeData, QuirksMode};
 use crate::entities;
 use crate::{
     ParseOptions, decode_html_bytes, parse_document, parse_document_full,
-    parse_document_with_options, parse_fragment, parse_fragment_into,
+    parse_document_with_options, parse_fragment, parse_fragment_into, parse_inert_html_document,
+    parse_xml_document,
 };
 
 fn find_tag(dom: &DomTree, root: NodeId, tag: &str) -> Option<NodeId> {
@@ -928,17 +929,131 @@ fn svg_and_mathml_namespaces() {
 }
 
 #[test]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 fn template_parses_gracefully() {
     let dom = parse_document(
         "<!DOCTYPE html><body><template id=t><div><span>x</span></div><table><tr><td>y</td></tr></table></template><p>after</p></body>",
     );
     let tpl = dom.get_element_by_id("t").unwrap_or(NodeId::ROOT);
     assert_eq!(dom.tag_name(tpl), Some("template"));
-    assert!(find_tag(&dom, tpl, "span").is_some());
-    assert!(find_tag(&dom, tpl, "td").is_some());
+    let content = dom
+        .template_content(tpl)
+        .expect("template content fragment");
+    assert!(
+        dom.children(tpl).is_empty(),
+        "template itself has no children"
+    );
+    assert!(find_tag(&dom, content, "span").is_some());
+    assert!(find_tag(&dom, content, "td").is_some());
     let p = find_tag(&dom, NodeId::ROOT, "p").unwrap_or(NodeId::ROOT);
     assert_eq!(dom.text_content(p), "after");
     assert_eq!(dom.parent(p), Some(body(&dom)));
+    assert!(dom.to_html().contains("<template id=\"t\"><div>"));
     let unclosed = parse_document("<template><b>bold");
     assert!(unclosed.to_html().contains("bold"));
+}
+
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+fn template_contents_extract_nested_and_fragments() {
+    let dom = parse_document(
+        "<body><template id=t><p class=x>one</p><template id=inner><b>two</b></template></template><div id=after></div></body>",
+    );
+    let tpl = dom.get_element_by_id("t").expect("template");
+    let content = dom.template_content(tpl).expect("content");
+    assert!(dom.children(tpl).is_empty());
+    let child_tags: Vec<&str> = dom
+        .children(content)
+        .into_iter()
+        .filter_map(|id| dom.tag_name(id))
+        .collect();
+    assert_eq!(child_tags, vec!["p", "template"]);
+    let inner = find_tag(&dom, content, "template").expect("inner template");
+    let inner_content = dom.template_content(inner).expect("inner content");
+    assert_eq!(dom.text_content(inner_content), "two");
+    let p = find_tag(&dom, content, "p").expect("p");
+    assert_eq!(dom.text_content(p), "one");
+    assert!(dom.get_element_by_id("inner").is_none());
+    assert!(
+        dom.to_html()
+            .contains("<template id=\"t\"><p class=\"x\">one</p>")
+    );
+
+    // Fragment parsing into a template writes to its contents.
+    let mut dom2 = parse_document("<body><template id=t></template></body>");
+    let tpl2 = dom2.get_element_by_id("t").expect("template");
+    parse_fragment_into(&mut dom2, tpl2, "<span>frag</span>");
+    assert!(dom2.children(tpl2).is_empty());
+    let content2 = dom2.template_content(tpl2).expect("content");
+    assert_eq!(dom2.text_content(content2), "frag");
+}
+
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+fn inert_html_document_and_xml_parser() {
+    let mut dom = DomTree::new();
+    let main_p = dom.create_element("p");
+    dom.set_attribute(main_p, "id", "same");
+    dom.append_child(NodeId::ROOT, main_p);
+
+    let doc = parse_inert_html_document(
+        &mut dom,
+        "<!doctype html><title>T</title><p id=same>doc</p>",
+    );
+    assert!(matches!(
+        dom.node(doc).map(|n| &n.data),
+        Some(NodeData::Document { .. })
+    ));
+    assert_eq!(dom.owner_document_of(doc), Some(doc));
+    let doc_p = dom.get_element_by_id_in(doc, "same").expect("doc p");
+    assert_ne!(doc_p, main_p);
+    assert_eq!(dom.text_content(doc_p), "doc");
+    assert_eq!(dom.owner_document_of(doc_p), Some(doc));
+    assert_eq!(dom.get_element_by_id("same"), Some(main_p));
+
+    // Repeated inert documents stay scoped and do not clobber main ids.
+    let doc2 = parse_inert_html_document(&mut dom, "<p id=same>doc2</p>");
+    let doc2_p = dom.get_element_by_id_in(doc2, "same").expect("doc2 p");
+    assert_ne!(dom.text_content(doc2_p), "doc");
+    assert_eq!(dom.get_element_by_id("same"), Some(main_p));
+
+    let xml = parse_xml_document(
+        &mut dom,
+        "<?xml version=\"1.0\"?><root attr=\"A\"><item id=\"x\">hi &amp; <![CDATA[<raw>]]></item></root>",
+        "application/xml",
+    );
+    let root = dom
+        .descendants(xml)
+        .into_iter()
+        .find(|id| dom.is_element(*id));
+    let root = root.expect("xml root");
+    assert_eq!(dom.tag_name(root), Some("root"));
+    assert_eq!(
+        dom.element_data(root).map(|e| e.namespace),
+        Some(Namespace::Xml)
+    );
+    let item = dom.get_element_by_id_in(xml, "x").expect("item");
+    assert_eq!(dom.get_attribute(item, "id"), Some("x"));
+    assert_eq!(dom.text_content(item), "hi & <raw>");
+    assert_eq!(dom.get_attribute(root, "attr"), Some("A"));
+
+    let svg = parse_xml_document(&mut dom, "<svg><rect width=\"2\"/></svg>", "image/svg+xml");
+    let svg_root = dom
+        .descendants(svg)
+        .into_iter()
+        .find(|id| dom.is_element(*id))
+        .expect("svg");
+    assert_eq!(
+        dom.element_data(svg_root).map(|e| e.namespace),
+        Some(Namespace::Svg)
+    );
+    assert_eq!(dom.tag_name(svg_root), Some("svg"));
+
+    let bad = parse_xml_document(&mut dom, "<root><a></root>", "text/xml");
+    let err = dom
+        .descendants(bad)
+        .into_iter()
+        .find(|id| dom.is_element(*id))
+        .expect("parsererror");
+    assert_eq!(dom.tag_name(err), Some("parsererror"));
 }

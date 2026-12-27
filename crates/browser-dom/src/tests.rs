@@ -466,3 +466,76 @@ fn memory_usage_is_positive_and_grows() {
     let grown = dom.estimated_bytes();
     assert!(grown > base);
 }
+
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+fn template_contents_fragments_owner_defined_and_compare() {
+    let mut dom = DomTree::new();
+    let tpl = dom.create_element("template");
+    let content = dom
+        .template_content(tpl)
+        .expect("template content fragment");
+    let div = dom.create_element("div");
+    dom.set_attribute(div, "id", "x");
+    dom.append_child(content, div);
+    dom.append_child(NodeId::ROOT, tpl);
+    assert!(dom.children(tpl).is_empty());
+    assert_eq!(dom.parent(div), Some(content));
+    assert_eq!(dom.tree_root(div), Some(content));
+    assert_eq!(dom.owner_document_of(div), Some(NodeId::ROOT));
+    assert_eq!(dom.owner_document_of(content), Some(NodeId::ROOT));
+    assert!(dom.inner_html(tpl).unwrap().contains("<div id=\"x\">"));
+    assert!(
+        dom.to_html()
+            .contains("<template><div id=\"x\"></div></template>")
+    );
+    assert_eq!(dom.get_element_by_id("x"), None);
+
+    // Detached document nodes are scoped and owned by that document.
+    let doc = dom.create_document(QuirksMode::NoQuirks);
+    let p = dom.create_element_owned(doc, "p");
+    dom.set_attribute(p, "id", "x");
+    dom.append_child(doc, p);
+    assert_eq!(dom.owner_document_of(p), Some(doc));
+    assert_eq!(dom.get_element_by_id_in(doc, "x"), Some(p));
+    assert_eq!(dom.get_element_by_id("x"), None);
+
+    // :defined state.
+    let custom = dom.create_element("my-el");
+    dom.append_child(NodeId::ROOT, custom);
+    assert!(!dom.is_defined(custom));
+    assert!(dom.is_defined(div));
+    let generation = dom.generation();
+    assert!(dom.mark_defined(custom));
+    assert!(dom.is_defined(custom));
+    assert!(dom.generation() > generation);
+
+    // Fragments move children and expose text.
+    let frag = dom.create_fragment();
+    let text = dom.create_text("abc");
+    dom.append_child(frag, text);
+    assert_eq!(dom.text_content(frag), "abc");
+    assert_eq!(dom.tree_root(text), Some(frag));
+
+    // Document positions.
+    let body = dom.create_element("body");
+    let a = dom.create_element("a");
+    let b = dom.create_element("b");
+    dom.append_child(body, a);
+    dom.append_child(body, b);
+    dom.append_child(NodeId::ROOT, body);
+    assert_eq!(dom.compare_document_position(a, b), 4);
+    assert_eq!(dom.compare_document_position(b, a), 2);
+    assert_eq!(dom.compare_document_position(body, a), 20);
+    assert_eq!(dom.compare_document_position(a, body), 10);
+
+    // Destroying a template also reclaims its contents fragment.
+    let tpl2 = dom.create_element("template");
+    let content2 = dom.template_content(tpl2).expect("content");
+    let span = dom.create_element("span");
+    dom.append_child(content2, span);
+    dom.destroy_subtree(tpl2);
+    assert!(dom.node(tpl2).is_none());
+    assert!(dom.node(content2).is_none());
+    assert!(dom.node(span).is_none());
+}

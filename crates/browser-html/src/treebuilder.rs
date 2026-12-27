@@ -303,11 +303,16 @@ pub(crate) struct TreeBuilder<'d, 'h> {
     fragment: bool,
     node_limit: bool,
     seen_doctype: bool,
+    /// Document (or fragment) root this parse attaches to.
+    root: NodeId,
+    /// Arena length before this parse started (per-parse node budget base).
+    start_len: usize,
 }
 
 impl<'d, 'h> TreeBuilder<'d, 'h> {
     fn new(
         dom: &'d mut DomTree,
+        root: NodeId,
         html: &'h str,
         opts: &ParseOptions,
         resources: &'d mut Vec<DiscoveredResource>,
@@ -317,6 +322,7 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
             max_nodes: opts.max_nodes.min(MAX_NODES),
             max_depth: opts.max_depth.min(MAX_DEPTH),
         };
+        let start_len = if root == NodeId::ROOT { 0 } else { dom.len() };
         Self {
             dom,
             tok: Tokenizer::new(html),
@@ -339,6 +345,8 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
             fragment: false,
             node_limit: false,
             seen_doctype: false,
+            root,
+            start_len,
         }
     }
 
@@ -396,12 +404,16 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
     // ---- low-level DOM helpers ----
 
     fn can_create(&mut self) -> bool {
-        if self.dom.len() >= self.opts.max_nodes {
+        if self.dom.len() >= self.start_len.saturating_add(self.opts.max_nodes) {
             self.node_limit = true;
             false
         } else {
             true
         }
+    }
+
+    fn owner_document_for(&self, node: NodeId) -> NodeId {
+        self.dom.owner_document_of(node).unwrap_or(self.root)
     }
 
     fn current_node(&self) -> Option<NodeId> {
@@ -420,7 +432,7 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
     }
 
     fn quirks_mode(&self) -> QuirksMode {
-        match self.dom.node(NodeId::ROOT).map(|n| &n.data) {
+        match self.dom.node(self.root).map(|n| &n.data) {
             Some(NodeData::Document { quirks_mode }) => *quirks_mode,
             _ => QuirksMode::NoQuirks,
         }
@@ -428,7 +440,7 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
 
     fn set_quirks_mode(&mut self, mode: QuirksMode) {
         if let Some(NodeData::Document { quirks_mode }) =
-            self.dom.node_mut(NodeId::ROOT).map(|n| &mut n.data)
+            self.dom.node_mut(self.root).map(|n| &mut n.data)
         {
             *quirks_mode = mode;
         }
@@ -505,7 +517,8 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
         } else {
             tag
         };
-        let id = self.dom.create_element_ns(tag, ns);
+        let owner = self.owner_document_for(parent);
+        let id = self.dom.create_element_ns_owned(owner, tag, ns);
         for (name, value) in attrs {
             let name = if ns == Namespace::Svg {
                 adjust_svg_attr(name)
@@ -586,7 +599,8 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
         if !self.can_create() {
             return false;
         }
-        let t = self.dom.create_text(text);
+        let owner = self.owner_document_for(node);
+        let t = self.dom.create_text_owned(owner, text);
         self.dom.append_child(node, t);
         true
     }
@@ -630,7 +644,8 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
                     if !self.can_create() {
                         return;
                     }
-                    let t = self.dom.create_text(text);
+                    let owner = self.owner_document_for(parent);
+                    let t = self.dom.create_text_owned(owner, text);
                     self.dom.insert_before(parent, t, Some(table));
                     return;
                 }
@@ -649,7 +664,8 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
         if !self.can_create() {
             return;
         }
-        let c = self.dom.create_comment(text);
+        let owner = self.owner_document_for(parent);
+        let c = self.dom.create_comment_owned(owner, text);
         self.dom.append_child(parent, c);
     }
 
@@ -667,12 +683,12 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
                 return first;
             }
         }
-        match self.create_element_attached("html", attrs, Namespace::Html, NodeId::ROOT, None) {
+        match self.create_element_attached("html", attrs, Namespace::Html, self.root, None) {
             Some(id) => {
                 self.open.push(id);
                 id
             }
-            None => NodeId::ROOT,
+            None => self.root,
         }
     }
 
@@ -702,7 +718,7 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
             self.frameset_ok = false;
             id
         } else {
-            self.current_node().unwrap_or(NodeId::ROOT)
+            self.current_node().unwrap_or(self.root)
         }
     }
 
@@ -1205,7 +1221,7 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
                 false
             }
             Token::Comment(text) => {
-                self.append_comment(Some(NodeId::ROOT), text);
+                self.append_comment(Some(self.root), text);
                 false
             }
             Token::Doctype {
@@ -1217,7 +1233,10 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
                 self.seen_doctype = true;
                 if self.can_create() {
                     let dt = self.dom.create_doctype(name);
-                    self.dom.append_child(NodeId::ROOT, dt);
+                    if let Some(node) = self.dom.node_mut(dt) {
+                        node.owner = Some(self.root);
+                    }
+                    self.dom.append_child(self.root, dt);
                 }
                 let mode = classify_quirks(
                     name,
@@ -1251,7 +1270,7 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
                 false
             }
             Token::Comment(text) => {
-                self.append_comment(Some(NodeId::ROOT), text);
+                self.append_comment(Some(self.root), text);
                 false
             }
             Token::Doctype { .. } => false,
@@ -2850,7 +2869,7 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
                 false
             }
             Token::Comment(text) => {
-                let target = self.open.first().copied().unwrap_or(NodeId::ROOT);
+                let target = self.open.first().copied().unwrap_or(self.root);
                 self.append_comment(Some(target), text);
                 false
             }
@@ -2873,7 +2892,7 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
     fn mode_after_after_body(&mut self, token: &Token) -> bool {
         match token {
             Token::Comment(text) => {
-                self.append_comment(Some(NodeId::ROOT), text);
+                self.append_comment(Some(self.root), text);
                 false
             }
             Token::Doctype { .. } => false,
@@ -3234,15 +3253,20 @@ fn adjust_svg_attr(name: &str) -> &str {
 
 pub(crate) fn parse_document_into(
     dom: &mut DomTree,
+    root: NodeId,
     html: &str,
     opts: &ParseOptions,
     resources: &mut Vec<DiscoveredResource>,
 ) {
-    let mut b = TreeBuilder::new(dom, html, opts, resources);
-    b.fragment = false;
-    b.mode = InsertionMode::Initial;
-    b.run();
-    finalize_form_states(b.dom, 0, None);
+    let start_len = dom.len();
+    {
+        let mut b = TreeBuilder::new(dom, root, html, opts, resources);
+        b.fragment = false;
+        b.mode = InsertionMode::Initial;
+        b.run();
+        finalize_form_states(b.dom, start_len, None);
+    }
+    extract_template_contents(dom, start_len);
 }
 
 pub(crate) fn parse_fragment_into(
@@ -3251,6 +3275,14 @@ pub(crate) fn parse_fragment_into(
     html: &str,
     opts: &ParseOptions,
 ) {
+    let parent = if dom
+        .tag_name(parent)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("template"))
+    {
+        dom.template_content(parent).unwrap_or(parent)
+    } else {
+        parent
+    };
     let context = dom
         .tag_name(parent)
         .map(str::to_ascii_lowercase)
@@ -3266,12 +3298,42 @@ pub(crate) fn parse_fragment_into(
         None
     };
     let mut resources = Vec::new();
-    let mut b = TreeBuilder::new(dom, html, opts, &mut resources);
-    b.fragment = true;
-    b.open.push(parent);
-    b.configure_fragment_context(&context);
-    b.run();
-    finalize_form_states(b.dom, start_len, select_parent);
+    {
+        let mut b = TreeBuilder::new(dom, parent, html, opts, &mut resources);
+        b.fragment = true;
+        b.open.push(parent);
+        b.configure_fragment_context(&context);
+        b.run();
+        finalize_form_states(b.dom, start_len, select_parent);
+    }
+    extract_template_contents(dom, start_len);
+}
+
+/// Moves parsed `<template>` children into their template-content fragments.
+/// Templates are visited in reverse allocation order so nested templates are
+/// finalized before an outer template moves its children.
+pub(crate) fn extract_template_contents(dom: &mut DomTree, from_len: usize) {
+    let len = dom.len();
+    for idx in (from_len..len).rev() {
+        let id = NodeId(idx as u32);
+        let is_template = dom.element_data(id).is_some_and(|el| {
+            el.namespace == Namespace::Html && dom.resolve(el.tag).eq_ignore_ascii_case("template")
+        });
+        if !is_template {
+            continue;
+        }
+        let fragment = match dom.template_content(id) {
+            Some(fragment) => fragment,
+            None => {
+                let fragment = dom.create_fragment_in(id);
+                dom.set_template_contents(id, fragment);
+                fragment
+            }
+        };
+        for child in dom.child_ids(id) {
+            dom.append_child(fragment, child);
+        }
+    }
 }
 
 pub(crate) fn parse_fragment_tree(

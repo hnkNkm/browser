@@ -37,8 +37,9 @@ pub use parser::{
 pub use selector::{
     AttrOp, AttrSelector, Combinator, ComplexSelector, CompoundSelector, Nth, PseudoClass,
     RelativeSelector, SelectorKey, SelectorList, Specificity, TypeSelector,
-    matches_complex_ignoring_pseudo_element, matches_compound, matches_selector_list, parse_nth,
-    parse_selector_list, query_selector, query_selector_all,
+    matches_complex_ignoring_pseudo_element, matches_compound, matches_selector,
+    matches_selector_list, parse_nth, parse_selector_list, query_selector, query_selector_all,
+    query_selector_all_in, query_selector_in,
 };
 pub use style::{
     AlignContent, AlignItems, AlignSelf, BackgroundImage, BackgroundPosition, BackgroundRepeat,
@@ -51,7 +52,7 @@ pub use style::{
     RepeatCount, StyleIndex, StyleTree, TableLayout, TextAlign, TextDecoration, TextOverflow,
     TextTransform, TransformFunction, TransformOrigin, VerticalAlign, Visibility, WhiteSpace,
     compute_styles, compute_styles_with_container_sizes, compute_styles_with_index,
-    compute_styles_with_index_and_container_sizes,
+    compute_styles_with_index_and_container_sizes, supports_declaration,
 };
 pub use tokenizer::{MAX_INPUT_BYTES, Token, tokenize};
 pub use values::{

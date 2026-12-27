@@ -8,7 +8,7 @@ use browser_css::{
     JustifyContent, LengthValue, LineHeight, Overflow, Position, StyleTree, TextAlign,
     TextTransform, Token, Visibility, WhiteSpace,
 };
-use browser_dom::{DomTree, FormControlState, Namespace, NodeData};
+use browser_dom::{DomTree, FormControlState, Namespace, NodeData, QuirksMode};
 use browser_js::{DomHostBridge, FetchBridgeRequest, FetchBridgeResponse};
 use browser_layout::LayoutTree;
 use browser_net::{Cookie, CookieJar, CspPolicy, FetchRequest, NetClient};
@@ -144,6 +144,15 @@ pub(crate) struct JsHost<'a> {
     pub dynamic_images: Vec<NodeId>,
 }
 
+fn namespace_from_str(namespace: &str) -> Namespace {
+    match namespace {
+        "http://www.w3.org/2000/svg" => Namespace::Svg,
+        "http://www.w3.org/1998/Math/MathML" => Namespace::MathMl,
+        "http://www.w3.org/1999/xhtml" | "" => Namespace::Html,
+        _ => Namespace::Xml,
+    }
+}
+
 fn resolve_against(base: &Url, raw: &str) -> Option<Url> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -161,111 +170,6 @@ fn same_origin(a: &Url, b: &Url) -> bool {
         (None, None) => a.scheme() == b.scheme(),
         _ => false,
     }
-}
-
-const VOID_ELEMENTS: &[&str] = &[
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
-    "track", "wbr",
-];
-
-const RAW_TEXT_ELEMENTS: &[&str] = &[
-    "style",
-    "script",
-    "xmp",
-    "iframe",
-    "noembed",
-    "noframes",
-    "plaintext",
-];
-
-fn escape_html_text(out: &mut String, text: &str) {
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '\u{a0}' => out.push_str("&nbsp;"),
-            other => out.push(other),
-        }
-    }
-}
-
-fn escape_html_attr(out: &mut String, value: &str) {
-    for ch in value.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '"' => out.push_str("&quot;"),
-            '\u{a0}' => out.push_str("&nbsp;"),
-            other => out.push(other),
-        }
-    }
-}
-
-fn serialize_node(dom: &DomTree, id: NodeId, out: &mut String, raw_parent: bool, depth: u32) {
-    if depth > 512 {
-        return;
-    }
-    let Some(node) = dom.node(id) else {
-        return;
-    };
-    match &node.data {
-        NodeData::Document { .. } => {
-            for child in dom.child_ids(id) {
-                serialize_node(dom, child, out, false, depth + 1);
-            }
-        }
-        NodeData::Doctype { name } => {
-            out.push_str("<!DOCTYPE ");
-            out.push_str(name);
-            out.push('>');
-        }
-        NodeData::Comment(text) => {
-            out.push_str("<!--");
-            out.push_str(text);
-            out.push_str("-->");
-        }
-        NodeData::Text(text) => {
-            if raw_parent {
-                out.push_str(text);
-            } else {
-                escape_html_text(out, text);
-            }
-        }
-        NodeData::Element(el) => {
-            let tag = dom.resolve(el.tag);
-            out.push('<');
-            out.push_str(tag);
-            for attr in &el.attrs {
-                out.push(' ');
-                out.push_str(dom.resolve(attr.name));
-                out.push_str("=\"");
-                escape_html_attr(out, &attr.value);
-                out.push('"');
-            }
-            out.push('>');
-            if VOID_ELEMENTS.contains(&tag.to_ascii_lowercase().as_str()) {
-                return;
-            }
-            let child_raw = RAW_TEXT_ELEMENTS.contains(&tag.to_ascii_lowercase().as_str());
-            for child in dom.child_ids(id) {
-                serialize_node(dom, child, out, child_raw, depth + 1);
-            }
-            out.push_str("</");
-            out.push_str(tag);
-            out.push('>');
-        }
-    }
-}
-
-pub(crate) fn serialize_children(dom: &DomTree, node: NodeId) -> String {
-    let mut out = String::new();
-    let raw = dom
-        .tag_name(node)
-        .is_some_and(|tag| RAW_TEXT_ELEMENTS.contains(&tag.to_ascii_lowercase().as_str()));
-    for child in dom.child_ids(node) {
-        serialize_node(dom, child, &mut out, raw, 0);
-    }
-    out
 }
 
 fn style_declarations(style: &str) -> Vec<(String, String)> {
@@ -694,19 +598,7 @@ fn computed_style_value_for(
 
 impl JsHost<'_> {
     fn is_connected(&self, node: NodeId) -> bool {
-        let mut current = node;
-        let mut guard = 0usize;
-        while guard < 512 {
-            if current == NodeId::ROOT {
-                return true;
-            }
-            match self.dom.parent(current) {
-                Some(parent) => current = parent,
-                None => return false,
-            }
-            guard += 1;
-        }
-        false
+        self.dom.is_connected(node)
     }
 
     fn tag_is(&self, node: NodeId, want: &str) -> bool {
@@ -770,28 +662,6 @@ impl JsHost<'_> {
             }
         }
         self.dynamic_scripts.extend(scripts);
-        self.dynamic_images.extend(images);
-    }
-
-    fn note_dynamic_images_in_subtree(&mut self, root: NodeId) {
-        if !self.is_connected(root) || self.dom.node(root).is_none() {
-            return;
-        }
-        let mut images = Vec::new();
-        let mut stack = vec![root];
-        let mut guard = 0usize;
-        while let Some(node) = stack.pop() {
-            if guard >= 200_000 {
-                break;
-            }
-            guard += 1;
-            if self.tag_is(node, "img") || self.tag_is(node, "svg") {
-                images.push(node);
-            }
-            for child in self.dom.child_ids(node) {
-                stack.push(child);
-            }
-        }
         self.dynamic_images.extend(images);
     }
 
@@ -967,16 +837,17 @@ impl DomHostBridge for JsHost<'_> {
     }
 
     fn create_element(&mut self, tag: &str) -> NodeId {
-        self.dom.create_element(tag)
+        self.dom.create_element(&tag.to_ascii_lowercase())
     }
 
     fn create_element_ns(&mut self, tag: &str, namespace: &str) -> NodeId {
-        let ns = match namespace {
-            "http://www.w3.org/2000/svg" => Namespace::Svg,
-            "http://www.w3.org/1998/Math/MathML" => Namespace::MathMl,
-            _ => Namespace::Html,
+        let ns = namespace_from_str(namespace);
+        let local = if ns == Namespace::Html {
+            tag.to_ascii_lowercase()
+        } else {
+            tag.to_string()
         };
-        self.dom.create_element_ns(tag, ns)
+        self.dom.create_element_ns(&local, ns)
     }
 
     fn namespace_uri(&mut self, node: NodeId) -> Option<String> {
@@ -986,11 +857,208 @@ impl DomHostBridge for JsHost<'_> {
                 Namespace::Html => "http://www.w3.org/1999/xhtml".to_string(),
                 Namespace::Svg => "http://www.w3.org/2000/svg".to_string(),
                 Namespace::MathMl => "http://www.w3.org/1998/Math/MathML".to_string(),
+                Namespace::Xml => String::new(),
             })
     }
 
     fn create_text_node(&mut self, text: &str) -> NodeId {
         self.dom.create_text(text)
+    }
+
+    fn create_element_in(&mut self, owner: NodeId, tag: &str) -> NodeId {
+        self.dom
+            .create_element_owned(owner, &tag.to_ascii_lowercase())
+    }
+
+    fn create_element_ns_in(&mut self, owner: NodeId, tag: &str, namespace: &str) -> NodeId {
+        let ns = namespace_from_str(namespace);
+        let local = if ns == Namespace::Html {
+            tag.to_ascii_lowercase()
+        } else {
+            tag.to_string()
+        };
+        self.dom.create_element_ns_owned(owner, &local, ns)
+    }
+
+    fn create_text_in(&mut self, owner: NodeId, text: &str) -> NodeId {
+        self.dom.create_text_owned(owner, text)
+    }
+
+    fn create_comment_in(&mut self, owner: NodeId, text: &str) -> Option<NodeId> {
+        Some(self.dom.create_comment_owned(owner, text))
+    }
+
+    fn create_fragment(&mut self) -> Option<NodeId> {
+        Some(self.dom.create_fragment())
+    }
+
+    fn create_fragment_in(&mut self, owner: NodeId) -> Option<NodeId> {
+        Some(self.dom.create_fragment_in(owner))
+    }
+
+    fn create_document(&mut self) -> Option<NodeId> {
+        Some(self.dom.create_document(QuirksMode::NoQuirks))
+    }
+
+    fn parse_html_document(&mut self, html: &str) -> Option<NodeId> {
+        Some(browser_html::parse_inert_html_document(self.dom, html))
+    }
+
+    fn parse_xml_document(&mut self, text: &str, content_type: &str) -> Option<NodeId> {
+        Some(browser_html::parse_xml_document(
+            self.dom,
+            text,
+            content_type,
+        ))
+    }
+
+    fn create_html_document(&mut self, title: &str) -> Option<NodeId> {
+        let doc = self.dom.create_document(QuirksMode::NoQuirks);
+        let html = self
+            .dom
+            .create_element_ns_owned(doc, "html", Namespace::Html);
+        let head = self
+            .dom
+            .create_element_ns_owned(doc, "head", Namespace::Html);
+        let body = self
+            .dom
+            .create_element_ns_owned(doc, "body", Namespace::Html);
+        self.dom.append_child(doc, html);
+        self.dom.append_child(html, head);
+        self.dom.append_child(html, body);
+        let title_node = self
+            .dom
+            .create_element_ns_owned(doc, "title", Namespace::Html);
+        if !title.is_empty() {
+            let text = self.dom.create_text_owned(doc, title);
+            self.dom.append_child(title_node, text);
+        }
+        self.dom.append_child(head, title_node);
+        Some(doc)
+    }
+
+    fn template_content(&mut self, node: NodeId) -> Option<NodeId> {
+        self.dom.template_content(node)
+    }
+
+    fn node_kind(&mut self, node: NodeId) -> u8 {
+        match self.dom.node(node).map(|n| &n.data) {
+            Some(NodeData::Element(_)) => 1,
+            Some(NodeData::Text(_)) => 3,
+            Some(NodeData::Comment(_)) => 8,
+            Some(NodeData::Document { .. }) => 9,
+            Some(NodeData::Doctype { .. }) => 10,
+            Some(NodeData::DocumentFragment) => 11,
+            None => 0,
+        }
+    }
+
+    fn is_defined(&mut self, node: NodeId) -> bool {
+        self.dom.is_defined(node)
+    }
+
+    fn mark_defined(&mut self, node: NodeId) -> bool {
+        self.dom.mark_defined(node)
+    }
+
+    fn owner_document(&mut self, node: NodeId) -> Option<NodeId> {
+        self.dom.owner_document_of(node)
+    }
+
+    fn is_connected_node(&mut self, node: NodeId) -> bool {
+        self.dom.is_connected(node)
+    }
+
+    fn tree_root(&mut self, node: NodeId) -> Option<NodeId> {
+        self.dom.tree_root(node)
+    }
+
+    fn compare_document_position(&mut self, a: NodeId, b: NodeId) -> i32 {
+        i32::from(self.dom.compare_document_position(a, b))
+    }
+
+    fn matches_selector(&mut self, node: NodeId, selector: &str) -> bool {
+        browser_css::matches_selector(self.dom, node, selector)
+    }
+
+    fn query_selector_in(&mut self, root: NodeId, selector: &str) -> Option<NodeId> {
+        browser_css::query_selector_in(self.dom, root, selector)
+    }
+
+    fn query_selector_all_in(&mut self, root: NodeId, selector: &str) -> Vec<NodeId> {
+        browser_css::query_selector_all_in(self.dom, root, selector)
+    }
+
+    fn get_element_by_id_in(&mut self, root: NodeId, id: &str) -> Option<NodeId> {
+        self.dom.get_element_by_id_in(root, id)
+    }
+
+    fn get_elements_by_tag_name_in(&mut self, root: NodeId, tag: &str) -> Vec<NodeId> {
+        let want = tag.trim();
+        self.dom
+            .descendants(root)
+            .into_iter()
+            .filter(|node| {
+                self.dom
+                    .tag_name(*node)
+                    .is_some_and(|name| want == "*" || name.eq_ignore_ascii_case(want))
+            })
+            .collect()
+    }
+
+    fn get_elements_by_class_name_in(&mut self, root: NodeId, class: &str) -> Vec<NodeId> {
+        let want = class.trim();
+        if want.is_empty() {
+            return Vec::new();
+        }
+        self.dom
+            .descendants(root)
+            .into_iter()
+            .filter(|node| {
+                self.dom
+                    .get_attribute(*node, "class")
+                    .is_some_and(|value| value.split_whitespace().any(|token| token == want))
+            })
+            .collect()
+    }
+
+    fn outer_html(&mut self, node: NodeId) -> Option<String> {
+        self.dom.node(node)?;
+        Some(self.dom.to_html_subtree(node))
+    }
+
+    fn css_supports(&mut self, property: &str, value: &str) -> bool {
+        browser_css::supports_declaration(property, value)
+    }
+
+    fn bump_generation(&mut self) {
+        self.dom.bump_generation();
+    }
+
+    fn adopt_node(&mut self, node: NodeId, doc: NodeId) -> bool {
+        self.dom.set_owner_document_recursive(node, doc)
+    }
+
+    fn set_active_element(&mut self, node: Option<NodeId>) -> bool {
+        if let Some(target) = node {
+            if !self.dom.is_element(target) || !self.dom.is_connected(target) {
+                return false;
+            }
+        }
+        let old = self.active;
+        if let Some(prev) = old {
+            if let Some(n) = self.dom.node_mut(prev) {
+                n.flags.set_focused(false);
+            }
+        }
+        self.active = node;
+        if let Some(next) = node {
+            if let Some(n) = self.dom.node_mut(next) {
+                n.flags.set_focused(true);
+            }
+        }
+        self.dom.bump_generation();
+        true
     }
 
     fn append_child(&mut self, parent: NodeId, child: NodeId) -> bool {
@@ -1067,7 +1135,7 @@ impl DomHostBridge for JsHost<'_> {
         let Some(data_kind) = self.dom.node(node).map(|n| match &n.data {
             NodeData::Text(_) => 0u8,
             NodeData::Comment(_) => 1,
-            NodeData::Document { .. } | NodeData::Element(_) => 2,
+            NodeData::Document { .. } | NodeData::Element(_) | NodeData::DocumentFragment => 2,
             _ => 3,
         }) else {
             return false;
@@ -1085,11 +1153,14 @@ impl DomHostBridge for JsHost<'_> {
                 self.dom.bump_generation();
             }
             2 => {
+                // Detach (do not destroy) old children so JS can run
+                // disconnectedCallback before dropping wrappers.
                 for child in self.dom.child_ids(node) {
-                    self.dom.destroy_subtree(child);
+                    self.dom.remove_child(node, child);
                 }
                 if !text.is_empty() {
-                    let text_node = self.dom.create_text(text);
+                    let owner = self.dom.owner_document_of(node).unwrap_or(NodeId::ROOT);
+                    let text_node = self.dom.create_text_owned(owner, text);
                     self.dom.append_child(node, text_node);
                 }
             }
@@ -1103,8 +1174,7 @@ impl DomHostBridge for JsHost<'_> {
     }
 
     fn inner_html(&mut self, node: NodeId) -> Option<String> {
-        self.dom.node(node)?;
-        Some(serialize_children(self.dom, node))
+        self.dom.inner_html(node)
     }
 
     fn set_inner_html(&mut self, node: NodeId, html: &str) -> bool {
@@ -1112,7 +1182,9 @@ impl DomHostBridge for JsHost<'_> {
             return false;
         }
         browser_html::parse_fragment_into(self.dom, node, html);
-        self.note_dynamic_images_in_subtree(node);
+        for child in self.dom.child_ids(node) {
+            self.note_dynamic_nodes(child);
+        }
         true
     }
 

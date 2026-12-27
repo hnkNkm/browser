@@ -210,7 +210,15 @@ impl DomTree {
                                 return None;
                             }
                             stack.push(XmlStep::Close(el.tag));
-                            let mut children = self.child_ids(id);
+                            let mut children = if el.namespace == Namespace::Html
+                                && tag.eq_ignore_ascii_case("template")
+                            {
+                                el.template_contents
+                                    .map(|fragment| self.child_ids(fragment))
+                                    .unwrap_or_default()
+                            } else {
+                                self.child_ids(id)
+                            };
                             children.reverse();
                             for child in children {
                                 stack.push(XmlStep::Visit(child, false));
@@ -223,6 +231,13 @@ impl DomTree {
                             out.push_str("<!--");
                             out.push_str(text);
                             out.push_str("-->");
+                        }
+                        NodeData::DocumentFragment => {
+                            let mut children = self.child_ids(id);
+                            children.reverse();
+                            for child in children {
+                                stack.push(XmlStep::Visit(child, false));
+                            }
                         }
                         NodeData::Document { .. } | NodeData::Doctype { .. } => {}
                     }
@@ -238,8 +253,40 @@ impl DomTree {
 
     /// Serializes the document into an HTML string (suitable for `--dump-dom`).
     pub fn to_html(&self) -> String {
+        self.to_html_subtree(NodeId::ROOT)
+    }
+
+    /// Serializes a node subtree as HTML.
+    pub fn to_html_subtree(&self, root: NodeId) -> String {
+        let mut stack = vec![Step::Visit(root, false)];
+        self.serialize_html_stack(&mut stack)
+    }
+
+    /// Serializes the children of `node` as HTML (`innerHTML`). For an HTML
+    /// `<template>` element this serializes the template contents.
+    pub fn inner_html(&self, node: NodeId) -> Option<String> {
+        let n = self.node(node)?;
+        let target = match &n.data {
+            NodeData::Element(el)
+                if el.namespace == Namespace::Html
+                    && self.resolve(el.tag).eq_ignore_ascii_case("template") =>
+            {
+                el.template_contents?
+            }
+            _ => node,
+        };
+        let raw = self.tag_name(target).is_some_and(is_raw_text);
+        let mut stack: Vec<Step> = self
+            .child_ids(target)
+            .into_iter()
+            .rev()
+            .map(|child| Step::Visit(child, raw))
+            .collect();
+        Some(self.serialize_html_stack(&mut stack))
+    }
+
+    fn serialize_html_stack(&self, stack: &mut Vec<Step>) -> String {
         let mut out = String::new();
-        let mut stack = vec![Step::Visit(NodeId::ROOT, false)];
         let max_steps = self.nodes.len().saturating_mul(4).saturating_add(16);
         let mut steps = 0usize;
         while let Some(step) = stack.pop() {
@@ -258,7 +305,7 @@ impl DomTree {
                         continue;
                     };
                     match &node.data {
-                        NodeData::Document { .. } => {
+                        NodeData::Document { .. } | NodeData::DocumentFragment => {
                             let mut children = self.child_ids(id);
                             children.reverse();
                             for child in children {
@@ -300,7 +347,15 @@ impl DomTree {
                             }
                             stack.push(Step::Close(el.tag));
                             let child_raw = el.namespace == Namespace::Html && is_raw_text(tag);
-                            let mut children = self.child_ids(id);
+                            let mut children = if el.namespace == Namespace::Html
+                                && tag.eq_ignore_ascii_case("template")
+                            {
+                                el.template_contents
+                                    .map(|fragment| self.child_ids(fragment))
+                                    .unwrap_or_default()
+                            } else {
+                                self.child_ids(id)
+                            };
                             children.reverse();
                             for child in children {
                                 stack.push(Step::Visit(child, child_raw));
@@ -354,6 +409,9 @@ impl DomTree {
                     push_debug_text(&mut out, text);
                     out.push('"');
                 }
+                NodeData::DocumentFragment => {
+                    out.push_str("#document-fragment");
+                }
                 NodeData::Element(el) => {
                     out.push('<');
                     out.push_str(self.resolve(el.tag));
@@ -377,7 +435,17 @@ impl DomTree {
                 }
             }
             out.push('\n');
-            let mut children = self.child_ids(id);
+            let mut children = match &node.data {
+                NodeData::Element(el)
+                    if el.namespace == Namespace::Html
+                        && self.resolve(el.tag).eq_ignore_ascii_case("template") =>
+                {
+                    el.template_contents
+                        .map(|fragment| self.child_ids(fragment))
+                        .unwrap_or_default()
+                }
+                _ => self.child_ids(id),
+            };
             children.reverse();
             for child in children {
                 stack.push((child, depth + 1));

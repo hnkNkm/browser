@@ -619,3 +619,41 @@ fn malformed_selectors_are_lenient() {
     let hostile = ">+~#.:[((([[[::::::*";
     let _ = parse_selector_list(hostile);
 }
+
+#[test]
+fn defined_pseudo_class_and_scoped_queries() {
+    let mut dom = DomTree::new();
+    let div = dom.create_element("div");
+    let custom = dom.create_element("x-widget");
+    dom.append_child(NodeId::ROOT, div);
+    dom.append_child(NodeId::ROOT, custom);
+    assert!(matches_selector(&dom, div, ":defined"));
+    assert!(matches_selector(&dom, div, "div:defined"));
+    assert!(!matches_selector(&dom, custom, ":defined"));
+    assert!(matches_selector(&dom, custom, "x-widget:not(:defined)"));
+    assert!(dom.mark_defined(custom));
+    assert!(matches_selector(&dom, custom, ":defined"));
+    assert!(!matches_selector(&dom, custom, ":not(:defined)"));
+    assert_eq!(
+        query_selector_all_in(&dom, NodeId::ROOT, ":defined").len(),
+        2
+    );
+
+    // Scoped queries on fragments and detached documents.
+    let frag = dom.create_fragment();
+    let span = dom.create_element("span");
+    dom.set_attribute(span, "class", "hit");
+    dom.append_child(frag, span);
+    assert_eq!(query_selector_in(&dom, frag, "span.hit"), Some(span));
+    assert_eq!(query_selector_all_in(&dom, frag, "span").len(), 1);
+    assert_eq!(query_selector_in(&dom, frag, "div"), None);
+    assert_eq!(query_selector_in(&dom, NodeId::ROOT, "span.hit"), None);
+
+    let doc = dom.create_document(browser_dom::QuirksMode::NoQuirks);
+    let p = dom.create_element_owned(doc, "p");
+    dom.set_attribute(p, "id", "only");
+    dom.append_child(doc, p);
+    assert_eq!(query_selector_in(&dom, doc, "p#only"), Some(p));
+    assert_eq!(query_selector_in(&dom, NodeId::ROOT, "p#only"), None);
+    assert!(matches_selector(&dom, p, "p:defined"));
+}

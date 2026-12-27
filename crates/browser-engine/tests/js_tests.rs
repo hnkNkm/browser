@@ -1160,3 +1160,107 @@ document.getElementById('out').textContent = first + '|' + hasBoth + '|' + after
     let dom = engine.dump_dom();
     assert!(dom.contains("id=\"out\">a=1|true|b=3|b=3|b=3<"), "{dom}");
 }
+
+#[test]
+fn js_custom_elements_template_defined_styles_and_callbacks() {
+    let html = r#"<!doctype html><title>CE</title><style>
+x-early:not(:defined) { display: none; }
+x-late:not(:defined) { display: none; }
+x-late:defined { display: block; }
+</style><body>
+<x-early id="early">early-text</x-early>
+<x-late id="late" data-v="1">late-text</x-late>
+<template id="tpl"><span class="tpl">template-text</span></template>
+<div id="mount"></div>
+<script>
+class XEarly extends HTMLElement {
+  connectedCallback() { this.textContent = 'early-connected'; }
+}
+customElements.define('x-early', XEarly);
+window.__ceLog = [];
+setTimeout(function () {
+  class XLate extends HTMLElement {
+    static get observedAttributes() { return ['data-v']; }
+    constructor() { super(); window.__ceLog.push('ctor:' + this.getAttribute('data-v')); }
+    connectedCallback() { window.__ceLog.push('connected'); }
+    disconnectedCallback() { window.__ceLog.push('disconnected'); }
+    attributeChangedCallback(n, o, v) { window.__ceLog.push(n + ':' + o + ':' + v); }
+  }
+  customElements.define('x-late', XLate);
+  const late = document.getElementById('late');
+  late.setAttribute('data-v', '2');
+  late.remove();
+  document.body.appendChild(late);
+  const tpl = document.getElementById('tpl');
+  document.getElementById('mount').appendChild(tpl.content.cloneNode(true));
+  window.__ceLog.push('defined:' + (late instanceof XLate) + ':' + tpl.content.childNodes.length);
+  document.title = window.__ceLog.join('|');
+}, 20);
+</script></body>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = engine.navigate(server.url("/"), None);
+    let text = layout_text(&engine);
+    assert!(text.contains("early-connected"), "initial layout: {text}");
+    assert!(
+        !text.contains("late-text"),
+        "late should be hidden before define: {text}"
+    );
+    assert!(
+        !text.contains("template-text"),
+        "template content should not render: {text}"
+    );
+    let now = now_ms().saturating_add(100);
+    let events = engine.tick(now);
+    assert!(last_frame(&events).is_some(), "events: {events:?}");
+    let text = layout_text(&engine);
+    assert!(text.contains("early-connected"), "layout: {text}");
+    assert!(
+        text.contains("late-text"),
+        "late should render after define: {text}"
+    );
+    assert!(
+        text.contains("template-text"),
+        "cloned template should render: {text}"
+    );
+    assert_eq!(
+        engine.title(),
+        "ctor:1|data-v:null:1|connected|data-v:1:2|disconnected|connected|defined:true:1"
+    );
+}
+
+#[test]
+fn js_dom_parser_no_scripts_and_complex_dom_queries() {
+    let html = r#"<!doctype html><body>
+<div id="main"></div>
+<div id="out"></div>
+<script>
+const doc = new DOMParser().parseFromString(
+  '<!doctype html><title>T</title><div id="a" class="x">hello</div><script>window.__pwned = 1;<\/script>',
+  'text/html');
+document.getElementById('main').innerHTML = '<p class="one">1</p><p class="two">2</p><span data-k="foo bar">3</span>';
+const flags = [
+  doc.getElementById('a').textContent,
+  doc.querySelector('div.x') === doc.getElementById('a'),
+  document.querySelectorAll('#main > p:not(.two)').length,
+  document.querySelector('#main [data-k~="bar"]') !== null,
+  typeof window.__pwned,
+  doc.createElement('p').ownerDocument === doc,
+  doc.title,
+  document.querySelector('#main:has(> span[data-k~="bar"])') !== null,
+  document.querySelector('p.one').matches('p:not(.two)'),
+  document.querySelector('p.one').closest('#main') !== null,
+  CSS.supports('display', 'flex'),
+  CSS.supports('not-a-prop', 'x')
+];
+document.getElementById('out').textContent = flags.join(',');
+</script></body>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = engine.navigate(server.url("/"), None);
+    let text = layout_text(&engine);
+    assert!(
+        text.contains("hello,true,1,true,undefined,true,T,true,true,true,true,false"),
+        "layout: {text}"
+    );
+}

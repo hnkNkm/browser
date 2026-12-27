@@ -164,6 +164,8 @@ pub enum PseudoClass {
     Enabled,
     Empty,
     Target,
+    /// `:defined` (built-in elements and upgraded custom elements).
+    Defined,
     Unknown(String),
 }
 
@@ -665,6 +667,7 @@ fn simple_pseudo_class(name: &str) -> Option<PseudoClass> {
         "enabled" => PseudoClass::Enabled,
         "empty" => PseudoClass::Empty,
         "target" => PseudoClass::Target,
+        "defined" => PseudoClass::Defined,
         _ => PseudoClass::Unknown(lower),
     })
 }
@@ -1551,29 +1554,48 @@ fn matches_pseudo_state(
             !has_content
         }
         PseudoClass::Target => false,
+        PseudoClass::Defined => dom.is_defined(node),
         PseudoClass::Unknown(_) => false,
     }
 }
 
+/// Returns whether `node` matches a CSS selector string.
+pub fn matches_selector(dom: &DomTree, node: NodeId, selector: &str) -> bool {
+    let Ok(list) = parse_selector_list(selector) else {
+        return false;
+    };
+    matches_selector_list(dom, node, &list)
+}
+
 /// Find the first element matching `selector` in document order.
 pub fn query_selector(dom: &DomTree, selector: &str) -> Option<NodeId> {
+    query_selector_in(dom, NodeId::ROOT, selector)
+}
+
+/// Find the first descendant element of `root` matching `selector`.
+pub fn query_selector_in(dom: &DomTree, root: NodeId, selector: &str) -> Option<NodeId> {
     let Ok(list) = parse_selector_list(selector) else {
         return None;
     };
     let mut state = MatchState::new();
-    dom.descendants(NodeId::ROOT).into_iter().find(|&node| {
+    dom.descendants(root).into_iter().find(|&node| {
         dom.is_element(node) && matches_selector_list_state(dom, node, &list, &mut state)
     })
 }
 
 /// Find all elements matching `selector` in document order.
 pub fn query_selector_all(dom: &DomTree, selector: &str) -> Vec<NodeId> {
+    query_selector_all_in(dom, NodeId::ROOT, selector)
+}
+
+/// Find all descendant elements of `root` matching `selector`.
+pub fn query_selector_all_in(dom: &DomTree, root: NodeId, selector: &str) -> Vec<NodeId> {
     let Ok(list) = parse_selector_list(selector) else {
         return Vec::new();
     };
     let mut state = MatchState::new();
     let mut out = Vec::new();
-    for node in dom.descendants(NodeId::ROOT) {
+    for node in dom.descendants(root) {
         if dom.is_element(node) && matches_selector_list_state(dom, node, &list, &mut state) {
             out.push(node);
         }

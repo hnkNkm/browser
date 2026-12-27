@@ -9,6 +9,16 @@
   const fragmentOf = new Map();
   const mutationObservers = [];
   let mutationFlushScheduled = false;
+  const customElementsRegistry = new Map();
+  const customElementConstructors = new Map();
+  const whenDefinedWaiters = new Map();
+  const constructionStack = [];
+  let customCandidateMap = null;
+  const CUSTOM_ELEMENT_RESERVED = {
+    'annotation-xml': true, 'color-profile': true, 'font-face': true,
+    'font-face-src': true, 'font-face-uri': true, 'font-face-format': true,
+    'font-face-name': true, 'missing-glyph': true,
+  };
 
   function asString(value) {
     return value === null || value === undefined ? '' : String(value);
@@ -46,16 +56,36 @@
     return id;
   }
 
+  function nodeKindOf(id) {
+    if (typeof __native.nodeKind === 'function') return Number(__native.nodeKind(id));
+    if (id === DOCUMENT_TARGET) return 9;
+    return __native.isElement(id) ? 1 : 3;
+  }
+
+  function ownerDocumentIdOf(id) {
+    if (typeof __native.ownerDocument === 'function') {
+      const doc = Number(__native.ownerDocument(id));
+      if (doc >= 0) return doc;
+    }
+    if (id === DOCUMENT_TARGET) return DOCUMENT_TARGET;
+    return DOCUMENT_TARGET;
+  }
+
   function wrapNode(id) {
     if (typeof id !== 'number' || id < 0) return null;
     const key = Math.floor(id);
     if (key === DOCUMENT_TARGET) return documentObj;
     let node = nodeCache.get(key);
     if (node === undefined) {
+      const kind = nodeKindOf(key);
       let proto = NODE_PROTO;
-      if (__native.isElement(key)) {
+      if (kind === 9) {
+        proto = Document.prototype;
+      } else if (kind === 11) {
+        proto = DocumentFragment.prototype;
+      } else if (kind === 1) {
         const ns = __native.namespaceURI(key);
-        if (ns && ns !== 'http://www.w3.org/1999/xhtml') {
+        if (ns !== undefined && ns !== null && ns !== 'http://www.w3.org/1999/xhtml') {
           if (ns === 'http://www.w3.org/2000/svg') {
             const tag = __native.tagName(key);
             const lower = tag === null || tag === undefined ? '' : String(tag).toLowerCase();
@@ -70,20 +100,33 @@
         } else {
           const tag = __native.tagName(key);
           const lower = tag === null || tag === undefined ? '' : String(tag).toLowerCase();
-          proto = HTML_TAG_PROTOTYPES[lower] || HTMLElement.prototype;
+          const def = customElementsRegistry.get(lower);
+          if (def && __native.isDefined && __native.isDefined(key)) {
+            proto = def.ctor.prototype;
+          } else {
+            proto = HTML_TAG_PROTOTYPES[lower] || HTMLElement.prototype;
+          }
         }
-      } else {
+      } else if (kind === 3 || kind === 8) {
         proto = Text.prototype;
       }
       node = Object.create(proto);
       defineHidden(node, '__nodeId', key, false);
       nodeCache.set(key, node);
+      if (kind === 1 && customCandidateMap) addCustomCandidate(key);
     }
     return node;
   }
 
   function purgeSubtree(rootId) {
     const stack = __native.childNodes(rootId).slice();
+    if (typeof __native.templateContent === 'function') {
+      const tc = Number(__native.templateContent(rootId));
+      if (tc >= 0) {
+        const kids = __native.childNodes(tc);
+        for (let i = 0; i < kids.length; i++) stack.push(kids[i]);
+      }
+    }
     let guard = 0;
     while (stack.length > 0 && guard++ < 200000) {
       const id = stack.pop();
@@ -93,10 +136,20 @@
       nodeCache.delete(id);
       const kids = __native.childNodes(id);
       for (let i = 0; i < kids.length; i++) stack.push(kids[i]);
+      if (typeof __native.templateContent === 'function') {
+        const tc = Number(__native.templateContent(id));
+        if (tc >= 0) {
+          const tkids = __native.childNodes(tc);
+          for (let i = 0; i < tkids.length; i++) stack.push(tkids[i]);
+        }
+      }
     }
   }
 
   function isConnectedId(id) {
+    if (typeof __native.isConnected === 'function') {
+      return !!__native.isConnected(id);
+    }
     let cur = id;
     let guard = 0;
     while (cur >= 0 && guard++ < 200000) {
@@ -104,6 +157,245 @@
       cur = __native.parentNode(cur);
     }
     return false;
+  }
+
+  // -------------------------------------------------------------------
+  // Custom elements + attribute mutation helpers
+  // -------------------------------------------------------------------
+
+  function isHtmlElementId(id) {
+    if (!__native.isElement(id)) return false;
+    const ns = __native.namespaceURI(id);
+    return ns === undefined || ns === null || ns === 'http://www.w3.org/1999/xhtml';
+  }
+
+  function tagLowerOf(id) {
+    const t = __native.tagName(id);
+    return t === undefined || t === null ? '' : String(t).toLowerCase();
+  }
+
+  function isValidCustomElementName(name) {
+    const s = String(name);
+    if (!/^[a-z][a-z0-9._-]*-[a-z0-9._-]*$/.test(s)) return false;
+    if (CUSTOM_ELEMENT_RESERVED[s]) return false;
+    return true;
+  }
+
+  function addCustomCandidate(id) {
+    if (!customCandidateMap) return;
+    if (!isHtmlElementId(id)) return;
+    const tag = tagLowerOf(id);
+    if (tag.indexOf('-') < 0) return;
+    let list = customCandidateMap.get(tag);
+    if (!list) {
+      list = [];
+      customCandidateMap.set(tag, list);
+    }
+    if (list.indexOf(id) < 0) list.push(id);
+  }
+
+  function ensureCustomCandidateMap() {
+    if (customCandidateMap) return;
+    customCandidateMap = new Map();
+    const all = __native.getElementsByTagName('*');
+    for (let i = 0; i < all.length; i++) addCustomCandidate(all[i]);
+  }
+
+  function customDefForElement(id) {
+    if (!isHtmlElementId(id)) return null;
+    const tag = tagLowerOf(id);
+    if (tag.indexOf('-') < 0) return null;
+    return customElementsRegistry.get(tag) || null;
+  }
+
+  function callAttributeChanged(id, name, oldValue, newValue) {
+    const wrapper = nodeCache.get(id);
+    if (!wrapper || wrapper.__ceState !== 'defined') return;
+    const def = customDefForElement(id);
+    if (!def) return;
+    const lname = isHtmlElementId(id) ? String(name).toLowerCase() : String(name);
+    if (def.observed.indexOf(lname) < 0) return;
+    const fn = wrapper.attributeChangedCallback;
+    if (typeof fn === 'function') {
+      try {
+        fn.call(wrapper, lname, oldValue === undefined ? null : oldValue, newValue === undefined ? null : newValue, null);
+      } catch (err) {
+        reportListenerError(err);
+      }
+    }
+  }
+
+  function setAttributeById(id, name, value) {
+    const key = String(name);
+    const old = attrOrNull(__native.getAttribute(id, key));
+    const next = String(value);
+    __native.setAttribute(id, key, next);
+    notifyAttributeMutation(id, key, old);
+    callAttributeChanged(id, key, old, next);
+  }
+
+  function removeAttributeById(id, name) {
+    const key = String(name);
+    const old = attrOrNull(__native.getAttribute(id, key));
+    if (old === null) return;
+    __native.removeAttribute(id, key);
+    notifyAttributeMutation(id, key, old);
+    callAttributeChanged(id, key, old, null);
+  }
+
+  function walkElements(rootId, includeSelf, visit) {
+    const stack = [];
+    if (includeSelf) stack.push(rootId);
+    else {
+      const kids = __native.childNodes(rootId);
+      for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    }
+    let guard = 0;
+    while (stack.length > 0 && guard++ < 200000) {
+      const id = stack.pop();
+      if (__native.isElement(id)) visit(id);
+      const kids = __native.childNodes(id);
+      for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    }
+  }
+
+  function callConnectedById(id, wrapper) {
+    if (!wrapper) wrapper = nodeCache.get(id);
+    if (!wrapper || wrapper.__ceState !== 'defined') return;
+    if (wrapper.__ceConnected === true) return;
+    wrapper.__ceConnected = true;
+    const fn = wrapper.connectedCallback;
+    if (typeof fn === 'function') {
+      try {
+        fn.call(wrapper);
+      } catch (err) {
+        reportListenerError(err);
+      }
+    }
+  }
+
+  function callDisconnectedById(id, wrapper) {
+    if (!wrapper) wrapper = nodeCache.get(id);
+    if (!wrapper || wrapper.__ceConnected !== true) return;
+    wrapper.__ceConnected = false;
+    const fn = wrapper.disconnectedCallback;
+    if (typeof fn === 'function') {
+      try {
+        fn.call(wrapper);
+      } catch (err) {
+        reportListenerError(err);
+      }
+    }
+  }
+
+  function upgradeElementById(id) {
+    if (!isHtmlElementId(id)) return false;
+    if (__native.isDefined && __native.isDefined(id)) {
+      const existing = nodeCache.get(id);
+      if (existing) {
+        if (!existing.__ceState) existing.__ceState = 'defined';
+        return true;
+      }
+      return true;
+    }
+    const def = customDefForElement(id);
+    if (!def) return false;
+    let wrapper = nodeCache.get(id);
+    if (wrapper) {
+      if (wrapper.__ceState === 'defined' || wrapper.__ceState === 'failed' || wrapper.__ceState === 'constructing') {
+        return wrapper.__ceState === 'defined';
+      }
+      Object.setPrototypeOf(wrapper, def.ctor.prototype);
+    } else {
+      wrapper = Object.create(def.ctor.prototype);
+      defineHidden(wrapper, '__nodeId', id, false);
+      nodeCache.set(id, wrapper);
+    }
+    wrapper.__ceState = 'constructing';
+    constructionStack.push(wrapper);
+    let failed = false;
+    try {
+      new def.ctor();
+    } catch (err) {
+      failed = true;
+      wrapper.__ceState = 'failed';
+      reportListenerError(err);
+    } finally {
+      if (constructionStack.length > 0 && constructionStack[constructionStack.length - 1] === wrapper) {
+        constructionStack.pop();
+      } else {
+        const idx = constructionStack.lastIndexOf(wrapper);
+        if (idx >= 0) constructionStack.splice(idx, 1);
+      }
+    }
+    if (failed) return false;
+    wrapper.__ceState = 'defined';
+    if (__native.markDefined) __native.markDefined(id);
+    const names = __native.getAttributeNames(id);
+    for (let i = 0; i < names.length; i++) {
+      const name = String(names[i]);
+      if (def.observed.indexOf(name) >= 0) {
+        const value = attrOrNull(__native.getAttribute(id, name));
+        callAttributeChanged(id, name, null, value);
+      }
+    }
+    if (isConnectedId(id)) callConnectedById(id, wrapper);
+    return true;
+  }
+
+  function upgradeSubtree(rootId) {
+    const ids = [];
+    walkElements(rootId, true, function (id) {
+      if (!isHtmlElementId(id)) return;
+      if (tagLowerOf(id).indexOf('-') < 0) return;
+      if (__native.isDefined && __native.isDefined(id)) return;
+      ids.push(id);
+    });
+    for (let i = 0; i < ids.length; i++) {
+      if (customDefForElement(ids[i])) upgradeElementById(ids[i]);
+    }
+  }
+
+  function connectSubtree(rootId) {
+    if (!isConnectedId(rootId)) return;
+    const ids = [];
+    walkElements(rootId, true, function (id) {
+      if (!isHtmlElementId(id)) return;
+      if (tagLowerOf(id).indexOf('-') < 0) return;
+      ids.push(id);
+    });
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      if (!(__native.isDefined && __native.isDefined(id))) {
+        if (!customDefForElement(id)) continue;
+        if (!upgradeElementById(id)) continue;
+      }
+      const wrapper = wrapNode(id);
+      if (wrapper && wrapper.__ceState !== 'defined') wrapper.__ceState = 'defined';
+      if (isConnectedId(id)) callConnectedById(id, wrapper);
+    }
+  }
+
+  function disconnectSubtree(rootId) {
+    const ids = [];
+    walkElements(rootId, true, function (id) {
+      if (!isHtmlElementId(id)) return;
+      if (tagLowerOf(id).indexOf('-') < 0) return;
+      if (nodeCache.has(id)) ids.push(id);
+    });
+    for (let i = 0; i < ids.length; i++) {
+      const wrapper = nodeCache.get(ids[i]);
+      if (wrapper) callDisconnectedById(ids[i], wrapper);
+    }
+  }
+
+  function onNodeInserted(parentId, childId) {
+    walkElements(childId, true, function (id) { addCustomCandidate(id); });
+    if (isConnectedId(parentId)) connectSubtree(childId);
+  }
+
+  function onNodeRemoving(parentId, childId) {
+    if (isConnectedId(parentId)) disconnectSubtree(childId);
   }
 
   // -------------------------------------------------------------------
@@ -133,9 +425,17 @@
     }
     const old = __native.getClassList(id);
     const next = out.join(' ');
-    __native.setClassList(id, next);
     const oldText = old === undefined || old === null ? '' : String(old);
-    if (oldText !== next) notifyAttributeMutation(id, 'class', old === undefined ? null : old);
+    if (oldText === next) return;
+    if (out.length === 0) {
+      __native.removeAttribute(id, 'class');
+      notifyAttributeMutation(id, 'class', old === undefined ? null : old);
+      callAttributeChanged(id, 'class', old === undefined ? null : old, null);
+    } else {
+      __native.setAttribute(id, 'class', next);
+      notifyAttributeMutation(id, 'class', old === undefined ? null : old);
+      callAttributeChanged(id, 'class', old === undefined ? null : old, next);
+    }
   }
 
   function makeClassList(id) {
@@ -208,6 +508,12 @@
         const cur = readClasses(id);
         for (let i = 0; i < cur.length; i++) cb.call(thisArg, cur[i], i, list);
       },
+      supports(token) {
+        if (typeof token !== 'string') {
+          throw new TypeError("Failed to execute 'supports' on 'DOMTokenList': The token provided must be a string.");
+        }
+        return true;
+      },
       [Symbol.iterator]() {
         return readClasses(id)[Symbol.iterator]();
       },
@@ -230,19 +536,31 @@
         return attrOrNull(__native.getStyle(id, String(name))) || '';
       },
       setProperty(name, value) {
+        const oldStyle = attrOrNull(__native.getAttribute(id, 'style'));
         __native.setStyle(id, String(name), asString(value));
+        const nowStyle = attrOrNull(__native.getAttribute(id, 'style'));
+        if (oldStyle !== nowStyle) {
+          notifyAttributeMutation(id, 'style', oldStyle);
+          callAttributeChanged(id, 'style', oldStyle, nowStyle);
+        }
       },
       removeProperty(name) {
         const key = String(name);
         const old = base.getPropertyValue(key);
+        const oldStyle = attrOrNull(__native.getAttribute(id, 'style'));
         __native.setStyle(id, key, '');
+        const nowStyle = attrOrNull(__native.getAttribute(id, 'style'));
+        if (oldStyle !== nowStyle) {
+          notifyAttributeMutation(id, 'style', oldStyle);
+          callAttributeChanged(id, 'style', oldStyle, nowStyle);
+        }
         return old;
       },
       get cssText() {
         return attrOrNull(__native.getAttribute(id, 'style')) || '';
       },
       set cssText(value) {
-        __native.setAttribute(id, 'style', asString(value));
+        setAttributeById(id, 'style', asString(value));
       },
     };
     return new Proxy(base, {
@@ -326,11 +644,11 @@
       },
       set(target, prop, value) {
         if (typeof prop !== 'string') return true;
-        __native.setAttribute(id, dataAttr(prop), asString(value));
+        setAttributeById(id, dataAttr(prop), asString(value));
         return true;
       },
       deleteProperty(target, prop) {
-        if (typeof prop === 'string') __native.removeAttribute(id, dataAttr(prop));
+        if (typeof prop === 'string') removeAttributeById(id, dataAttr(prop));
         return true;
       },
       has(target, prop) {
@@ -1539,7 +1857,9 @@
   // -------------------------------------------------------------------
 
   function isFragment(value) {
-    return !!(value && typeof value === 'object' && value.__fragment === true);
+    if (!value || typeof value !== 'object') return false;
+    if (value.__fragment === true) return true;
+    return typeof value.__nodeId === 'number' && value.__nodeId >= 0 && nodeKindOf(value.__nodeId) === 11;
   }
 
   function detachWrapper(wrapper) {
@@ -1560,12 +1880,14 @@
       return true;
     }
     if (wrapper && typeof wrapper.__nodeId === 'number' && wrapper.__nodeId >= 0) {
-      const parentId = __native.parentNode(wrapper.__nodeId);
+      const parentId = __native.parentNode ? __native.parentNode(wrapper.__nodeId) : -1;
       if (parentId >= 0) {
         const parentWrap = wrapNode(parentId);
+        const wasConnected = isConnectedId(parentId);
         const prev = wrapper.previousSibling;
         const next = wrapper.nextSibling;
         __native.removeNode(wrapper.__nodeId);
+        if (wasConnected) disconnectSubtree(wrapper.__nodeId);
         queueMutationRecord(parentWrap, 'childList', {
           removedNodes: [wrapper],
           previousSibling: prev,
@@ -1577,54 +1899,68 @@
     return false;
   }
 
-  function toNode(value) {
-    if (typeof value === 'string') return documentObj.createTextNode(value);
+  function toNode(value, doc) {
+    if (typeof value === 'string') return (doc || documentObj).createTextNode(value);
     return value;
   }
 
   const NODE_PROTO = {
     get nodeType() {
       const id = nodeIdOf(this);
-      if (id === DOCUMENT_TARGET) return 9;
-      return __native.isElement(id) ? 1 : 3;
+      return nodeKindOf(id);
     },
     get tagName() {
       const id = nodeIdOf(this);
-      if (id === DOCUMENT_TARGET) return null;
+      if (nodeKindOf(id) !== 1) return null;
       const t = __native.tagName(id);
       return t === undefined || t === null ? null : String(t).toUpperCase();
     },
     get nodeName() {
       const id = nodeIdOf(this);
-      if (id === DOCUMENT_TARGET) return '#document';
+      const kind = nodeKindOf(id);
+      if (kind === 9) return '#document';
+      if (kind === 11) return '#document-fragment';
+      if (kind === 3) return '#text';
+      if (kind === 8) return '#comment';
+      if (kind === 10) return '#document-type';
       const t = __native.tagName(id);
       return t === undefined || t === null ? '#text' : String(t).toUpperCase();
     },
     get localName() {
       const id = nodeIdOf(this);
+      if (nodeKindOf(id) !== 1) return null;
       const t = __native.tagName(id);
       return t === undefined || t === null ? null : String(t);
     },
     get namespaceURI() {
       const id = nodeIdOf(this);
-      if (id === DOCUMENT_TARGET) return null;
+      if (nodeKindOf(id) !== 1) return null;
       const ns = __native.namespaceURI(id);
-      if (ns !== undefined && ns !== null) return String(ns);
-      return __native.isElement(id) ? 'http://www.w3.org/1999/xhtml' : null;
+      if (ns !== undefined && ns !== null) {
+        const text = String(ns);
+        return text === '' ? null : text;
+      }
+      return 'http://www.w3.org/1999/xhtml';
     },
     get prefix() {
       return null;
     },
     get ownerDocument() {
-      return nodeIdOf(this) === DOCUMENT_TARGET ? null : documentObj;
+      const id = nodeIdOf(this);
+      if (nodeKindOf(id) === 9) return null;
+      const docId = ownerDocumentIdOf(id);
+      return docId >= 0 ? wrapNode(docId) : documentObj;
     },
     get nodeValue() {
       const id = nodeIdOf(this);
-      return __native.isElement(id) || id === DOCUMENT_TARGET ? null : this.textContent;
+      const kind = nodeKindOf(id);
+      if (kind === 1 || kind === 9 || kind === 11 || kind === 10) return null;
+      return this.textContent;
     },
     set nodeValue(value) {
       const id = nodeIdOf(this);
-      if (!__native.isElement(id) && id !== DOCUMENT_TARGET) {
+      const kind = nodeKindOf(id);
+      if (kind === 3 || kind === 8) {
         __native.setTextContent(id, asString(value));
       }
     },
@@ -1634,7 +1970,7 @@
     },
     set id(value) {
       const id = nodeIdOf(this);
-      __native.setAttribute(id, 'id', asString(value));
+      setAttributeById(id, 'id', asString(value));
     },
     get className() {
       const id = nodeIdOf(this);
@@ -1642,7 +1978,7 @@
     },
     set className(value) {
       const id = nodeIdOf(this);
-      __native.setClassList(id, asString(value));
+      setAttributeById(id, 'class', asString(value));
     },
     get classList() {
       const id = nodeIdOf(this);
@@ -1672,17 +2008,47 @@
     set textContent(value) {
       const id = nodeIdOf(this);
       const text = asString(value);
-      if (__native.isElement(id)) {
-        const oldKids = this.childNodes;
-        __native.setTextContent(id, text);
-        const newKids = this.childNodes;
-        queueMutationRecord(this, 'childList', {
+      const kind = nodeKindOf(id);
+      if (kind === 1 || kind === 11) {
+        let targetId = id;
+        let targetWrap = this;
+        if (kind === 1 && tagLowerOf(id) === 'template' && typeof __native.templateContent === 'function') {
+          const contentId = Number(__native.templateContent(id));
+          if (contentId >= 0) {
+            targetId = contentId;
+            targetWrap = wrapNode(contentId);
+          }
+        }
+        const oldKids = targetWrap.childNodes.slice();
+        const wasConnected = isConnectedId(targetId);
+        for (let i = 0; i < oldKids.length; i++) {
+          const kidId = oldKids[i].__nodeId;
+          if (typeof kidId === 'number') __native.removeChild(targetId, kidId);
+        }
+        if (wasConnected) {
+          for (let i = 0; i < oldKids.length; i++) {
+            const kidId = oldKids[i].__nodeId;
+            if (typeof kidId === 'number') disconnectSubtree(kidId);
+          }
+        }
+        for (let i = 0; i < oldKids.length; i++) {
+          const kidId = oldKids[i].__nodeId;
+          if (typeof kidId === 'number') {
+            purgeSubtree(kidId);
+            nodeCache.delete(kidId);
+            listeners.delete(kidId);
+          }
+        }
+        __native.setTextContent(targetId, text);
+        const newKids = targetWrap.childNodes.slice();
+        queueMutationRecord(targetWrap, 'childList', {
           addedNodes: newKids,
           removedNodes: oldKids,
           previousSibling: null,
           nextSibling: null,
         });
-      } else {
+        if (wasConnected) connectSubtree(targetId);
+      } else if (kind === 3 || kind === 8) {
         const old = attrOrNull(__native.textContent(id)) || '';
         __native.setTextContent(id, text);
         if (old !== text) queueMutationRecord(this, 'characterData', { oldValue: old });
@@ -1690,20 +2056,54 @@
     },
     get innerHTML() {
       const id = nodeIdOf(this);
+      if (nodeKindOf(id) === 1 && tagLowerOf(id) === 'template' && typeof __native.templateContent === 'function') {
+        const contentId = Number(__native.templateContent(id));
+        if (contentId >= 0) return attrOrNull(__native.innerHTML(contentId));
+      }
       return attrOrNull(__native.innerHTML(id));
     },
     set innerHTML(value) {
       const id = nodeIdOf(this);
+      const kind = nodeKindOf(id);
+      if (kind === 1 && tagLowerOf(id) === 'template' && typeof __native.templateContent === 'function') {
+        const contentId = Number(__native.templateContent(id));
+        if (contentId >= 0) {
+          wrapNode(contentId).innerHTML = value;
+          return;
+        }
+      }
       const oldKids = this.childNodes.slice();
-      purgeSubtree(id);
+      const wasConnected = isConnectedId(id);
       __native.setInnerHTML(id, asString(value));
-      const newKids = this.childNodes;
+      if (wasConnected) {
+        for (let i = 0; i < oldKids.length; i++) {
+          const kidId = oldKids[i].__nodeId;
+          if (typeof kidId === 'number') disconnectSubtree(kidId);
+        }
+      }
+      for (let i = 0; i < oldKids.length; i++) {
+        const kidId = oldKids[i].__nodeId;
+        if (typeof kidId === 'number') {
+          purgeSubtree(kidId);
+          nodeCache.delete(kidId);
+          listeners.delete(kidId);
+        }
+      }
+      const newKids = this.childNodes.slice();
       queueMutationRecord(this, 'childList', {
         addedNodes: newKids,
         removedNodes: oldKids,
         previousSibling: null,
         nextSibling: null,
       });
+      if (kind === 1 || kind === 11) {
+        if (wasConnected) {
+          connectSubtree(id);
+        } else if (kind === 1 && tagLowerOf(id) !== 'template' &&
+                   ownerDocumentIdOf(id) === DOCUMENT_TARGET) {
+          upgradeSubtree(id);
+        }
+      }
     },
     get parentNode() {
       if (fragmentOf.has(this)) return fragmentOf.get(this);
@@ -1811,11 +2211,7 @@
     },
     appendChild(child) {
       if (isFragment(child)) {
-        const items = child.__children.slice();
-        for (let i = 0; i < items.length; i++) {
-          fragmentOf.delete(items[i]);
-        }
-        child.__children.length = 0;
+        const items = child.childNodes.slice();
         for (let i = 0; i < items.length; i++) this.appendChild(items[i]);
         return child;
       }
@@ -1829,15 +2225,14 @@
           previousSibling: prev,
           nextSibling: null,
         });
+        onNodeInserted(id, childId);
         return child;
       }
       return null;
     },
     insertBefore(child, reference) {
       if (isFragment(child)) {
-        const items = child.__children.slice();
-        for (let i = 0; i < items.length; i++) fragmentOf.delete(items[i]);
-        child.__children.length = 0;
+        const items = child.childNodes.slice();
         for (let i = 0; i < items.length; i++) this.insertBefore(items[i], reference);
         return child;
       }
@@ -1853,6 +2248,7 @@
           previousSibling: prev,
           nextSibling: next,
         });
+        onNodeInserted(id, childId);
         return child;
       }
       return null;
@@ -1860,9 +2256,11 @@
     removeChild(child) {
       const id = nodeIdOf(this);
       const childId = unwrapNode(child);
+      const wasConnected = isConnectedId(id);
       const prev = child.previousSibling;
       const next = child.nextSibling;
       if (__native.removeChild(id, childId)) {
+        if (wasConnected) disconnectSubtree(childId);
         queueMutationRecord(this, 'childList', {
           removedNodes: [child],
           previousSibling: prev,
@@ -1873,27 +2271,58 @@
       return null;
     },
     replaceChild(newChild, oldChild) {
+      if (newChild === oldChild) return oldChild;
       this.insertBefore(newChild, oldChild);
       return this.removeChild(oldChild);
     },
     remove() {
       detachWrapper(this);
     },
+    before(...items) {
+      const parent = this.parentNode;
+      if (!parent) return;
+      const doc = this.ownerDocument || documentObj;
+      for (let i = 0; i < items.length; i++) {
+        parent.insertBefore(toNode(items[i], doc), this);
+      }
+    },
+    after(...items) {
+      const parent = this.parentNode;
+      if (!parent) return;
+      const doc = this.ownerDocument || documentObj;
+      const ref = this.nextSibling;
+      for (let i = 0; i < items.length; i++) {
+        parent.insertBefore(toNode(items[i], doc), ref);
+      }
+    },
+    replaceWith(...items) {
+      const parent = this.parentNode;
+      if (!parent) return;
+      const doc = this.ownerDocument || documentObj;
+      const ref = this.nextSibling;
+      for (let i = 0; i < items.length; i++) {
+        parent.insertBefore(toNode(items[i], doc), this);
+      }
+      parent.removeChild(this);
+    },
     append(...items) {
-      for (let i = 0; i < items.length; i++) this.appendChild(toNode(items[i]));
+      const doc = this.ownerDocument || documentObj;
+      for (let i = 0; i < items.length; i++) this.appendChild(toNode(items[i], doc));
     },
     prepend(...items) {
+      const doc = this.ownerDocument || documentObj;
       const ref = this.firstChild;
-      for (let i = 0; i < items.length; i++) this.insertBefore(toNode(items[i]), ref);
+      for (let i = 0; i < items.length; i++) this.insertBefore(toNode(items[i], doc), ref);
     },
     replaceChildren(...items) {
+      const doc = this.ownerDocument || documentObj;
       const kids = this.childNodes.slice();
       for (let i = 0; i < kids.length; i++) this.removeChild(kids[i]);
-      for (let i = 0; i < items.length; i++) this.appendChild(toNode(items[i]));
+      for (let i = 0; i < items.length; i++) this.appendChild(toNode(items[i], doc));
     },
     insertAdjacentHTML(position, text) {
       const pos = String(position).toLowerCase();
-      const temp = documentObj.createElement('div');
+      const temp = (this.ownerDocument || documentObj).createElement('div');
       temp.innerHTML = asString(text);
       const nodes = temp.childNodes.slice();
       if (pos === 'beforebegin') {
@@ -1941,7 +2370,24 @@
       }
       return false;
     },
-    getRootNode() {
+    compareDocumentPosition(other) {
+      if (other === null || other === undefined || typeof other.__nodeId !== 'number') {
+        throw new TypeError("Failed to execute 'compareDocumentPosition' on 'Node': parameter 1 is not of type 'Node'.");
+      }
+      const a = nodeIdOf(this);
+      const b = other.__nodeId;
+      if (a === b) return 0;
+      if (typeof __native.compareDocumentPosition === 'function') {
+        return Number(__native.compareDocumentPosition(a, b)) >>> 0;
+      }
+      return 1 | 32 | 4;
+    },
+    getRootNode(options) {
+      const id = nodeIdOf(this);
+      if (typeof __native.treeRoot === 'function') {
+        const root = Number(__native.treeRoot(id));
+        if (root >= 0) return wrapNode(root);
+      }
       let cur = this;
       let guard = 0;
       while (cur && cur.parentNode && guard++ < 200000) cur = cur.parentNode;
@@ -1949,35 +2395,31 @@
     },
     cloneNode(deep) {
       const id = nodeIdOf(this);
-      const tag = __native.tagName(id);
-      if (tag === undefined || tag === null) {
-        return documentObj.createTextNode(this.textContent || '');
-      }
-      const ns = this.namespaceURI;
-      const clone = ns && ns !== 'http://www.w3.org/1999/xhtml'
-        ? documentObj.createElementNS(ns, String(tag))
-        : documentObj.createElement(String(tag));
-      const cloneId = nodeIdOf(clone);
-      const names = __native.getAttributeNames(id);
-      for (let i = 0; i < names.length; i++) {
-        const name = String(names[i]);
-        const value = __native.getAttribute(id, name);
-        if (value !== undefined && value !== null) {
-          __native.setAttribute(cloneId, name, String(value));
+      const kind = nodeKindOf(id);
+      if (kind === 9) {
+        const docId = typeof __native.createDocument === 'function' ? Number(__native.createDocument()) : -1;
+        if (docId < 0) throw new DOMException('Document cloning is not supported', 'NotSupportedError');
+        const doc = wrapNode(docId);
+        if (deep) {
+          const kids = this.childNodes;
+          for (let i = 0; i < kids.length; i++) {
+            const c = cloneNodeInto(kids[i], doc, true);
+            if (c) doc.appendChild(c);
+          }
         }
+        return doc;
       }
-      if (deep) {
-        const html = __native.innerHTML(id);
-        if (html !== undefined && html !== null && String(html) !== '') {
-          __native.setInnerHTML(cloneId, String(html));
-        }
-      }
-      return clone;
+      const targetDoc = this.ownerDocument || documentObj;
+      return cloneNodeInto(this, targetDoc, !!deep);
     },
     matches(selector) {
       if (selector === undefined || selector === null) return false;
       const id = nodeIdOf(this);
-      return __native.isElement(id) && selectorMatches(id, String(selector));
+      if (!__native.isElement(id)) return false;
+      if (typeof __native.matchesSelector === 'function') {
+        return !!__native.matchesSelector(id, String(selector));
+      }
+      return selectorMatches(id, String(selector));
     },
     closest(selector) {
       if (selector === undefined || selector === null) return null;
@@ -1997,9 +2439,12 @@
     querySelectorAll(selector) {
       if (selector === undefined || selector === null) return [];
       const id = nodeIdOf(this);
+      if (typeof __native.querySelectorAllIn === 'function') {
+        return __native.querySelectorAllIn(id, String(selector)).map(wrapNode);
+      }
       return querySelectorAllFromIds(__native.childNodes(id), String(selector));
     },
-    getElementsByTagName(tag) {
+    getElementsByTagNameFallback(tag) {
       const id = nodeIdOf(this), want = String(tag).trim().toLowerCase();
       const all = __native.querySelectorAll(want || '*'), out = [];
       for (let i = 0; i < all.length; i++) {
@@ -2011,8 +2456,18 @@
       }
       return out;
     },
+    getElementsByTagName(tag) {
+      const id = nodeIdOf(this);
+      if (typeof __native.getElementsByTagNameIn === 'function') {
+        return __native.getElementsByTagNameIn(id, String(tag)).map(wrapNode);
+      }
+      return this.getElementsByTagNameFallback(tag);
+    },
     getElementsByClassName(cls) {
       const id = nodeIdOf(this);
+      if (typeof __native.getElementsByClassNameIn === 'function') {
+        return __native.getElementsByClassNameIn(id, String(cls)).map(wrapNode);
+      }
       const want = String(cls).trim().split(/\s+/).filter(Boolean);
       if (want.length === 0) return [];
       const out = [];
@@ -2047,9 +2502,7 @@
       const id = nodeIdOf(this);
       if (name === undefined || name === null) return;
       const key = String(name);
-      const old = attrOrNull(__native.getAttribute(id, key));
-      __native.setAttribute(id, key, String(value));
-      notifyAttributeMutation(id, key, old);
+      setAttributeById(id, key, String(value));
       if (this instanceof HTMLCanvasElement && this.__context2d &&
           (key.toLowerCase() === 'width' || key.toLowerCase() === 'height')) {
         this.__context2d._ensureSize();
@@ -2059,9 +2512,7 @@
       const id = nodeIdOf(this);
       if (name === undefined || name === null) return;
       const key = String(name);
-      const old = attrOrNull(__native.getAttribute(id, key));
-      __native.removeAttribute(id, key);
-      if (old !== null) notifyAttributeMutation(id, key, old);
+      removeAttributeById(id, key);
       if (this instanceof HTMLCanvasElement && this.__context2d &&
           (key.toLowerCase() === 'width' || key.toLowerCase() === 'height')) {
         this.__context2d._ensureSize();
@@ -2102,12 +2553,76 @@
     },
     toString() {
       const id = nodeIdOf(this);
-      if (id === DOCUMENT_TARGET) return '[object HTMLDocument]';
+      const kind = nodeKindOf(id);
+      if (kind === 9) return '[object HTMLDocument]';
+      if (kind === 11) return '[object DocumentFragment]';
       const t = __native.tagName(id);
       if (t === undefined || t === null) return this.textContent || '';
       return '[object ' + String(t).toUpperCase() + 'Element]';
     },
   };
+
+  function cloneNodeInto(node, targetDoc, deep) {
+    const id = nodeIdOf(node);
+    const kind = nodeKindOf(id);
+    if (kind === 3) return targetDoc.createTextNode(node.textContent || '');
+    if (kind === 8) {
+      if (typeof targetDoc.createComment === 'function') {
+        return targetDoc.createComment(node.textContent || '');
+      }
+      return null;
+    }
+    if (kind === 11) {
+      const frag = targetDoc.createDocumentFragment();
+      if (deep) {
+        const kids = node.childNodes;
+        for (let i = 0; i < kids.length; i++) {
+          const c = cloneNodeInto(kids[i], targetDoc, true);
+          if (c) frag.appendChild(c);
+        }
+      }
+      return frag;
+    }
+    if (kind === 1) {
+      const tag = __native.tagName(id);
+      const ns = node.namespaceURI;
+      const clone = ns && ns !== 'http://www.w3.org/1999/xhtml'
+        ? targetDoc.createElementNS(ns, String(tag))
+        : targetDoc.createElement(String(tag));
+      const cloneId = nodeIdOf(clone);
+      const names = __native.getAttributeNames(id);
+      for (let i = 0; i < names.length; i++) {
+        const name = String(names[i]);
+        const value = __native.getAttribute(id, name);
+        if (value !== undefined && value !== null) {
+          setAttributeById(cloneId, name, String(value));
+        }
+      }
+      if (deep) {
+        if (String(tag).toLowerCase() === 'template' && typeof __native.templateContent === 'function') {
+          const srcContentId = Number(__native.templateContent(id));
+          const dstContentId = Number(__native.templateContent(cloneId));
+          if (srcContentId >= 0 && dstContentId >= 0) {
+            const dstContent = wrapNode(dstContentId);
+            const srcContent = wrapNode(srcContentId);
+            const kids = srcContent.childNodes;
+            for (let i = 0; i < kids.length; i++) {
+              const c = cloneNodeInto(kids[i], targetDoc, true);
+              if (c) dstContent.appendChild(c);
+            }
+          }
+        } else {
+          const kids = node.childNodes;
+          for (let i = 0; i < kids.length; i++) {
+            const c = cloneNodeInto(kids[i], targetDoc, true);
+            if (c) clone.appendChild(c);
+          }
+        }
+      }
+      return clone;
+    }
+    return null;
+  }
 
   function Node() {
     throw new TypeError('Illegal constructor');
@@ -2117,6 +2632,26 @@
     value: Node, writable: true, enumerable: false, configurable: true,
   });
   Node.prototype = NODE_PROTO;
+  Node.ELEMENT_NODE = 1;
+  Node.TEXT_NODE = 3;
+  Node.COMMENT_NODE = 8;
+  Node.DOCUMENT_NODE = 9;
+  Node.DOCUMENT_TYPE_NODE = 10;
+  Node.DOCUMENT_FRAGMENT_NODE = 11;
+  Node.DOCUMENT_POSITION_DISCONNECTED = 1;
+  Node.DOCUMENT_POSITION_PRECEDING = 2;
+  Node.DOCUMENT_POSITION_FOLLOWING = 4;
+  Node.DOCUMENT_POSITION_CONTAINS = 8;
+  Node.DOCUMENT_POSITION_CONTAINED_BY = 16;
+  Node.DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32;
+  Object.assign(NODE_PROTO, {
+    ELEMENT_NODE: 1, TEXT_NODE: 3, COMMENT_NODE: 8, DOCUMENT_NODE: 9,
+    DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11,
+    DOCUMENT_POSITION_DISCONNECTED: 1, DOCUMENT_POSITION_PRECEDING: 2,
+    DOCUMENT_POSITION_FOLLOWING: 4, DOCUMENT_POSITION_CONTAINS: 8,
+    DOCUMENT_POSITION_CONTAINED_BY: 16,
+    DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: 32,
+  });
 
   function Element() {
     throw new TypeError('Illegal constructor');
@@ -2127,7 +2662,35 @@
   });
 
   function HTMLElement() {
-    throw new TypeError('Illegal constructor');
+    if (!new.target) {
+      throw new TypeError("Failed to construct 'HTMLElement': Please use the 'new' operator.");
+    }
+    if (constructionStack.length > 0) {
+      const target = constructionStack.pop();
+      if (target) return target;
+    }
+    let name = customElementConstructors.get(new.target);
+    if (!name) {
+      let proto = Object.getPrototypeOf(new.target);
+      let guard = 0;
+      while (proto && guard++ < 64) {
+        if (customElementConstructors.has(proto)) {
+          name = customElementConstructors.get(proto);
+          break;
+        }
+        proto = Object.getPrototypeOf(proto);
+      }
+    }
+    if (!name) throw new TypeError('Illegal constructor');
+    const id = typeof __native.createElementIn === 'function'
+      ? Number(__native.createElementIn(DOCUMENT_TARGET, name))
+      : Number(__native.createElement(name));
+    const wrapper = Object.create(new.target.prototype);
+    defineHidden(wrapper, '__nodeId', id, false);
+    defineHidden(wrapper, '__ceState', 'defined', true);
+    nodeCache.set(id, wrapper);
+    if (__native.markDefined) __native.markDefined(id);
+    return wrapper;
   }
   HTMLElement.prototype = Object.create(Element.prototype);
   Object.defineProperty(HTMLElement.prototype, 'constructor', {
@@ -2327,6 +2890,27 @@
   for (let i = 0; i < HTML_TAG_CONSTRUCTORS.length; i++) {
     HTML_TAG_PROTOTYPES[HTML_TAG_CONSTRUCTORS[i][0]] = HTML_TAG_CONSTRUCTORS[i][1].prototype;
   }
+  Object.defineProperty(HTMLTemplateElement.prototype, 'content', {
+    configurable: true, enumerable: true,
+    get: function () {
+      const id = nodeIdOf(this);
+      if (typeof __native.templateContent === 'function') {
+        const contentId = Number(__native.templateContent(id));
+        if (contentId >= 0) return wrapNode(contentId);
+      }
+      return null;
+    },
+  });
+  Object.defineProperties(HTMLSlotElement.prototype, {
+    assignedNodes: {
+      configurable: true, writable: true, enumerable: true,
+      value: function () { return []; },
+    },
+    assignedElements: {
+      configurable: true, writable: true, enumerable: true,
+      value: function () { return []; },
+    },
+  });
   const SVG_TAG_PROTOTYPES = Object.create(null);
   SVG_TAG_PROTOTYPES['g'] = SVGGElement.prototype;
   SVG_TAG_PROTOTYPES['path'] = SVGPathElement.prototype;
@@ -2340,6 +2924,63 @@
   SVG_TAG_PROTOTYPES['rect'] = SVGGeometryElement.prototype;
 
   Object.defineProperties(Element.prototype, {
+    shadowRoot: {
+      configurable: true, enumerable: true,
+      get: function () { return null; },
+    },
+    assignedSlot: {
+      configurable: true, enumerable: true,
+      get: function () { return null; },
+    },
+    outerHTML: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const id = nodeIdOf(this);
+        if (typeof __native.outerHtml === 'function') {
+          const html = __native.outerHtml(id);
+          return html === undefined || html === null ? '' : String(html);
+        }
+        return '';
+      },
+      set: function (value) {
+        const parent = this.parentNode;
+        if (!parent) {
+          throw new DOMException("Failed to set 'outerHTML': This element has no parent node.", 'NoModificationAllowedError');
+        }
+        const doc = this.ownerDocument || documentObj;
+        let context = 'div';
+        if (parent.nodeType === 1) context = String(parent.localName || 'div');
+        const temp = doc.createElement(context);
+        temp.innerHTML = asString(value);
+        const nodes = temp.childNodes.slice();
+        for (let i = 0; i < nodes.length; i++) parent.insertBefore(nodes[i], this);
+        parent.removeChild(this);
+      },
+    },
+    focus: {
+      configurable: true, writable: true, enumerable: true,
+      value: function () {
+        if (typeof __native.setActiveElement !== 'function') return;
+        const id = nodeIdOf(this);
+        const current = Number(__native.activeElement());
+        if (current === id) return;
+        if (!__native.setActiveElement(id)) return;
+        dispatchEventObject(this, new Event('focus', { bubbles: false, cancelable: false, composed: true }), false);
+        dispatchEventObject(this, new Event('focusin', { bubbles: true, cancelable: false, composed: true }), false);
+      },
+    },
+    blur: {
+      configurable: true, writable: true, enumerable: true,
+      value: function () {
+        if (typeof __native.setActiveElement !== 'function') return;
+        const id = nodeIdOf(this);
+        const current = Number(__native.activeElement());
+        if (current !== id) return;
+        if (!__native.setActiveElement(-1)) return;
+        dispatchEventObject(this, new Event('blur', { bubbles: false, cancelable: false, composed: true }), false);
+        dispatchEventObject(this, new Event('focusout', { bubbles: true, cancelable: false, composed: true }), false);
+      },
+    },
     getBoundingClientRect: {
       configurable: true, writable: true, enumerable: true,
       value: function () {
@@ -2411,7 +3052,7 @@
       },
       set(value) {
         const id = nodeIdOf(this);
-        __native.setAttribute(id, attrName, asString(value));
+        setAttributeById(id, attrName, asString(value));
       },
     });
   }
@@ -2427,8 +3068,8 @@
       },
       set(value) {
         const id = nodeIdOf(this);
-        if (value) __native.setAttribute(id, attrName, '');
-        else __native.removeAttribute(id, attrName);
+        if (value) setAttributeById(id, attrName, '');
+        else removeAttributeById(id, attrName);
       },
     });
   }
@@ -2447,7 +3088,7 @@
       set(value) {
         const id = nodeIdOf(this);
         const n = Number(value);
-        __native.setAttribute(id, attrName, isFinite(n) ? String(n) : '0');
+        setAttributeById(id, attrName, isFinite(n) ? String(n) : '0');
       },
     });
   }
@@ -2469,7 +3110,7 @@
       },
       set(value) {
         const id = nodeIdOf(this);
-        __native.setAttribute(id, attrName, asString(value));
+        setAttributeById(id, attrName, asString(value));
       },
     });
   }
@@ -2539,223 +3180,29 @@
     if (!(this instanceof DocumentFragment)) {
       throw new TypeError("Failed to construct 'DocumentFragment': Please use the 'new' operator.");
     }
-    defineHidden(this, '__fragment', true, false);
-    defineHidden(this, '__children', [], true);
+    const id = typeof __native.createFragment === 'function' ? Number(__native.createFragment()) : -1;
+    if (id < 0) {
+      throw new DOMException('DocumentFragment is not supported by this host', 'NotSupportedError');
+    }
+    return wrapNode(id);
   }
   DocumentFragment.prototype = Object.create(NODE_PROTO);
   Object.defineProperty(DocumentFragment.prototype, 'constructor', {
     value: DocumentFragment, writable: true, enumerable: false, configurable: true,
   });
-  Object.defineProperties(DocumentFragment.prototype, Object.getOwnPropertyDescriptors({
-    get nodeType() { return 11; },
-    get nodeName() { return '#document-fragment'; },
-    get tagName() { return null; },
-    get localName() { return null; },
-    get namespaceURI() { return null; },
-    get nodeValue() { return null; },
-    set nodeValue(_v) {},
-    get id() { return ''; },
-    set id(_v) {},
-    get className() { return ''; },
-    set className(_v) {},
-    get parentNode() { return null; },
-    get parentElement() { return null; },
-    get nextSibling() { return null; },
-    get previousSibling() { return null; },
-    get nextElementSibling() { return null; },
-    get previousElementSibling() { return null; },
-    get ownerDocument() { return documentObj; },
-    get isConnected() { return false; },
-    get childNodes() { return this.__children.slice(); },
-    get children() {
-      return this.__children.filter(function (n) { return n.nodeType === 1; });
+  Object.defineProperties(DocumentFragment.prototype, {
+    getElementById: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (id) {
+        if (id === undefined || id === null) return null;
+        const rootId = nodeIdOf(this);
+        const found = typeof __native.getElementByIdIn === 'function'
+          ? Number(__native.getElementByIdIn(rootId, String(id)))
+          : -1;
+        return found >= 0 ? wrapNode(found) : null;
+      },
     },
-    get childElementCount() { return this.children.length; },
-    get firstChild() { return this.__children.length > 0 ? this.__children[0] : null; },
-    get lastChild() {
-      return this.__children.length > 0 ? this.__children[this.__children.length - 1] : null;
-    },
-    get firstElementChild() {
-      for (let i = 0; i < this.__children.length; i++) {
-        if (this.__children[i].nodeType === 1) return this.__children[i];
-      }
-      return null;
-    },
-    get lastElementChild() {
-      for (let i = this.__children.length - 1; i >= 0; i--) {
-        if (this.__children[i].nodeType === 1) return this.__children[i];
-      }
-      return null;
-    },
-    get textContent() {
-      let out = '';
-      for (let i = 0; i < this.__children.length; i++) {
-        const t = this.__children[i].textContent;
-        if (t !== null && t !== undefined) out += String(t);
-      }
-      return out;
-    },
-    set textContent(value) {
-      for (let i = 0; i < this.__children.length; i++) fragmentOf.delete(this.__children[i]);
-      this.__children.length = 0;
-      const text = asString(value);
-      if (text !== '') this.appendChild(documentObj.createTextNode(text));
-    },
-    get innerHTML() {
-      const temp = documentObj.createElement('div');
-      for (let i = 0; i < this.__children.length; i++) {
-        temp.appendChild(this.__children[i].cloneNode(true));
-      }
-      return temp.innerHTML;
-    },
-    set innerHTML(value) {
-      for (let i = 0; i < this.__children.length; i++) fragmentOf.delete(this.__children[i]);
-      this.__children.length = 0;
-      const temp = documentObj.createElement('div');
-      temp.innerHTML = asString(value);
-      const kids = temp.childNodes.slice();
-      for (let i = 0; i < kids.length; i++) this.appendChild(kids[i]);
-    },
-    appendChild(child) {
-      if (isFragment(child)) {
-        const items = child.__children.slice();
-        for (let i = 0; i < items.length; i++) fragmentOf.delete(items[i]);
-        child.__children.length = 0;
-        for (let i = 0; i < items.length; i++) this.appendChild(items[i]);
-        return child;
-      }
-      unwrapNode(child);
-      detachWrapper(child);
-      this.__children.push(child);
-      fragmentOf.set(child, this);
-      return child;
-    },
-    insertBefore(child, reference) {
-      if (reference === undefined || reference === null) return this.appendChild(child);
-      if (isFragment(child)) {
-        const items = child.__children.slice();
-        for (let i = 0; i < items.length; i++) fragmentOf.delete(items[i]);
-        child.__children.length = 0;
-        for (let i = 0; i < items.length; i++) this.insertBefore(items[i], reference);
-        return child;
-      }
-      unwrapNode(child);
-      const idx = this.__children.indexOf(reference);
-      if (idx < 0) return this.appendChild(child);
-      detachWrapper(child);
-      this.__children.splice(idx, 0, child);
-      fragmentOf.set(child, this);
-      return child;
-    },
-    removeChild(child) {
-      const idx = this.__children.indexOf(child);
-      if (idx < 0) return null;
-      this.__children.splice(idx, 1);
-      fragmentOf.delete(child);
-      return child;
-    },
-    replaceChild(newChild, oldChild) {
-      this.insertBefore(newChild, oldChild);
-      this.removeChild(oldChild);
-      return oldChild;
-    },
-    append(...items) {
-      for (let i = 0; i < items.length; i++) this.appendChild(toNode(items[i]));
-    },
-    prepend(...items) {
-      const ref = this.firstChild;
-      for (let i = 0; i < items.length; i++) this.insertBefore(toNode(items[i]), ref);
-    },
-    replaceChildren(...items) {
-      for (let i = 0; i < this.__children.length; i++) fragmentOf.delete(this.__children[i]);
-      this.__children.length = 0;
-      for (let i = 0; i < items.length; i++) this.appendChild(toNode(items[i]));
-    },
-    remove() {},
-    contains(other) {
-      if (other === null || other === undefined) return false;
-      let cur = other;
-      let guard = 0;
-      while (cur && guard++ < 200000) {
-        if (cur === this) return true;
-        cur = cur.parentNode;
-      }
-      return false;
-    },
-    getRootNode() { return this; },
-    cloneNode(deep) {
-      const clone = new DocumentFragment();
-      if (deep) {
-        for (let i = 0; i < this.__children.length; i++) {
-          clone.appendChild(this.__children[i].cloneNode(true));
-        }
-      }
-      return clone;
-    },
-    querySelector(selector) {
-      const all = this.querySelectorAll(selector);
-      return all.length > 0 ? all[0] : null;
-    },
-    querySelectorAll(selector) {
-      if (selector === undefined || selector === null) return [];
-      const roots = [];
-      for (let i = 0; i < this.__children.length; i++) roots.push(unwrapNode(this.__children[i]));
-      return querySelectorAllFromIds(roots, String(selector));
-    },
-    getElementsByTagName(tag) {
-      const want = String(tag).trim().toLowerCase();
-      const roots = [];
-      for (let i = 0; i < this.__children.length; i++) roots.push(unwrapNode(this.__children[i]));
-      const out = [];
-      const stack = roots.slice().reverse();
-      let guard = 0;
-      while (stack.length > 0 && guard++ < 200000) {
-        const cur = stack.pop();
-        if (__native.isElement(cur)) {
-          const actual = __native.tagName(cur);
-          if (want === '*' || (actual !== null && actual !== undefined && String(actual).toLowerCase() === want)) {
-            out.push(wrapNode(cur));
-          }
-          const kids = __native.childNodes(cur);
-          for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
-        }
-      }
-      return out;
-    },
-    getElementsByClassName(cls) {
-      const want = String(cls).trim().split(/\s+/).filter(Boolean);
-      if (want.length === 0) return [];
-      const roots = [];
-      for (let i = 0; i < this.__children.length; i++) roots.push(unwrapNode(this.__children[i]));
-      const out = [];
-      const stack = roots.slice().reverse();
-      let guard = 0;
-      while (stack.length > 0 && guard++ < 200000) {
-        const cur = stack.pop();
-        if (__native.isElement(cur)) {
-          const raw = __native.getClassList(cur);
-          const classes = raw === undefined || raw === null ? [] : String(raw).split(/\s+/);
-          let all = true;
-          for (let i = 0; i < want.length; i++) {
-            if (classes.indexOf(want[i]) < 0) { all = false; break; }
-          }
-          if (all) out.push(wrapNode(cur));
-          const kids = __native.childNodes(cur);
-          for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
-        }
-      }
-      return out;
-    },
-    addEventListener(type, callback, options) {
-      addListener(this, String(type), callback, options);
-    },
-    removeEventListener(type, callback, options) {
-      removeListener(this, String(type), callback, options);
-    },
-    dispatchEvent(event) {
-      return !dispatchEventObject(this, event);
-    },
-  }));
+  });
 
   function Image(width, height) {
     const img = documentObj.createElement('img');
@@ -3194,7 +3641,7 @@
       get: function () { return readCanvasDimension(this, 'width', 300); },
       set: function (value) {
         const next = clampCanvasDimension(value, 300);
-        __native.setAttribute(nodeIdOf(this), 'width', String(next));
+        setAttributeById(nodeIdOf(this), 'width', String(next));
         if (this.__context2d) this.__context2d._ensureSize();
       },
     },
@@ -3203,7 +3650,7 @@
       get: function () { return readCanvasDimension(this, 'height', 150); },
       set: function (value) {
         const next = clampCanvasDimension(value, 150);
-        __native.setAttribute(nodeIdOf(this), 'height', String(next));
+        setAttributeById(nodeIdOf(this), 'height', String(next));
         if (this.__context2d) this.__context2d._ensureSize();
       },
     },
@@ -4089,6 +4536,51 @@
         nodeName: String(name === undefined ? '' : name),
       };
     },
+    createHTMLDocument: function (title) {
+      let docId = -1;
+      if (typeof __native.createHtmlDocument === 'function') {
+        docId = Number(__native.createHtmlDocument(title === undefined ? '' : String(title)));
+      }
+      if (docId < 0 && typeof __native.createDocument === 'function') {
+        docId = Number(__native.createDocument());
+        if (docId >= 0) {
+          const doc = wrapNode(docId);
+          doc.__contentType = 'text/html';
+          const html = doc.createElement('html');
+          const head = doc.createElement('head');
+          const body = doc.createElement('body');
+          doc.appendChild(html);
+          html.appendChild(head);
+          html.appendChild(body);
+          if (title !== undefined && title !== null && String(title) !== '') {
+            const titleEl = doc.createElement('title');
+            titleEl.textContent = String(title);
+            head.appendChild(titleEl);
+          }
+        }
+      }
+      if (docId < 0) {
+        throw new DOMException('createHTMLDocument is not supported', 'NotSupportedError');
+      }
+      const doc = wrapNode(docId);
+      doc.__contentType = 'text/html';
+      return doc;
+    },
+    createDocument: function (namespace, qualifiedName, _doctype) {
+      if (typeof __native.createDocument !== 'function') {
+        throw new DOMException('createDocument is not supported', 'NotSupportedError');
+      }
+      const docId = Number(__native.createDocument());
+      if (docId < 0) throw new DOMException('createDocument failed', 'NotSupportedError');
+      const doc = wrapNode(docId);
+      const qname = qualifiedName === undefined || qualifiedName === null ? '' : String(qualifiedName);
+      if (qname !== '') {
+        const ns = namespace === undefined || namespace === null ? '' : String(namespace);
+        const root = doc.createElementNS(ns, qname);
+        doc.appendChild(root);
+      }
+      return doc;
+    },
   };
 
   function viewportRectsFromFlat(raw) {
@@ -4587,7 +5079,47 @@
   };
   NodeIterator.prototype.detach = function () {};
 
-  const documentObj = {
+  function documentQuerySelectorIn(rootId, selector) {
+    if (typeof __native.querySelectorIn === 'function') {
+      const found = Number(__native.querySelectorIn(rootId, selector));
+      return found >= 0 ? found : -1;
+    }
+    if (rootId === DOCUMENT_TARGET) return Number(__native.querySelector(selector));
+    return -1;
+  }
+
+  function documentQuerySelectorAllIn(rootId, selector) {
+    if (typeof __native.querySelectorAllIn === 'function') {
+      return __native.querySelectorAllIn(rootId, selector);
+    }
+    if (rootId === DOCUMENT_TARGET) return __native.querySelectorAll(selector);
+    return [];
+  }
+
+  function setDocumentTitleElement(doc, value) {
+    const rootId = nodeIdOf(doc);
+    const titleId = documentQuerySelectorIn(rootId, 'title');
+    if (titleId >= 0) {
+      wrapNode(titleId).textContent = value;
+      return;
+    }
+    let headId = documentQuerySelectorIn(rootId, 'head');
+    if (headId < 0) {
+      const htmlId = documentQuerySelectorIn(rootId, 'html');
+      if (htmlId >= 0) {
+        const head = doc.createElement('head');
+        wrapNode(htmlId).appendChild(head);
+        headId = nodeIdOf(head);
+      }
+    }
+    if (headId >= 0) {
+      const title = doc.createElement('title');
+      title.textContent = value;
+      wrapNode(headId).appendChild(title);
+    }
+  }
+
+  const documentMethods = {
     createNodeIterator(root, whatToShow, filter, _entityReferenceExpansion) {
       if (!root || typeof root !== 'object' || typeof root.__nodeId !== 'number') {
         throw new TypeError("Failed to execute 'createNodeIterator' on 'Document': parameter 1 is not of type 'Node'.");
@@ -4603,37 +5135,87 @@
     },
     getElementById(id) {
       if (id === undefined || id === null) return null;
-      const found = __native.getElementById(String(id));
+      const rootId = nodeIdOf(this);
+      let found = -1;
+      if (typeof __native.getElementByIdIn === 'function') {
+        found = Number(__native.getElementByIdIn(rootId, String(id)));
+      } else if (rootId === DOCUMENT_TARGET) {
+        found = Number(__native.getElementById(String(id)));
+      }
       return found >= 0 ? wrapNode(found) : null;
     },
     querySelector(selector) {
       if (selector === undefined || selector === null) return null;
-      const found = __native.querySelector(String(selector));
+      const found = documentQuerySelectorIn(nodeIdOf(this), String(selector));
       return found >= 0 ? wrapNode(found) : null;
     },
     querySelectorAll(selector) {
       if (selector === undefined || selector === null) return [];
-      return __native.querySelectorAll(String(selector)).map(wrapNode);
+      return documentQuerySelectorAllIn(nodeIdOf(this), String(selector)).map(wrapNode);
     },
     getElementsByClassName(cls) {
       if (cls === undefined || cls === null) return [];
-      return __native.getElementsByClassName(String(cls)).map(wrapNode);
+      const rootId = nodeIdOf(this);
+      if (typeof __native.getElementsByClassNameIn === 'function') {
+        return __native.getElementsByClassNameIn(rootId, String(cls)).map(wrapNode);
+      }
+      if (rootId === DOCUMENT_TARGET) return __native.getElementsByClassName(String(cls)).map(wrapNode);
+      return [];
     },
     getElementsByTagName(tag) {
       if (tag === undefined || tag === null) return [];
-      return __native.getElementsByTagName(String(tag)).map(wrapNode);
+      const rootId = nodeIdOf(this);
+      if (typeof __native.getElementsByTagNameIn === 'function') {
+        return __native.getElementsByTagNameIn(rootId, String(tag)).map(wrapNode);
+      }
+      if (rootId === DOCUMENT_TARGET) return __native.getElementsByTagName(String(tag)).map(wrapNode);
+      return [];
     },
     createElement(tag) {
-      return wrapNode(__native.createElement(String(tag)));
+      const owner = nodeIdOf(this);
+      const name = String(tag);
+      const id = typeof __native.createElementIn === 'function'
+        ? Number(__native.createElementIn(owner, name))
+        : Number(__native.createElement(name));
+      if (owner === DOCUMENT_TARGET && isHtmlElementId(id) && name.indexOf('-') >= 0) {
+        upgradeElementById(id);
+      }
+      return wrapNode(id);
     },
     createElementNS(namespace, tag) {
       const ns = namespace === undefined || namespace === null ? '' : String(namespace);
-      return wrapNode(__native.createElementNS(String(tag), ns));
+      const owner = nodeIdOf(this);
+      const name = String(tag);
+      const id = typeof __native.createElementNSIn === 'function'
+        ? Number(__native.createElementNSIn(owner, name, ns))
+        : Number(__native.createElementNS(name, ns));
+      if (owner === DOCUMENT_TARGET && name.indexOf('-') >= 0 &&
+          (ns === '' || ns === 'http://www.w3.org/1999/xhtml')) {
+        upgradeElementById(id);
+      }
+      return wrapNode(id);
     },
     createTextNode(text) {
-      return wrapNode(__native.createTextNode(asString(text)));
+      const owner = nodeIdOf(this);
+      const id = typeof __native.createTextNodeIn === 'function'
+        ? Number(__native.createTextNodeIn(owner, asString(text)))
+        : Number(__native.createTextNode(asString(text)));
+      return wrapNode(id);
+    },
+    createComment(data) {
+      const owner = nodeIdOf(this);
+      if (typeof __native.createCommentIn === 'function') {
+        const id = Number(__native.createCommentIn(owner, asString(data)));
+        return id >= 0 ? wrapNode(id) : null;
+      }
+      return null;
     },
     createDocumentFragment() {
+      const owner = nodeIdOf(this);
+      if (typeof __native.createFragmentIn === 'function') {
+        const id = Number(__native.createFragmentIn(owner));
+        if (id >= 0) return wrapNode(id);
+      }
       return new DocumentFragment();
     },
     createEvent(interfaceName) {
@@ -4648,73 +5230,75 @@
       throw new DOMException("The provided event type ('" + interfaceName + "') is invalid.", 'NotSupportedError');
     },
     get body() {
-      const found = __native.querySelector('body');
+      const found = documentQuerySelectorIn(nodeIdOf(this), 'body');
       return found >= 0 ? wrapNode(found) : null;
     },
     get head() {
-      const found = __native.querySelector('head');
+      const found = documentQuerySelectorIn(nodeIdOf(this), 'head');
       return found >= 0 ? wrapNode(found) : null;
     },
     get documentElement() {
-      let found = __native.querySelector('html');
-      if (found < 0) {
-        const kids = __native.childNodes(DOCUMENT_TARGET);
-        for (let i = 0; i < kids.length; i++) {
-          if (__native.isElement(kids[i])) {
-            found = kids[i];
-            break;
-          }
-        }
+      const rootId = nodeIdOf(this);
+      const kids = __native.childNodes(rootId);
+      for (let i = 0; i < kids.length; i++) {
+        if (__native.isElement(kids[i])) return wrapNode(kids[i]);
       }
-      return found >= 0 ? wrapNode(found) : null;
+      return null;
     },
     get title() {
-      const found = __native.querySelector('title');
+      const found = documentQuerySelectorIn(nodeIdOf(this), 'title');
       if (found >= 0) return attrOrNull(__native.textContent(found)) || '';
       return '';
     },
     set title(value) {
-      __native.setDocumentTitle(asString(value));
+      if (nodeIdOf(this) === DOCUMENT_TARGET) {
+        __native.setDocumentTitle(asString(value));
+      } else {
+        setDocumentTitleElement(this, asString(value));
+      }
     },
     get activeElement() {
+      if (nodeIdOf(this) !== DOCUMENT_TARGET) return null;
       const found = __native.activeElement();
-      return found >= 0 ? wrapNode(found) : documentObj.body;
+      return found >= 0 ? wrapNode(found) : this.body;
     },
     get location() {
-      return locationObj;
+      return nodeIdOf(this) === DOCUMENT_TARGET ? locationObj : null;
     },
     get URL() {
-      return __native.currentUrl();
+      return nodeIdOf(this) === DOCUMENT_TARGET ? __native.currentUrl() : 'about:blank';
     },
     get documentURI() {
-      return __native.currentUrl();
+      return nodeIdOf(this) === DOCUMENT_TARGET ? __native.currentUrl() : 'about:blank';
     },
     get referrer() {
       return '';
     },
     get defaultView() {
-      return windowObj;
+      return nodeIdOf(this) === DOCUMENT_TARGET ? windowObj : null;
     },
     get readyState() {
-      return readyState;
+      return nodeIdOf(this) === DOCUMENT_TARGET ? readyState : 'complete';
     },
     get cookie() {
+      if (nodeIdOf(this) !== DOCUMENT_TARGET) return '';
       return String(__native.getCookie() || '');
     },
     set cookie(value) {
+      if (nodeIdOf(this) !== DOCUMENT_TARGET) return;
       __native.setCookie(asString(value));
     },
     get scripts() {
-      return documentObj.getElementsByTagName('script');
+      return this.getElementsByTagName('script');
     },
     get forms() {
-      return documentObj.getElementsByTagName('form');
+      return this.getElementsByTagName('form');
     },
     get images() {
-      return documentObj.getElementsByTagName('img');
+      return this.getElementsByTagName('img');
     },
     get links() {
-      return documentObj.querySelectorAll('a[href], area[href]');
+      return this.querySelectorAll('a[href], area[href]');
     },
     get compatMode() {
       return 'CSS1Compat';
@@ -4726,7 +5310,8 @@
       return 'UTF-8';
     },
     get contentType() {
-      return 'text/html';
+      if (nodeIdOf(this) === DOCUMENT_TARGET) return 'text/html';
+      return this.__contentType || 'text/html';
     },
     get visibilityState() {
       return 'visible';
@@ -4741,16 +5326,64 @@
       return fontFaceSet;
     },
     hasFocus() {
-      return true;
+      return nodeIdOf(this) === DOCUMENT_TARGET;
+    },
+    importNode(node, deep) {
+      if (!node || typeof node !== 'object' || typeof node.__nodeId !== 'number') {
+        throw new TypeError("Failed to execute 'importNode' on 'Document': parameter 1 is not of type 'Node'.");
+      }
+      if (node.nodeType === 9) {
+        throw new DOMException("Failed to execute 'importNode' on 'Document': The node provided is a document.", 'NotSupportedError');
+      }
+      const clone = cloneNodeInto(node, this, !!deep);
+      if (!clone) {
+        throw new DOMException("Failed to execute 'importNode' on 'Document'.", 'NotSupportedError');
+      }
+      return clone;
+    },
+    adoptNode(node) {
+      if (!node || typeof node !== 'object' || typeof node.__nodeId !== 'number') {
+        throw new TypeError("Failed to execute 'adoptNode' on 'Document': parameter 1 is not of type 'Node'.");
+      }
+      if (node.nodeType === 9) {
+        throw new DOMException("Failed to execute 'adoptNode' on 'Document': The node provided is a document.", 'NotSupportedError');
+      }
+      const oldDoc = node.ownerDocument;
+      const targetDoc = this;
+      if (node.parentNode) node.parentNode.removeChild(node);
+      const nodeId = nodeIdOf(node);
+      const targetDocId = nodeIdOf(this);
+      if (typeof __native.adoptNode === 'function') {
+        __native.adoptNode(nodeId, targetDocId);
+      }
+      if (oldDoc !== targetDoc) {
+        const ids = [];
+        walkElements(nodeId, true, function (id) {
+          if (nodeCache.has(id)) ids.push(id);
+        });
+        for (let i = 0; i < ids.length; i++) {
+          const wrapper = nodeCache.get(ids[i]);
+          if (wrapper && typeof wrapper.adoptedCallback === 'function') {
+            try {
+              wrapper.adoptedCallback.call(wrapper, oldDoc, targetDoc);
+            } catch (err) {
+              reportListenerError(err);
+            }
+          }
+        }
+      }
+      if (targetDocId === DOCUMENT_TARGET) upgradeSubtree(nodeId);
+      return node;
     },
     addEventListener(type, callback, options) {
-      addListener(DOCUMENT_TARGET, String(type), callback, options);
+      addListener(nodeIdOf(this), String(type), callback, options);
     },
     removeEventListener(type, callback, options) {
-      removeListener(DOCUMENT_TARGET, String(type), callback, options);
+      removeListener(nodeIdOf(this), String(type), callback, options);
     },
   };
-  Object.setPrototypeOf(documentObj, Document.prototype);
+  Object.defineProperties(Document.prototype, Object.getOwnPropertyDescriptors(documentMethods));
+  const documentObj = Object.create(Document.prototype);
   defineHidden(documentObj, '__nodeId', DOCUMENT_TARGET, false);
 
   // -------------------------------------------------------------------
@@ -7023,6 +7656,185 @@
   };
   windowObj.scroll = windowObj.scrollTo;
 
+  function CustomElementRegistry() {
+    throw new TypeError('Illegal constructor');
+  }
+  CustomElementRegistry.prototype.define = function (name, ctor, options) {
+    if (arguments.length < 2) {
+      throw new TypeError("Failed to execute 'define' on 'CustomElementRegistry': 2 arguments required, but only " + arguments.length + ' present.');
+    }
+    const lname = String(name);
+    if (!isValidCustomElementName(lname)) {
+      throw new DOMException("Failed to execute 'define' on 'CustomElementRegistry': \"" + lname + '" is not a valid custom element name', 'SyntaxError');
+    }
+    if (typeof ctor !== 'function') {
+      throw new TypeError("Failed to execute 'define' on 'CustomElementRegistry': The provided callback is not a constructor.");
+    }
+    if (options && typeof options === 'object' && options.extends !== undefined && options.extends !== null) {
+      throw new DOMException("Failed to execute 'define' on 'CustomElementRegistry': customized built-in elements are not supported", 'NotSupportedError');
+    }
+    if (customElementsRegistry.has(lname)) {
+      throw new DOMException("Failed to execute 'define' on 'CustomElementRegistry': the name \"" + lname + '" has already been used', 'NotSupportedError');
+    }
+    if (customElementConstructors.has(ctor)) {
+      throw new DOMException("Failed to execute 'define' on 'CustomElementRegistry': this constructor has already been used", 'NotSupportedError');
+    }
+    if (ctor === HTMLElement || !(ctor.prototype instanceof HTMLElement)) {
+      throw new TypeError("Failed to execute 'define' on 'CustomElementRegistry': The provided constructor is not a subclass of HTMLElement.");
+    }
+    let observed = [];
+    const rawObserved = ctor.observedAttributes;
+    if (rawObserved !== undefined && rawObserved !== null) {
+      if (typeof rawObserved[Symbol.iterator] !== 'function') {
+        throw new TypeError("Failed to execute 'define' on 'CustomElementRegistry': observedAttributes is not iterable.");
+      }
+      observed = Array.from(rawObserved).map(function (item) { return String(item); });
+    }
+    const def = { name: lname, ctor: ctor, observed: observed, options: options || {} };
+    customElementsRegistry.set(lname, def);
+    customElementConstructors.set(ctor, lname);
+    const waiters = whenDefinedWaiters.get(lname);
+    if (waiters) {
+      whenDefinedWaiters.delete(lname);
+      for (let i = 0; i < waiters.length; i++) waiters[i](ctor);
+    }
+    ensureCustomCandidateMap();
+    const candidates = customCandidateMap.get(lname) || [];
+    for (let i = 0; i < candidates.length; i++) {
+      const id = candidates[i];
+      if (nodeKindOf(id) !== 1) continue;
+      if (tagLowerOf(id) !== lname) continue;
+      if (!isConnectedId(id)) continue;
+      if (__native.isDefined && __native.isDefined(id)) continue;
+      upgradeElementById(id);
+    }
+  };
+  CustomElementRegistry.prototype.get = function (name) {
+    const def = customElementsRegistry.get(String(name));
+    return def ? def.ctor : undefined;
+  };
+  CustomElementRegistry.prototype.whenDefined = function (name) {
+    const lname = String(name);
+    if (!isValidCustomElementName(lname)) {
+      return Promise.reject(new DOMException("Failed to execute 'whenDefined' on 'CustomElementRegistry': \"" + lname + '" is not a valid custom element name', 'SyntaxError'));
+    }
+    const def = customElementsRegistry.get(lname);
+    if (def) return Promise.resolve(def.ctor);
+    let waiters = whenDefinedWaiters.get(lname);
+    if (!waiters) {
+      waiters = [];
+      whenDefinedWaiters.set(lname, waiters);
+    }
+    return new Promise(function (resolve) {
+      waiters.push(resolve);
+    });
+  };
+  CustomElementRegistry.prototype.upgrade = function (root) {
+    if (!root || typeof root !== 'object' || typeof root.__nodeId !== 'number') {
+      throw new TypeError("Failed to execute 'upgrade' on 'CustomElementRegistry': parameter 1 is not of type 'Node'.");
+    }
+    upgradeSubtree(root.__nodeId);
+  };
+  const customElementsObj = Object.create(CustomElementRegistry.prototype);
+
+  function DOMParser() {
+    if (!(this instanceof DOMParser)) {
+      throw new TypeError("Failed to construct 'DOMParser': Please use the 'new' operator.");
+    }
+  }
+  DOMParser.prototype.parseFromString = function (text, type) {
+    const input = String(text);
+    const mime = String(type === undefined || type === null ? '' : type).toLowerCase();
+    if (mime === 'text/html') {
+      let docId = -1;
+      if (typeof __native.parseHtmlDocument === 'function') {
+        docId = Number(__native.parseHtmlDocument(input));
+      }
+      if (docId < 0) {
+        throw new DOMException("Failed to execute 'parseFromString' on 'DOMParser': HTML parsing is not supported", 'NotSupportedError');
+      }
+      const doc = wrapNode(docId);
+      doc.__contentType = 'text/html';
+      return doc;
+    }
+    if (mime === 'text/xml' || mime === 'application/xml' ||
+        mime === 'application/xhtml+xml' || mime === 'image/svg+xml') {
+      let docId = -1;
+      if (typeof __native.parseXmlDocument === 'function') {
+        docId = Number(__native.parseXmlDocument(input, mime));
+      }
+      if (docId < 0) {
+        docId = typeof __native.createDocument === 'function' ? Number(__native.createDocument()) : -1;
+        if (docId < 0) {
+          throw new DOMException("Failed to execute 'parseFromString' on 'DOMParser': XML parsing is not supported", 'NotSupportedError');
+        }
+        const doc = wrapNode(docId);
+        doc.__contentType = mime;
+        const error = doc.createElement('parsererror');
+        error.textContent = 'XML parsing is not supported';
+        doc.appendChild(error);
+        return doc;
+      }
+      const doc = wrapNode(docId);
+      doc.__contentType = mime;
+      return doc;
+    }
+    throw new TypeError("Failed to execute 'parseFromString' on 'DOMParser': The provided value '" + String(type) + "' is not a valid enum value of type SupportedType.");
+  };
+
+  function cssEscape(value) {
+    const s = String(value);
+    let out = '';
+    for (let i = 0; i < s.length; i++) {
+      const code = s.charCodeAt(i);
+      const ch = s.charAt(i);
+      if (code === 0) {
+        out += '\uFFFD';
+      } else if ((code >= 0x1 && code <= 0x1f) || code === 0x7f) {
+        out += '\\' + code.toString(16) + ' ';
+      } else if (i === 0 && code >= 0x30 && code <= 0x39) {
+        out += '\\' + code.toString(16) + ' ';
+      } else if (i === 1 && code >= 0x30 && code <= 0x39 && s.charCodeAt(0) === 0x2d) {
+        out += '\\' + code.toString(16) + ' ';
+      } else if (i === 0 && s.length === 1 && code === 0x2d) {
+        out += '\\-';
+      } else if (code >= 0x80 || code === 0x2d || code === 0x5f ||
+                 (code >= 0x30 && code <= 0x39) ||
+                 (code >= 0x41 && code <= 0x5a) ||
+                 (code >= 0x61 && code <= 0x7a)) {
+        out += ch;
+      } else {
+        out += '\\' + ch;
+      }
+    }
+    return out;
+  }
+
+  function cssSupportsOne(property, value) {
+    if (typeof __native.cssSupports === 'function') {
+      return !!__native.cssSupports(String(property), String(value));
+    }
+    const prop = String(property).trim();
+    const val = String(value).trim();
+    return prop !== '' && val !== '';
+  }
+
+  const cssObj = {
+    escape: cssEscape,
+    supports: function (property, value) {
+      if (arguments.length === 1 && property && typeof property === 'object') {
+        let any = false;
+        for (const key in property) {
+          if (!Object.prototype.hasOwnProperty.call(property, key)) continue;
+          any = true;
+          if (!cssSupportsOne(key, property[key])) return false;
+        }
+        return any;
+      }
+      return cssSupportsOne(property, value);
+    },
+  };
+
   windowObj.window = windowObj;
   windowObj.self = windowObj;
   windowObj.top = windowObj;
@@ -7073,6 +7885,10 @@
     return resolved === undefined || resolved === null ? null : String(resolved);
   };
 
+  windowObj.customElements = customElementsObj;
+  windowObj.CustomElementRegistry = CustomElementRegistry;
+  windowObj.DOMParser = DOMParser;
+  windowObj.CSS = cssObj;
   windowObj.Event = Event;
   windowObj.CustomEvent = CustomEvent;
   windowObj.UIEvent = UIEvent;

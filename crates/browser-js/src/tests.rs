@@ -7,167 +7,85 @@ use std::collections::HashMap;
 // Mock host over a real arena DOM
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-struct Compound {
-    tag: Option<String>,
-    id: Option<String>,
-    classes: Vec<String>,
-}
-
-fn parse_compound(selector: &str) -> Option<Compound> {
-    let sel = selector.trim();
-    if sel.is_empty()
-        || sel
-            .chars()
-            .any(|c| c.is_whitespace() || ">+~,[]:".contains(c))
-    {
-        return None;
+fn simple_match_compound(dom: &DomTree, node: NodeId, compound: &str) -> bool {
+    if !dom.is_element(node) {
+        return false;
     }
-    let mut chars = sel.chars().peekable();
-    let mut compound = Compound {
-        tag: None,
-        id: None,
-        classes: Vec::new(),
-    };
-    let mut tag = String::new();
-    while let Some(&c) = chars.peek() {
-        if c == '#' || c == '.' {
-            break;
-        }
-        tag.push(c.to_ascii_lowercase());
-        chars.next();
+    let mut rest = compound.trim();
+    if rest.is_empty() {
+        return false;
     }
+    if rest == "*" {
+        return true;
+    }
+    let tag_end = rest.find(['#', '.', '[']).unwrap_or(rest.len());
+    let tag = &rest[..tag_end];
     if !tag.is_empty() && tag != "*" {
-        compound.tag = Some(tag);
-    }
-    while let Some(c) = chars.next() {
-        match c {
-            '#' => {
-                let mut id = String::new();
-                while let Some(&n) = chars.peek() {
-                    if n == '#' || n == '.' {
-                        break;
-                    }
-                    id.push(n);
-                    chars.next();
-                }
-                if id.is_empty() {
-                    return None;
-                }
-                compound.id = Some(id);
-            }
-            '.' => {
-                let mut class = String::new();
-                while let Some(&n) = chars.peek() {
-                    if n == '#' || n == '.' {
-                        break;
-                    }
-                    class.push(n);
-                    chars.next();
-                }
-                if class.is_empty() {
-                    return None;
-                }
-                compound.classes.push(class);
-            }
-            _ => return None,
+        let ok = dom
+            .tag_name(node)
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(tag));
+        if !ok {
+            return false;
         }
     }
-    Some(compound)
+    rest = &rest[tag_end..];
+    while !rest.is_empty() {
+        let ch = rest.as_bytes()[0] as char;
+        if ch == '#' || ch == '.' {
+            let end = rest[1..]
+                .find(['#', '.', '['])
+                .map(|i| i + 1)
+                .unwrap_or(rest.len());
+            let value = &rest[1..end];
+            if value.is_empty() {
+                return false;
+            }
+            if ch == '#' {
+                if dom.get_attribute(node, "id") != Some(value) {
+                    return false;
+                }
+            } else {
+                let classes = dom.get_attribute(node, "class").unwrap_or("");
+                if !classes.split_whitespace().any(|token| token == value) {
+                    return false;
+                }
+            }
+            rest = &rest[end..];
+        } else if ch == '[' {
+            let Some(end) = rest.find(']') else {
+                return false;
+            };
+            let inner = rest[1..end].trim();
+            if let Some((name, value)) = inner.split_once('=') {
+                let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
+                if dom.get_attribute(node, name.trim()) != Some(value) {
+                    return false;
+                }
+            } else if !dom.has_attribute(node, inner) {
+                return false;
+            }
+            rest = &rest[end + 1..];
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
-fn escape_text(out: &mut String, text: &str) {
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            other => out.push(other),
-        }
-    }
+fn simple_selector_matches(dom: &DomTree, node: NodeId, selector: &str) -> bool {
+    selector
+        .split(',')
+        .any(|part| simple_match_compound(dom, node, part.trim()))
 }
 
-fn escape_attr(out: &mut String, value: &str) {
-    for c in value.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '"' => out.push_str("&quot;"),
-            other => out.push(other),
-        }
+fn simple_query_all(dom: &DomTree, root: NodeId, selector: &str) -> Vec<NodeId> {
+    if selector.trim().is_empty() {
+        return Vec::new();
     }
-}
-
-fn is_void(tag: &str) -> bool {
-    matches!(
-        tag,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
-}
-
-fn serialize_node(dom: &DomTree, id: NodeId, out: &mut String) {
-    let Some(node) = dom.node(id) else {
-        return;
-    };
-    match &node.data {
-        NodeData::Document { .. } => {
-            for child in dom.child_ids(id) {
-                serialize_node(dom, child, out);
-            }
-        }
-        NodeData::Doctype { name } => {
-            out.push_str("<!DOCTYPE ");
-            out.push_str(name);
-            out.push('>');
-        }
-        NodeData::Comment(text) => {
-            out.push_str("<!--");
-            out.push_str(text);
-            out.push_str("-->");
-        }
-        NodeData::Text(text) => escape_text(out, text),
-        NodeData::Element(el) => {
-            let tag = dom.resolve(el.tag);
-            out.push('<');
-            out.push_str(tag);
-            for attr in &el.attrs {
-                out.push(' ');
-                out.push_str(dom.resolve(attr.name));
-                out.push_str("=\"");
-                escape_attr(out, &attr.value);
-                out.push('"');
-            }
-            out.push('>');
-            if !is_void(tag) {
-                for child in dom.child_ids(id) {
-                    serialize_node(dom, child, out);
-                }
-                out.push_str("</");
-                out.push_str(tag);
-                out.push('>');
-            }
-        }
-    }
-}
-
-fn serialize_children(dom: &DomTree, node: NodeId) -> String {
-    let mut out = String::new();
-    for child in dom.child_ids(node) {
-        serialize_node(dom, child, &mut out);
-    }
-    out
+    dom.descendants(root)
+        .into_iter()
+        .filter(|id| dom.is_element(*id) && simple_selector_matches(dom, *id, selector))
+        .collect()
 }
 
 fn parse_style_decls(style: &str) -> Vec<(String, String)> {
@@ -242,30 +160,6 @@ impl MockHost {
         }
     }
 
-    fn matches(&self, node: NodeId, compound: &Compound) -> bool {
-        if let Some(tag) = &compound.tag {
-            match self.dom.tag_name(node) {
-                Some(actual) if actual.eq_ignore_ascii_case(tag) => {}
-                _ => return false,
-            }
-        }
-        if let Some(id) = &compound.id {
-            if self.dom.get_attribute(node, "id") != Some(id.as_str()) {
-                return false;
-            }
-        }
-        if !compound.classes.is_empty() {
-            let class_attr = self.dom.get_attribute(node, "class").unwrap_or("");
-            let tokens: Vec<&str> = class_attr.split_whitespace().collect();
-            for wanted in &compound.classes {
-                if !tokens.iter().any(|token| token == wanted) {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
     fn elements(&self) -> Vec<NodeId> {
         self.dom
             .descendants(NodeId::ROOT)
@@ -285,13 +179,7 @@ impl DomHostBridge for MockHost {
     }
 
     fn query_selector_all(&mut self, selector: &str) -> Vec<NodeId> {
-        let Some(compound) = parse_compound(selector) else {
-            return Vec::new();
-        };
-        self.elements()
-            .into_iter()
-            .filter(|id| self.matches(*id, &compound))
-            .collect()
+        simple_query_all(&self.dom, NodeId::ROOT, selector)
     }
 
     fn get_elements_by_class_name(&mut self, class: &str) -> Vec<NodeId> {
@@ -343,11 +231,212 @@ impl DomHostBridge for MockHost {
                 Namespace::Html => "http://www.w3.org/1999/xhtml".to_string(),
                 Namespace::Svg => "http://www.w3.org/2000/svg".to_string(),
                 Namespace::MathMl => "http://www.w3.org/1998/Math/MathML".to_string(),
+                Namespace::Xml => String::new(),
             })
     }
 
     fn create_text_node(&mut self, text: &str) -> NodeId {
         self.dom.create_text(text)
+    }
+
+    fn create_element_in(&mut self, owner: NodeId, tag: &str) -> NodeId {
+        self.dom
+            .create_element_owned(owner, &tag.to_ascii_lowercase())
+    }
+
+    fn create_element_ns_in(&mut self, owner: NodeId, tag: &str, namespace: &str) -> NodeId {
+        let ns = match namespace {
+            "http://www.w3.org/2000/svg" => Namespace::Svg,
+            "http://www.w3.org/1998/Math/MathML" => Namespace::MathMl,
+            "http://www.w3.org/1999/xhtml" | "" => Namespace::Html,
+            _ => Namespace::Xml,
+        };
+        self.dom
+            .create_element_ns_owned(owner, &tag.to_ascii_lowercase(), ns)
+    }
+
+    fn create_text_in(&mut self, owner: NodeId, text: &str) -> NodeId {
+        self.dom.create_text_owned(owner, text)
+    }
+
+    fn create_comment_in(&mut self, owner: NodeId, text: &str) -> Option<NodeId> {
+        Some(self.dom.create_comment_owned(owner, text))
+    }
+
+    fn create_fragment(&mut self) -> Option<NodeId> {
+        Some(self.dom.create_fragment())
+    }
+
+    fn create_fragment_in(&mut self, owner: NodeId) -> Option<NodeId> {
+        Some(self.dom.create_fragment_in(owner))
+    }
+
+    fn create_document(&mut self) -> Option<NodeId> {
+        Some(self.dom.create_document(browser_dom::QuirksMode::NoQuirks))
+    }
+
+    fn parse_html_document(&mut self, html: &str) -> Option<NodeId> {
+        Some(browser_html::parse_inert_html_document(&mut self.dom, html))
+    }
+
+    fn parse_xml_document(&mut self, text: &str, content_type: &str) -> Option<NodeId> {
+        Some(browser_html::parse_xml_document(
+            &mut self.dom,
+            text,
+            content_type,
+        ))
+    }
+
+    fn create_html_document(&mut self, title: &str) -> Option<NodeId> {
+        let doc = self.dom.create_document(browser_dom::QuirksMode::NoQuirks);
+        let html = self
+            .dom
+            .create_element_ns_owned(doc, "html", Namespace::Html);
+        let head = self
+            .dom
+            .create_element_ns_owned(doc, "head", Namespace::Html);
+        let body = self
+            .dom
+            .create_element_ns_owned(doc, "body", Namespace::Html);
+        self.dom.append_child(doc, html);
+        self.dom.append_child(html, head);
+        self.dom.append_child(html, body);
+        let title_node = self
+            .dom
+            .create_element_ns_owned(doc, "title", Namespace::Html);
+        if !title.is_empty() {
+            let text = self.dom.create_text_owned(doc, title);
+            self.dom.append_child(title_node, text);
+        }
+        self.dom.append_child(head, title_node);
+        Some(doc)
+    }
+
+    fn template_content(&mut self, node: NodeId) -> Option<NodeId> {
+        self.dom.template_content(node)
+    }
+
+    fn node_kind(&mut self, node: NodeId) -> u8 {
+        match self.dom.node(node).map(|n| &n.data) {
+            Some(NodeData::Element(_)) => 1,
+            Some(NodeData::Text(_)) => 3,
+            Some(NodeData::Comment(_)) => 8,
+            Some(NodeData::Document { .. }) => 9,
+            Some(NodeData::Doctype { .. }) => 10,
+            Some(NodeData::DocumentFragment) => 11,
+            None => 0,
+        }
+    }
+
+    fn is_defined(&mut self, node: NodeId) -> bool {
+        self.dom.is_defined(node)
+    }
+
+    fn mark_defined(&mut self, node: NodeId) -> bool {
+        self.dom.mark_defined(node)
+    }
+
+    fn owner_document(&mut self, node: NodeId) -> Option<NodeId> {
+        self.dom.owner_document_of(node)
+    }
+
+    fn is_connected_node(&mut self, node: NodeId) -> bool {
+        self.dom.is_connected(node)
+    }
+
+    fn tree_root(&mut self, node: NodeId) -> Option<NodeId> {
+        self.dom.tree_root(node)
+    }
+
+    fn compare_document_position(&mut self, a: NodeId, b: NodeId) -> i32 {
+        i32::from(self.dom.compare_document_position(a, b))
+    }
+
+    fn matches_selector(&mut self, node: NodeId, selector: &str) -> bool {
+        simple_selector_matches(&self.dom, node, selector)
+    }
+
+    fn query_selector_in(&mut self, root: NodeId, selector: &str) -> Option<NodeId> {
+        simple_query_all(&self.dom, root, selector)
+            .into_iter()
+            .next()
+    }
+
+    fn query_selector_all_in(&mut self, root: NodeId, selector: &str) -> Vec<NodeId> {
+        simple_query_all(&self.dom, root, selector)
+    }
+
+    fn get_element_by_id_in(&mut self, root: NodeId, id: &str) -> Option<NodeId> {
+        self.dom.get_element_by_id_in(root, id)
+    }
+
+    fn get_elements_by_tag_name_in(&mut self, root: NodeId, tag: &str) -> Vec<NodeId> {
+        let want = tag.trim();
+        self.dom
+            .descendants(root)
+            .into_iter()
+            .filter(|id| {
+                self.dom
+                    .tag_name(*id)
+                    .is_some_and(|actual| want == "*" || actual.eq_ignore_ascii_case(want))
+            })
+            .collect()
+    }
+
+    fn get_elements_by_class_name_in(&mut self, root: NodeId, class: &str) -> Vec<NodeId> {
+        let want = class.trim();
+        if want.is_empty() {
+            return Vec::new();
+        }
+        self.dom
+            .descendants(root)
+            .into_iter()
+            .filter(|id| {
+                self.dom
+                    .get_attribute(*id, "class")
+                    .is_some_and(|attr| attr.split_whitespace().any(|token| token == want))
+            })
+            .collect()
+    }
+
+    fn outer_html(&mut self, node: NodeId) -> Option<String> {
+        self.dom.node(node)?;
+        Some(self.dom.to_html_subtree(node))
+    }
+
+    fn css_supports(&mut self, property: &str, value: &str) -> bool {
+        let prop = property.trim();
+        let value = value.trim();
+        !prop.is_empty() && !value.is_empty() && !prop.contains([';', '{', '}'])
+    }
+
+    fn bump_generation(&mut self) {
+        self.dom.bump_generation();
+    }
+
+    fn adopt_node(&mut self, node: NodeId, doc: NodeId) -> bool {
+        self.dom.set_owner_document_recursive(node, doc)
+    }
+
+    fn set_active_element(&mut self, node: Option<NodeId>) -> bool {
+        if let Some(target) = node {
+            if !self.dom.is_element(target) || !self.dom.is_connected(target) {
+                return false;
+            }
+        }
+        if let Some(prev) = self.active {
+            if let Some(n) = self.dom.node_mut(prev) {
+                n.flags.set_focused(false);
+            }
+        }
+        self.active = node;
+        if let Some(next) = node {
+            if let Some(n) = self.dom.node_mut(next) {
+                n.flags.set_focused(true);
+            }
+        }
+        self.dom.bump_generation();
+        true
     }
 
     fn append_child(&mut self, parent: NodeId, child: NodeId) -> bool {
@@ -415,12 +504,18 @@ impl DomHostBridge for MockHost {
         if self.dom.node(node).is_none() {
             return false;
         }
-        if self.dom.is_element(node) {
+        if self.dom.is_element(node)
+            || matches!(
+                self.dom.node(node).map(|n| &n.data),
+                Some(NodeData::DocumentFragment)
+            )
+        {
             for child in self.dom.child_ids(node) {
                 self.dom.remove_child(node, child);
             }
             if !text.is_empty() {
-                let text_node = self.dom.create_text(text);
+                let owner = self.dom.owner_document_of(node).unwrap_or(NodeId::ROOT);
+                let text_node = self.dom.create_text_owned(owner, text);
                 self.dom.append_child(node, text_node);
             }
             return true;
@@ -447,8 +542,7 @@ impl DomHostBridge for MockHost {
     }
 
     fn inner_html(&mut self, node: NodeId) -> Option<String> {
-        self.dom.node(node)?;
-        Some(serialize_children(&self.dom, node))
+        self.dom.inner_html(node)
     }
 
     fn set_inner_html(&mut self, node: NodeId, html: &str) -> bool {
@@ -461,6 +555,14 @@ impl DomHostBridge for MockHost {
 
     fn get_attribute(&mut self, node: NodeId, name: &str) -> Option<String> {
         self.dom.get_attribute(node, name).map(str::to_string)
+    }
+
+    fn get_attribute_names(&mut self, node: NodeId) -> Vec<String> {
+        self.dom
+            .attributes(node)
+            .iter()
+            .map(|attr| self.dom.resolve(attr.name).to_string())
+            .collect()
     }
 
     fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) -> bool {
@@ -1903,5 +2005,279 @@ console.log('iter', first && first.tagName, second === null, back === first, t1 
             )
             .unwrap();
         assert_eq!(host.messages(), vec!["iter SPAN true true one two 1 4"]);
+    }
+
+    #[test]
+    fn template_content_fragments_and_serialization() {
+        let mut host = MockHost::with_html(
+            "<body><div id='host'><template id='t'><p class='x'>hi</p><template id='inner'><b>in</b></template></template></div></body>",
+        );
+        let mut engine = new_engine(JsLimits::default());
+        engine
+            .eval_script(
+                r#"
+const t = document.getElementById('t');
+const c = t.content;
+const inner = c.querySelector('template');
+const p = c.querySelector('p.x');
+const clone = t.cloneNode(true);
+const frag = document.createDocumentFragment();
+const a = document.createElement('a'); a.textContent = 'A';
+frag.appendChild(a);
+const b = document.createElement('b');
+frag.appendChild(b);
+const host = document.getElementById('host');
+host.appendChild(frag);
+const before = [
+  t.children.length, c.nodeType, c.nodeName, c.parentNode === null,
+  p.textContent, c.querySelector('p.x') === p,
+  inner.content.querySelector('b').textContent,
+  clone.content.querySelector('p.x') !== null,
+  frag.nodeType, frag.childNodes.length, a.parentNode === host,
+  host.lastChild === b, host.querySelectorAll('a, b').length,
+  host.innerHTML.indexOf('<template id="t">') >= 0,
+  document.documentElement.outerHTML.indexOf('<template id="t">') >= 0,
+  c.ownerDocument === document,
+];
+t.innerHTML = '<span class="n">new</span><i>i</i>';
+console.log('template',
+  before.join(','),
+  t.innerHTML.indexOf('<span class="n">') >= 0,
+  c.querySelector('span.n') !== null,
+  t.children.length);
+"#,
+                "template.js",
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(
+            host.messages(),
+            vec![
+                "template 0,11,#document-fragment,true,hi,true,in,true,11,0,true,true,2,true,true,true true true 0"
+            ]
+        );
+    }
+
+    #[test]
+    fn custom_elements_lifecycle_attributes_and_registry() {
+        let mut host = MockHost::with_html(
+            "<body><x-widget id='w' data-x='1'></x-widget><div id='out'></div></body>",
+        );
+        let mut engine = new_engine(JsLimits::default());
+        engine
+            .eval_script(
+                r#"
+window.log = [];
+class XWidget extends HTMLElement {
+  static get observedAttributes() { return ['data-x']; }
+  constructor() { super(); window.log.push('ctor:' + this.getAttribute('data-x')); }
+  connectedCallback() { window.log.push('connected:' + this.getAttribute('data-x')); }
+  disconnectedCallback() { window.log.push('disconnected:' + this.getAttribute('data-x')); }
+  attributeChangedCallback(name, oldValue, newValue) {
+    window.log.push('attr:' + name + ':' + oldValue + ':' + newValue);
+  }
+}
+customElements.define('x-widget', XWidget);
+const w = document.getElementById('w');
+const flags = [];
+flags.push('instance:' + (w instanceof XWidget) + ':' + (customElements.get('x-widget') === XWidget));
+w.setAttribute('data-x', '2');
+w.setAttribute('data-y', 'ignored');
+w.removeAttribute('data-x');
+w.remove();
+w.setAttribute('data-x', '3');
+document.body.appendChild(w);
+const out = document.getElementById('out');
+out.innerHTML = '<x-widget data-x="9"></x-widget>';
+out.innerHTML = '';
+const el = document.createElement('x-widget');
+flags.push('created:' + (el instanceof XWidget) + ':' + el.isConnected);
+document.body.appendChild(el);
+el.remove();
+let dup = 'no';
+try { customElements.define('x-widget', class extends HTMLElement {}); } catch (e) { dup = e.name; }
+let bad = 'no';
+try { customElements.define('BadName', class extends HTMLElement {}); } catch (e) { bad = e.name; }
+let ext = 'no';
+try { customElements.define('x-ext', class extends HTMLElement {}, { extends: 'button' }); } catch (e) { ext = e.name; }
+const p = new XWidget();
+flags.push('new:' + (p instanceof XWidget) + ':' + p.localName);
+console.log('log', window.log.join('|'));
+console.log('flags', flags.join(','), dup, bad, ext);
+customElements.whenDefined('x-widget').then(function (c) { console.log('when', c === XWidget); });
+"#,
+                "ce.js",
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(
+            host.messages(),
+            vec![
+                "log ctor:1|attr:data-x:null:1|connected:1|attr:data-x:1:2|attr:data-x:2:null|disconnected:null|attr:data-x:null:3|connected:3|ctor:9|attr:data-x:null:9|connected:9|disconnected:9|ctor:null|connected:null|disconnected:null|ctor:null",
+                "flags instance:true:true,created:true:false,new:true:x-widget NotSupportedError SyntaxError NotSupportedError",
+                "when true",
+            ]
+        );
+    }
+
+    #[test]
+    fn dom_parser_html_xml_implementation_and_adoption() {
+        let mut host =
+            MockHost::with_html("<body><div id='a'>main</div><div id='mounted'></div></body>");
+        let mut engine = new_engine(JsLimits::default());
+        engine
+            .eval_script(
+                r#"
+const parser = new DOMParser();
+const doc = parser.parseFromString(
+  '<!DOCTYPE html><html><head><title>T</title></head><body><div id="a" class="x"><script>window.__bad = 1;<\/script></div></body></html>',
+  'text/html');
+const flags = [];
+flags.push(doc !== document, doc.nodeType, doc.defaultView === null, doc.readyState);
+flags.push(doc.documentElement.tagName, doc.head.tagName, doc.body.tagName, doc.title);
+flags.push(doc.getElementById('a') === doc.querySelector('div.x'), doc.getElementById('a').textContent);
+flags.push(document.getElementById('a').textContent, doc.URL, doc.documentURI, doc.contentType);
+flags.push(typeof window.__bad, doc.scripts.length, doc.createElement('p').ownerDocument === doc, doc.createTextNode('x').ownerDocument === doc);
+const imported = document.importNode(doc.body, true);
+flags.push(imported.ownerDocument === document, imported.querySelector('div.x') !== null);
+const adopted = document.adoptNode(doc.getElementById('a'));
+flags.push(adopted.ownerDocument === document, doc.getElementById('a') === null);
+const xml = parser.parseFromString('<root><item id="a">hi &amp; bye</item></root>', 'application/xml');
+flags.push(xml.documentElement.localName, xml.querySelector('item').textContent, xml.getElementById('a').getAttribute('id'));
+const svg = parser.parseFromString('<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>', 'image/svg+xml');
+flags.push(svg.documentElement.namespaceURI, svg.documentElement.localName);
+const bad = parser.parseFromString('<root><a></root>', 'text/xml');
+flags.push(bad.querySelector('parsererror') !== null);
+const created = document.implementation.createHTMLDocument('Title');
+flags.push(created.title, created.head.tagName, created.body.tagName, created.documentElement.tagName);
+console.log('domparser', flags.join(','));
+"#,
+                "parser.js",
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(
+            host.messages(),
+            vec![
+                "domparser true,9,true,complete,HTML,HEAD,BODY,T,true,window.__bad = 1;,main,about:blank,about:blank,text/html,undefined,1,true,true,true,true,true,true,root,hi & bye,a,http://www.w3.org/2000/svg,svg,true,Title,HEAD,BODY,HTML"
+            ]
+        );
+    }
+
+    #[test]
+    fn dom_essentials_selectors_outerhtml_positions_css_and_observer() {
+        let mut host = MockHost::with_html(
+            "<body><div id='root' class='a b' data-x='hello world'><p id='p1' class='one' data-k='foo'>1</p><p id='p2' class='two'>2</p><span id='s1'>3</span></div></body>",
+        );
+        let mut engine = new_engine(JsLimits::default());
+        engine
+            .eval_script(
+                r#"
+const root = document.getElementById('root');
+const p1 = document.getElementById('p1');
+const p2 = document.getElementById('p2');
+const s1 = document.getElementById('s1');
+const flags = [];
+flags.push(document.querySelectorAll('p.one').length);
+flags.push(document.querySelector('[data-x="hello world"]') === root);
+flags.push(document.querySelector('div.a') === root);
+flags.push(p1.matches('p.one'), p1.matches('p.two'), p1.closest('div.a') === root);
+flags.push(p1.compareDocumentPosition(p2) & Node.DOCUMENT_POSITION_FOLLOWING);
+flags.push(p2.compareDocumentPosition(p1) & Node.DOCUMENT_POSITION_PRECEDING);
+flags.push((root.compareDocumentPosition(p1) & Node.DOCUMENT_POSITION_CONTAINED_BY) !== 0);
+flags.push(root.contains(p1), p1.contains(root), p1.getRootNode() === document, p1.isConnected);
+const detached = document.createElement('div');
+flags.push(detached.isConnected, detached.getRootNode() === detached);
+flags.push(p1.outerHTML);
+p1.outerHTML = '<em id="e1">new</em>';
+flags.push(document.getElementById('p1') === null, document.getElementById('e1').textContent, root.children.length);
+const e1 = document.getElementById('e1');
+e1.after('tail');
+e1.before('head');
+e1.replaceWith('<strong id="st">S</strong>');
+flags.push(root.children.length, root.firstElementChild.tagName, root.lastElementChild.tagName);
+flags.push(CSS.escape('a.b#c'), CSS.supports('display', 'flex'), CSS.supports('', ''), CSS.supports({ display: 'grid', color: 'red' }));
+const records = [];
+const obs = new MutationObserver(function (list) {
+  for (let i = 0; i < list.length; i++) records.push(list[i].attributeName + ':' + list[i].oldValue);
+});
+obs.observe(root, { attributes: true, attributeOldValue: true });
+root.style.setProperty('color', 'red');
+root.dataset.foo = 'bar';
+root.classList.add('c');
+root.id = 'renamed';
+Promise.resolve().then(function () {
+  console.log('essentials', flags.join(','));
+  console.log('observed', records.join(','));
+});
+"#,
+                "essentials.js",
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(
+            host.messages(),
+            vec![
+                "essentials 1,true,true,true,false,true,4,2,true,true,false,true,true,false,true,<p id=\"p1\" class=\"one\" data-k=\"foo\">1</p>,true,new,3,2,P,SPAN,a\\.b\\#c,true,false,true",
+                "observed style:null,data-foo:null,class:a b,id:root",
+            ]
+        );
+    }
+
+    #[test]
+    fn focus_events_adopted_callbacks_and_template_observer() {
+        let mut host = MockHost::with_html(
+            "<body><input id='i'><template id='t'><p>old</p></template><div id='out'></div></body>",
+        );
+        let mut engine = new_engine(JsLimits::default());
+        engine
+            .eval_script(
+                r#"
+const i = document.getElementById('i');
+const events = [];
+i.addEventListener('focus', function () { events.push('focus'); });
+i.addEventListener('focusin', function () { events.push('focusin'); });
+i.addEventListener('blur', function () { events.push('blur'); });
+i.addEventListener('focusout', function () { events.push('focusout'); });
+i.focus();
+const focused = document.activeElement === i;
+i.blur();
+const blurred = document.activeElement === document.body;
+
+const tpl = document.getElementById('t');
+const observed = [];
+const obs = new MutationObserver(function (list) {
+  for (let k = 0; k < list.length; k++) observed.push(list[k].type + ':' + list[k].target.nodeName);
+});
+obs.observe(tpl.content, { childList: true });
+tpl.innerHTML = '<span>new</span>';
+
+window.__adopted = [];
+class XMove extends HTMLElement {
+  adoptedCallback(oldDoc, newDoc) { window.__adopted.push((oldDoc === document) + ':' + (newDoc !== document)); }
+}
+customElements.define('x-move', XMove);
+const moved = document.createElement('x-move');
+const other = document.implementation.createHTMLDocument('other');
+other.adoptNode(moved);
+const adoptedOnce = moved.ownerDocument === other;
+document.adoptNode(moved);
+const adoptedTwice = moved.ownerDocument === document;
+console.log('focus', events.join('|'), focused, blurred);
+console.log('adopt', adoptedOnce, adoptedTwice, window.__adopted.join('|'));
+Promise.resolve().then(function () { console.log('tplobs', observed.join(',')); });
+"#,
+                "focus.js",
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(
+            host.messages(),
+            vec![
+                "focus focus|focusin|blur|focusout true true",
+                "adopt true true true:true|false:false",
+                "tplobs childList:#document-fragment",
+            ]
+        );
     }
 }

@@ -1327,5 +1327,180 @@ fn register_native<'js>(
     )?;
     native.set("randomBytes", f)?;
 
+    // Phase 1 DOM platform bridge: documents, fragments, templates, custom
+    // elements, scoped selectors and CSSOM helpers.
+    let f = Function::new(ctx.clone(), |node: u32| -> i32 {
+        host_or(0, |h| i32::from(h.node_kind(node_id(node))))
+    })?;
+    native.set("nodeKind", f)?;
+
+    let f = Function::new(ctx.clone(), || -> i32 {
+        host_or(-1, |h| id_or_none_opt(h.create_fragment()))
+    })?;
+    native.set("createFragment", f)?;
+
+    let f = Function::new(ctx.clone(), |owner: u32| -> i32 {
+        host_or(-1, |h| id_or_none_opt(h.create_fragment_in(node_id(owner))))
+    })?;
+    native.set("createFragmentIn", f)?;
+
+    let f = Function::new(ctx.clone(), || -> i32 {
+        host_or(-1, |h| id_or_none_opt(h.create_document()))
+    })?;
+    native.set("createDocument", f)?;
+
+    let f = Function::new(ctx.clone(), |html: String| -> i32 {
+        host_or(-1, |h| id_or_none_opt(h.parse_html_document(&html)))
+    })?;
+    native.set("parseHtmlDocument", f)?;
+
+    let f = Function::new(ctx.clone(), |text: String, content_type: String| -> i32 {
+        host_or(-1, |h| {
+            id_or_none_opt(h.parse_xml_document(&text, &content_type))
+        })
+    })?;
+    native.set("parseXmlDocument", f)?;
+
+    let f = Function::new(ctx.clone(), |title: String| -> i32 {
+        host_or(-1, |h| id_or_none_opt(h.create_html_document(&title)))
+    })?;
+    native.set("createHtmlDocument", f)?;
+
+    let f = Function::new(ctx.clone(), |owner: u32, tag: String| -> u32 {
+        host_or(0, |h| h.create_element_in(node_id(owner), &tag).0)
+    })?;
+    native.set("createElementIn", f)?;
+
+    let f = Function::new(
+        ctx.clone(),
+        |owner: u32, tag: String, namespace: String| -> u32 {
+            host_or(0, |h| {
+                h.create_element_ns_in(node_id(owner), &tag, &namespace).0
+            })
+        },
+    )?;
+    native.set("createElementNSIn", f)?;
+
+    let f = Function::new(ctx.clone(), |owner: u32, text: String| -> u32 {
+        host_or(0, |h| h.create_text_in(node_id(owner), &text).0)
+    })?;
+    native.set("createTextNodeIn", f)?;
+
+    let f = Function::new(ctx.clone(), |owner: u32, text: String| -> i32 {
+        host_or(-1, |h| {
+            id_or_none_opt(h.create_comment_in(node_id(owner), &text))
+        })
+    })?;
+    native.set("createCommentIn", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> i32 {
+        host_or(-1, |h| id_or_none_opt(h.template_content(node_id(node))))
+    })?;
+    native.set("templateContent", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> bool {
+        host_or(false, |h| h.is_defined(node_id(node)))
+    })?;
+    native.set("isDefined", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> bool {
+        host_or(false, |h| h.mark_defined(node_id(node)))
+    })?;
+    native.set("markDefined", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> i32 {
+        host_or(-1, |h| id_or_none_opt(h.owner_document(node_id(node))))
+    })?;
+    native.set("ownerDocument", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> bool {
+        host_or(false, |h| h.is_connected_node(node_id(node)))
+    })?;
+    native.set("isConnected", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> i32 {
+        host_or(-1, |h| id_or_none_opt(h.tree_root(node_id(node))))
+    })?;
+    native.set("treeRoot", f)?;
+
+    let f = Function::new(ctx.clone(), |a: u32, b: u32| -> i32 {
+        host_or(0, |h| h.compare_document_position(node_id(a), node_id(b)))
+    })?;
+    native.set("compareDocumentPosition", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32, selector: String| -> bool {
+        host_or(false, |h| h.matches_selector(node_id(node), &selector))
+    })?;
+    native.set("matchesSelector", f)?;
+
+    let f = Function::new(ctx.clone(), |root: u32, selector: String| -> i32 {
+        host_or(-1, |h| {
+            id_or_none_opt(h.query_selector_in(node_id(root), &selector))
+        })
+    })?;
+    native.set("querySelectorIn", f)?;
+
+    let f = Function::new(ctx.clone(), |root: u32, selector: String| -> Vec<u32> {
+        host_or(Vec::new(), |h| {
+            ids(h.query_selector_all_in(node_id(root), &selector))
+        })
+    })?;
+    native.set("querySelectorAllIn", f)?;
+
+    let f = Function::new(ctx.clone(), |root: u32, id: String| -> i32 {
+        host_or(-1, |h| {
+            id_or_none_opt(h.get_element_by_id_in(node_id(root), &id))
+        })
+    })?;
+    native.set("getElementByIdIn", f)?;
+
+    let f = Function::new(ctx.clone(), |root: u32, tag: String| -> Vec<u32> {
+        host_or(Vec::new(), |h| {
+            ids(h.get_elements_by_tag_name_in(node_id(root), &tag))
+        })
+    })?;
+    native.set("getElementsByTagNameIn", f)?;
+
+    let f = Function::new(ctx.clone(), |root: u32, class: String| -> Vec<u32> {
+        host_or(Vec::new(), |h| {
+            ids(h.get_elements_by_class_name_in(node_id(root), &class))
+        })
+    })?;
+    native.set("getElementsByClassNameIn", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> Option<String> {
+        host_or(None, |h| h.outer_html(node_id(node)))
+    })?;
+    native.set("outerHtml", f)?;
+
+    let f = Function::new(ctx.clone(), |property: String, value: String| -> bool {
+        host_or(false, |h| h.css_supports(&property, &value))
+    })?;
+    native.set("cssSupports", f)?;
+
+    let f = Function::new(ctx.clone(), || {
+        host_or((), |h| h.bump_generation());
+    })?;
+    native.set("bumpGeneration", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32, doc: u32| -> bool {
+        host_or(false, |h| h.adopt_node(node_id(node), node_id(doc)))
+    })?;
+    native.set("adoptNode", f)?;
+
+    let f = Function::new(ctx.clone(), |node: i32| -> bool {
+        let target = if node < 0 {
+            None
+        } else {
+            Some(node_id(node as u32))
+        };
+        host_or(false, |h| h.set_active_element(target))
+    })?;
+    native.set("setActiveElement", f)?;
+
     Ok(())
+}
+
+fn id_or_none_opt(id: Option<NodeId>) -> i32 {
+    id_or_none(id)
 }

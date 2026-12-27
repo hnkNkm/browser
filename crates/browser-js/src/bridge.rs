@@ -67,6 +67,200 @@ pub trait DomHostBridge {
     /// Creates a detached text node.
     fn create_text_node(&mut self, text: &str) -> NodeId;
 
+    /// Creates a detached element owned by `owner` (a document node).
+    fn create_element_in(&mut self, _owner: NodeId, tag: &str) -> NodeId {
+        self.create_element(tag)
+    }
+
+    /// Creates a detached element in a namespace, owned by `owner`.
+    fn create_element_ns_in(&mut self, _owner: NodeId, tag: &str, namespace: &str) -> NodeId {
+        self.create_element_ns(tag, namespace)
+    }
+
+    /// Creates a detached text node owned by `owner`.
+    fn create_text_in(&mut self, _owner: NodeId, text: &str) -> NodeId {
+        self.create_text_node(text)
+    }
+
+    /// Creates a detached comment node owned by `owner`.
+    fn create_comment_in(&mut self, _owner: NodeId, _text: &str) -> Option<NodeId> {
+        None
+    }
+
+    /// Creates a detached document fragment owned by the main document.
+    fn create_fragment(&mut self) -> Option<NodeId> {
+        None
+    }
+
+    /// Creates a detached document fragment owned by `owner`.
+    fn create_fragment_in(&mut self, _owner: NodeId) -> Option<NodeId> {
+        self.create_fragment()
+    }
+
+    /// Creates a detached document node (inert document).
+    fn create_document(&mut self) -> Option<NodeId> {
+        None
+    }
+
+    /// Parses an inert HTML document (`DOMParser` `text/html`).
+    fn parse_html_document(&mut self, _html: &str) -> Option<NodeId> {
+        None
+    }
+
+    /// Parses an inert XML document (`DOMParser` XML MIME types).
+    fn parse_xml_document(&mut self, _text: &str, _content_type: &str) -> Option<NodeId> {
+        None
+    }
+
+    /// Creates an inert HTML document with the standard skeleton and title.
+    fn create_html_document(&mut self, _title: &str) -> Option<NodeId> {
+        None
+    }
+
+    /// Returns the template contents fragment of a `<template>` element.
+    fn template_content(&mut self, _node: NodeId) -> Option<NodeId> {
+        None
+    }
+
+    /// Returns the node kind code: 1 element, 3 text, 8 comment, 9 document,
+    /// 10 doctype, 11 document fragment.
+    fn node_kind(&mut self, node: NodeId) -> u8 {
+        if node == self.document_node() {
+            9
+        } else if self.tag_name(node).is_some() {
+            1
+        } else {
+            3
+        }
+    }
+
+    /// Whether an element matches `:defined`.
+    fn is_defined(&mut self, node: NodeId) -> bool {
+        self.tag_name(node).is_some_and(|tag| !tag.contains('-'))
+    }
+
+    /// Marks a custom element as defined/upgraded (for `:defined`).
+    fn mark_defined(&mut self, _node: NodeId) -> bool {
+        false
+    }
+
+    /// Returns the owner document node of `node`.
+    fn owner_document(&mut self, _node: NodeId) -> Option<NodeId> {
+        None
+    }
+
+    /// Returns whether `node` is connected to the main document root.
+    fn is_connected_node(&mut self, node: NodeId) -> bool {
+        let document = self.document_node();
+        let mut current = node;
+        let mut guard = 0usize;
+        while guard < 100_000 {
+            if current == document {
+                return true;
+            }
+            let Some(parent) = self.parent_node(current) else {
+                return false;
+            };
+            current = parent;
+            guard += 1;
+        }
+        false
+    }
+
+    /// Returns the top-most node of the tree containing `node`.
+    fn tree_root(&mut self, node: NodeId) -> Option<NodeId> {
+        let mut current = node;
+        let mut guard = 0usize;
+        while guard < 100_000 {
+            match self.parent_node(current) {
+                Some(parent) => {
+                    current = parent;
+                    guard += 1;
+                }
+                None => return Some(current),
+            }
+        }
+        Some(current)
+    }
+
+    /// DOM `compareDocumentPosition` bitmask.
+    fn compare_document_position(&mut self, _a: NodeId, _b: NodeId) -> i32 {
+        0
+    }
+
+    /// Whether `node` matches a CSS selector.
+    fn matches_selector(&mut self, _node: NodeId, _selector: &str) -> bool {
+        false
+    }
+
+    /// First descendant of `root` matching a CSS selector.
+    fn query_selector_in(&mut self, root: NodeId, selector: &str) -> Option<NodeId> {
+        if root == self.document_node() {
+            self.query_selector(selector)
+        } else {
+            None
+        }
+    }
+
+    /// All descendants of `root` matching a CSS selector.
+    fn query_selector_all_in(&mut self, root: NodeId, selector: &str) -> Vec<NodeId> {
+        if root == self.document_node() {
+            self.query_selector_all(selector)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// First element with `id` inside `root`.
+    fn get_element_by_id_in(&mut self, root: NodeId, id: &str) -> Option<NodeId> {
+        if root == self.document_node() {
+            self.get_element_by_id(id)
+        } else {
+            None
+        }
+    }
+
+    /// Elements with tag name inside `root`.
+    fn get_elements_by_tag_name_in(&mut self, root: NodeId, tag: &str) -> Vec<NodeId> {
+        if root == self.document_node() {
+            self.get_elements_by_tag_name(tag)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Elements with class token inside `root`.
+    fn get_elements_by_class_name_in(&mut self, root: NodeId, class: &str) -> Vec<NodeId> {
+        if root == self.document_node() {
+            self.get_elements_by_class_name(class)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Serializes a node (element/document/fragment) as HTML (`outerHTML`).
+    fn outer_html(&mut self, _node: NodeId) -> Option<String> {
+        None
+    }
+
+    /// Conservative `CSS.supports(property, value)` check.
+    fn css_supports(&mut self, _property: &str, _value: &str) -> bool {
+        false
+    }
+
+    /// Increments the DOM mutation generation without mutating nodes.
+    fn bump_generation(&mut self) {}
+
+    /// Adopts `node` (and its subtree) into document `doc` (`adoptNode`).
+    fn adopt_node(&mut self, _node: NodeId, _doc: NodeId) -> bool {
+        false
+    }
+
+    /// Sets/clears the focused element (for `Element.focus()`/`blur()`).
+    fn set_active_element(&mut self, _node: Option<NodeId>) -> bool {
+        false
+    }
+
     /// Appends `child` to `parent`, detaching it from any previous parent.
     /// Returns `true` on success.
     fn append_child(&mut self, parent: NodeId, child: NodeId) -> bool;
@@ -118,6 +312,11 @@ pub trait DomHostBridge {
     /// Returns all attribute names present on an element, in source order.
     fn get_attribute_names(&mut self, _node: NodeId) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Returns whether an attribute exists.
+    fn has_attribute(&mut self, node: NodeId, name: &str) -> bool {
+        self.get_attribute(node, name).is_some()
     }
 
     /// Sets an attribute value. Returns `true` on success.

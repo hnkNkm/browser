@@ -1838,6 +1838,10 @@ impl PageEngine {
             dynamic_images: Vec::new(),
         };
         let result = f(js.as_mut(), &mut host);
+        let active = host.active;
+        if active != self.focused {
+            self.focused = active;
+        }
         let navs = std::mem::take(&mut host.nav_requests);
         let title = host.title.take();
         let dynamic_scripts = std::mem::take(&mut host.dynamic_scripts);

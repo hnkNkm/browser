@@ -1966,3 +1966,18 @@ fn numeric_grid_area_and_axis_shorthands_parse() {
     assert_eq!(se.grid.column_start, Some(GridLine::Line(1)));
     assert_eq!(se.grid.column_end, Some(GridLine::Line(-1)));
 }
+
+#[test]
+fn defined_pseudo_class_drives_computed_display() {
+    let (mut dom, _html, body) = make_dom();
+    let custom = add(&mut dom, body, "x-hide", &[]);
+    let css = "x-hide:not(:defined) { display: none; } x-hide:defined { display: block; }";
+    let styles = compute(&dom, css);
+    assert_eq!(styles.style_for(custom).display(), Display::None);
+    assert!(dom.mark_defined(custom));
+    let styles = compute(&dom, css);
+    assert_eq!(styles.style_for(custom).display(), Display::Block);
+    assert!(supports_declaration("display", "flex"));
+    assert!(!supports_declaration("not-a-property", "x"));
+    assert!(supports_declaration("--custom", "1"));
+}

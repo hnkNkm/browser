@@ -110,11 +110,16 @@ impl DomTree {
     }
 
     fn alloc_node(&mut self, data: NodeData) -> NodeId {
+        self.alloc_node_owned(data, None)
+    }
+
+    fn alloc_node_owned(&mut self, data: NodeData, owner: Option<NodeId>) -> NodeId {
         while let Some(id) = self.free_list.pop() {
             let idx = id.index();
             if let Some(slot) = self.nodes.get_mut(idx) {
                 if self.freed.get(idx).copied().unwrap_or(false) {
                     *slot = Node::new(data);
+                    slot.owner = owner;
                     if let Some(f) = self.freed.get_mut(idx) {
                         *f = false;
                     }
@@ -124,38 +129,75 @@ impl DomTree {
             }
         }
         let id = NodeId(self.nodes.len() as u32);
-        self.nodes.push(Node::new(data));
+        let mut node = Node::new(data);
+        node.owner = owner;
+        self.nodes.push(node);
         self.freed.push(false);
         self.bump_generation();
         id
     }
 
-    /// Creates a detached element in the HTML namespace.
+    /// Creates a detached element in the HTML namespace, owned by the main
+    /// document.
     pub fn create_element(&mut self, tag: &str) -> NodeId {
         self.create_element_ns(tag, Namespace::Html)
     }
 
-    /// Creates a detached element in the given namespace.
+    /// Creates a detached element in the given namespace, owned by the main
+    /// document.
     pub fn create_element_ns(&mut self, tag: &str, ns: Namespace) -> NodeId {
+        self.create_element_ns_owned(NodeId::ROOT, tag, ns)
+    }
+
+    /// Creates a detached element owned by `owner` (a document node or another
+    /// node whose owner document should be inherited).
+    pub fn create_element_ns_owned(&mut self, owner: NodeId, tag: &str, ns: Namespace) -> NodeId {
         let tag_atom = self.intern(tag);
-        self.alloc_node(NodeData::Element(ElementData {
-            tag: tag_atom,
-            namespace: ns,
-            id: None,
-            classes: SmallVec::new(),
-            attrs: Vec::new(),
-            form_state: None,
-        }))
+        let id = self.alloc_node_owned(
+            NodeData::Element(ElementData {
+                tag: tag_atom,
+                namespace: ns,
+                id: None,
+                classes: SmallVec::new(),
+                attrs: Vec::new(),
+                form_state: None,
+                template_contents: None,
+            }),
+            Some(owner),
+        );
+        if ns == Namespace::Html && tag.eq_ignore_ascii_case("template") {
+            let fragment = self.create_fragment_in(id);
+            if let Some(NodeData::Element(el)) = self.node_mut(id).map(|n| &mut n.data) {
+                el.template_contents = Some(fragment);
+            }
+            self.bump_generation();
+        }
+        id
     }
 
-    /// Creates a detached text node.
+    /// Creates a detached element owned by `owner`.
+    pub fn create_element_owned(&mut self, owner: NodeId, tag: &str) -> NodeId {
+        self.create_element_ns_owned(owner, tag, Namespace::Html)
+    }
+
+    /// Creates a detached text node owned by the main document.
     pub fn create_text(&mut self, text: &str) -> NodeId {
-        self.alloc_node(NodeData::Text(text.to_string()))
+        self.create_text_owned(NodeId::ROOT, text)
     }
 
-    /// Creates a detached comment node.
+    /// Creates a detached text node owned by `owner`.
+    pub fn create_text_owned(&mut self, owner: NodeId, text: &str) -> NodeId {
+        self.alloc_node_owned(NodeData::Text(text.to_string()), Some(owner))
+    }
+
+    /// Creates a detached comment node owned by the main document.
     pub fn create_comment(&mut self, text: &str) -> NodeId {
-        self.alloc_node(NodeData::Comment(text.to_string()))
+        self.create_comment_owned(NodeId::ROOT, text)
+    }
+
+    /// Creates a detached comment node owned by `owner`.
+    pub fn create_comment_owned(&mut self, owner: NodeId, text: &str) -> NodeId {
+        self.alloc_node_owned(NodeData::Comment(text.to_string()), Some(owner))
     }
 
     /// Creates a detached doctype node.
@@ -165,10 +207,88 @@ impl DomTree {
         })
     }
 
+    /// Creates a detached document node (for `DOMParser` and
+    /// `document.implementation`).
+    pub fn create_document(&mut self, quirks_mode: QuirksMode) -> NodeId {
+        self.alloc_node(NodeData::Document { quirks_mode })
+    }
+
+    /// Creates an empty document fragment owned by the main document.
+    pub fn create_fragment(&mut self) -> NodeId {
+        self.create_fragment_in(NodeId::ROOT)
+    }
+
+    /// Creates an empty document fragment owned by `owner` (a document node or
+    /// a template element).
+    pub fn create_fragment_in(&mut self, owner: NodeId) -> NodeId {
+        self.alloc_node_owned(NodeData::DocumentFragment, Some(owner))
+    }
+
+    /// Returns the template contents fragment of an HTML `<template>` element.
+    pub fn template_content(&self, template: NodeId) -> Option<NodeId> {
+        let fragment = self.element_data(template)?.template_contents?;
+        matches!(
+            self.node(fragment).map(|n| &n.data),
+            Some(NodeData::DocumentFragment)
+        )
+        .then_some(fragment)
+    }
+
+    /// Associates `fragment` as the template contents of `template`.
+    pub fn set_template_contents(&mut self, template: NodeId, fragment: NodeId) -> bool {
+        let valid_fragment = matches!(
+            self.node(fragment).map(|n| &n.data),
+            Some(NodeData::DocumentFragment)
+        );
+        if !valid_fragment || !self.is_element(template) {
+            return false;
+        }
+        if let Some(node) = self.node_mut(fragment) {
+            node.owner = Some(template);
+        }
+        if let Some(NodeData::Element(el)) = self.node_mut(template).map(|n| &mut n.data) {
+            el.template_contents = Some(fragment);
+        }
+        self.bump_generation();
+        true
+    }
+
+    /// Whether an element is `:defined`: built-in HTML elements are always
+    /// defined; hyphenated custom elements only after being marked.
+    pub fn is_defined(&self, id: NodeId) -> bool {
+        let Some(node) = self.node(id) else {
+            return false;
+        };
+        let NodeData::Element(el) = &node.data else {
+            return false;
+        };
+        if el.namespace == Namespace::Html && self.resolve(el.tag).contains('-') {
+            node.flags.defined()
+        } else {
+            true
+        }
+    }
+
+    /// Marks a custom element as defined/upgraded. Bumps the DOM generation
+    /// when the flag changes so `:defined` styles are recomputed.
+    pub fn mark_defined(&mut self, id: NodeId) -> bool {
+        let Some(node) = self.node_mut(id) else {
+            return false;
+        };
+        if !matches!(node.data, NodeData::Element(_)) {
+            return false;
+        }
+        if !node.flags.defined() {
+            node.flags.set_defined(true);
+            self.bump_generation();
+        }
+        true
+    }
+
     fn can_have_children(&self, id: NodeId) -> bool {
         matches!(
             self.node(id).map(|n| &n.data),
-            Some(NodeData::Document { .. } | NodeData::Element(_))
+            Some(NodeData::Document { .. } | NodeData::Element(_) | NodeData::DocumentFragment)
         )
     }
 
@@ -350,6 +470,11 @@ impl DomTree {
             let mut children = self.child_ids(id);
             children.reverse();
             stack.extend(children);
+            if let Some(NodeData::Element(el)) = self.node(id).map(|n| &n.data) {
+                if let Some(fragment) = el.template_contents {
+                    stack.push(fragment);
+                }
+            }
         }
         let mut freed_count = 0usize;
         for id in ids {
@@ -396,6 +521,7 @@ impl DomTree {
         let Some(norm_name) = self.normalize_attr_name(elem, name) else {
             return;
         };
+        let index_global_id = self.owner_document_of(elem) == Some(NodeId::ROOT);
         let atom = self.intern(&norm_name);
         let new_id_atom = if atom == ID_ATOM && !value.is_empty() {
             Some(self.intern(value))
@@ -447,7 +573,7 @@ impl DomTree {
                     self.id_index.remove(&old);
                 }
             }
-            if new_id_atom.is_some() {
+            if new_id_atom.is_some() && index_global_id {
                 self.id_index.insert(value.to_string(), elem);
             }
         }
@@ -630,7 +756,8 @@ impl DomTree {
     pub fn text_content(&self, id: NodeId) -> String {
         match self.node(id).map(|n| &n.data) {
             Some(NodeData::Text(t)) => return t.clone(),
-            Some(NodeData::Document { .. } | NodeData::Element(_)) => {}
+            Some(NodeData::Document { .. } | NodeData::Element(_) | NodeData::DocumentFragment) => {
+            }
             _ => return String::new(),
         }
         let mut out = String::new();
@@ -647,7 +774,8 @@ impl DomTree {
         matches!(self.node(id).map(|n| &n.data), Some(NodeData::Element(_)))
     }
 
-    fn is_connected(&self, mut id: NodeId) -> bool {
+    /// Returns true when `id` is connected to the main document root.
+    pub fn is_connected(&self, mut id: NodeId) -> bool {
         let mut steps = 0usize;
         loop {
             if self.node(id).is_none() {
@@ -667,24 +795,206 @@ impl DomTree {
         }
     }
 
+    /// Returns the top-most node of the tree containing `id` (the document
+    /// root, a detached document, a fragment, or a detached element).
+    pub fn tree_root(&self, mut id: NodeId) -> Option<NodeId> {
+        self.node(id)?;
+        let mut steps = 0usize;
+        while let Some(parent) = self.parent(id) {
+            if self.node(parent).is_none() {
+                break;
+            }
+            id = parent;
+            steps += 1;
+            if steps > self.nodes.len() {
+                break;
+            }
+        }
+        Some(id)
+    }
+
+    /// Resolves the owner document of a node (main document root or a detached
+    /// document node). Returns `None` for invalid nodes.
+    pub fn owner_document_of(&self, id: NodeId) -> Option<NodeId> {
+        self.resolve_owner_document(id, 0)
+    }
+
+    fn resolve_owner_document(&self, id: NodeId, depth: usize) -> Option<NodeId> {
+        if depth > 1024 {
+            return None;
+        }
+        let node = self.node(id)?;
+        if matches!(node.data, NodeData::Document { .. }) {
+            return Some(id);
+        }
+        if let Some(owner) = node.owner {
+            if let Some(doc) = self.resolve_owner_document(owner, depth + 1) {
+                return Some(doc);
+            }
+        }
+        if let Some(parent) = node.parent {
+            return self.resolve_owner_document(parent, depth + 1);
+        }
+        None
+    }
+
+    /// Updates the owner document of `root` and its descendants (including
+    /// template contents) for `adoptNode`/`importNode`.
+    pub fn set_owner_document_recursive(&mut self, root: NodeId, doc: NodeId) -> bool {
+        if self.node(root).is_none()
+            || !matches!(
+                self.node(doc).map(|n| &n.data),
+                Some(NodeData::Document { .. })
+            )
+        {
+            return false;
+        }
+        let mut stack = vec![root];
+        let mut guard = 0usize;
+        let limit = self.nodes.len().saturating_add(1);
+        while let Some(id) = stack.pop() {
+            if guard >= limit {
+                break;
+            }
+            guard += 1;
+            let template_fragment = match self.node_mut(id) {
+                Some(node) => {
+                    node.owner = Some(doc);
+                    if let NodeData::Element(el) = &node.data {
+                        el.template_contents
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            if let Some(fragment) = template_fragment {
+                if let Some(node) = self.node_mut(fragment) {
+                    node.owner = Some(doc);
+                }
+                stack.extend(self.child_ids(fragment));
+            }
+            stack.extend(self.child_ids(id));
+        }
+        self.bump_generation();
+        true
+    }
+
     /// Looks up the first connected element with the given `id` attribute.
     pub fn get_element_by_id(&self, id: &str) -> Option<NodeId> {
         if id.is_empty() {
             return None;
         }
-        let &elem = self.id_index.get(id)?;
-        let Some(NodeData::Element(el)) = self.node(elem).map(|n| &n.data) else {
+        if let Some(&elem) = self.id_index.get(id) {
+            if self.is_connected(elem) && self.get_attribute(elem, "id") == Some(id) {
+                return Some(elem);
+            }
+        }
+        // The global index can be clobbered by detached/inert documents or
+        // stale after subtree moves; fall back to a bounded document scan.
+        self.descendants(NodeId::ROOT)
+            .into_iter()
+            .find(|&node| self.is_element(node) && self.get_attribute(node, "id") == Some(id))
+    }
+
+    /// Looks up the first element with the given `id` inside `root`
+    /// (document, fragment, or detached subtree).
+    pub fn get_element_by_id_in(&self, root: NodeId, id: &str) -> Option<NodeId> {
+        if id.is_empty() || self.node(root).is_none() {
             return None;
+        }
+        if root == NodeId::ROOT {
+            return self.get_element_by_id(id);
+        }
+        self.descendants(root)
+            .into_iter()
+            .find(|&node| self.is_element(node) && self.get_attribute(node, "id") == Some(id))
+    }
+
+    /// Compares the tree positions of two nodes using DOM
+    /// `compareDocumentPosition` bits.
+    pub fn compare_document_position(&self, a: NodeId, b: NodeId) -> u16 {
+        const DISCONNECTED: u16 = 0x01;
+        const PRECEDING: u16 = 0x02;
+        const FOLLOWING: u16 = 0x04;
+        const CONTAINS: u16 = 0x08;
+        const CONTAINED_BY: u16 = 0x10;
+        const IMPLEMENTATION_SPECIFIC: u16 = 0x20;
+        if a == b {
+            return 0;
+        }
+        let (Some(root_a), Some(root_b)) = (self.tree_root(a), self.tree_root(b)) else {
+            return DISCONNECTED | IMPLEMENTATION_SPECIFIC;
         };
-        let cached = el.id?;
-        if self.atoms.resolve(cached) != id {
-            return None;
+        if root_a != root_b {
+            return DISCONNECTED | IMPLEMENTATION_SPECIFIC | FOLLOWING;
         }
-        if self.is_connected(elem) {
-            Some(elem)
-        } else {
-            None
+        let is_ancestor = |ancestor: NodeId, mut node: NodeId| -> bool {
+            let mut steps = 0usize;
+            loop {
+                if node == ancestor {
+                    return true;
+                }
+                let Some(parent) = self.parent(node) else {
+                    return false;
+                };
+                node = parent;
+                steps += 1;
+                if steps > self.nodes.len() {
+                    return false;
+                }
+            }
+        };
+        if is_ancestor(a, b) {
+            return CONTAINED_BY | FOLLOWING;
         }
+        if is_ancestor(b, a) {
+            return CONTAINS | PRECEDING;
+        }
+        let path = |mut node: NodeId| -> Vec<NodeId> {
+            let mut out = Vec::new();
+            let mut steps = 0usize;
+            while node != root_a {
+                out.push(node);
+                let Some(parent) = self.parent(node) else {
+                    break;
+                };
+                node = parent;
+                steps += 1;
+                if steps > self.nodes.len() {
+                    break;
+                }
+            }
+            out.reverse();
+            out
+        };
+        let pa = path(a);
+        let pb = path(b);
+        let mut i = 0usize;
+        while i < pa.len() && i < pb.len() && pa[i] == pb[i] {
+            i += 1;
+        }
+        let (Some(&ca), Some(&cb)) = (pa.get(i), pb.get(i)) else {
+            return DISCONNECTED | IMPLEMENTATION_SPECIFIC;
+        };
+        // Find sibling order at the divergence level.
+        let parent = self.parent(ca);
+        let mut cur = parent.and_then(|p| self.first_child(p));
+        let mut steps = 0usize;
+        while let Some(sibling) = cur {
+            if sibling == ca {
+                return FOLLOWING;
+            }
+            if sibling == cb {
+                return PRECEDING;
+            }
+            cur = self.next_sibling(sibling);
+            steps += 1;
+            if steps > self.nodes.len() {
+                break;
+            }
+        }
+        FOLLOWING
     }
 
     /// Borrows a form control state.

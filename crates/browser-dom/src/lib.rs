@@ -50,6 +50,8 @@ pub enum Namespace {
     Svg,
     /// MathML namespace.
     MathMl,
+    /// Generic XML (no specific HTML/SVG/MathML namespace).
+    Xml,
 }
 
 /// A DOM attribute: interned name plus string value.
@@ -77,6 +79,8 @@ bitflags! {
         const IS_ACTIVE = 1 << 4;
         /// Link has been visited.
         const IS_VISITED = 1 << 5;
+        /// Custom element has been defined/upgraded (for `:defined`).
+        const IS_DEFINED = 1 << 6;
     }
 }
 
@@ -139,6 +143,16 @@ impl NodeFlags {
     /// Sets or clears `IS_VISITED`.
     pub fn set_visited(&mut self, value: bool) {
         self.set(Self::IS_VISITED, value);
+    }
+
+    /// Returns true when `IS_DEFINED` is set.
+    pub fn defined(self) -> bool {
+        self.contains(Self::IS_DEFINED)
+    }
+
+    /// Sets or clears `IS_DEFINED`.
+    pub fn set_defined(&mut self, value: bool) {
+        self.set(Self::IS_DEFINED, value);
     }
 }
 
@@ -230,6 +244,8 @@ pub struct ElementData {
     pub attrs: Vec<Attribute>,
     /// Native form-control state for form elements.
     pub form_state: Option<Box<FormControlState>>,
+    /// Template contents fragment for HTML `<template>` elements.
+    pub template_contents: Option<NodeId>,
 }
 
 impl ElementData {
@@ -264,11 +280,16 @@ pub enum NodeData {
     Text(String),
     /// Comment node (content without `<!--` / `-->`).
     Comment(String),
+    /// Document fragment (template contents, `createDocumentFragment`, ...).
+    DocumentFragment,
 }
 
 /// Arena node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
+    /// Owner document id (or owning template element for a template-content
+    /// fragment). Used when the node is detached from its tree root.
+    pub owner: Option<NodeId>,
     /// Parent node id.
     pub parent: Option<NodeId>,
     /// First child node id.
@@ -288,6 +309,7 @@ pub struct Node {
 impl Node {
     fn new(data: NodeData) -> Self {
         Self {
+            owner: None,
             parent: None,
             first_child: None,
             last_child: None,
@@ -330,7 +352,7 @@ pub(crate) fn form_state_bytes(state: &FormControlState) -> usize {
 /// Estimate retained bytes of one node's payload (excluding `Node` itself).
 pub(crate) fn node_payload_bytes(node: &Node) -> usize {
     match &node.data {
-        NodeData::Document { .. } => 0,
+        NodeData::Document { .. } | NodeData::DocumentFragment => 0,
         NodeData::Doctype { name } => string_bytes(name),
         NodeData::Text(t) | NodeData::Comment(t) => string_bytes(t),
         NodeData::Element(el) => {
