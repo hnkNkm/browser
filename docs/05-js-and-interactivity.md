@@ -18,11 +18,12 @@
 2. **Target Phase**: 対象ノード
 3. **Bubble Phase**: 対象ノードの親 → `Document`
 
+- Shadow DOM を跨ぐイベントは composed path に従い再ターゲットされる。`composed: true` のイベントはホスト境界を越え、closed root の内部ノードは外部へ露出しない。
 - `preventDefault()` が呼ばれなかった場合のみ **Default Action** を実行する：
   - `<a href="...">` クリック: 通常クリックで同一タブ遷移、`Ctrl/Cmd+Click` または中クリックでバックグラウンド新規タブを開く。
   - `<label for="...">` クリック: 対応するフォームコントロールへフォーカス/トグル転送。
   - `<input type="submit">` / `<button type="submit">` クリック、またはテキスト入力中の `Enter`: 所属 `<form>` を送信。
-  - ページ本文のテキスト選択・コピーは未対応（フォーム入力内の選択・編集のみ）。
+  - ページ本文のマウスドラッグ選択・ハイライト、`Ctrl/Cmd+C` コピー、`Ctrl/Cmd+A` 全選択、`selectionchange`、`getSelection().toString()` / `removeAllRanges()`（フォーム入力内の選択・編集も対応）。コピーは `EngineToUi::CopyText` 経由でシステムクリップボードへ送る。
 
 ### 1.3 動的擬似クラスと再描画
 - ポインタ移動時に前回の `:hover` チェーンと新しい `:hover` チェーンの差分を検出し、ホバー変更をティックに合流させる。
@@ -50,12 +51,14 @@ JS が無くても検索・ログイン・コメント投稿・設定変更が�
 | `<select>` / `<option>` | `selected_index: usize`, `is_open: bool` | クリック時にドロップダウンオーバーレイを展開して選択 |
 | `<input type="file">` | `input_type: "file"`, 選択パス | ネイティブファイルピッカーで選択し、multipart ファイルパートとして送信 |
 
-### 2.2 フォーム送信（Form Submission）
-- `method="get"`（デフォルト）: 入力値を `application/x-www-form-urlencoded` 形式でエンコードし、`action` URL のクエリ文字列としてナビゲーション。
-- `method="post"`:
-  - `enctype="application/x-www-form-urlencoded"`（デフォルト）
-  - `enctype="multipart/form-data"`（バウンダリ生成）
-  - リクエストボディを `browser-net` へ渡して POST ナビゲーションを実行する。
+ ### 2.2 フォーム送信（Form Submission）
+ - `method="get"`（デフォルト）: 入力値を `application/x-www-form-urlencoded` 形式でエンコードし、`action` URL のクエリ文字列としてナビゲーション。
+ - `method="post"`:
+   - `enctype="application/x-www-form-urlencoded"`（デフォルト）
+   - `enctype="multipart/form-data"`（バウンダリ生成）
+   - リクエストボディを `browser-net` へ渡して POST ナビゲーションを実行する。
+- JS フォーム API: `HTMLFormElement` の `elements` / `length` / named access、`submit` / `reset` / `requestSubmit` / `checkValidity` / `reportValidity` / `validity`（required / email / url / pattern / number range / customError サブセット）を提供し、`invalid` / `submit` / `reset` イベントを発火する。step / tooLong / tooShort / badInput / radio リスト / 制約検証 API は未対応。
+- `<dialog>` は `show` / `showModal` / `close` / Escape と `close` イベント、`returnValue` を提供する。トップレイヤーは UA CSS の `position: absolute` + `z-index` による簡易表現で、`::backdrop` は未対応。
 
 ### 2.3 サスペンド時のフォーム状態保持
 - タブが自動サスペンドされる際、各フォームコントロールの入力内容（**`type="password"` を除く！セキュリティ上の理由でパスワード値は保持しない**）を `(element_name_or_path, value)` として `TabSnapshot` に退避し、復元時に再適用する。
@@ -74,7 +77,7 @@ JS が無くても検索・ログイン・コメント投稿・設定変更が�
 | **Stage 1 (M5 前半)** | 超軽量 JS ランタイム（**第一採用: `rquickjs` / QuickJS-ng**、参照カウント GC・空ランタイム < 1 MB・起動 < 1 ms）を `JsEngine` トレイト裏に接続。最小 DOM/Event/Timer/Console バインディングを実装。 | **< 5〜12 MB** |
 | **Stage 2 (M5 後半〜v1.0)** | `fetch`, `localStorage`, `history.pushState`, `MutationObserver` 基本, `classList`, `dataset`, `innerHTML`（`browser-html` フラグメントパーサ呼び出し）を拡充し、Tier 3 サイトに対応。 | **< 32 MB（上限キャップ）** |
 
-現状は Stage 0〜2 の主要部分を実装済みです。ES modules / importmap、主要 Web API、Observer、Range/Selection、Canvas 2D ピクセルバッファまで動作しますが、下記の制約があります。`customElements` / Shadow DOM / `DOMParser`、WebAssembly / WebGL / Service Worker / IndexedDB / MSE / 動画、CSS keyframes / animation timeline、クロスオリジン `fetch` / XHR の CORS は v1 のスコープ外です。
+現状は Stage 0〜2 の主要部分を実装済みです。ES modules / importmap（scopes 含む）、`fetch`/XHR/モジュール CORS、共有 Cookie、`customElements` / `template.content` / `DOMParser`、Shadow DOM（open/closed、スロット、フラットツリー、`:host`/`::slotted`、イベント再ターゲット、宣言的 Shadow DOM）、`CSSStyleSheet` / `adoptedStyleSheets`、Observer、本文選択・コピー、フォーム検証サブセット、Canvas 2D のレイアウト/ペイント合成まで動作します。CharacterData/Text/Comment/CDATASection/ProcessingInstruction のグローバルとプロトタイプ、CharacterData の data 操作、Text.wholeText/splitText、配列ベースのスナップショット `NodeList`/`HTMLCollection`（instanceof/item/namedItem/forEach/iterator、live ではない）を実装しています（パーサは現状 Text/Comment のみ生成し CDATASection/PI ノードは未生成）。CSS keyframes / Web Animations API、iframe、contenteditable/popover、手動スロット / `delegatesFocus` / `:host-context` / `::part`、WebAssembly / WebGL / Service Worker / IndexedDB / MSE / 動画は未対応（または v1 対象外）です。
 
 ### 3.2 `JsEngine` 抽象トレイト
 
@@ -106,13 +109,15 @@ pub trait JsEngine: Send {
 
 DOM ツリー本体は `browser-dom` の Arena に置いたまま、JS 側には軽量な `NodeId` ラッパーハンドルのみを渡す。
 
-- **Document / Node 検索**: `getElementById`, `querySelector`, `querySelectorAll`（`browser-css` のセレクタマッチャを再利用！）, `getElementsByClassName`, `getElementsByTagName`
-- **DOM 構築・変更**: `createElement`, `createTextNode`, `appendChild`, `insertBefore`, `removeChild`, `remove`, `textContent`, `innerHTML`, `getAttribute`, `setAttribute`, `removeAttribute`, `classList`, `style`（インラインスタイル更新）
-- **イベント**: `addEventListener`, `removeEventListener`, `preventDefault`, `stopPropagation`、`Event` / `CustomEvent` / `MouseEvent` / `KeyboardEvent` / `ErrorEvent` / `PromiseRejectionEvent`
-- **Window / Web APIs**: `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval`, `requestAnimationFrame`, `requestIdleCallback`, `fetch`（`browser-net` 経由、same-origin 制限、バイナリ対応）・`XMLHttpRequest`、`URL` / `URLSearchParams`、`TextEncoder` / `TextDecoder`、`Blob` / `FormData` / `Headers` / `Request` / `Response` / `AbortController`、`crypto`、`matchMedia`、`MessageChannel`、`performance`（timing/mark/measure）、`location`、`history.pushState/replaceState`、`localStorage` / `sessionStorage`、`document.cookie`（ページ内メモリ CookieJar、net/SQLite と未共有）、`console.log/warn/error`（`console.error` はフォーマット対応）
-- **DOM ジオメトリ / 選択**: `DOMRect`、`getBoundingClientRect`、`getClientRects`、`scrollX` / `scrollY`、`scrollTo` / `scrollBy`、`getComputedStyle`（共通サブセット、擬似要素未対応）、`Range` / `Selection`、`createNodeIterator` / `NodeFilter`
-- **Observer / Canvas**: `MutationObserver`、`ResizeObserver`、`IntersectionObserver`（レイアウトティックのジオメトリ、`rootMargin` は数値 `%`）、Canvas 2D ピクセルバッファ（レイアウト/ペイントには未合成、簡易ビットマップ文字のみ、WebGL なし）
-- **コンストラクタ**: `HTML*Element` / `SVGElement` コンストラクタ
+- **Document / Node 検索**: `getElementById`, `querySelector`, `querySelectorAll`（`browser-css` のセレクタマッチャを再利用！）, `getElementsByClassName`, `getElementsByTagName`, `getElementsByName`, ネイティブセレクタブリッジ（`matches` / `closest` 等）
+- **DOM 構築・変更**: `createElement`, `createTextNode`, `appendChild`, `insertBefore`, `removeChild`, `remove`, `textContent`, `innerHTML`, `outerHTML`, `before` / `after` / `replaceWith` / `append` / `prepend` / `replaceChildren`, `getAttribute`, `setAttribute`, `removeAttribute`, `getAttributeNode` / `removeAttributeNode`, `Attr` / attributes コレクション（`length` / `item` / `namedItem`）, `normalize`, `getRootNode`, `isConnected`, `contains`, `compareDocumentPosition`, `classList`, `style`（インラインスタイル更新）, `DocumentFragment` / `template.content`
+- **文字データ / コレクション / 監視**: `CharacterData` / `Text` / `Comment` / `CDATASection` / `ProcessingInstruction` のグローバルとプロトタイプ、`data` / `length` / `appendData` / `deleteData` / `insertData` / `replaceData` / `substringData`、`Text.wholeText` / `splitText`、配列ベースのスナップショット `NodeList` / `HTMLCollection`（`instanceof` / `item` / `namedItem` / `forEach` / iterator、live ではない）、`MutationObserver` の `characterData` / `characterDataOldValue`（パーサは現状 Text/Comment のみ生成し CDATASection/PI ノードは未生成）
+- **Custom Elements / Shadow DOM**: `customElements.define` / `get` / `whenDefined` / `upgrade`、lifecycle callback、`observedAttributes`、`:defined`、`attachShadow`（open/closed）、`ShadowRoot` API、named/default/fallback スロット、`assignedNodes` / `assignedElements` / `slotchange`、宣言的 Shadow DOM（`<template shadowrootmode>`）
+- **イベント**: `addEventListener`, `removeEventListener`, `preventDefault`, `stopPropagation`、`Event` / `CustomEvent` / `MouseEvent` / `KeyboardEvent` / `ErrorEvent` / `PromiseRejectionEvent`、composed path / Shadow DOM 再ターゲット、`selectionchange`、`popstate`、`invalid` / `close`
+- **Window / Web APIs**: `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval`, `requestAnimationFrame`, `requestIdleCallback`, `fetch`（`browser-net` 経由、CORS、バイナリ対応）・`XMLHttpRequest`、`URL` / `URLSearchParams`、`TextEncoder` / `TextDecoder`、`Blob` / `FormData` / `Headers` / `Request` / `Response` / `AbortController`、`crypto`（`getRandomValues` / `randomUUID`）、`matchMedia`、`MessageChannel`、`performance`（timing/mark/measure）、`location`（`replace` / `reload`）、`history.state` / `popstate` / `pushState` / `replaceState`、`window.open`（新規タブ要求）、`window.reportError`、`localStorage` / `sessionStorage`、`document.cookie`（`NetClient` と共有、HttpOnly 除外、非セッション Cookie を SQLite 永続化）、`console.log/warn/error`（`console.error` はフォーマット対応）、`structuredClone`、`CSS.escape` / `CSS.supports`、`document.styleSheets` / `CSSStyleSheet` / `adoptedStyleSheets`
+- **DOM ジオメトリ / 選択**: `DOMRect`、`getBoundingClientRect`、`getClientRects`、`offset*` / `client*` / `scroll*`、`scrollIntoView`、`scrollX` / `scrollY`、`scrollTo` / `scrollBy`、`getComputedStyle`（拡張プロパティ、`::before` / `::after`）、`Range` / `Selection`、本文選択・コピー（`getSelection().toString()` / `removeAllRanges()` とエンジン選択の連携）、`createNodeIterator` / `NodeFilter`
+- **Observer / Canvas**: `MutationObserver`、`ResizeObserver`（`box` オプション: content-box / border-box / device-pixel-content-box）、`IntersectionObserver`（`rootMargin` の px / % / 負値、ルートスクロールポート）、Canvas 2D（レイアウト/ペイントへ合成、`toDataURL` / `toBlob` / `Path2D` / `getTransform` / `reset` / `createPattern`、簡易ビットマップ文字、WebGL なし）
+- **コンストラクタ**: `HTML*Element` / `SVGElement` / `Attr` / `ShadowRoot` / `Path2D` / `CSSStyleSheet` 等
 
 ### 3.4 スクリプト制御・省リソース保護
 - **ブロッカー連携**: `<script src="...">` は `browser-blocker` により広告・トラッカースクリプトが事前遮断されるため、JS エンジンが不要な重スクリプトを実行すること自体を防ぐ。
@@ -125,6 +130,6 @@ DOM ツリー本体は `browser-dom` の Arena に置いたまま、JS 側には
 
 ### 3.5 スクリプト読み込みとモジュール
 - クラシックスクリプトは初回レイアウト前に実行し、初期 `defer` スクリプトと `type="module"` スクリプトは初回レイアウト後に実行する。`DOMContentLoaded` / `load` / `readyState` を発火・更新し、動的 `<script>` / `<img>` の追加にも対応する。
-- ES modules と importmap に対応する。importmap は exact / prefix 解決のみで scopes は無視する。クロスオリジン module fetch は ACAO `*` または一致オリジンを検査するが、`fetch()` / `XMLHttpRequest` 自体は same-origin 制限のままである。
+- ES modules と importmap（exact/prefix + scopes）に対応する。`fetch` / XHR / モジュール取得は CORS（プリフライト、credentials、リダイレクト、公開ヘッダ、opaque no-cors）で処理し、`browser-net` の単一 Cookie ジャーを `document.cookie` と共有する。CORS レスポンスは共有 HTTP キャッシュをバイパスする。
 - スクリプト読み込み・実行の失敗やタイムアウトは残りのスクリプトとライフサイクルイベントを継続できる範囲でフォールバックし、同一ロードで 3 回のタイムアウトまたは OOM で JS を無効化する。
-- **制約**: `customElements` / Shadow DOM / `DOMParser`、CSS keyframes / animation timeline、WebAssembly / WebGL / Service Worker / IndexedDB / MSE / 動画は未対応。Canvas 2D ピクセルバッファはレイアウト/ペイントに合成されず、重い Canvas エフェクトは Watchdog に達することがある。`document.cookie` はページ内メモリのみで、ネットワーク/永続 Cookie と未共有。実サイトでは GitHub の hydration は `customElements` 待ちで停止し、YouTube は静的スケルトン、blood-lang は React がマウントしても Canvas 2D が未合成となる。
+- **制約**: CharacterData/Text/Comment/CDATASection/ProcessingInstruction のグローバル/プロトタイプと Text/Comment データ操作は実装済み（パーサは CDATASection/PI ノードを未生成）、`NodeList` / `HTMLCollection` は live ではないスナップショット。CSS keyframes / animation timeline / Web Animations API、iframe、contenteditable / popover、手動スロット / `slot.assign` / 実 `delegatesFocus` / `:host-context` / `::part` / `exportparts` / シャドウ内 `<link>`・`@import` / `clonable`・`serializable`、WebAssembly / WebGL / Service Worker / IndexedDB / MSE / 動画は未対応または v1 対象外。実サイトでは Google トップと FreeBSD の静的表示は良好、GitHub は SSR が良好だが JS 有効時は 32 MB ヒープ上限と React コミット再帰/タイムアウトで hydration が完了せず、YouTube は静的スケルトン（JS 有効時は未実装 API 等で停止）、blood-lang は Canvas 2D が合成されるが重いエフェクトが Watchdog に達する。

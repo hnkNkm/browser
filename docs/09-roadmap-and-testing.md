@@ -56,7 +56,7 @@
 - **対象クレート**: `browser-layout`, `browser-engine`, `browser-dom`, `browser-ui`
 - **実装内容**:
   - **HTML フォーム完全対応**: `<input>` 各種、`<textarea>`、`<select>`、日本語 IME 入力、GET/POST（`urlencoded` / `multipart`）送信、サスペンド時の非パスワードフォームドラフト保存＆復元。
-  - **レイアウト強化**: Table レイアウト（`colspan`/`rowspan`/`border-collapse`）、CSS Grid（`fr`, `repeat`, `minmax`, `grid-template`, `grid-template-areas`, auto トラックの min-content ベース/max-content 伸長、`gap`）、`::before`/`::after`（空 `content:""` を含む）、`@layer`、`position: sticky`、`aspect-ratio`、インライン配置の包含ブロック、クリップを考慮した `content_size`。ページ本文のテキスト選択・コピーは未対応（フォーム入力内のみ）。
+  - **レイアウト強化**: Table レイアウト（`colspan`/`rowspan`/`border-collapse`）、CSS Grid（`fr`, `repeat`, `minmax`, `grid-template`, `grid-template-areas`, auto トラックの min-content ベース/max-content 伸長、`gap`）、`::before`/`::after`（空 `content:""` を含む）、`@layer`、`position: sticky`、`aspect-ratio`、インライン配置の包含ブロック、クリップを考慮した `content_size`。ページ本文の選択・コピー、フォーム検証サブセット、`<dialog>` は Milestone 5 で追加。
   - **セキュリティ＆堅牢化**: 全 DoS リソース上限（HTML/CSS/画像/圧縮ボム）のテスト整備、基本 CSP 適用、`catch_unwind` タブクラッシュ復旧 UI。
 - **完了基準**:
   - **Tier 2 ターゲットサイト**（DuckDuckGo HTML 検索、GitHub リポジトリ/Issue 閲覧、一般的なフォーム付きサイト）が実用可能。
@@ -65,19 +65,20 @@
 ### Milestone 5: JavaScript 段階導入＆v1.0 仕上げ（Tier 3 到達）（進行中）
 - **対象クレート**: `browser-js`, `browser-engine`, `browser-ui`
 - **実装内容**:
-  - `JsEngine` トレイト裏へ軽量 JS ランタイム接続（[ADR-0004](./adr/0004-javascript-strategy.md)）。QuickJS-ng バックエンドと `bootstrap.js` により、DOM 操作、イベント、タイマー、`fetch`/XHR、`localStorage`、`history`、ES modules/importmap（exact/prefix、scopes 未対応）、`DOMContentLoaded`/`load`/`readyState`、主要 Web API、Observer、Range/Selection、`getComputedStyle`、Canvas 2D ピクセルバッファを実装済み。
-  - クロスオリジン module fetch は ACAO `*` または一致オリジンを検査し、`fetch`/XHR は same-origin 制限。`document.cookie` はページ内メモリ CookieJar で net/SQLite とは未共有。
+  - `JsEngine` トレイト裏へ軽量 JS ランタイム接続（[ADR-0004](./adr/0004-javascript-strategy.md)）。QuickJS-ng バックエンドと `bootstrap.js` により、DOM 操作、イベント、タイマー、`fetch`/XHR、`localStorage`、`history.state`/`popstate`、ES modules/importmap（exact/prefix + scopes）、`DOMContentLoaded`/`load`/`readyState`、`customElements` / `template.content` / `DOMParser`、Shadow DOM（open/closed、スロット、フラットツリー、`:host`/`::slotted`、イベント再ターゲット、宣言的 Shadow DOM）、主要 Web API、Observer（`rootMargin` 単位/負値、`ResizeObserver` box、`IntersectionObserver` ルートスクロールポート）、`CSS.escape` / `CSS.supports` / `CSSStyleSheet` / `adoptedStyleSheets`、CharacterData/Text/Comment/CDATASection/ProcessingInstruction のグローバル/プロトタイプと data 操作、Text.wholeText/splitText、MutationObserver の characterData/oldValue、スナップショット `NodeList`/`HTMLCollection`（live ではない）、本文選択・コピー、フォーム検証サブセット、`<dialog>`、`getComputedStyle` 拡張 + 擬似要素、Canvas 2D のレイアウト/ペイント合成と `toDataURL` / `toBlob` / `Path2D` 等を実装済み（詳細は [ADR-0006](./adr/0006-web-platform-dom-shadow-cors.md)）。
+  - `fetch` / XHR / モジュール取得は `browser-net` の CORS（プリフライト、credentials、リダイレクト、公開ヘッダ、opaque no-cors）で処理する。`document.cookie` は `NetClient` の単一 Cookie ジャーをネットワークと共有し、HttpOnly を除外、非セッション Cookie を SQLite へ永続化する（セッション Cookie はメモリのみ、公開サフィックスリストは限定的、CORS レスポンスは共有 HTTP キャッシュをバイパス）。
   - ヒープ上限（32MB）・基本 100ms + ソース比例予算（512B あたり 1ms、上限 8 秒）の Watchdog・同一ロード 3 回タイムアウト/OOM での JS 無効化・サイト別 JS トグル UI・サスペンド時 VM 完全破棄を実装。ヘッドレスは 2 秒の仮想 settle を実行。
-  - **未対応・制約**: `customElements` / Shadow DOM / `DOMParser`、WebAssembly / WebGL / Service Worker / IndexedDB / MSE / 動画、CSS keyframes / animation timeline、クロスオリジン `fetch` / XHR の CORS、Canvas 2D のレイアウト/ペイント合成は未対応。ホバーは `StyleIndex` キャッシュ + 全再計算で、dirty-subtree 増分スタイリングは未実装。リサイズはフルレイアウト/ラスタライズ（GitHub で約 1 秒のことがある）。古いジオメトリのフレームは拒否され、合流後のリサイズフレームが届くまでページ領域が一時的に空白になることがある（旧 `last_frame` は内部的に保持されても不一致ジオメトリでは提示しない）。
+  - **未対応・制約**: パーサは現状 Text/Comment ノードのみ生成し CDATASection/PI ノードは未生成、`NodeList`/`HTMLCollection` は live ではないスナップショット。CSS keyframes / animation timeline / Web Animations API、iframe のブラウジングコンテキスト、contenteditable / popover、手動スロット / `slot.assign` / 実 `delegatesFocus` / `:host-context` / `::part` / `exportparts` / シャドウ内 `<link>`・`@import` / `clonable`・`serializable`、WebAssembly / WebGL / WebGPU / WebRTC / メディア・MSE / Service Worker / IndexedDB / Web Push / `crypto.subtle` / 拡張 / 開発者ツールは未対応または v1 対象外。完全なフォーム制約検証（step / tooLong / tooShort / badInput / radio リスト / FACE）と WPT 完全準拠も対象外。ホバーは `StyleIndex` キャッシュ + 全再計算で、dirty-subtree 増分スタイリングは未実装。リサイズはフルレイアウト/ラスタライズ（GitHub で約 1 秒のことがある）。古いジオメトリのフレームは拒否され、合流後のリサイズフレームが届くまでページ領域が一時的に空白になることがある（旧 `last_frame` は内部的に保持されても不一致ジオメトリでは提示しない）。現状のリリースバイナリは約 15.4 MB。
   - 残作業: パフォーマンスプロファイリング、Linux/macOS 実機検証、パッケージング（Linux バイナリ/AppImage 相当、macOS `.app` バンドル手順）。
 - **完了基準**:
   - 01-requirements.md の全非機能要件（起動 < 200ms、アイドル < 40MB、10タブ < 160MB、60fps スクロール）をベンチマークで実証。
 
 ## 2. 現状のサイト別確認
 
-- **GitHub リポジトリページ**: SSR の静的描画は良好。GitHub ホームのヒーローは SSR の `opacity:0` が hydration 前提のため JS なしでは非表示。JS hydration は `customElements` 未対応で停止する。
-- **YouTube**: 静的スケルトンとして劣化表示され、動画再生はスコープ外。
-- **blood-lang**: 静的レイアウトは Chrome に近い。JS で React がマウントしても Canvas 2D ピクセルはレイアウト/ペイントに合成されず、重い Canvas エフェクトは Watchdog に達することがある。
+- **Google トップ / FreeBSD ハンドブック**: デフォルト設定で中央レイアウト・静的表示とも良好（stderr なし、パニックなし）。
+- **GitHub リポジトリページ / ホーム**: SSR の静的描画は良好。GitHub ホームのヒーローは SSR の `opacity:0` が hydration 前提のため JS なしでは非表示。JS 有効時は `reportError` / `customElements` / Shadow DOM の初期ブロッカーは解消済みだが、32 MB のデフォルトヒープ上限と React のコミット再帰/タイムアウトにより hydration は完了しない。
+- **YouTube**: デフォルトでは静的スケルトンとして劣化表示され、パニックなし。JS 有効時は未実装 API 等で停止し、動画再生はスコープ外。
+- **blood-lang**: 静的レイアウトは Chrome に近い。Canvas 2D ピクセルはレイアウト/ペイントへ合成されるが、JS の React マウントは部分的で、重い Canvas エフェクトは Watchdog（3 回タイムアウトで JS 無効化）やヒープ上限に達することがある。
 
 ---
 
@@ -87,10 +88,10 @@
 
 | テスト種別 | 対象 | 内容・手法 |
 | --- | --- | --- |
-| **単体テスト (`cargo test`)** | 全クレート | HTML トークナイザ/ツリー構築、CSS パーサ/詳細度/カスケード/セレクタ（`@media` 範囲・`:has()`・`@container` 等）、Flex/Block/Inline/Grid ジオメトリ数値検証、Blocker ルール判定、Cookie/URL/キャッシュ検証、SQLite CRUD/FTS5、ダウンロードファイル名サニタイズ |
-| **レイアウト＆描画リグレッションテスト** | `browser-layout`, `browser-gfx`, `browser-engine` | テスト HTML のレイアウト座標・DisplayList・PNG ヘッドレス描画を数値/画像検証。ゴールデンスナップショットファイルは持たず、各テストが期待値を直接検証。CI 上で X11/Wayland なしでも実行可能 |
+| **単体テスト (`cargo test`)** | 全クレート | HTML トークナイザ/ツリー構築（`template.content`・宣言的 Shadow DOM を含む）、CSS パーサ/詳細度/カスケード/セレクタ（`@media` 範囲・`:has()`・`@container`・`:host`/`::slotted` 等）、Flex/Block/Inline/Grid ジオメトリ数値検証、Blocker ルール判定、Cookie/URL/キャッシュ/CORS 検証、SQLite CRUD/FTS5、ダウンロードファイル名サニタイズ |
+| **レイアウト＆描画リグレッションテスト** | `browser-layout`, `browser-gfx`, `browser-engine` | テスト HTML のレイアウト座標・DisplayList・PNG ヘッドレス描画を数値/画像検証（Shadow DOM フラットツリー、Canvas 2D 合成、選択ハイライトを含む）。ゴールデンスナップショットファイルは持たず、各テストが期待値を直接検証。CI 上で X11/Wayland なしでも実行可能 |
 | **実サイト・コーパススモークテスト** | `browser-engine` | ローカル fixture（`tests/fixtures/` の HTML/CSS/フォント等）をロードし、パニックなし・レイアウト座標・フォント登録・リソース上限を検証。外部ネットワーク非依存 |
-| **セキュリティ・ロバストネステスト** | `browser-html`, `browser-css`, `browser-blocker`, `browser-net`, `browser-engine` | 極端なネスト HTML、不正 UTF-8、巨大サイズヘッダ画像、循環 `var()`、`@import` ループ、WOFF2 ヘッダ上限、パストラバーサルファイル名、JS Watchdog/CORS に対する境界テスト |
+| **セキュリティ・ロバストネステスト** | `browser-html`, `browser-css`, `browser-blocker`, `browser-net`, `browser-engine` | 極端なネスト HTML、不正 UTF-8、巨大サイズヘッダ画像、循環 `var()`、`@import` ループ、WOFF2 ヘッダ上限、パストラバーサルファイル名、JS Watchdog/CORS（プリフライト・credentials・リダイレクト・opaque no-cors）・Cookie（HttpOnly/SameSite=None+Secure）・Canvas コミット上限に対する境界テスト |
 | **性能・メモリ計測** | `browser-app`, `browser-blocker`, `browser-layout` | `scripts/bench.sh` によるブロッカー・ヘッドレス描画・バイナリサイズ計測と、`crates/browser-blocker/examples/bench.rs` の手動ベンチ。`criterion` 等の外部ベンチクレートは未使用 |
 
 ## 4. 実装エージェント向け引き継ぎ規約
@@ -109,7 +110,7 @@
    - 外部ライセンスフィルタ（EasyList 等）をリポジトリへ直接コミットしない。
    - カスタムプロパティは `Arc<CustomProps>` の持続チェーンで共有し、要素ごとの全マップ複製を避ける。ホバー再計算は `StyleIndex` キャッシュ + 全再計算で、dirty-subtree 増分スタイリングを前提にしない。
    - Web フォントは WOFF1/WOFF2（`wuff 0.2.10`, ADR-0005）/TTF/OTF + `local()` とし、WOFF2 は展開前ヘッダ検証と 8 MiB 上限を維持する。インライン SVG は resvg の置換リーフで、文書 CSS・登録済み Web フォント・外部 href は渡さない。
-   - JS の ES module クロスオリジン取得は ACAO `*` または一致オリジンのみ許可し、`fetch`/XHR は same-origin 制限を維持する。`customElements`/Shadow DOM/`DOMParser`、WebAssembly/WebGL/Service Worker/IndexedDB/MSE/動画、CSS keyframes/animation timeline は v1 スコープ外とする。
+   - `fetch`/XHR/モジュールの CORS は `browser-net` に集約し、`document.cookie` とネットワークで単一 Cookie ジャーを共有する（HttpOnly はスクリプトから不可視、非セッション Cookie は SQLite 永続化、セッション Cookie はメモリのみ）。CORS レスポンスは現状共有 HTTP キャッシュをバイパスする。`customElements`/Shadow DOM/`DOMParser` は実装済みだが、手動スロット/`delegatesFocus`/`:host-context`/`::part` 等は未対応。CSS keyframes/Web Animations API、iframe、contenteditable/popover、WebAssembly/WebGL/WebGPU/WebRTC/メディア・MSE/Service Worker/IndexedDB/Web Push/`crypto.subtle`、完全なフォーム制約検証/WPT 準拠は v1 スコープ外または延期とする。CharacterData/Text/Comment/CDATASection/ProcessingInstruction のグローバル/プロトタイプと data 操作、スナップショット `NodeList`/`HTMLCollection` は実装済み（パーサは CDATASection/PI ノード未生成、コレクションは live ではない）。
 3. **テストフィクスチャ配置とヘッドレス検証**
    - テスト用 HTML/CSS/フォント fixture は `tests/fixtures/` に外部ネットワーク非依存で配置する（ゴールデンスナップショットは持たない）。
    - Milestone 0〜1 の段階で `--dump-dom`, `--dump-layout`, `--headless-render <out.png>` を実装しておくことで、GUI が無い環境や自動化エージェント環境でもレンダリング結果を確実に自己検証できる。

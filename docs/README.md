@@ -51,6 +51,8 @@ Chromium 系ブラウザのような大規模ランタイム（起動時数百 M
 | [ADR-0002](./adr/0002-arena-dom-and-tab-suspend.md) | Arena ベース DOM とタブ単位メモリ解放・自動サスペンド方式 |
 | [ADR-0003](./adr/0003-rendering-backend.md) | クロスプラットフォーム描画バックエンド（`winit` + `softbuffer` + `tiny-skia`）の初期選定 |
 | [ADR-0004](./adr/0004-javascript-strategy.md) | JavaScript 対応の段階的戦略（No-JS ファースト + プラガブル軽量ランタイム） |
+| [ADR-0005](./adr/0005-web-fonts.md) | Web フォント（WOFF1 / WOFF2 / `local()`）対応と上限 |
+| [ADR-0006](./adr/0006-web-platform-dom-shadow-cors.md) | Web プラットフォームサブセット（Arena DOM / Shadow DOM / CORS / Cookie / Canvas / 選択） |
 
 ---
 

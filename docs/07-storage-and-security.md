@@ -181,20 +181,22 @@ CREATE TABLE IF NOT EXISTS session_tabs (
 | HTTP 圧縮ボム（gzip/br） | 展開後上限 64 MB | ストリーム即時中断 |
 | リダイレクトループ | 最大 10 回 | 読み込みエラー |
 | JS 無限ループ / メモリ枯渇 | 基本 100 ms + ソース比例予算（512B あたり 1ms、上限 8 秒）/ 32 MB ヒープ | Watchdog でスクリプト中断。同一ロードで 3 回タイムアウトまたは OOM で JS を無効化 |
+| Canvas 2D ピクセルコミット | 展開後 64 MiB / 辺長 16,384 px（base64 経由） | 上限超過はコミット拒否（描画されない）。`toDataURL` / `toBlob` も同じ上限 |
+| CORS プリフライトキャッシュ | 256 エントリ / `Access-Control-Max-Age` は最大 7,200 秒 | 期限切れ・上限超過分は破棄。資格情報モード別にキーを分離 |
 
 ### 4.3 ネットワーク＆Web セキュリティ
 - **TLS 検証厳格化**: 証明書検証の無効化を一切許可しない。自己署名・期限切れ証明書は明確な警告エラーページを表示して接続をブロックする。
 - **HTTPS-First モード（デフォルト有効）**: スキーム省略時や `http://` 接続時はまず `https://` へのアップグレードを試行し、不可の場合のみ明示的な警告付きまたはフォールバックで `http://` を開く。ただし `localhost`、`127.0.0.1`、`::1`、`*.localhost` および RFC 1918 プライベート IP 帯（`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`）はローカル開発・LAN 用途のため警告なしで `http://` を許可する（`https_first_exempt_local = true`）。
 - **オリジン分離（Same-Origin Policy）**:
   - `http://` / `https://` のドキュメントから `file://` リソースや `about:` 内部ページへの参照・遷移・fetch を全面禁止する。
-  - `fetch` / Cookie / `localStorage` は `(scheme, host, port)` のオリジン単位で厳密に分離する。`fetch` / `XMLHttpRequest` は same-origin 制限で、クロスオリジン CORS は未対応。ES modules のクロスオリジン取得のみ ACAO `*` または一致オリジンを検査する。
-  - `document.cookie` はページ内メモリの `CookieJar` として動作し、現時点ではネットワーク層の Cookie ストアや SQLite の永続 Cookie と共有しない。
+  - `fetch` / Cookie / `localStorage` は `(scheme, host, port)` のオリジン単位で厳密に分離する。`fetch` / `XMLHttpRequest` / ES modules のクロスオリジン取得は `browser-net` の CORS 実装で処理する（`CorsRequest` の `Cors` / `NoCors` / `SameOrigin` と `Omit` / `SameOrigin` / `Include`、プリフライト、ACAO / ACAC / ACAM / ACAH、リダイレクト各ホップ、公開ヘッダフィルタ、opaque no-cors）。CORS レスポンスは現時点では共有 HTTP キャッシュをバイパスする。
+  - `document.cookie` は `NetClient` の単一 `CookieJar` をネットワークと共有する。`HttpOnly` Cookie はスクリプトから不可視・作成不可で、非セッション Cookie は SQLite へ永続化、セッション Cookie はメモリのみ、`SameSite=None` は `Secure` 必須。公開サフィックスリストは限定的である。
   - インライン `<svg>` の resvg デコードには文書 CSS・登録済み Web フォントを渡さず、外部 href 解決も無効化する。
 - **基本 CSP（Content-Security-Policy）強制**:
   - レスポンスヘッダの `Content-Security-Policy` の主要ディレクティブ（`default-src`, `script-src`, `style-src`, `img-src`, `frame-ancestors`）を解析・適用する。
 - **Cookie ファイル権限**:
   - Linux / macOS で `browser.sqlite3` 作成時にファイルパーミッションを `0600`（所有者のみ読み書き可）に設定する。
-  - 永続 Cookie は SQLite の `cookies` テーブルに保存するが、ページ JS の `document.cookie` は現状ページ内メモリのみで永続化されない。
+  - 永続 Cookie は SQLite の `cookies` テーブルに保存し、ページ JS の `document.cookie` で設定した非セッション Cookie も同じ経路で永続化する（`HttpOnly` はスクリプトから除外、セッション Cookie はメモリのみ）。
 
 ### 4.4 将来のマルチプロセス・サンドボックス拡張計画（v2 視野）
 v1 では単一バイナリ・マルチスレッド構成で最速の実用化と最小メモリ（プロセス複製オーバーヘッド回避）を優先するが、`UiToEngine` / `EngineToUi` がすでにシリアライズ可能なチャネル境界となっているため、v2 以降で以下へ移行可能な設計とする：

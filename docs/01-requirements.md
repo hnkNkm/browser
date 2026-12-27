@@ -31,9 +31,11 @@
   - CSS 変数（持続チェーンの `Arc<CustomProps>` 共有）、`var()`、`calc()`、`min/max/clamp/env`、モダン単位（`dvh/svh/lvh/dvw/svw/lvw/lh/cqw/cqi/cqh/cqb/cqmin/cqmax`）、`@property` の initial/inherits、`:has()`、`@container` サイズクエリ + コンテナ単位、`color-mix()` srgb/srgb-linear、`inset`、`aspect-ratio`、`text-indent`、空擬似要素 `content:""`、`box-shadow`（近似ブラー/角丸インセット）、`outline`、`object-fit`（`object-position` 未対応）、`text-overflow: ellipsis`、個別 `translate`/`rotate`/`scale`
   - 画像表示（PNG, JPEG, WebP, GIF 静止画）とインライン `<svg>` の resvg 描画（置換リーフ。`<text>` はシステムフォント、ルート `currentColor` 対応。文書 CSS と登録済み Web フォントは resvg に渡さない）
   - 背景グラデーション（linear/radial/repeating）と URL 背景画像（repeat/size/position。複数レイヤーは単一の repeat/size/position を共有し、`background-clip`/`background-origin` は未対応）
+  - Shadow DOM（open/closed、named/default/fallback スロット、フラットツリー、`:host`/`:host(...)`/`::slotted(...)` による CSS スコープ、イベント再ターゲット）、宣言的 Shadow DOM（`<template shadowrootmode>`）、`template.content`、`customElements`、`DOMParser`（HTML + 最小 XML）
 - **フォームと基本インタラクション**:
-  - `<form>`, `<input>`（text/password/search/url/email/number/checkbox/radio/submit/button/reset/hidden/file）, `<textarea>`, `<select>`, `<button>`
-  - GET / POST（`application/x-www-form-urlencoded`, `multipart/form-data`）による検索・ログイン等
+  - `<form>`, `<input>`（text/password/search/url/email/number/checkbox/radio/submit/button/reset/hidden/file）, `<textarea>`, `<select>`, `<button>`、`<dialog>`（show/showModal/close/Escape/close イベント）
+  - GET / POST（`application/x-www-form-urlencoded`, `multipart/form-data`）による検索・ログイン等。JS からは `elements`/`submit`/`reset`/`requestSubmit`/`checkValidity`/`reportValidity` と `validity` サブセット（required/email/url/pattern/number range/customError）を提供
+  - ページ本文のマウスドラッグ選択・ハイライト、`Ctrl/Cmd+C` コピー、`Ctrl/Cmd+A` 全選択、`selectionchange`、`getSelection().toString()`/`removeAllRanges()`（フォーム入力内の編集・選択も対応）
   - ページズーム（拡大・縮小・リセット）
 
 ### 3.2 ミニマル標準 GUI（Browser Chrome）
@@ -63,7 +65,7 @@
 - **JavaScript（段階的導入・デフォルト Allowlist）**:
   - **Stage 0（MVP〜M4）**: JS 無効（`<noscript>` を正しく表示）でコンテンツ系サイトを最速・最小メモリで閲覧可能にする。
   - **Stage 1〜2（M5〜v1.0）**: `JsEngine` トレイト裏に超軽量な `QuickJS-ng` (`rquickjs`) を組み込む。初期ポリシーは **「デフォルト OFF・サイト単位ワンクリック許可（`allowlist`）」** とし、必要なサイトだけアドレスバーの `[JS]` で恒久許可する（設定で常時 ON へ切替可能）。
-  - 実装済み: ES modules / importmap（exact/prefix、scopes 未対応）、CORS 対応クロスオリジン module fetch（ACAO `*` または一致オリジン。`fetch`/XHR は same-origin 制限）、クラシックスクリプトの初回レイアウト前実行と初期 `defer`/`type=module` の初回レイアウト後実行、`DOMContentLoaded`/`load`/`readyState`、動的 `<script>`/`<img>`、主要 Web API（Event 系、DOMRect/getBoundingClientRect、`getComputedStyle` 共通サブセット、`Range`/`Selection`、Observer、`document.cookie` のページ内メモリ CookieJar、Canvas 2D ピクセルバッファ等）。Canvas 2D はレイアウト/ペイントに未合成で、`document.cookie` は net/SQLite と未共有。`customElements`/Shadow DOM/`DOMParser`、WebAssembly/WebGL/Service Worker/IndexedDB/MSE/動画、CSS keyframes/animation timeline、クロスオリジン `fetch`/XHR の CORS は v1 スコープ外。
+  - 実装済み: ES modules / importmap（exact/prefix + scopes）、`fetch`/XHR/モジュールの CORS（プリフライト、`credentials`、リダイレクト、公開ヘッダ、opaque no-cors）、`document.cookie` と `NetClient` の共有 Cookie ジャー（HttpOnly 除外、非セッション Cookie の SQLite 永続化、`SameSite=None` は `Secure` 必須）、クラシックスクリプトの初回レイアウト前実行と初期 `defer`/`type=module` の初回レイアウト後実行、`DOMContentLoaded`/`load`/`readyState`、動的 `<script>`/`<img>`、`customElements`（define/get/whenDefined/upgrade、lifecycle、observedAttributes、`:defined`）、`template.content`、`DOMParser`（HTML + 最小 XML、不正時 `parsererror`）、Shadow DOM（open/closed、スロット、フラットツリー、`:host`/`::slotted`、イベント再ターゲット、宣言的 Shadow DOM）、主要 Web API（Event 系、DOMRect/ジオメトリ、`getComputedStyle` 拡張 + 擬似要素、Observer の `rootMargin` 単位/負値・`ResizeObserver` box オプション・`IntersectionObserver` ルートスクロールポート、`CSS.escape`/`CSS.supports`、`CSSStyleSheet`/`adoptedStyleSheets`、`Range`/`Selection` と本文選択・コピー、`structuredClone`、`HTMLDialogElement`、フォーム検証サブセット、`history.state`/`popstate`、`window.reportError` 等）、Canvas 2D のレイアウト/ペイント合成（`toDataURL`/`toBlob`/`Path2D`/`getTransform`/`reset`/`createPattern` 等）。CharacterData/Text/Comment/CDATASection/ProcessingInstruction のグローバルとプロトタイプ、CharacterData の data 操作、Text.wholeText/splitText、MutationObserver の characterData/oldValue、配列ベースのスナップショット `NodeList`/`HTMLCollection`（instanceof/item/namedItem/forEach/iterator）を実装（パーサは現状 Text/Comment のみ生成し CDATASection/PI ノードは未生成、コレクションは live ではない）。CSS keyframes/Web Animations、iframe、contenteditable/popover、手動スロット/`delegatesFocus`/`:host-context`/`::part` 等は未対応。
   - Watchdog は基本予算 + ソースサイズ比例予算（512B あたり 1ms、上限 8 秒）、同一ロードで 3 回タイムアウトまたは OOM で JS を無効化する。ヘッドレスは 2 秒の仮想 settle を実行する。
 - **Web フォント（`@font-face` / WOFF1・WOFF2・TTF/OTF・`local()`）**:
   - デフォルトで有効（`load_web_fonts = true`）。WOFF1（zlib 圧縮された sfnt テーブル）、WOFF2（純 Rust の `wuff 0.2.10`、exact-pin、ADR-0005）、生の TTF/OTF を読み込んでテキストエンジンに登録し、`@font-face` の family を解決する。WOFF2 はヘッダの `totalSfntSize` を展開前に検証し、上限超過は展開前に拒否する。
@@ -81,7 +83,7 @@
 | **実ページ閲覧時メモリ（1 タブ）** | **< 80 MB** | Wikipedia / Rust Docs / 技術ブログ等の標準記事ページ |
 | **10 タブ展開時メモリ（サスペンド有効）** | **< 160 MB** | 1 アクティブ + 9 サスペンド（Chromium は同等条件で 800MB〜2GB 級） |
 | **サスペンド済みタブの保持コスト** | **< 200 KB / tab** | メタデータ・履歴・スクロール位置・フォームドラフトのみ |
-| **リリースバイナリサイズ** | **< 15 MB**（JS 無効時 < 10 MB） | strip 済み単一バイナリ（システムフォント利用） |
+| **リリースバイナリサイズ** | **< 15 MB**（JS 無効時 < 10 MB） | strip 済み単一バイナリ（システムフォント利用）。現状のリリースビルドは約 15.4 MB で目標は未達気味 |
 | **スクロール応答性** | **60 fps（16.6 ms/frame 以内）** | 通常記事ページでのホイール/トラックパッドスクロール |
 | **ブロッカー判定レイテンシ** | **< 50 μs / request** | 50,000 ルールロード時の URL マッチング |
 | **ブロッカー常駐メモリ** | **< 15 MB** | コンパイル済みフィルタインデックス全体 |
@@ -100,7 +102,7 @@
 | **Tier 2（v0.8 目標）** | フォーム・検索・基本動的要素を含む実用サイト（DuckDuckGo HTML/Lite、GitHub リポジトリ・Issue・PR 閲覧、ニュースサイト、EC 閲覧、軽量フォーラム） | Milestone 4 |
 | **Tier 3（v1.0 目標）** | 軽量 JS 依存サイト（一般的なクライアントサイド UI 操作、動的コメント・メニュー、軽量な SPA/HTMX/Alpine.js サイト） | Milestone 5 |
 
-現状の確認例: GitHub リポジトリページの SSR は静的描画が良好です。GitHub ホームのヒーローは SSR の `opacity:0` が hydration 前提のため JS なしでは非表示のままです。YouTube は静的スケルトンとして劣化表示され、動画はスコープ外です。blood-lang は静的レイアウトが Chrome に近いものの、JS で React がマウントしても Canvas 2D ピクセルがレイアウト/ペイントに合成されず、重い Canvas エフェクトは Watchdog に達することがあります。
+現状の確認例: Google トップの中央レイアウトと FreeBSD ハンドブックの静的表示は良好です。GitHub リポジトリページの SSR は静的描画が良好ですが、JS 有効時は 32 MB のデフォルトヒープ上限と React のコミット再帰/タイムアウトに阻まれ、hydration は完了しません（`reportError` / `customElements` / Shadow DOM の初期ブロッカーは解消済み）。GitHub ホームのヒーローは SSR の `opacity:0` が hydration 前提のため JS なしでは非表示のままです。YouTube はデフォルトで静的なスケルトンを劣化表示し、JS 有効時は未実装 API 等で停止します（動画はスコープ外）。blood-lang は静的レイアウトが Chrome に近く、Canvas 2D はレイアウト/ペイントへ合成されますが、JS の React マウントは部分的で、重いエフェクトは Watchdog（3 回タイムアウトで JS 無効化）やヒープ上限に達することがあります。
 
 ---
 
@@ -112,10 +114,10 @@
 - WebGL / WebGPU / 3D Canvas
 - WebRTC / 音声・動画ストリーミングのフルメディアパイプライン（EME / Widevine DRM / MSE 含む）
 - Chrome / Firefox 互換のブラウザ拡張機能 API（WebExtensions）
-- Service Worker / Web Push / IndexedDB / WebAssembly
-- `customElements` / Shadow DOM / `DOMParser`
+- Service Worker / Web Push / IndexedDB / WebAssembly / `crypto.subtle`
 - 開発者ツール（Web Inspector）のフル実装（※デバッグ用の軽量 DOM/Layout ダンプ CLI フラグのみ提供）
-- ページ本文のテキスト選択・コピー（フォーム入力内の編集・選択のみ対応）
 - クラウド同期（アカウント・ブックマーク同期）
-- CSS keyframes / animation timeline を含む完全な CSS アニメーション、3D Transform、複雑な SVG フィルタ
-- クロスオリジン `fetch` / XHR の CORS
+- CSS keyframes / animation timeline / Web Animations API を含む完全な CSS アニメーション、3D Transform、複雑な SVG フィルタ
+- iframe のブラウジングコンテキスト、contenteditable、popover
+- Shadow DOM の手動スロット割り当て / `slot.assign`、実 `delegatesFocus`、`:host-context`、`::part` / `exportparts`、シャドウ内 `<link>` / `@import`、`clonable` / `serializable` / `getHTML`
+- 完全なフォーム制約検証（step / tooLong / tooShort / badInput / radio リスト / FACE）と WPT 完全準拠
