@@ -1934,3 +1934,910 @@ fn pointer_events_none_frame_does_not_route_to_child() {
     );
     assert!(server.requests_for("/next").is_empty());
 }
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn same_origin_child_js_runs_cross_frame_dom_and_postmessage() {
+    use browser_storage::JsMode;
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><title>Parent</title><body style=\"margin:0\">\
+             <p id=\"parent-msg\">parent</p><p id=\"loaded\">pending</p>\
+             <iframe id=\"f\" name=\"child\" src=\"/child\" style=\"width:300px;height:150px\"></iframe>\
+             <script>\
+             window.addEventListener('message', function(e){ document.getElementById('parent-msg').textContent = 'parent:' + e.data; });\
+             window.addEventListener('load', function(){ var c = document.getElementById('f').contentDocument; var w = document.getElementById('f').contentWindow; document.getElementById('loaded').textContent = c ? c.getElementById('child-msg').textContent + ':' + (w.document === c) + ':' + window.frames.length : 'none'; });\
+             </script></body>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\"><p id=\"child-msg\">child</p><script>\
+             document.getElementById('child-msg').textContent = 'child-js';\
+             parent.document.getElementById('parent-msg').setAttribute('data-child', 'yes');\
+             parent.document.title = 'ChildSetTitle';\
+             parent.postMessage('hello-from-child', '*');\
+             </script></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config);
+    let events = engine.navigate(server.url("/page"), None);
+    assert!(last_frame(&events).is_some());
+    let child_id = frame_id_by_name(&engine, "child");
+    let child = engine.frame_document(child_id).unwrap();
+    assert!(child.js_enabled, "child js enabled");
+    assert!(child.js.is_some(), "child realm created");
+    assert_eq!(
+        child
+            .dom
+            .get_element_by_id("child-msg")
+            .and_then(|id| child.dom.get_attribute(id, "id")),
+        Some("child-msg")
+    );
+    assert_eq!(
+        child
+            .dom
+            .text_content(child.dom.get_element_by_id("child-msg").unwrap()),
+        "child-js"
+    );
+    let parent_msg = engine.dom().get_element_by_id("parent-msg").unwrap();
+    assert_eq!(
+        engine.dom().get_attribute(parent_msg, "data-child"),
+        Some("yes")
+    );
+    assert_eq!(
+        engine.dom().text_content(parent_msg),
+        "parent:hello-from-child"
+    );
+    let loaded = engine.dom().get_element_by_id("loaded").unwrap();
+    assert_eq!(engine.dom().text_content(loaded), "child-js:true:1");
+    assert_eq!(engine.title(), "ChildSetTitle");
+    // Subsequent tick remains stable.
+    let _ = engine.tick(100);
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn cross_origin_frame_dom_denied_and_postmessage_origin_checked() {
+    use browser_storage::JsMode;
+    let child_server = TestServer::start(|request| match request.path() {
+        "/child" => TestResponse::html(
+            "<!doctype html><body><p id=\"child\">child</p><script>\
+             var err = 'none'; try { var d = parent.document; err = 'leak'; } catch (e) { err = e.name; }\
+             parent.postMessage('good:' + err, '*');\
+             parent.postMessage('bad', 'http://example.invalid');\
+             </script></body>",
+        ),
+        "/next" => TestResponse::html("<!doctype html><body><p id=\"next\">next</p></body>"),
+        _ => TestResponse::not_found(),
+    });
+    let child_url = child_server.url("/child");
+    let child_origin = {
+        let raw = child_url.as_str();
+        let authority = raw
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+        format!("http://{authority}")
+    };
+    let page = format!(
+        "<!doctype html><body style=\"margin:0\">\
+         <p id=\"result\">pending</p><p id=\"msg\">none</p>\
+         <iframe id=\"f\" src=\"{}\" style=\"width:200px;height:100px\"></iframe>\
+         <script>\
+         window.addEventListener('message', function(e){{ document.getElementById('msg').textContent = e.data + '|' + e.origin; }});\
+         window.addEventListener('load', function(){{ var f = document.getElementById('f'); var doc = 'x'; try {{ doc = f.contentDocument === null ? 'null' : 'leak'; }} catch (e) {{ doc = e.name; }} var win = 'x'; try {{ var d = f.contentWindow.document; win = 'leak'; }} catch (e) {{ win = e.name; }} var loc = 'x'; try {{ loc = f.contentWindow.location.href; }} catch (e) {{ loc = e.name; }} document.getElementById('result').textContent = doc + ':' + win + ':' + loc; f.contentWindow.location = '/next'; }});\
+         </script></body>",
+        child_url.as_str()
+    );
+    let parent_server = TestServer::start(move |request| match request.path() {
+        "/page" => TestResponse::html(page.clone()),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(parent_server.url("/page"), None);
+    let child_id = engine.frames().root_children()[0];
+    let child = engine.frame_document(child_id).unwrap();
+    assert!(child.js_enabled && child.js.is_some());
+    let result = engine.dom().get_element_by_id("result").unwrap();
+    assert_eq!(
+        engine.dom().text_content(result),
+        "null:SecurityError:SecurityError"
+    );
+    let child = engine.frame_document(child_id).unwrap();
+    assert!(
+        child.url.as_str().ends_with("/next"),
+        "cross-origin location write navigates: {}",
+        child.url
+    );
+    assert!(child.dom.get_element_by_id("next").is_some());
+    let msg = engine.dom().get_element_by_id("msg").unwrap();
+    assert_eq!(
+        engine.dom().text_content(msg),
+        format!("good:SecurityError|{child_origin}")
+    );
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn sandbox_without_scripts_static_and_allow_scripts_opaque_origin() {
+    use browser_storage::JsMode;
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\">\
+             <p id=\"msgs\"></p>\
+             <iframe id=\"static\" sandbox=\"\" src=\"/child\" style=\"width:200px;height:100px\"></iframe>\
+             <iframe id=\"scripts\" sandbox=\"allow-scripts\" src=\"/child\" style=\"width:200px;height:100px\"></iframe>\
+             <iframe id=\"same\" sandbox=\"allow-scripts allow-same-origin\" src=\"/child\" style=\"width:200px;height:100px\"></iframe>\
+             <script>window.addEventListener('message', function(e){ var p=document.getElementById('msgs'); p.textContent = (p.textContent ? p.textContent + ';' : '') + e.data + '|' + e.origin; });</script>\
+             </body>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><body><p id=\"msg\">orig</p><noscript><p id=\"nojs\">nojs</p></noscript>\
+             <script>\
+             document.getElementById('msg').textContent = 'ran';\
+             var err = 'none'; try { parent.document; err = 'leak'; } catch (e) { err = e.name; }\
+             var cookie = document.cookie; document.cookie = 'a=b';\
+             try { localStorage.setItem('k', 'v'); } catch (e) {}\
+             var stored = localStorage.getItem('k');\
+             parent.postMessage(err + ':' + cookie + ':' + stored, '*');\
+             </script></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/page"), None);
+    let ids = engine.frames().root_children().to_vec();
+    assert_eq!(ids.len(), 3);
+    let static_doc = engine.frame_document(ids[0]).unwrap();
+    assert!(!static_doc.js_enabled);
+    assert!(static_doc.js.is_none());
+    assert_eq!(
+        static_doc
+            .dom
+            .text_content(static_doc.dom.get_element_by_id("msg").unwrap()),
+        "orig"
+    );
+    assert!(static_doc.dom.get_element_by_id("nojs").is_some());
+    let scripts_doc = engine.frame_document(ids[1]).unwrap();
+    assert!(scripts_doc.js_enabled && scripts_doc.js.is_some());
+    assert_eq!(
+        scripts_doc
+            .dom
+            .text_content(scripts_doc.dom.get_element_by_id("msg").unwrap()),
+        "ran"
+    );
+    assert_eq!(scripts_doc.origin, browser_engine::FrameOrigin::Opaque);
+    let same_doc = engine.frame_document(ids[2]).unwrap();
+    assert!(same_doc.js_enabled && same_doc.js.is_some());
+    assert!(matches!(
+        same_doc.origin,
+        browser_engine::FrameOrigin::Tuple(_)
+    ));
+    // Messages arrive asynchronously; deliver on tick.
+    let _ = engine.tick(50);
+    let msgs = engine.dom().get_element_by_id("msgs").unwrap();
+    let text = engine.dom().text_content(msgs);
+    let origin = {
+        let raw = server.url("/").as_str().to_string();
+        let authority = raw
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+        format!("http://{authority}")
+    };
+    assert!(
+        text.contains("SecurityError::null|null"),
+        "opaque frame denied parent DOM/storage/cookie: {text}"
+    );
+    assert!(
+        text.contains(&format!("leak::v|{origin}")),
+        "allow-same-origin frame accesses parent and storage: {text}"
+    );
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn fifth_js_frame_is_static() {
+    use browser_storage::JsMode;
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\">\
+             <iframe src=\"/child\" style=\"width:50px;height:50px\"></iframe>\
+             <iframe src=\"/child\" style=\"width:50px;height:50px\"></iframe>\
+             <iframe src=\"/child\" style=\"width:50px;height:50px\"></iframe>\
+             <iframe src=\"/child\" style=\"width:50px;height:50px\"></iframe>\
+             <iframe src=\"/child\" style=\"width:50px;height:50px\"></iframe>\
+             </body>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><body><p id=\"msg\">orig</p><script>document.getElementById('msg').textContent='ran';</script></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/page"), None);
+    let ids = engine.frames().root_children().to_vec();
+    assert_eq!(ids.len(), 5);
+    let mut realms = 0;
+    for id in &ids {
+        let doc = engine.frame_document(*id).unwrap();
+        if doc.js_enabled {
+            realms += 1;
+            assert!(doc.js.is_some());
+            assert_eq!(
+                doc.dom
+                    .text_content(doc.dom.get_element_by_id("msg").unwrap()),
+                "ran"
+            );
+        }
+    }
+    assert_eq!(realms, 4);
+    let last = engine.frame_document(ids[4]).unwrap();
+    assert!(!last.js_enabled);
+    assert!(last.js.is_none());
+    assert_eq!(
+        last.dom
+            .text_content(last.dom.get_element_by_id("msg").unwrap()),
+        "orig"
+    );
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn child_js_timeout_disables_realm_after_three_timeouts() {
+    use browser_storage::JsMode;
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><body><iframe src=\"/child\" style=\"width:200px;height:100px\"></iframe></body>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><body><p id=\"msg\">start</p>\
+             <script>while (true) {}</script>\
+             <script>while (true) {}</script>\
+             <script>while (true) {}</script>\
+             <script>document.getElementById('msg').textContent = 'after';</script></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = engine.frames().root_children()[0];
+    let doc = engine.frame_document(child_id).unwrap();
+    assert!(doc.js_disabled_for_load, "child JS disabled after timeouts");
+    assert!(doc.js.is_none(), "child realm dropped");
+    assert!(doc.js_timeout_count >= 3);
+    assert_eq!(
+        doc.dom
+            .text_content(doc.dom.get_element_by_id("msg").unwrap()),
+        "start"
+    );
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn child_js_timer_and_postmessage_deliver_on_tick() {
+    use browser_storage::JsMode;
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\">\
+             <p id=\"from-child\">none</p><p id=\"from-parent\">none</p>\
+             <iframe id=\"f\" src=\"/child\" style=\"width:200px;height:100px\"></iframe>\
+             <script>\
+             window.addEventListener('message', function(e){ document.getElementById('from-child').textContent = e.data + ':' + (e.source === document.getElementById('f').contentWindow); });\
+             window.addEventListener('load', function(){ document.getElementById('f').contentWindow.postMessage('parent-hello', '*'); });\
+             </script></body>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><body><p id=\"got\">none</p><script>\
+             window.addEventListener('message', function(e){ document.getElementById('got').textContent = e.data + ':' + (e.source === parent); });\
+             setTimeout(function(){ parent.postMessage('timer-hello', '*'); }, 20);\
+             </script></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = engine.frames().root_children()[0];
+    // Parent load listener posted to child; deliver on tick.
+    let _ = engine.tick(100);
+    let child = engine.frame_document(child_id).unwrap();
+    assert_eq!(
+        child
+            .dom
+            .text_content(child.dom.get_element_by_id("got").unwrap()),
+        "parent-hello:true"
+    );
+    let _ = engine.tick(200);
+    let from_child = engine.dom().get_element_by_id("from-child").unwrap();
+    assert_eq!(engine.dom().text_content(from_child), "timer-hello:true");
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn child_js_dynamic_nested_iframe_syncs_and_click_listener_runs() {
+    use browser_storage::JsMode;
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\"><p id=\"root-out\">none</p><iframe id=\"f\" src=\"/child\" style=\"display:block;width:300px;height:150px\"></iframe></body>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\"><p id=\"out\">none</p>\
+             <button id=\"btn\" style=\"display:block;width:100px;height:40px\">go</button>\
+             <script>\
+             document.getElementById('btn').addEventListener('click', function(){ document.getElementById('out').textContent = 'clicked'; parent.document.getElementById('root-out').textContent = 'from-child-click'; parent.postMessage('clicked', '*'); });\
+             setTimeout(function(){ var f = document.createElement('iframe'); f.src = '/nested'; f.style.width='100px'; f.style.height='50px'; document.body.appendChild(f); }, 0);\
+             </script></body>",
+        ),
+        "/nested" => TestResponse::html("<!doctype html><p id=\"nested\">nested</p>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = engine.frames().root_children()[0];
+    // Click child button and verify child listener runs.
+    let btn = engine
+        .frame_document(child_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("btn")
+        .unwrap();
+    let (x, y) = child_center(&engine, child_id, btn);
+    let _ = click_at(&mut engine, x, y, MouseButton::Left, Modifiers::NONE);
+    let child = engine.frame_document(child_id).unwrap();
+    assert_eq!(
+        child
+            .dom
+            .text_content(child.dom.get_element_by_id("out").unwrap()),
+        "clicked"
+    );
+    // Tick runs child timer creating nested iframe; root resync loads it.
+    let _ = engine.tick(100);
+    assert_eq!(engine.frames().depth(child_id), 1);
+    let nested = engine
+        .frames()
+        .document_order()
+        .into_iter()
+        .find(|id| *id != child_id)
+        .expect("nested frame loaded");
+    assert_eq!(engine.frames().parent_of(nested), Some(child_id));
+    let nested_doc = engine.frame_document(nested).unwrap();
+    assert!(nested_doc.is_loaded());
+    assert!(nested_doc.dom.get_element_by_id("nested").is_some());
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn child_js_location_navigation_and_history_map() {
+    use browser_storage::JsMode;
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><body><iframe name=\"child\" src=\"/child\" style=\"width:200px;height:100px\"></iframe></body>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><body><p id=\"first\">first</p><script>location.href = '/next';</script></body>",
+        ),
+        "/next" => TestResponse::html(
+            "<!doctype html><body><p id=\"second\">second</p><script>document.getElementById('second').textContent='next-js';</script></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = frame_id_by_name(&engine, "child");
+    let doc = engine.frame_document(child_id).unwrap();
+    assert!(doc.url.as_str().ends_with("/next"), "url {}", doc.url);
+    assert!(doc.dom.get_element_by_id("second").is_some());
+    assert_eq!(
+        doc.dom
+            .text_content(doc.dom.get_element_by_id("second").unwrap()),
+        "next-js"
+    );
+    assert_eq!(engine.snapshot().history_stack.len(), 1);
+    let entry = engine.snapshot().history_stack[0].frames.clone();
+    assert!(entry.iter().any(|f| f.url.as_str().ends_with("/next")));
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn child_window_parent_top_frames_and_frame_element() {
+    use browser_storage::JsMode;
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><title>ParentTitle</title><body style=\"margin:0\">\
+             <p id=\"p\">parent-text</p>\
+             <iframe id=\"f\" name=\"child\" src=\"/child\" style=\"width:200px;height:100px\"></iframe>\
+             <p id=\"result\">pending</p>\
+             <script>window.addEventListener('load', function(){ var c=document.getElementById('f').contentWindow; document.getElementById('result').textContent = c.document.title + '|' + c.name; });</script>\
+             </body>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><title>ChildTitle</title><body><script>\
+             var out = [];\
+             out.push(window.parent === window.top ? 'same' : 'diff');\
+             out.push(window.frameElement && window.frameElement.id === 'f' ? 'fe' : 'nofe');\
+             out.push(parent.document.getElementById('p').textContent);\
+             out.push(parent.document.title);\
+             out.push(String(parent.frames.length));\
+             out.push(parent.frames[0].location.pathname);\
+             out.push(parent.frames['child'].location.pathname);\
+             out.push(parent.frames[0] === window ? 'same-win' : 'diff-win');\
+             parent.document.getElementById('p').textContent = out.join('|');\
+             </script></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/page"), None);
+    let p = engine.dom().get_element_by_id("p").unwrap();
+    assert_eq!(
+        engine.dom().text_content(p),
+        "same|fe|parent-text|ParentTitle|1|/child|/child|same-win"
+    );
+    let result = engine.dom().get_element_by_id("result").unwrap();
+    assert_eq!(engine.dom().text_content(result), "ChildTitle|child");
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn parent_script_mutates_child_dom_with_remote_proxies() {
+    use browser_storage::JsMode;
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\">\
+             <iframe id=\"f\" name=\"child\" src=\"/child\" style=\"display:block;width:240px;height:140px\"></iframe>\
+             <script>window.addEventListener('load', function(){\
+               var f=document.getElementById('f'); var c=f.contentDocument; var w=f.contentWindow;\
+               var d=c.createElement('div'); d.id='added'; d.textContent='added-text'; d.style.color='#ff0000'; c.body.appendChild(d);\
+               c.getElementById('child-msg').innerHTML='<span id=\"inner\">inner</span>';\
+               c.body.classList.add('remote-class');\
+               w.document.title='RemoteTitle';\
+             });</script></body>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><title>Child</title><body style=\"margin:0\"><p id=\"child-msg\">child</p></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = engine.frames().root_children()[0];
+    let child = engine.frame_document(child_id).unwrap();
+    let added = child
+        .dom
+        .get_element_by_id("added")
+        .expect("remote create/append");
+    assert_eq!(child.dom.text_content(added), "added-text");
+    assert_eq!(
+        child.dom.get_attribute(added, "style"),
+        Some("color: #ff0000")
+    );
+    assert!(child.dom.get_element_by_id("inner").is_some());
+    assert_eq!(
+        child
+            .dom
+            .get_attribute(child.dom.get_element_by_id("child-msg").unwrap(), "id"),
+        Some("child-msg")
+    );
+    assert!(
+        child
+            .dom
+            .text_content(child.dom.get_element_by_id("child-msg").unwrap())
+            .contains("inner")
+    );
+    let body = child.dom.get_element_by_id("body");
+    // body may not have an id; query body instead via tag.
+    let body_id = child
+        .dom
+        .descendants(NodeId::ROOT)
+        .into_iter()
+        .find(|id| {
+            child
+                .dom
+                .tag_name(*id)
+                .is_some_and(|t| t.eq_ignore_ascii_case("body"))
+        })
+        .unwrap();
+    let _ = body;
+    assert_eq!(
+        child.dom.get_attribute(body_id, "class"),
+        Some("remote-class")
+    );
+    assert_eq!(child.title, "RemoteTitle");
+    // Remote mutation should be reflected in child layout/display list after composition.
+    assert!(child.layout.node_rect(added).is_some());
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn child_js_oom_disables_child_realm_only() {
+    use browser_storage::JsMode;
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><body><iframe src=\"/child\" style=\"width:200px;height:100px\"></iframe>\
+             <p id=\"root\">root</p><script>document.getElementById('root').textContent='root-js';</script></body>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><body><p id=\"child\">before</p><script>var buf = new ArrayBuffer(12 * 1024 * 1024); document.getElementById('child').textContent='after';</script></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = engine.frames().root_children()[0];
+    let child = engine.frame_document(child_id).unwrap();
+    assert!(
+        child.js_disabled_for_load || child.js.is_none(),
+        "child realm dropped on OOM"
+    );
+    assert_eq!(
+        child
+            .dom
+            .text_content(child.dom.get_element_by_id("child").unwrap()),
+        "before"
+    );
+    let root = engine.dom().get_element_by_id("root").unwrap();
+    assert_eq!(engine.dom().text_content(root), "root-js");
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn root_js_heap_is_reduced_while_child_realm_active() {
+    use browser_storage::JsMode;
+    let alloc_script = "<p id=\"res\">pending</p><script>\
+         window.addEventListener('load', function(){\
+           try { var buf = new ArrayBuffer(20 * 1024 * 1024); document.getElementById('res').textContent = 'allocated'; }\
+           catch (e) { document.getElementById('res').textContent = 'oom'; }\
+         });</script>";
+    let noframe = format!("<!doctype html><body>{alloc_script}</body>");
+    let withframe = format!(
+        "<!doctype html><body><iframe src=\"/child\" style=\"width:200px;height:100px\"></iframe>{alloc_script}</body>"
+    );
+    let server = TestServer::start(move |request| match request.path() {
+        "/noframe" => TestResponse::html(noframe.clone()),
+        "/withframe" => TestResponse::html(withframe.clone()),
+        "/child" => TestResponse::html("<!doctype html><p>child</p>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut plain = make_engine(config.clone());
+    let _ = plain.navigate(server.url("/noframe"), None);
+    let plain_res = plain.dom().get_element_by_id("res").unwrap();
+    assert_eq!(plain.dom().text_content(plain_res), "allocated");
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/withframe"), None);
+    let res = engine.dom().get_element_by_id("res").unwrap();
+    assert_ne!(engine.dom().text_content(res), "allocated");
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn child_external_defer_dynamic_scripts_and_csp() {
+    use browser_storage::JsMode;
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\"><iframe id=\"f\" src=\"/child\" style=\"width:200px;height:100px\"></iframe></body>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><body><p id=\"out\">start</p>\
+             <script src=\"/a.js\"></script>\
+             <script defer src=\"/b.js\"></script>\
+             <script>setTimeout(function(){ var s=document.createElement('script'); s.textContent=\"document.getElementById('out').textContent += ':dyn'\"; document.body.appendChild(s); }, 0);</script>\
+             </body>",
+        ),
+        "/a.js" => TestResponse::bytes(
+            b"document.getElementById('out').textContent = 'a';".to_vec(),
+            "text/javascript",
+        ),
+        "/b.js" => TestResponse::bytes(
+            b"document.getElementById('out').textContent += ':b';".to_vec(),
+            "text/javascript",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config.clone());
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = engine.frames().root_children()[0];
+    let doc = engine.frame_document(child_id).unwrap();
+    assert_eq!(
+        doc.dom
+            .text_content(doc.dom.get_element_by_id("out").unwrap()),
+        "a:b"
+    );
+    let _ = engine.tick(100);
+    let doc = engine.frame_document(child_id).unwrap();
+    assert_eq!(
+        doc.dom
+            .text_content(doc.dom.get_element_by_id("out").unwrap()),
+        "a:b:dyn"
+    );
+
+    // CSP script-src blocks external child scripts.
+    let server = TestServer::start(|request| {
+        match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><body><iframe src=\"/child\" style=\"width:200px;height:100px\"></iframe></body>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><body><p id=\"out\">start</p><script src=\"/blocked.js\"></script></body>",
+        )
+        .with_header("content-security-policy", "script-src 'none'"),
+        "/blocked.js" => TestResponse::bytes(
+            b"document.getElementById('out').textContent = 'ran';".to_vec(),
+            "text/javascript",
+        ),
+        _ => TestResponse::not_found(),
+    }
+    });
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = engine.frames().root_children()[0];
+    let doc = engine.frame_document(child_id).unwrap();
+    assert_eq!(
+        doc.dom
+            .text_content(doc.dom.get_element_by_id("out").unwrap()),
+        "start"
+    );
+    assert!(server.requests_for("/blocked.js").is_empty());
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn srcdoc_child_js_inherits_origin_and_base_url() {
+    use browser_storage::JsMode;
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\">\
+             <p id=\"msg\">none</p>\
+             <iframe id=\"f\" srcdoc=\"<p id='x'>orig</p><script>document.getElementById('x').textContent='srcdoc-js'; parent.postMessage(location.origin + '|' + document.baseURI, '*');</script>\" style=\"width:200px;height:100px\"></iframe>\
+             <script>window.addEventListener('message', function(e){ document.getElementById('msg').textContent = e.data; });</script>\
+             </body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = engine.frames().root_children()[0];
+    let child = engine.frame_document(child_id).unwrap();
+    assert!(child.js_enabled && child.js.is_some());
+    assert_eq!(child.kind, browser_engine::FrameKind::Srcdoc);
+    assert_eq!(child.url.as_str(), "about:srcdoc");
+    assert!(matches!(
+        child.origin,
+        browser_engine::FrameOrigin::Tuple(_)
+    ));
+    assert_eq!(
+        child
+            .dom
+            .text_content(child.dom.get_element_by_id("x").unwrap()),
+        "srcdoc-js"
+    );
+    let msg = engine.dom().get_element_by_id("msg").unwrap();
+    let text = engine.dom().text_content(msg);
+    assert!(text.starts_with("http://"), "origin in message: {text}");
+    assert!(text.ends_with("/page"), "base URI inherits parent: {text}");
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn child_module_scripts_load_imports() {
+    use browser_storage::JsMode;
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><body><iframe src=\"/child\" style=\"width:200px;height:100px\"></iframe></body>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><body><p id=\"out\">start</p><script type=\"module\" src=\"/mod.js\"></script></body>",
+        ),
+        "/mod.js" => TestResponse::bytes(
+            b"import { msg } from './dep.js'; document.getElementById('out').textContent = msg;"
+                .to_vec(),
+            "text/javascript",
+        ),
+        "/dep.js" => TestResponse::bytes(
+            b"export const msg = 'module-ok';".to_vec(),
+            "text/javascript",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = engine.frames().root_children()[0];
+    let doc = engine.frame_document(child_id).unwrap();
+    assert_eq!(
+        doc.dom
+            .text_content(doc.dom.get_element_by_id("out").unwrap()),
+        "module-ok"
+    );
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn child_fetch_and_promise_microtasks_update_dom() {
+    use browser_storage::JsMode;
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><body><iframe src=\"/child\" style=\"width:200px;height:100px\"></iframe></body>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><body><p id=\"out\">none</p><script>\
+             fetch('/data.txt').then(function(r){ return r.text(); }).then(function(t){ document.getElementById('out').textContent = t.trim(); });\
+             </script></body>",
+        ),
+        "/data.txt" => TestResponse::bytes(b"fetched-data\n".to_vec(), "text/plain"),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = engine.frames().root_children()[0];
+    let doc = engine.frame_document(child_id).unwrap();
+    assert_eq!(
+        doc.dom
+            .text_content(doc.dom.get_element_by_id("out").unwrap()),
+        "fetched-data"
+    );
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn sandbox_child_js_top_navigation_requires_flag_and_activation() {
+    use browser_storage::JsMode;
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\">\
+             <iframe id=\"blocked\" sandbox=\"allow-scripts\" src=\"/child\" style=\"display:block;width:200px;height:100px\"></iframe>\
+             <iframe id=\"allowed\" sandbox=\"allow-scripts allow-top-navigation-by-user-activation\" src=\"/child\" style=\"display:block;width:200px;height:100px\"></iframe>\
+             </body>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\"><button id=\"b\" style=\"display:block;width:100px;height:40px\">go</button>\
+             <script>document.getElementById('b').addEventListener('click', function(){ top.location.href = '/top'; });</script></body>",
+        ),
+        "/top" => TestResponse::html("<!doctype html><p id=\"top\">top</p>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/page"), None);
+    let ids = engine.frames().root_children().to_vec();
+    assert_eq!(ids.len(), 2);
+    let blocked_btn = engine
+        .frame_document(ids[0])
+        .unwrap()
+        .dom
+        .get_element_by_id("b")
+        .unwrap();
+    let (x, y) = child_center(&engine, ids[0], blocked_btn);
+    let _ = click_at(&mut engine, x, y, MouseButton::Left, Modifiers::NONE);
+    assert!(engine.url().as_str().ends_with("/page"), "blocked top nav");
+    let allowed_btn = engine
+        .frame_document(ids[1])
+        .unwrap()
+        .dom
+        .get_element_by_id("b")
+        .unwrap();
+    let (x, y) = child_center(&engine, ids[1], allowed_btn);
+    let events = click_at(&mut engine, x, y, MouseButton::Left, Modifiers::NONE);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, EngineToUi::LoadStarted { .. })
+                || matches!(e, EngineToUi::LoadFinished { .. }))
+    );
+    assert!(
+        engine.url().as_str().ends_with("/top"),
+        "allowed top nav: {}",
+        engine.url()
+    );
+    assert!(engine.dom().get_element_by_id("top").is_some());
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn child_input_dispatches_input_events() {
+    use browser_storage::JsMode;
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\"><iframe id=\"f\" src=\"/child\" style=\"display:block;width:240px;height:120px\"></iframe></body>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\">\
+             <input id=\"i\" style=\"display:block;width:120px;height:30px\">\
+             <p id=\"out\">none</p>\
+             <script>document.getElementById('i').addEventListener('input', function(){ document.getElementById('out').textContent = document.getElementById('i').value; });</script>\
+             </body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = engine.frames().root_children()[0];
+    let input = engine
+        .frame_document(child_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("i")
+        .unwrap();
+    let (x, y) = child_center(&engine, child_id, input);
+    let _ = click_at(&mut engine, x, y, MouseButton::Left, Modifiers::NONE);
+    let _ = engine.handle_command(UiToEngine::TextInput {
+        tab_id: tab(),
+        text: "abc".to_string(),
+    });
+    let doc = engine.frame_document(child_id).unwrap();
+    assert_eq!(
+        doc.dom
+            .text_content(doc.dom.get_element_by_id("out").unwrap()),
+        "abc"
+    );
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn child_script_top_location_navigates_root() {
+    use browser_storage::JsMode;
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><body><iframe src=\"/child\" style=\"width:200px;height:100px\"></iframe></body>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><body><script>top.location.href = '/top';</script></body>",
+        ),
+        "/top" => TestResponse::html("<!doctype html><p id=\"top\">top</p>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config);
+    let events = engine.navigate(server.url("/page"), None);
+    assert!(
+        engine.url().as_str().ends_with("/top"),
+        "url {}",
+        engine.url()
+    );
+    assert!(engine.dom().get_element_by_id("top").is_some());
+    let finished = has_event(&events, |event| match event {
+        EngineToUi::LoadFinished { final_url, .. } if final_url.as_str().ends_with("/top") => {
+            Some(())
+        }
+        _ => None,
+    });
+    assert!(finished.is_some(), "top navigation events delivered");
+}

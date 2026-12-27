@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use browser_common::url::origin_of;
+use browser_common::url::{origin_of, site_key};
 use browser_common::{
     Affine2D, BorderRadii, Color, CursorIcon, EngineToUi, FrameHistoryEntry, FrameId, ImageId,
     MemoryUsage, NodeId, Point, Rect, ResourceType, SandboxFlags, SecurityState, Size, Url,
@@ -21,7 +21,7 @@ use browser_css::{
 use browser_dom::DomTree;
 use browser_gfx::{DisplayItem, DisplayList, Rasterizer, TextEngine, TextStyle};
 use browser_html::{ParseOptions, decode_html_bytes, parse_document_with_options};
-use browser_js::JsEngine;
+use browser_js::{JsEngine, JsError, JsLimits, LifecyclePhase};
 use browser_layout::{
     FindHighlight, LayoutContext, LayoutTree, SelectionHighlight, TextPosition, TextSelection,
 };
@@ -31,7 +31,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::config::{EngineConfig, HARD_MAX_FRAME_COUNT};
 use crate::forms;
-use crate::page::{LoadedWebFont, PostRequest};
+use crate::js_host::{HostWorld, ImportMap, JsHost, NavRequest, RootDocRefs, ScrollRequest};
+use crate::page::{LoadMode, LoadedWebFont, PostRequest};
+use crate::util::unix_now_ms;
 
 /// Maximum child frame nesting depth (`root = 0`).
 pub const MAX_FRAME_DEPTH: usize = 8;
@@ -300,6 +302,18 @@ pub struct FrameDocument {
     pub focused: Option<NodeId>,
     pub pending_hover_generation: Option<u64>,
     pub js: Option<Box<dyn JsEngine>>,
+    pub js_enabled: bool,
+    pub js_initialized: bool,
+    pub js_disabled_for_load: bool,
+    pub js_timeout_count: u32,
+    pub timer_origin: Option<u64>,
+    pub(crate) import_map: ImportMap,
+    pub adopted_stylesheets: FxHashMap<NodeId, Vec<String>>,
+    pub handled_scripts: FxHashSet<NodeId>,
+    pub pending_dynamic_scripts: Vec<NodeId>,
+    pub pending_dynamic_images: Vec<NodeId>,
+    pub current_script: Option<NodeId>,
+    pub history_state: String,
     pub(crate) has_base_element: bool,
     pub(crate) html_bytes: usize,
     pub(crate) owner_fingerprint: u64,
@@ -746,6 +760,7 @@ pub(crate) struct FrameServices<'a> {
     pub web_font_bytes: &'a mut usize,
     pub loaded_web_fonts: &'a mut FxHashMap<String, LoadedWebFont>,
     pub deadline: Option<Instant>,
+    pub site_js: &'a FxHashMap<String, bool>,
 }
 
 /// Immutable context for the root document, used as the ancestor of root
@@ -759,6 +774,8 @@ pub(crate) struct RootFrameContext {
     pub csp: Option<CspPolicy>,
     pub scroll: Point,
     pub viewport: Size,
+    pub js_enabled: bool,
+    pub sandbox: Option<SandboxFlags>,
 }
 
 impl RootFrameContext {
@@ -774,6 +791,8 @@ impl RootFrameContext {
             scroll: self.scroll,
             viewport: self.viewport,
             ancestors: vec![self.url.clone()],
+            js_enabled: self.js_enabled,
+            sandbox: self.sandbox,
         }
     }
 }
@@ -792,6 +811,8 @@ struct ParentFrameInfo {
     viewport: Size,
     /// Effective ancestor URLs from root through the direct parent.
     ancestors: Vec<Url>,
+    js_enabled: bool,
+    sandbox: Option<SandboxFlags>,
 }
 
 /// Budget usage of temporarily removed ancestor documents while recursively
@@ -802,6 +823,7 @@ struct ReservedUsage {
     html_bytes: usize,
     dom_nodes: usize,
     layout_boxes: usize,
+    js_frames: usize,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -837,6 +859,7 @@ struct FrameMeta {
     viewport: Size,
     lazy: LazyState,
     owner_fingerprint: u64,
+    js_budget_allowed: bool,
 }
 
 impl FrameMeta {
@@ -855,6 +878,7 @@ impl FrameMeta {
             viewport: owner.viewport,
             lazy: owner.lazy,
             owner_fingerprint: owner.fingerprint,
+            js_budget_allowed: false,
         }
     }
 
@@ -869,6 +893,7 @@ impl FrameMeta {
             viewport: doc.viewport,
             lazy: doc.lazy,
             owner_fingerprint: doc.owner_fingerprint,
+            js_budget_allowed: false,
         }
     }
 }
@@ -1069,6 +1094,18 @@ fn placeholder_document(
         focused: None,
         pending_hover_generation: None,
         js: None,
+        js_enabled: false,
+        js_initialized: false,
+        js_disabled_for_load: false,
+        js_timeout_count: 0,
+        timer_origin: None,
+        import_map: ImportMap::default(),
+        adopted_stylesheets: FxHashMap::default(),
+        handled_scripts: FxHashSet::default(),
+        pending_dynamic_scripts: Vec::new(),
+        pending_dynamic_images: Vec::new(),
+        current_script: None,
+        history_state: "null".to_string(),
         has_base_element: false,
         html_bytes: 0,
         owner_fingerprint: meta.owner_fingerprint,
@@ -1854,9 +1891,18 @@ fn build_frame_document(
             prefers_dark,
         );
     }
+    let js_enabled = browser_js::JS_ENGINE_AVAILABLE
+        && meta.js_budget_allowed
+        && sandbox_allows_scripts(meta.sandbox)
+        && match kind {
+            FrameKind::AboutBlank | FrameKind::Srcdoc => parent.js_enabled,
+            FrameKind::Frame | FrameKind::Iframe => {
+                js_allowed_for_url_with(services.cfg, services.site_js, services.storage, &url)
+            }
+        };
     let parse_limit = node_cap.saturating_add(1).min(browser_dom::MAX_NODES);
     let parse_options = ParseOptions {
-        scripting_enabled: false,
+        scripting_enabled: js_enabled,
         frames_enabled: true,
         max_nodes: parse_limit,
         ..ParseOptions::default()
@@ -1899,6 +1945,7 @@ fn build_frame_document(
         }
     }
     let title = crate::load::extract_title(&dom);
+    let import_map = ImportMap::parse(&dom, &base_url);
 
     let mut blocker_css = String::new();
     if services.cfg.config.blocker.enabled && services.cfg.config.blocker.cosmetic_filtering {
@@ -2091,10 +2138,93 @@ fn build_frame_document(
         focused: None,
         pending_hover_generation: None,
         js: None,
+        js_enabled,
+        js_initialized: false,
+        js_disabled_for_load: false,
+        js_timeout_count: 0,
+        timer_origin: None,
+        import_map,
+        adopted_stylesheets: FxHashMap::default(),
+        handled_scripts: FxHashSet::default(),
+        pending_dynamic_scripts: Vec::new(),
+        pending_dynamic_images: Vec::new(),
+        current_script: None,
+        history_state: "null".to_string(),
         has_base_element,
         html_bytes,
         owner_fingerprint: meta.owner_fingerprint,
     }
+}
+
+fn merge_sandbox(
+    parent: Option<SandboxFlags>,
+    child: Option<SandboxFlags>,
+) -> Option<SandboxFlags> {
+    match (parent, child) {
+        (None, child) => child,
+        (parent, None) => parent,
+        (Some(parent), Some(child)) => Some(SandboxFlags::from_bits(parent.bits() & child.bits())),
+    }
+}
+
+fn sandbox_allows_scripts(sandbox: Option<SandboxFlags>) -> bool {
+    sandbox.is_none_or(|flags| flags.allows_scripts())
+}
+
+fn js_allowed_for_url_with(
+    cfg: &EngineConfig,
+    site_js: &FxHashMap<String, bool>,
+    storage: Option<&Arc<Mutex<Storage>>>,
+    url: &Url,
+) -> bool {
+    use browser_storage::JsMode;
+    if url.scheme() == "about" {
+        return false;
+    }
+    let key = site_key(url);
+    let override_value = site_js.get(&key).copied().or_else(|| {
+        let storage = storage?;
+        let guard = storage.lock().unwrap_or_else(|poison| poison.into_inner());
+        let settings = guard.site_settings(&key).ok().flatten()?;
+        settings.js_enabled
+    });
+    match cfg.config.javascript.mode {
+        JsMode::Disabled => false,
+        JsMode::Enabled => override_value != Some(false),
+        JsMode::Allowlist => override_value == Some(true),
+    }
+}
+
+fn effective_child_js_pool(cfg: &EngineConfig) -> usize {
+    let total = crate::config::mib(cfg.config.javascript.max_heap_mb);
+    cfg.frame_js_pool_bytes.min(total / 2)
+}
+
+fn effective_child_js_frames(cfg: &EngineConfig) -> usize {
+    let heap = cfg
+        .frame_js_max_heap_bytes
+        .clamp(4 * 1024 * 1024, 8 * 1024 * 1024);
+    let pool = effective_child_js_pool(cfg);
+    let by_pool = pool / heap.max(1);
+    cfg.max_frame_js_frames.clamp(1, 4).min(by_pool)
+}
+
+fn child_js_quota_available(
+    tree: &FrameTree,
+    reserved: &ReservedUsage,
+    cfg: &EngineConfig,
+) -> bool {
+    let max = effective_child_js_frames(cfg);
+    if max == 0 {
+        return false;
+    }
+    let active = tree
+        .frames
+        .values()
+        .filter(|doc| doc.js_enabled && !doc.js_disabled_for_load)
+        .count()
+        .saturating_add(reserved.js_frames);
+    active < max
 }
 
 fn remaining_budget(tree: &FrameTree, reserved: &ReservedUsage) -> BudgetRemaining {
@@ -2191,6 +2321,7 @@ fn load_slot(
         owner.kind
     };
     meta.owner_fingerprint = owner.fingerprint;
+    meta.js_budget_allowed = child_js_quota_available(tree, reserved, services.cfg);
     drop(old);
     if matches!(
         owner.lazy,
@@ -2257,6 +2388,8 @@ fn sync_loaded_slot_children(
         scroll: doc.scroll,
         viewport: doc.viewport,
         ancestors,
+        js_enabled: doc.js_enabled && !doc.js_disabled_for_load,
+        sandbox: doc.sandbox,
     };
     let mut children_map = std::mem::take(&mut doc.children);
     let mut child_order = std::mem::take(&mut doc.child_order);
@@ -2267,6 +2400,9 @@ fn sync_loaded_slot_children(
     child_reserved.layout_boxes = child_reserved
         .layout_boxes
         .saturating_add(doc.layout.box_count());
+    if doc.js_enabled {
+        child_reserved.js_frames = child_reserved.js_frames.saturating_add(1);
+    }
     sync_children(
         tree,
         services,
@@ -2323,6 +2459,7 @@ fn sync_children(
         *ordinal = ordinal.saturating_add(1);
         let frame_ordinal = *ordinal;
         let mut owner = owner.clone();
+        owner.sandbox = merge_sandbox(parent.sandbox, owner.sandbox);
         let mut frame_id = children_map.get(&owner.node).copied();
         if let Some(existing) = frame_id {
             if !tree.frames.contains_key(&existing) {
@@ -2517,6 +2654,7 @@ fn build_root_context(
     csp: Option<&CspPolicy>,
     scroll: Point,
     viewport: Size,
+    js_enabled: bool,
 ) -> RootFrameContext {
     let origin = FrameOrigin::from_url(url);
     RootFrameContext {
@@ -2527,6 +2665,8 @@ fn build_root_context(
         csp: csp.cloned(),
         scroll,
         viewport,
+        js_enabled,
+        sandbox: None,
     }
 }
 
@@ -2585,6 +2725,7 @@ impl crate::page::PageEngine {
                 (self.viewport.width / self.zoom).max(1.0),
                 (self.viewport.height / self.zoom).max(1.0),
             ),
+            self.js_enabled && !self.js_disabled_for_load,
         );
         let mut tree = std::mem::take(&mut self.frames);
         let token = self.cancellation.clone().unwrap_or_default();
@@ -2599,6 +2740,7 @@ impl crate::page::PageEngine {
             web_font_bytes: &mut self.web_font_bytes,
             loaded_web_fonts: &mut self.loaded_web_fonts,
             deadline: Some(deadline),
+            site_js: &self.site_js,
         };
         let parent = root_ctx.parent_info();
         let mut children_map = std::mem::take(&mut tree.root_children_by_node);
@@ -2622,6 +2764,7 @@ impl crate::page::PageEngine {
         tree.root_children_by_node = children_map;
         tree.root_children = child_order;
         self.frames = tree;
+        self.init_pending_child_js();
         if let Some(target) = self.pointer_target {
             if target.frame_id() != FrameId::ROOT && self.frames.get(target.frame_id()).is_none() {
                 self.pointer_target = None;
@@ -2914,6 +3057,8 @@ fn frame_parent_info(
         scroll: parent_doc.scroll,
         viewport: parent_doc.viewport,
         ancestors,
+        js_enabled: parent_doc.js_enabled && !parent_doc.js_disabled_for_load,
+        sandbox: parent_doc.sandbox,
     })
 }
 
@@ -2959,6 +3104,7 @@ impl crate::page::PageEngine {
                 (self.viewport.width / self.zoom).max(1.0),
                 (self.viewport.height / self.zoom).max(1.0),
             ),
+            self.js_enabled && !self.js_disabled_for_load,
         );
         let mut tree = std::mem::take(&mut self.frames);
         let Some(parent_info) = frame_parent_info(&tree, &root_ctx, frame_id) else {
@@ -2969,8 +3115,16 @@ impl crate::page::PageEngine {
             self.frames = tree;
             return false;
         };
-        let meta = FrameMeta::from_doc(&old);
+        let mut meta = FrameMeta::from_doc(&old);
+        meta.js_budget_allowed =
+            child_js_quota_available(&tree, &ReservedUsage::default(), &self.cfg);
+        let mut descendants = old.child_order.clone();
         drop(old);
+        while let Some(descendant) = descendants.pop() {
+            if let Some(doc) = tree.frames.remove(&descendant) {
+                descendants.extend(doc.child_order.iter().copied());
+            }
+        }
         let token = self.cancellation.clone().unwrap_or_default();
         let deadline = Instant::now() + limits.deadline;
         let remaining = remaining_budget(&tree, &ReservedUsage::default());
@@ -2987,6 +3141,7 @@ impl crate::page::PageEngine {
                 web_font_bytes: &mut self.web_font_bytes,
                 loaded_web_fonts: &mut self.loaded_web_fonts,
                 deadline: Some(deadline),
+                site_js: &self.site_js,
             };
             build_frame_document(
                 meta,
@@ -3018,6 +3173,7 @@ impl crate::page::PageEngine {
                 web_font_bytes: &mut self.web_font_bytes,
                 loaded_web_fonts: &mut self.loaded_web_fonts,
                 deadline: Some(deadline),
+                site_js: &self.site_js,
             };
             sync_loaded_slot_children(
                 &mut tree,
@@ -3033,6 +3189,7 @@ impl crate::page::PageEngine {
             );
         }
         self.frames = tree;
+        self.init_pending_child_js();
         self.invalidate_frame_composition();
         self.sync_current_history_frames();
         true
@@ -3681,6 +3838,11 @@ impl crate::page::PageEngine {
             return Vec::new();
         }
         let mut events = Vec::new();
+        if self.dom.generation() != self.last_built_generation {
+            forms::ensure_form_states(&mut self.dom);
+            self.rebuild_styles();
+            self.rebuild_layout();
+        }
         if !self.find_query.is_empty() {
             self.refresh_find_matches();
         }
@@ -3702,6 +3864,7 @@ impl crate::page::PageEngine {
             tab_id: self.tab_id,
             frame,
         });
+        events.extend(std::mem::take(&mut self.pending_events));
         events
     }
 
@@ -3956,5 +4119,1345 @@ impl crate::page::PageEngine {
             loaded_changed = true;
         }
         loaded_changed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: bounded child JavaScript realms
+// ---------------------------------------------------------------------------
+
+struct ChildHostEffects {
+    navs: Vec<NavRequest>,
+    canvas_commits: Vec<(NodeId, u32, u32, Vec<u8>)>,
+    dirty_root: bool,
+    dirty_frames: Vec<FrameId>,
+    scrolled: bool,
+}
+
+fn child_tag_is(dom: &DomTree, node: NodeId, want: &str) -> bool {
+    dom.tag_name(node)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case(want))
+}
+
+fn child_is_connected(dom: &DomTree, node: NodeId) -> bool {
+    let mut current = node;
+    for _ in 0..100_000 {
+        if current == NodeId::ROOT {
+            return true;
+        }
+        match dom.parent(current) {
+            Some(parent) => current = parent,
+            None => return false,
+        }
+    }
+    false
+}
+
+fn child_script_kind(dom: &DomTree, node: NodeId) -> Option<bool> {
+    let script_type = dom
+        .get_attribute(node, "type")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match script_type.as_str() {
+        "module" => Some(true),
+        ""
+        | "text/javascript"
+        | "application/javascript"
+        | "text/ecmascript"
+        | "application/ecmascript"
+        | "application/x-javascript"
+        | "text/js" => {
+            if dom.has_attribute(node, "nomodule") {
+                None
+            } else {
+                Some(false)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn child_load_script_source(
+    doc: &FrameDocument,
+    net: &NetClient,
+    blocked_count: &mut u32,
+    token: &CancellationToken,
+    node: NodeId,
+    inline_index: usize,
+) -> Result<(String, String), ()> {
+    let src = doc
+        .dom
+        .get_attribute(node, "src")
+        .map(str::trim)
+        .filter(|src| !src.is_empty())
+        .map(str::to_string);
+    if let Some(src) = src {
+        let abs = crate::load::resolve_url(&doc.base_url, &src).ok_or(())?;
+        if let Some(csp) = &doc.csp {
+            if !csp.allows(ResourceType::Script, &abs, &doc.url) {
+                return Err(());
+            }
+        }
+        let request = FetchRequest::document(abs.clone())
+            .with_resource_type(ResourceType::Script)
+            .with_source_url(doc.url.clone())
+            .with_cancellation(token.clone());
+        match net.fetch_blocking(request) {
+            Ok(response) if (200..300).contains(&response.status) => Ok((
+                crate::util::decode_text_bytes(&response.body, response.charset.as_deref()),
+                abs.to_string(),
+            )),
+            Ok(_) => Err(()),
+            Err(NetError::Blocked { .. }) => {
+                *blocked_count = blocked_count.saturating_add(1);
+                Err(())
+            }
+            Err(_) => Err(()),
+        }
+    } else {
+        if let Some(csp) = &doc.csp {
+            if !csp.allows_inline_script() {
+                return Err(());
+            }
+        }
+        let text = doc.dom.text_content(node);
+        Ok((text, format!("{}#inline-{inline_index}", doc.url)))
+    }
+}
+
+fn child_note_js_error(doc: &mut FrameDocument, error: JsError) {
+    tracing::warn!(%error, frame = doc.id.raw(), "child frame JavaScript error");
+    match error {
+        JsError::Timeout => {
+            doc.js_timeout_count = doc.js_timeout_count.saturating_add(1);
+            if doc.js_timeout_count >= 3 {
+                doc.js_disabled_for_load = true;
+                doc.js = None;
+            }
+        }
+        JsError::OutOfMemory => {
+            doc.js_disabled_for_load = true;
+            doc.js = None;
+        }
+        _ => {}
+    }
+}
+
+#[derive(Default)]
+struct ChildJsState {
+    navs: Vec<NavRequest>,
+    dirty_root: bool,
+    dirty_frames: Vec<FrameId>,
+    dom_mutated: bool,
+    scrolled: bool,
+}
+
+impl crate::page::PageEngine {
+    fn with_child_host<R>(
+        &mut self,
+        doc: &mut FrameDocument,
+        tree: &mut FrameTree,
+        f: impl FnOnce(&mut dyn JsEngine, &mut JsHost<'_>) -> R,
+    ) -> Option<(R, ChildHostEffects)> {
+        let FrameDocument {
+            id,
+            parent,
+            owner_node,
+            name,
+            url,
+            base_url,
+            origin,
+            title,
+            csp,
+            dom,
+            styles,
+            layout,
+            import_map,
+            adopted_stylesheets,
+            selection,
+            history_state,
+            focused,
+            scroll,
+            children,
+            child_order,
+            js,
+            viewport,
+            current_script,
+            pending_dynamic_scripts,
+            pending_dynamic_images,
+            ..
+        } = doc;
+        let js = js.as_mut()?;
+        let key = match origin {
+            FrameOrigin::Tuple(tuple) => tuple.clone(),
+            FrameOrigin::Opaque => crate::js_host::local_storage_key(url),
+        };
+        let mut denied_storage = FxHashMap::default();
+        let storage_map: &mut FxHashMap<String, String> = if *origin == FrameOrigin::Opaque {
+            &mut denied_storage
+        } else {
+            self.local_storage.entry(key).or_default()
+        };
+        let local_origin = origin.clone();
+        let local_url = url.to_string();
+        let local_name = name.clone();
+        let local_title = title.clone();
+        let local_parent = Some(parent.unwrap_or(FrameId::ROOT));
+        let local_owner = *owner_node;
+        let local_children = &*children;
+        let local_child_order = &*child_order;
+        let root_focused = self.focused;
+        let scale_factor = self.scale_factor;
+        let prefers_dark = self.cfg.prefers_dark;
+        let cancellation = self.cancellation.clone();
+        let net = self.net.clone();
+        let viewport_value = *viewport;
+        let base_url_text = base_url.to_string();
+        let history_state_value = history_state.clone();
+        let current_script_value = *current_script;
+        let mut host = JsHost {
+            dom,
+            net,
+            current_url: url.clone(),
+            nav_requests: Vec::new(),
+            title: None,
+            active: *focused,
+            local_storage: storage_map,
+            import_map,
+            layout,
+            styles,
+            csp: csp.clone(),
+            cancellation,
+            viewport: viewport_value,
+            scale_factor,
+            zoom: 1.0,
+            prefers_dark,
+            scroll: *scroll,
+            scroll_requests: Vec::new(),
+            dynamic_scripts: Vec::new(),
+            dynamic_images: Vec::new(),
+            canvas_commits: Vec::new(),
+            history_length: 1,
+            history_state: history_state_value,
+            adopted_stylesheets,
+            base_url: base_url_text,
+            current_script: current_script_value,
+            selection,
+            frame_id: *id,
+            opaque_origin: *origin == FrameOrigin::Opaque,
+            world: Some(HostWorld {
+                root: Some(RootDocRefs {
+                    dom: &mut self.dom,
+                    layout: &self.layout,
+                    styles: &self.styles,
+                    url: &self.url,
+                    base_url: &self.base_url,
+                    title: &mut self.title,
+                    focused: root_focused,
+                    scroll: self.scroll,
+                }),
+                frames: tree,
+                local_frame: *id,
+                local_parent,
+                local_owner,
+                local_origin,
+                local_url,
+                local_name,
+                local_title,
+                local_children: Some(local_children),
+                local_child_order: Some(local_child_order),
+                messages: Vec::new(),
+                remote_navs: Vec::new(),
+                focus_requests: Vec::new(),
+                dirty_root: false,
+                dirty_frames: Vec::new(),
+            }),
+        };
+        let result = f(js.as_mut(), &mut host);
+        let world = host.world.take();
+        let navs = std::mem::take(&mut host.nav_requests);
+        let scroll_requests = std::mem::take(&mut host.scroll_requests);
+        let dynamic_scripts = std::mem::take(&mut host.dynamic_scripts);
+        let dynamic_images = std::mem::take(&mut host.dynamic_images);
+        let canvas_commits = std::mem::take(&mut host.canvas_commits);
+        let title_update = host.title.take();
+        let active = host.active;
+        drop(host);
+        if let Some(new_title) = title_update {
+            *title = new_title;
+        }
+        if active != *focused {
+            *focused = active;
+        }
+        pending_dynamic_scripts.extend(dynamic_scripts);
+        pending_dynamic_images.extend(dynamic_images);
+        // Apply child window scroll requests against the current layout.
+        let mut scrolled = false;
+        if !scroll_requests.is_empty() {
+            let vp = layout.viewport();
+            let content = layout.content_size();
+            let max_x = (content.width - vp.width).max(0.0);
+            let max_y = (content.height - vp.height).max(0.0);
+            for request in scroll_requests {
+                let old = *scroll;
+                match request {
+                    ScrollRequest::To { x, y } => {
+                        let x = if x.is_finite() { x } else { scroll.x };
+                        let y = if y.is_finite() { y } else { scroll.y };
+                        *scroll = Point::new(x.clamp(0.0, max_x), y.clamp(0.0, max_y));
+                    }
+                    ScrollRequest::By { dx, dy } => {
+                        let x = scroll.x + if dx.is_finite() { dx } else { 0.0 };
+                        let y = scroll.y + if dy.is_finite() { dy } else { 0.0 };
+                        *scroll = Point::new(x.clamp(0.0, max_x), y.clamp(0.0, max_y));
+                    }
+                }
+                if *scroll != old {
+                    scrolled = true;
+                }
+            }
+        }
+        let world_side = world.map(|mut world| {
+            let messages = std::mem::take(&mut world.messages);
+            let remote_navs = std::mem::take(&mut world.remote_navs);
+            let focus_requests = std::mem::take(&mut world.focus_requests);
+            let dirty_root = world.dirty_root;
+            let dirty_frames = std::mem::take(&mut world.dirty_frames);
+            (
+                messages,
+                remote_navs,
+                focus_requests,
+                dirty_root,
+                dirty_frames,
+            )
+        });
+        let mut effects = ChildHostEffects {
+            navs,
+            canvas_commits,
+            dirty_root: false,
+            dirty_frames: Vec::new(),
+            scrolled,
+        };
+        if let Some((messages, remote_navs, focus_requests, dirty_root, dirty_frames)) = world_side
+        {
+            self.pending_frame_messages.extend(messages);
+            self.pending_frame_navs.extend(remote_navs);
+            self.pending_frame_focus.extend(focus_requests);
+            effects.dirty_root = dirty_root;
+            effects.dirty_frames = dirty_frames;
+        }
+        Some((result, effects))
+    }
+
+    fn apply_child_effects(
+        &mut self,
+        doc: &mut FrameDocument,
+        effects: ChildHostEffects,
+        state: &mut ChildJsState,
+    ) {
+        state.navs.extend(effects.navs);
+        if effects.dirty_root {
+            state.dirty_root = true;
+        }
+        if effects.scrolled {
+            state.scrolled = true;
+        }
+        for frame in effects.dirty_frames {
+            if !state.dirty_frames.contains(&frame) {
+                state.dirty_frames.push(frame);
+            }
+        }
+        if !effects.canvas_commits.is_empty() {
+            for (node, width, height, pixels) in effects.canvas_commits {
+                if doc.dom.node(node).is_none() || !child_tag_is(&doc.dom, node, "canvas") {
+                    continue;
+                }
+                if width == 0 || height == 0 {
+                    if let Some((id, _)) = doc.images.remove(&node) {
+                        self.rasterizer.image_cache_mut().remove(id);
+                    }
+                    continue;
+                }
+                let Some(expected) = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|count| count.checked_mul(4))
+                else {
+                    continue;
+                };
+                if pixels.len() != expected
+                    || width > browser_gfx::MAX_IMAGE_DIMENSION
+                    || height > browser_gfx::MAX_IMAGE_DIMENSION
+                    || expected > browser_gfx::MAX_IMAGE_BYTES
+                {
+                    continue;
+                }
+                let id = if let Some((id, _)) = doc.images.get(&node).copied() {
+                    id
+                } else {
+                    let id = ImageId(self.next_image_id.max(1));
+                    self.next_image_id = id.0.wrapping_add(1).max(1);
+                    id
+                };
+                self.rasterizer.insert_image(
+                    id,
+                    browser_gfx::ImageData {
+                        width,
+                        height,
+                        pixels,
+                    },
+                );
+                doc.images
+                    .insert(node, (id, Size::new(width as f32, height as f32)));
+                doc.dom.bump_generation();
+                doc.display_list_valid = false;
+            }
+        }
+    }
+
+    fn child_run_microtasks(
+        &mut self,
+        doc: &mut FrameDocument,
+        tree: &mut FrameTree,
+        state: &mut ChildJsState,
+    ) {
+        if doc.js.is_none() || doc.js_disabled_for_load {
+            return;
+        }
+        let outcome = self.with_child_host(doc, tree, |js, host| js.run_microtasks(host));
+        if let Some((result, effects)) = outcome {
+            self.apply_child_effects(doc, effects, state);
+            if let Err(error) = result {
+                child_note_js_error(doc, error);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn child_eval_script(
+        &mut self,
+        doc: &mut FrameDocument,
+        tree: &mut FrameTree,
+        source: &str,
+        filename: &str,
+        is_module: bool,
+        script_node: Option<NodeId>,
+        state: &mut ChildJsState,
+    ) {
+        if doc.js.is_none() || doc.js_disabled_for_load {
+            return;
+        }
+        doc.current_script = if is_module { None } else { script_node };
+        let outcome = self.with_child_host(doc, tree, |js, host| {
+            if is_module {
+                js.eval_module(source, filename, host)
+            } else {
+                js.eval_script(source, filename, host)
+            }
+        });
+        doc.current_script = None;
+        if let Some((result, effects)) = outcome {
+            self.apply_child_effects(doc, effects, state);
+            if let Err(error) = result {
+                child_note_js_error(doc, error);
+            }
+        }
+    }
+
+    fn child_dispatch_script_event(
+        &mut self,
+        doc: &mut FrameDocument,
+        tree: &mut FrameTree,
+        node: NodeId,
+        event_type: &str,
+        state: &mut ChildJsState,
+    ) {
+        if doc.js.is_none() || doc.js_disabled_for_load {
+            return;
+        }
+        let mut event = browser_js::DomEvent::new(event_type);
+        event.bubbles = false;
+        event.cancelable = false;
+        event.target = node;
+        let outcome =
+            self.with_child_host(doc, tree, |js, host| js.dispatch_event(node, &event, host));
+        if let Some((result, effects)) = outcome {
+            self.apply_child_effects(doc, effects, state);
+            if let Err(error) = result {
+                child_note_js_error(doc, error);
+            }
+        }
+    }
+
+    fn child_drain_dynamic_scripts(
+        &mut self,
+        doc: &mut FrameDocument,
+        tree: &mut FrameTree,
+        token: &CancellationToken,
+        state: &mut ChildJsState,
+    ) {
+        let mut budget = 256u32;
+        loop {
+            if doc.pending_dynamic_scripts.is_empty() {
+                break;
+            }
+            let queued = std::mem::take(&mut doc.pending_dynamic_scripts);
+            for node in queued {
+                if doc.js.is_none() || doc.js_disabled_for_load {
+                    doc.pending_dynamic_scripts.clear();
+                    return;
+                }
+                if token.is_cancelled() {
+                    doc.pending_dynamic_scripts.clear();
+                    return;
+                }
+                if budget == 0 {
+                    doc.pending_dynamic_scripts.clear();
+                    break;
+                }
+                if !doc.handled_scripts.insert(node) {
+                    continue;
+                }
+                budget -= 1;
+                if doc.dom.node(node).is_none()
+                    || !child_tag_is(&doc.dom, node, "script")
+                    || !child_is_connected(&doc.dom, node)
+                {
+                    continue;
+                }
+                let Some(is_module) = child_script_kind(&doc.dom, node) else {
+                    continue;
+                };
+                let source = child_load_script_source(
+                    doc,
+                    &self.net,
+                    &mut self.blocked_count,
+                    token,
+                    node,
+                    node.0 as usize,
+                );
+                match source {
+                    Ok((source, filename)) => {
+                        self.child_eval_script(
+                            doc,
+                            tree,
+                            &source,
+                            &filename,
+                            is_module,
+                            Some(node),
+                            state,
+                        );
+                        self.child_dispatch_script_event(doc, tree, node, "load", state);
+                    }
+                    Err(()) => {
+                        self.child_dispatch_script_event(doc, tree, node, "error", state);
+                    }
+                }
+            }
+        }
+    }
+
+    fn child_drain_script_work(
+        &mut self,
+        doc: &mut FrameDocument,
+        tree: &mut FrameTree,
+        token: &CancellationToken,
+        state: &mut ChildJsState,
+    ) {
+        self.child_drain_dynamic_scripts(doc, tree, token, state);
+        if doc.js.is_some() && !doc.js_disabled_for_load {
+            self.child_run_microtasks(doc, tree, state);
+            self.child_drain_dynamic_scripts(doc, tree, token, state);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn child_execute_initial_script(
+        &mut self,
+        doc: &mut FrameDocument,
+        tree: &mut FrameTree,
+        node: NodeId,
+        token: &CancellationToken,
+        inline_index: usize,
+        is_module: bool,
+        state: &mut ChildJsState,
+    ) {
+        if doc.js.is_none() || doc.js_disabled_for_load || token.is_cancelled() {
+            return;
+        }
+        let Ok((source, filename)) = child_load_script_source(
+            doc,
+            &self.net,
+            &mut self.blocked_count,
+            token,
+            node,
+            inline_index,
+        ) else {
+            return;
+        };
+        let has_src = doc
+            .dom
+            .get_attribute(node, "src")
+            .is_some_and(|src| !src.trim().is_empty());
+        if !has_src && source.trim().is_empty() {
+            return;
+        }
+        self.child_eval_script(doc, tree, &source, &filename, is_module, Some(node), state);
+    }
+
+    fn child_refresh_images(&mut self, doc: &mut FrameDocument, token: Option<&CancellationToken>) {
+        let mut loader = crate::load::DocumentImageLoader {
+            dom: &doc.dom,
+            styles: &doc.styles,
+            base_url: &doc.base_url,
+            csp: doc.csp.as_ref(),
+            doc_url: &doc.url,
+            token,
+            net: &self.net,
+            rasterizer: &mut self.rasterizer,
+            next_image_id: &mut self.next_image_id,
+            blocked_count: &mut self.blocked_count,
+            images: &mut doc.images,
+            url_images: &mut doc.url_images,
+            failed_background_urls: &mut doc.failed_background_urls,
+        };
+        loader.load_images();
+        loader.load_backgrounds();
+    }
+
+    fn child_relayout_after_js(&mut self, doc: &mut FrameDocument) {
+        crate::forms::ensure_form_states(&mut doc.dom);
+        relayout_frame_document(doc, self.rasterizer.text_engine_mut(), &self.cfg);
+        doc.display_list_valid = false;
+    }
+
+    fn run_child_document_js(
+        &mut self,
+        doc: &mut FrameDocument,
+        tree: &mut FrameTree,
+        state: &mut ChildJsState,
+    ) {
+        let token = self.cancellation.clone().unwrap_or_default();
+        // Mark all initial script elements as handled and collect deferred ones.
+        let script_nodes: Vec<NodeId> = doc
+            .dom
+            .descendants(NodeId::ROOT)
+            .into_iter()
+            .filter(|node| child_tag_is(&doc.dom, *node, "script"))
+            .collect();
+        for node in &script_nodes {
+            doc.handled_scripts.insert(*node);
+        }
+        let mut deferred: Vec<(NodeId, bool, usize)> = Vec::new();
+        for (index, node) in script_nodes.into_iter().enumerate() {
+            if doc.js.is_none() || doc.js_disabled_for_load || token.is_cancelled() {
+                break;
+            }
+            let Some(is_module) = child_script_kind(&doc.dom, node) else {
+                continue;
+            };
+            let is_deferred = is_module || doc.dom.has_attribute(node, "defer");
+            if is_deferred {
+                deferred.push((node, is_module, index));
+                continue;
+            }
+            self.child_execute_initial_script(doc, tree, node, &token, index, is_module, state);
+        }
+        self.child_drain_script_work(doc, tree, &token, state);
+        if doc.dom.generation() != doc.generation {
+            state.dom_mutated = true;
+            self.child_relayout_after_js(doc);
+            self.child_refresh_images(doc, Some(&token));
+        }
+        // Document lifecycle: readyState -> interactive -> complete.
+        if doc.js.is_some() && doc.js_enabled && !doc.js_disabled_for_load {
+            let ready = self.with_child_host(doc, tree, |js, host| {
+                js.dispatch_lifecycle(LifecyclePhase::InteractiveReady, host)
+            });
+            if let Some((result, effects)) = ready {
+                self.apply_child_effects(doc, effects, state);
+                if let Err(error) = result {
+                    child_note_js_error(doc, error);
+                }
+            }
+            if !deferred.is_empty() {
+                for (node, is_module, index) in deferred {
+                    if doc.js.is_none() || doc.js_disabled_for_load || token.is_cancelled() {
+                        break;
+                    }
+                    self.child_execute_initial_script(
+                        doc, tree, node, &token, index, is_module, state,
+                    );
+                }
+                self.child_drain_script_work(doc, tree, &token, state);
+                if doc.dom.generation() != doc.generation {
+                    state.dom_mutated = true;
+                    self.child_relayout_after_js(doc);
+                    self.child_refresh_images(doc, Some(&token));
+                }
+            }
+            let interactive = self.with_child_host(doc, tree, |js, host| {
+                js.dispatch_lifecycle(LifecyclePhase::Interactive, host)
+            });
+            if let Some((result, effects)) = interactive {
+                self.apply_child_effects(doc, effects, state);
+                if let Err(error) = result {
+                    child_note_js_error(doc, error);
+                }
+            }
+            self.child_drain_script_work(doc, tree, &token, state);
+            if doc.js.is_some() && !doc.js_disabled_for_load {
+                self.child_run_microtasks(doc, tree, state);
+            }
+            if doc.dom.generation() != doc.generation {
+                state.dom_mutated = true;
+                self.child_relayout_after_js(doc);
+                self.child_refresh_images(doc, Some(&token));
+            }
+            if doc.js.is_some() && !doc.js_disabled_for_load {
+                let complete = self.with_child_host(doc, tree, |js, host| {
+                    js.dispatch_lifecycle(LifecyclePhase::Complete, host)
+                });
+                if let Some((result, effects)) = complete {
+                    self.apply_child_effects(doc, effects, state);
+                    if let Err(error) = result {
+                        child_note_js_error(doc, error);
+                    }
+                }
+                self.child_drain_script_work(doc, tree, &token, state);
+                if doc.js.is_some() && !doc.js_disabled_for_load {
+                    self.child_run_microtasks(doc, tree, state);
+                }
+            }
+        }
+        // Observer callbacks (bounded).
+        for _ in 0..3 {
+            if doc.js.is_none() || doc.js_disabled_for_load {
+                break;
+            }
+            let before = doc.dom.generation();
+            let outcome = self.with_child_host(doc, tree, |js, host| js.run_observers(host));
+            if let Some((result, effects)) = outcome {
+                self.apply_child_effects(doc, effects, state);
+                if let Err(error) = result {
+                    child_note_js_error(doc, error);
+                }
+            }
+            if doc.dom.generation() == before {
+                break;
+            }
+            state.dom_mutated = true;
+            self.child_relayout_after_js(doc);
+        }
+        if doc.dom.generation() != doc.generation {
+            state.dom_mutated = true;
+            self.child_relayout_after_js(doc);
+            self.child_refresh_images(doc, Some(&token));
+        }
+        if doc.dom.generation() != doc.generation {
+            state.dom_mutated = true;
+            self.child_relayout_after_js(doc);
+        }
+    }
+
+    pub(crate) fn init_pending_child_js(&mut self) {
+        if self.child_js_init_guard || self.child_js_init_depth >= 4 {
+            return;
+        }
+        self.child_js_init_guard = true;
+        let mut tree = std::mem::take(&mut self.frames);
+        let ids = tree.document_order();
+        let max_realms = effective_child_js_frames(&self.cfg);
+        let child_heap = self
+            .cfg
+            .frame_js_max_heap_bytes
+            .clamp(4 * 1024 * 1024, 8 * 1024 * 1024);
+        let mut pending_navs: Vec<(FrameId, Url, Vec<NavRequest>)> = Vec::new();
+        let mut dirty_root = false;
+        let mut dirty_frames: Vec<FrameId> = Vec::new();
+        let mut any_child_mutated = false;
+        for id in ids {
+            let ready = tree.get(id).is_some_and(|doc| {
+                doc.load == FrameLoadState::Loaded
+                    && doc.js_enabled
+                    && !doc.js_initialized
+                    && !doc.js_disabled_for_load
+                    && doc.js.is_none()
+            });
+            if !ready {
+                continue;
+            }
+            let active_realms = tree.iter().filter(|doc| doc.js.is_some()).count();
+            if active_realms >= max_realms {
+                if let Some(doc) = tree.get_mut(id) {
+                    doc.js_initialized = true;
+                    doc.js_enabled = false;
+                }
+                continue;
+            }
+            let Some(mut doc) = tree.frames.remove(&id) else {
+                continue;
+            };
+            doc.js_initialized = true;
+            let limits = JsLimits {
+                max_heap_bytes: child_heap,
+                max_execution_ms: self.cfg.config.javascript.max_execution_ms,
+                max_call_stack_depth: 256,
+            };
+            match browser_js::create_engine(limits) {
+                Ok(engine) => {
+                    doc.js = Some(engine);
+                    doc.timer_origin = Some(unix_now_ms());
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "failed to create child JavaScript realm; static frame");
+                    doc.js_disabled_for_load = true;
+                    doc.js_enabled = false;
+                    tree.frames.insert(id, doc);
+                    continue;
+                }
+            }
+            let mut state = ChildJsState::default();
+            let source_url = doc.url.clone();
+            self.run_child_document_js(&mut doc, &mut tree, &mut state);
+            if state.dirty_root {
+                dirty_root = true;
+            }
+            if state.scrolled {
+                any_child_mutated = true;
+            }
+            for frame in state.dirty_frames {
+                if !dirty_frames.contains(&frame) {
+                    dirty_frames.push(frame);
+                }
+            }
+            if state.dom_mutated || state.scrolled {
+                any_child_mutated = true;
+            }
+            if doc.dom.generation() != doc.generation {
+                any_child_mutated = true;
+                self.child_relayout_after_js(&mut doc);
+            }
+            if !state.navs.is_empty() {
+                pending_navs.push((id, source_url, state.navs));
+            }
+            tree.frames.insert(id, doc);
+        }
+        self.frames = tree;
+        self.child_js_init_guard = false;
+        // Adjust the root JS heap reservation when any child realm is active.
+        self.update_root_js_budget();
+        for frame in dirty_frames {
+            if frame != FrameId::ROOT && self.frames.get(frame).is_some() {
+                self.relayout_child_frame(frame);
+                any_child_mutated = true;
+            }
+        }
+        if dirty_root {
+            self.display_list_valid = false;
+            self.invalidate_frame_composition();
+            any_child_mutated = true;
+        }
+        if any_child_mutated {
+            self.dom.bump_generation();
+            self.display_list_valid = false;
+            self.invalidate_frame_composition();
+        }
+        self.process_pending_frame_focus();
+        if !pending_navs.is_empty() {
+            self.child_js_init_depth = self.child_js_init_depth.saturating_add(1);
+            let mut produced = self.process_child_js_navs(pending_navs);
+            self.child_js_init_depth = self.child_js_init_depth.saturating_sub(1);
+            self.pending_events.append(&mut produced);
+        }
+    }
+
+    pub(crate) fn update_root_js_budget(&mut self) {
+        let active_child_realms = self.frames.iter().filter(|doc| doc.js.is_some()).count();
+        let root_total = crate::config::mib(self.cfg.config.javascript.max_heap_mb);
+        let pool = effective_child_js_pool(&self.cfg);
+        let limit = if active_child_realms > 0 && root_total > pool {
+            root_total - pool
+        } else {
+            root_total
+        };
+        if let Some(js) = self.js.as_mut() {
+            js.set_max_heap_bytes(limit);
+        }
+    }
+
+    pub(crate) fn process_child_js_navs(
+        &mut self,
+        requests: Vec<(FrameId, Url, Vec<NavRequest>)>,
+    ) -> Vec<EngineToUi> {
+        let mut events = Vec::new();
+        for (frame_id, source_url, navs) in requests {
+            for request in navs {
+                match request {
+                    NavRequest::Navigate(url) | NavRequest::Replace(url) => {
+                        if frame_id == FrameId::ROOT {
+                            let mut produced = self.navigate_internal(
+                                url,
+                                Some(source_url.clone()),
+                                false,
+                                None,
+                                LoadMode::Normal,
+                            );
+                            events.append(&mut produced);
+                        } else if self.frames.get(frame_id).is_some() {
+                            let mut produced = self.navigate_child_frame_events(
+                                frame_id,
+                                url,
+                                None,
+                                source_url.clone(),
+                                None,
+                            );
+                            events.append(&mut produced);
+                        }
+                    }
+                    NavRequest::Reload => {
+                        if frame_id != FrameId::ROOT {
+                            if let Some(doc) = self.frames.get(frame_id) {
+                                let url = doc.url.clone();
+                                let mut produced = self.navigate_child_frame_events(
+                                    frame_id,
+                                    url,
+                                    None,
+                                    source_url.clone(),
+                                    None,
+                                );
+                                events.append(&mut produced);
+                            }
+                        }
+                    }
+                    NavRequest::PushState(url, state) | NavRequest::ReplaceState(url, state) => {
+                        if let Some(doc) = self.frames.get_mut(frame_id) {
+                            if crate::load::same_origin(&doc.url, &url) {
+                                doc.url = url.clone();
+                                if !doc.has_base_element {
+                                    doc.base_url = url;
+                                }
+                                doc.history_state = state;
+                            }
+                        }
+                    }
+                    NavRequest::Back | NavRequest::Forward => {}
+                    NavRequest::OpenTab(url) => {
+                        events.push(EngineToUi::OpenNewTab {
+                            url,
+                            background: false,
+                        });
+                    }
+                    NavRequest::FormSubmit { form, submitter } => {
+                        if frame_id != FrameId::ROOT {
+                            let mut produced = self.form_submit_in_frame(
+                                frame_id,
+                                form,
+                                submitter,
+                                self.user_activated,
+                            );
+                            events.append(&mut produced);
+                        }
+                    }
+                }
+            }
+        }
+        self.sync_current_history_frames();
+        events
+    }
+
+    pub(crate) fn process_pending_frame_focus(&mut self) {
+        if self.pending_frame_focus.is_empty() {
+            return;
+        }
+        let requests = std::mem::take(&mut self.pending_frame_focus);
+        let mut changed = false;
+        for (frame, node) in requests {
+            if (frame == FrameId::ROOT || self.frames.get(frame).is_some())
+                && self.set_focus_in_frame(frame, node)
+            {
+                changed = true;
+            }
+        }
+        if changed {
+            self.invalidate_frame_composition();
+        }
+    }
+
+    pub(crate) fn process_pending_frame_navs(&mut self) -> Vec<EngineToUi> {
+        let navs = std::mem::take(&mut self.pending_frame_navs);
+        let mut events = Vec::new();
+        for nav in navs {
+            if nav.frame == FrameId::ROOT {
+                let allowed = self.sandbox_allows_target_navigation(
+                    nav.source,
+                    TargetAction::Frame(FrameId::ROOT),
+                    "_top",
+                    self.user_activated,
+                );
+                if !allowed {
+                    continue;
+                }
+                let source_url = self.source_frame_url(nav.source);
+                let mut produced = if nav.replace {
+                    self.navigate_internal(
+                        nav.url,
+                        Some(source_url),
+                        false,
+                        None,
+                        LoadMode::Replace,
+                    )
+                } else {
+                    self.navigate(nav.url, Some(source_url))
+                };
+                events.append(&mut produced);
+            } else {
+                let allowed = self.sandbox_allows_target_navigation(
+                    nav.source,
+                    TargetAction::Frame(nav.frame),
+                    "",
+                    self.user_activated,
+                );
+                if !allowed || self.frames.get(nav.frame).is_none() {
+                    continue;
+                }
+                let source_url = self.source_frame_url(nav.source);
+                let mut produced =
+                    self.navigate_child_frame_events(nav.frame, nav.url, None, source_url, None);
+                events.append(&mut produced);
+            }
+        }
+        events
+    }
+
+    fn dispatch_child_message(
+        &mut self,
+        target: FrameId,
+        msg: &crate::js_host::PendingFrameMessage,
+        events: &mut Vec<EngineToUi>,
+    ) {
+        let mut tree = std::mem::take(&mut self.frames);
+        let Some(mut doc) = tree.frames.remove(&target) else {
+            self.frames = tree;
+            return;
+        };
+        if doc.js.is_none() || doc.js_disabled_for_load || doc.load != FrameLoadState::Loaded {
+            tree.frames.insert(target, doc);
+            self.frames = tree;
+            return;
+        }
+        let title_before = self.title.clone();
+        let mut state = ChildJsState::default();
+        let outcome = self.with_child_host(&mut doc, &mut tree, |js, host| {
+            js.dispatch_message(&msg.data_json, &msg.origin, msg.from.raw(), host)
+        });
+        if let Some((result, effects)) = outcome {
+            self.apply_child_effects(&mut doc, effects, &mut state);
+            if let Err(error) = result {
+                child_note_js_error(&mut doc, error);
+            }
+        }
+        let token = self.cancellation.clone().unwrap_or_default();
+        self.child_drain_script_work(&mut doc, &mut tree, &token, &mut state);
+        self.child_run_microtasks(&mut doc, &mut tree, &mut state);
+        let mut mutated = false;
+        if doc.dom.generation() != doc.generation {
+            mutated = true;
+            self.child_relayout_after_js(&mut doc);
+            self.child_refresh_images(&mut doc, Some(&token));
+        }
+        let source_url = doc.url.clone();
+        let navs = std::mem::take(&mut state.navs);
+        let dirty_root = state.dirty_root;
+        let dirty_frames = std::mem::take(&mut state.dirty_frames);
+        let dropped = doc.js.is_none() || doc.js_disabled_for_load;
+        if state.scrolled || !dirty_frames.is_empty() || dirty_root {
+            mutated = true;
+        }
+        tree.frames.insert(target, doc);
+        self.frames = tree;
+        if dropped {
+            self.update_root_js_budget();
+        }
+        for frame in dirty_frames {
+            if frame != FrameId::ROOT && self.frames.get(frame).is_some() {
+                self.relayout_child_frame(frame);
+            }
+        }
+        if mutated {
+            self.dom.bump_generation();
+            self.display_list_valid = false;
+            self.invalidate_frame_composition();
+        }
+        if !navs.is_empty() {
+            let mut produced = self.process_child_js_navs(vec![(target, source_url, navs)]);
+            events.append(&mut produced);
+        }
+        if self.title != title_before {
+            events.push(EngineToUi::TitleChanged {
+                tab_id: self.tab_id,
+                title: self.title.clone(),
+            });
+            if let Some(entry) = self.history.get_mut(self.history_index) {
+                entry.title = self.title.clone();
+            }
+        }
+    }
+
+    pub(crate) fn deliver_pending_frame_messages(&mut self) -> Vec<EngineToUi> {
+        let mut events = Vec::new();
+        let mut rounds = 0u32;
+        while !self.pending_frame_messages.is_empty() && rounds < 64 {
+            rounds += 1;
+            let batch = std::mem::take(&mut self.pending_frame_messages);
+            for msg in batch {
+                if msg.target == FrameId::ROOT {
+                    if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
+                        continue;
+                    }
+                    let from = msg.from.raw();
+                    let data_json = msg.data_json.clone();
+                    let origin = msg.origin.clone();
+                    let outcome = self.with_js_host(|js, host| {
+                        js.dispatch_message(&data_json, &origin, from, host)
+                    });
+                    if let Some(Err(error)) = outcome {
+                        self.note_js_error(error);
+                    }
+                    let navs = std::mem::take(&mut self.pending_js_nav);
+                    if !navs.is_empty() {
+                        let mut produced = self.process_nav_requests(navs);
+                        events.append(&mut produced);
+                    }
+                } else if self.frames.get(msg.target).is_some() {
+                    self.dispatch_child_message(msg.target, &msg, &mut events);
+                }
+            }
+        }
+        events
+    }
+
+    pub(crate) fn dispatch_child_js_event(
+        &mut self,
+        frame: FrameId,
+        target: NodeId,
+        event: &browser_js::DomEvent,
+    ) -> (bool, Vec<EngineToUi>) {
+        let mut events = Vec::new();
+        let mut prevented = false;
+        if frame == FrameId::ROOT {
+            return self.dispatch_js_event(target, event);
+        }
+        let title_before = self.title.clone();
+        let mut tree = std::mem::take(&mut self.frames);
+        let Some(mut doc) = tree.frames.remove(&frame) else {
+            self.frames = tree;
+            return (false, events);
+        };
+        let mut state = ChildJsState::default();
+        let mut mutated = false;
+        if doc.js.is_some() && !doc.js_disabled_for_load && doc.load == FrameLoadState::Loaded {
+            let outcome = self.with_child_host(&mut doc, &mut tree, |js, host| {
+                js.dispatch_event(target, event, host)
+            });
+            if let Some((result, effects)) = outcome {
+                self.apply_child_effects(&mut doc, effects, &mut state);
+                match result {
+                    Ok(value) => prevented = value,
+                    Err(error) => child_note_js_error(&mut doc, error),
+                }
+            }
+            let token = self.cancellation.clone().unwrap_or_default();
+            self.child_drain_script_work(&mut doc, &mut tree, &token, &mut state);
+            self.child_run_microtasks(&mut doc, &mut tree, &mut state);
+            if doc.dom.generation() != doc.generation {
+                mutated = true;
+                self.child_relayout_after_js(&mut doc);
+                self.child_refresh_images(&mut doc, Some(&token));
+            }
+        }
+        let source_url = doc.url.clone();
+        let navs = std::mem::take(&mut state.navs);
+        let dirty_root = state.dirty_root;
+        let dirty_frames = std::mem::take(&mut state.dirty_frames);
+        let dropped = doc.js.is_none() || doc.js_disabled_for_load;
+        if state.scrolled {
+            mutated = true;
+        }
+        tree.frames.insert(frame, doc);
+        self.frames = tree;
+        if dropped {
+            self.update_root_js_budget();
+        }
+        for frame_id in dirty_frames {
+            if frame_id != FrameId::ROOT && self.frames.get(frame_id).is_some() {
+                self.relayout_child_frame(frame_id);
+                mutated = true;
+            }
+        }
+        if dirty_root {
+            self.display_list_valid = false;
+            self.invalidate_frame_composition();
+            mutated = true;
+        }
+        if mutated {
+            self.display_list_valid = false;
+            self.invalidate_frame_composition();
+        }
+        if !navs.is_empty() {
+            let mut produced = self.process_child_js_navs(vec![(frame, source_url, navs)]);
+            events.append(&mut produced);
+        }
+        let mut frame_navs = self.process_pending_frame_navs();
+        events.append(&mut frame_navs);
+        let mut messages = self.deliver_pending_frame_messages();
+        events.append(&mut messages);
+        self.process_pending_frame_focus();
+        if self.title != title_before {
+            events.push(EngineToUi::TitleChanged {
+                tab_id: self.tab_id,
+                title: self.title.clone(),
+            });
+            if let Some(entry) = self.history.get_mut(self.history_index) {
+                entry.title = self.title.clone();
+            }
+        }
+        (prevented, events)
+    }
+
+    pub(crate) fn run_child_js_tick(&mut self, now_ms: u64) -> Vec<EngineToUi> {
+        let mut events = Vec::new();
+        if self.frames.is_empty() {
+            return events;
+        }
+        let title_before = self.title.clone();
+        let mut tree = std::mem::take(&mut self.frames);
+        let ids = tree.document_order();
+        let mut pending_navs: Vec<(FrameId, Url, Vec<NavRequest>)> = Vec::new();
+        let mut dirty_root = false;
+        let mut dirty_frames: Vec<FrameId> = Vec::new();
+        let mut any_mutated = false;
+        let mut realm_dropped = false;
+        let tick_start = Instant::now();
+        for id in ids {
+            let active = tree.get(id).is_some_and(|doc| {
+                doc.load == FrameLoadState::Loaded && doc.js.is_some() && !doc.js_disabled_for_load
+            });
+            if !active {
+                continue;
+            }
+            if tick_start.elapsed() >= Duration::from_millis(16) {
+                break;
+            }
+            let Some(mut doc) = tree.frames.remove(&id) else {
+                continue;
+            };
+            let mut state = ChildJsState::default();
+            let origin = match doc.timer_origin {
+                Some(origin) if now_ms >= origin => origin,
+                _ => {
+                    doc.timer_origin = Some(now_ms);
+                    now_ms
+                }
+            };
+            let relative = now_ms.saturating_sub(origin);
+            self.child_run_microtasks(&mut doc, &mut tree, &mut state);
+            if doc.js.is_some() && !doc.js_disabled_for_load {
+                let outcome = self.with_child_host(&mut doc, &mut tree, |js, host| {
+                    js.run_due_timers(relative, host)
+                });
+                if let Some((result, effects)) = outcome {
+                    self.apply_child_effects(&mut doc, effects, &mut state);
+                    if let Err(error) = result {
+                        child_note_js_error(&mut doc, error);
+                    }
+                }
+            }
+            if doc.js.is_some() && !doc.js_disabled_for_load {
+                let token = self.cancellation.clone().unwrap_or_default();
+                self.child_drain_dynamic_scripts(&mut doc, &mut tree, &token, &mut state);
+                self.child_run_microtasks(&mut doc, &mut tree, &mut state);
+                self.child_drain_dynamic_scripts(&mut doc, &mut tree, &token, &mut state);
+                if doc.dom.generation() != doc.generation {
+                    any_mutated = true;
+                    self.child_relayout_after_js(&mut doc);
+                    self.child_refresh_images(&mut doc, Some(&token));
+                }
+                // Observer callbacks.
+                let before = doc.dom.generation();
+                let outcome =
+                    self.with_child_host(&mut doc, &mut tree, |js, host| js.run_observers(host));
+                if let Some((result, effects)) = outcome {
+                    self.apply_child_effects(&mut doc, effects, &mut state);
+                    if let Err(error) = result {
+                        child_note_js_error(&mut doc, error);
+                    }
+                }
+                if doc.dom.generation() != before {
+                    any_mutated = true;
+                    self.child_relayout_after_js(&mut doc);
+                }
+            }
+            if doc.js.is_none() || doc.js_disabled_for_load {
+                realm_dropped = true;
+            }
+            let source_url = doc.url.clone();
+            if state.dirty_root {
+                dirty_root = true;
+            }
+            if state.scrolled {
+                any_mutated = true;
+            }
+            for frame in state.dirty_frames {
+                if !dirty_frames.contains(&frame) {
+                    dirty_frames.push(frame);
+                }
+            }
+            if !state.navs.is_empty() {
+                pending_navs.push((id, source_url, state.navs));
+            }
+            tree.frames.insert(id, doc);
+        }
+        self.frames = tree;
+        if realm_dropped {
+            self.update_root_js_budget();
+        }
+        for frame in dirty_frames {
+            if frame != FrameId::ROOT && self.frames.get(frame).is_some() {
+                self.relayout_child_frame(frame);
+                any_mutated = true;
+            }
+        }
+        if dirty_root {
+            self.display_list_valid = false;
+            self.invalidate_frame_composition();
+            any_mutated = true;
+        }
+        if !pending_navs.is_empty() {
+            let mut produced = self.process_child_js_navs(pending_navs);
+            events.append(&mut produced);
+        }
+        self.process_pending_frame_focus();
+        let mut remote_nav_events = self.process_pending_frame_navs();
+        events.append(&mut remote_nav_events);
+        let mut message_events = self.deliver_pending_frame_messages();
+        events.append(&mut message_events);
+        if any_mutated {
+            // Ensure the root's tick detects the change even when only a child
+            // document was mutated by its script.
+            self.dom.bump_generation();
+            self.display_list_valid = false;
+            self.invalidate_frame_composition();
+        }
+        if self.title != title_before {
+            events.push(EngineToUi::TitleChanged {
+                tab_id: self.tab_id,
+                title: self.title.clone(),
+            });
+            if let Some(entry) = self.history.get_mut(self.history_index) {
+                entry.title = self.title.clone();
+            }
+        }
+        events
     }
 }

@@ -208,6 +208,8 @@ pub struct JavascriptConfig {
     pub max_heap_mb: u64,
     /// Per-script execution watchdog in milliseconds.
     pub max_execution_ms: u64,
+    /// Per-child-frame isolate heap limit in MiB (clamped to 4..=8).
+    pub frame_max_heap_mb: u64,
 }
 
 impl Default for JavascriptConfig {
@@ -216,6 +218,7 @@ impl Default for JavascriptConfig {
             mode: JsMode::Allowlist,
             max_heap_mb: 32,
             max_execution_ms: 100,
+            frame_max_heap_mb: 4,
         }
     }
 }
@@ -301,6 +304,7 @@ impl Config {
         self.blocker.auto_update_days = self.blocker.auto_update_days.clamp(1, 365);
         self.javascript.max_heap_mb = self.javascript.max_heap_mb.clamp(1, 4_096);
         self.javascript.max_execution_ms = self.javascript.max_execution_ms.clamp(1, 60_000);
+        self.javascript.frame_max_heap_mb = self.javascript.frame_max_heap_mb.clamp(4, 8);
         if self.general.search_engine_url.trim().is_empty() {
             self.general.search_engine_url = DEFAULT_SEARCH_ENGINE_URL.to_string();
         }

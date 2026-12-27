@@ -106,6 +106,21 @@ pub trait JsEngine {
 
     /// Requests a garbage collection cycle.
     fn trigger_gc(&mut self);
+
+    /// Adjusts the runtime heap limit after creation (used by the tab-level
+    /// root/child frame JS budget). No-op for engines that cannot resize.
+    fn set_max_heap_bytes(&mut self, _bytes: usize) {}
+
+    /// Dispatches a cross-frame `message` event on `window`.
+    fn dispatch_message(
+        &mut self,
+        _data_json: &str,
+        _origin: &str,
+        _source_frame: u32,
+        _host: &mut dyn DomHostBridge,
+    ) -> Result<(), JsError> {
+        Ok(())
+    }
 }
 
 /// Default engine used when JavaScript is disabled (Stage 0 / no-JS builds).

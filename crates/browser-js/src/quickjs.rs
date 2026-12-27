@@ -34,6 +34,29 @@ thread_local! {
     static ACTIVE_HOST: Cell<Option<ErasedHost>> = const { Cell::new(None) };
     static ACTIVE_DEADLINE: RefCell<Option<Rc<Cell<Option<Instant>>>>> =
         const { RefCell::new(None) };
+    static ACTIVE_LAST_CHECK: RefCell<Option<Instant>> = const { RefCell::new(None) };
+}
+
+/// Scheduling stalls longer than this are treated as OS preemption rather
+/// than script execution time, so a loaded machine does not falsely trip the
+/// watchdog while an infinite loop still reaches the deadline.
+const WATCHDOG_PREEMPTION_GRACE: Duration = Duration::from_millis(1);
+
+fn account_watchdog_gap(deadline: &Rc<Cell<Option<Instant>>>) {
+    let Some(end) = deadline.get() else {
+        return;
+    };
+    let now = Instant::now();
+    ACTIVE_LAST_CHECK.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(last) = *slot {
+            let gap = now.saturating_duration_since(last);
+            if gap > WATCHDOG_PREEMPTION_GRACE {
+                deadline.set(Some(end + (gap - WATCHDOG_PREEMPTION_GRACE)));
+            }
+        }
+        *slot = Some(now);
+    });
 }
 
 /// Installs the borrowed host for the duration of one engine operation so
@@ -81,15 +104,17 @@ fn with_host<R>(f: impl FnOnce(&mut dyn DomHostBridge) -> R) -> Option<R> {
 /// spent in the host so slow network requests do not count as a JS infinite
 /// loop.
 fn pause_watchdog_for_host_call(elapsed: Duration) {
-    if elapsed.is_zero() {
-        return;
-    }
-    ACTIVE_DEADLINE.with(|slot| {
-        if let Some(deadline) = slot.borrow().as_ref() {
-            if let Some(end) = deadline.get() {
-                deadline.set(Some(end + elapsed));
+    if !elapsed.is_zero() {
+        ACTIVE_DEADLINE.with(|slot| {
+            if let Some(deadline) = slot.borrow().as_ref() {
+                if let Some(end) = deadline.get() {
+                    deadline.set(Some(end + elapsed));
+                }
             }
-        }
+        });
+    }
+    ACTIVE_LAST_CHECK.with(|slot| {
+        *slot.borrow_mut() = Some(Instant::now());
     });
 }
 
@@ -182,6 +207,7 @@ impl QuickJsEngine {
             let handler_deadline = deadline.clone();
             let handler_interrupted = interrupted.clone();
             runtime.set_interrupt_handler(Some(Box::new(move || {
+                account_watchdog_gap(&handler_deadline);
                 if let Some(end) = handler_deadline.get() {
                     if Instant::now() >= end {
                         handler_interrupted.set(true);
@@ -305,6 +331,9 @@ impl QuickJsEngine {
         ACTIVE_DEADLINE.with(|slot| {
             *slot.borrow_mut() = Some(self.deadline.clone());
         });
+        ACTIVE_LAST_CHECK.with(|slot| {
+            *slot.borrow_mut() = Some(Instant::now());
+        });
         ExecutionGuard {
             deadline: self.deadline.clone(),
         }
@@ -349,6 +378,9 @@ impl Drop for ExecutionGuard {
     fn drop(&mut self) {
         self.deadline.set(None);
         ACTIVE_DEADLINE.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        ACTIVE_LAST_CHECK.with(|slot| {
             *slot.borrow_mut() = None;
         });
     }
@@ -789,6 +821,36 @@ impl JsEngine for QuickJsEngine {
     fn trigger_gc(&mut self) {
         self.runtime.run_gc();
     }
+
+    fn set_max_heap_bytes(&mut self, bytes: usize) {
+        let bytes = bytes.max(1);
+        if self.limits.max_heap_bytes == bytes {
+            return;
+        }
+        self.limits.max_heap_bytes = bytes;
+        self.runtime.set_memory_limit(bytes);
+    }
+
+    fn dispatch_message(
+        &mut self,
+        data_json: &str,
+        origin: &str,
+        source_frame: u32,
+        host: &mut dyn DomHostBridge,
+    ) -> Result<(), JsError> {
+        let _scope = HostScope::new(host);
+        let _guard = self.begin_execution_with_extra(script_extra_budget(data_json.len()));
+        let result = self.context.with(|ctx| {
+            let globals = ctx.globals();
+            let Ok(func) = globals.get::<_, Function>("__browser_dispatch_message") else {
+                return Ok(());
+            };
+            func.call::<_, ()>((data_json.to_string(), origin.to_string(), source_frame))
+                .map_err(|err| map_eval_error(&ctx, err, self.interrupted.get()))
+        });
+        self.deadline.set(None);
+        result
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1013,6 +1075,14 @@ fn register_native<'js>(
         host_or(0, |h| h.document_node().0 as i32)
     })?;
     native.set("documentNode", f)?;
+
+    let f = Function::new(
+        ctx.clone(),
+        |frame: u32, op: String, args: String| -> String {
+            host_or("null".to_string(), |h| h.frame_op(frame, &op, &args))
+        },
+    )?;
+    native.set("frameOp", f)?;
 
     let f = Function::new(ctx.clone(), || -> i32 {
         host_or(-1, |h| id_or_none(h.active_element()))

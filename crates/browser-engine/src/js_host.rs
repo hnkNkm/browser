@@ -2,7 +2,7 @@
 //! network client, CSP and per-origin in-memory `localStorage`.
 
 use browser_common::url::origin_of;
-use browser_common::{Color, EdgeSizes, NodeId, Point, Rect, ResourceType, Size, Url};
+use browser_common::{Color, EdgeSizes, FrameId, NodeId, Point, Rect, ResourceType, Size, Url};
 use browser_css::{
     AlignContent, AlignItems, AlignSelf, BackgroundRepeat, BackgroundSize, BorderCollapse,
     BorderStyle, BoxSizing, Clear, ComputedStyle, ContainerType, Content, ContentItem, Cursor,
@@ -21,6 +21,8 @@ use browser_net::{
 };
 use rustc_hash::FxHashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::frames::{FrameDocument, FrameOrigin, FrameTree};
 
 /// Navigation or history mutation requested by JavaScript, applied by the
 /// engine after the script/event dispatch returns.
@@ -241,6 +243,372 @@ pub(crate) struct JsHost<'a> {
     pub current_script: Option<NodeId>,
     /// Current page text selection shared with the engine.
     pub selection: &'a mut Option<TextSelection>,
+    /// Frame id of the document this host is bound to (`ROOT` for the root).
+    pub frame_id: FrameId,
+    /// Whether this document has an opaque origin (sandbox without
+    /// `allow-same-origin`).
+    pub opaque_origin: bool,
+    /// Cross-frame access to the root document and sibling/child frames.
+    pub world: Option<HostWorld<'a>>,
+}
+
+/// Mutable access to the root document from a child-frame JS host.
+pub(crate) struct RootDocRefs<'a> {
+    pub dom: &'a mut DomTree,
+    pub layout: &'a LayoutTree,
+    pub styles: &'a StyleTree,
+    pub url: &'a Url,
+    pub base_url: &'a Url,
+    pub title: &'a mut String,
+    pub focused: Option<NodeId>,
+    pub scroll: Point,
+}
+
+/// Frame-scoped operation queued by `window.postMessage`.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingFrameMessage {
+    pub from: FrameId,
+    pub target: FrameId,
+    pub data_json: String,
+    pub origin: String,
+}
+
+/// Cross-frame navigation requested through a remote `location` or frame op.
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteFrameNav {
+    pub frame: FrameId,
+    pub url: Url,
+    pub replace: bool,
+    pub source: FrameId,
+}
+
+/// Access to all documents in the tab for the bootstrap's WindowProxy and
+/// same-origin cross-frame DOM proxies.
+pub(crate) struct HostWorld<'a> {
+    pub root: Option<RootDocRefs<'a>>,
+    pub frames: &'a mut FrameTree,
+    pub local_frame: FrameId,
+    pub local_parent: Option<FrameId>,
+    pub local_owner: Option<NodeId>,
+    pub local_origin: FrameOrigin,
+    pub local_url: String,
+    pub local_name: String,
+    pub local_title: String,
+    pub local_children: Option<&'a FxHashMap<NodeId, FrameId>>,
+    pub local_child_order: Option<&'a [FrameId]>,
+    pub messages: Vec<PendingFrameMessage>,
+    pub remote_navs: Vec<RemoteFrameNav>,
+    pub focus_requests: Vec<(FrameId, Option<NodeId>)>,
+    pub dirty_root: bool,
+    pub dirty_frames: Vec<FrameId>,
+}
+
+struct DocParts<'b> {
+    dom: &'b mut DomTree,
+    layout: &'b LayoutTree,
+    styles: &'b StyleTree,
+    title: &'b mut String,
+    focused: Option<NodeId>,
+    scroll: Point,
+}
+
+fn frame_origin_string(origin: &FrameOrigin) -> String {
+    match origin {
+        FrameOrigin::Tuple(value) => value.clone(),
+        FrameOrigin::Opaque => "null".to_string(),
+    }
+}
+
+fn dom_set_text_content(dom: &mut DomTree, node: NodeId, text: &str) -> bool {
+    let Some(kind) = dom.node(node).map(|n| match &n.data {
+        NodeData::Text(_) => 0u8,
+        NodeData::Comment(_) => 1,
+        NodeData::Document { .. }
+        | NodeData::Element(_)
+        | NodeData::DocumentFragment
+        | NodeData::ShadowRoot(_) => 2,
+        _ => 3,
+    }) else {
+        return false;
+    };
+    match kind {
+        0 | 1 => {
+            if let Some(n) = dom.node_mut(node) {
+                match &mut n.data {
+                    NodeData::Text(value) | NodeData::Comment(value) => *value = text.to_string(),
+                    _ => {}
+                }
+            }
+            dom.bump_generation();
+            true
+        }
+        2 => {
+            for child in dom.child_ids(node) {
+                dom.remove_child(node, child);
+            }
+            if !text.is_empty() {
+                let owner = dom.owner_document_of(node).unwrap_or(NodeId::ROOT);
+                let text_node = dom.create_text_owned(owner, text);
+                dom.append_child(node, text_node);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn dom_set_style(dom: &mut DomTree, node: NodeId, prop: &str, value: &str) -> bool {
+    if !dom.is_element(node) {
+        return false;
+    }
+    let prop = prop.trim();
+    if prop.is_empty() {
+        return false;
+    }
+    let value = value.trim();
+    let existing = dom.get_attribute(node, "style").unwrap_or("").to_string();
+    let mut declarations = style_declarations(&existing);
+    let matches = |name: &str| {
+        if prop.starts_with("--") {
+            name == prop
+        } else {
+            name.eq_ignore_ascii_case(prop)
+        }
+    };
+    if let Some(slot) = declarations.iter_mut().find(|(name, _)| matches(name)) {
+        if value.is_empty() {
+            declarations.retain(|(name, _)| !matches(name));
+        } else {
+            slot.1 = value.to_string();
+        }
+    } else if !value.is_empty() {
+        declarations.push((prop.to_string(), value.to_string()));
+    }
+    if declarations.is_empty() {
+        dom.remove_attribute(node, "style");
+    } else {
+        let joined = declarations
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        dom.set_attribute(node, "style", &joined);
+    }
+    true
+}
+
+impl<'a> HostWorld<'a> {
+    fn mark_dirty(&mut self, frame: FrameId) {
+        if frame == FrameId::ROOT {
+            self.dirty_root = true;
+        } else {
+            if let Some(doc) = self.frames.get_mut(frame) {
+                doc.display_list_valid = false;
+            }
+            if !self.dirty_frames.contains(&frame) {
+                self.dirty_frames.push(frame);
+            }
+        }
+    }
+
+    fn root_origin(&self) -> FrameOrigin {
+        if self.local_frame == FrameId::ROOT {
+            self.local_origin.clone()
+        } else {
+            self.root
+                .as_ref()
+                .map(|root| FrameOrigin::from_url(root.url))
+                .unwrap_or(FrameOrigin::Opaque)
+        }
+    }
+
+    fn frame_origin(&self, frame: FrameId) -> Option<FrameOrigin> {
+        if frame == self.local_frame {
+            return Some(self.local_origin.clone());
+        }
+        if frame == FrameId::ROOT {
+            return Some(self.root_origin());
+        }
+        self.frames.get(frame).map(|doc| doc.origin.clone())
+    }
+
+    fn frame_parent(&self, frame: FrameId) -> i32 {
+        if frame == self.local_frame {
+            return self.local_parent.map_or(-1, |parent| parent.raw() as i32);
+        }
+        if frame == FrameId::ROOT {
+            return -1;
+        }
+        self.frames
+            .get(frame)
+            .map(|doc| doc.parent.unwrap_or(FrameId::ROOT).raw() as i32)
+            .unwrap_or(-1)
+    }
+
+    fn frame_children(&self, frame: FrameId) -> Vec<FrameId> {
+        if frame == self.local_frame {
+            if let Some(order) = self.local_child_order {
+                return order.to_vec();
+            }
+            if frame == FrameId::ROOT {
+                return self.frames.root_children().to_vec();
+            }
+            return self
+                .frames
+                .get(frame)
+                .map(|doc| doc.child_order.clone())
+                .unwrap_or_default();
+        }
+        if frame == FrameId::ROOT {
+            return self.frames.root_children().to_vec();
+        }
+        self.frames
+            .get(frame)
+            .map(|doc| doc.child_order.clone())
+            .unwrap_or_default()
+    }
+
+    fn frame_name(&self, frame: FrameId) -> String {
+        if frame == self.local_frame {
+            return self.local_name.clone();
+        }
+        if frame == FrameId::ROOT {
+            return String::new();
+        }
+        self.frames
+            .get(frame)
+            .map(|doc| doc.name.clone())
+            .unwrap_or_default()
+    }
+
+    fn frame_url(&self, frame: FrameId) -> String {
+        if frame == self.local_frame {
+            return self.local_url.clone();
+        }
+        if frame == FrameId::ROOT {
+            return self
+                .root
+                .as_ref()
+                .map(|root| root.url.to_string())
+                .unwrap_or_else(|| self.local_url.clone());
+        }
+        self.frames
+            .get(frame)
+            .map(|doc| doc.url.to_string())
+            .unwrap_or_else(|| "about:blank".to_string())
+    }
+
+    fn frame_base_url(&self, frame: FrameId) -> Option<Url> {
+        if frame == self.local_frame {
+            return self.local_url.parse::<Url>().ok();
+        }
+        if frame == FrameId::ROOT {
+            return self.root.as_ref().map(|root| root.base_url.clone());
+        }
+        self.frames.get(frame).map(|doc| doc.base_url.clone())
+    }
+
+    fn frame_title(&self, frame: FrameId) -> String {
+        if frame == self.local_frame {
+            return self.local_title.clone();
+        }
+        if frame == FrameId::ROOT {
+            return self
+                .root
+                .as_ref()
+                .map(|root| crate::load::extract_title(root.dom))
+                .unwrap_or_default();
+        }
+        self.frames
+            .get(frame)
+            .map(|doc| doc.title.clone())
+            .unwrap_or_default()
+    }
+
+    fn frame_owner(&self, frame: FrameId) -> Option<(FrameId, NodeId)> {
+        if frame == self.local_frame {
+            let owner = self.local_owner?;
+            let parent = self.local_parent.unwrap_or(FrameId::ROOT);
+            return Some((parent, owner));
+        }
+        if frame == FrameId::ROOT {
+            return None;
+        }
+        let doc = self.frames.get(frame)?;
+        let owner = doc.owner_node?;
+        Some((doc.parent.unwrap_or(FrameId::ROOT), owner))
+    }
+
+    fn frame_for_owner(&self, parent: FrameId, owner: NodeId) -> Option<FrameId> {
+        if parent == self.local_frame {
+            if let Some(children) = self.local_children {
+                return children.get(&owner).copied();
+            }
+            if parent == FrameId::ROOT {
+                return self.frames.root_children_by_node().get(&owner).copied();
+            }
+            return self.frames.child_for_owner(parent, owner);
+        }
+        if parent == FrameId::ROOT {
+            return self.frames.root_children_by_node().get(&owner).copied();
+        }
+        self.frames.child_for_owner(parent, owner)
+    }
+
+    fn frame_child_by_name(&self, parent: FrameId, name: &str) -> Option<FrameId> {
+        if name.is_empty() {
+            return None;
+        }
+        self.frame_children(parent)
+            .into_iter()
+            .find(|id| self.frame_name(*id) == name)
+    }
+
+    fn with_parts<R>(
+        &mut self,
+        frame: FrameId,
+        f: impl FnOnce(&mut DocParts<'_>) -> (R, bool),
+    ) -> Option<R> {
+        if frame == self.local_frame {
+            return None;
+        }
+        let (result, mutated) = if frame == FrameId::ROOT {
+            let root = self.root.as_mut()?;
+            let mut parts = DocParts {
+                dom: root.dom,
+                layout: root.layout,
+                styles: root.styles,
+                title: root.title,
+                focused: root.focused,
+                scroll: root.scroll,
+            };
+            f(&mut parts)
+        } else {
+            let doc = self.frames.get_mut(frame)?;
+            let FrameDocument {
+                dom,
+                layout,
+                styles,
+                title,
+                focused,
+                scroll: scroll_ref,
+                ..
+            } = doc;
+            let mut parts = DocParts {
+                dom,
+                layout,
+                styles,
+                title,
+                focused: *focused,
+                scroll: *scroll_ref,
+            };
+            f(&mut parts)
+        };
+        if mutated {
+            self.mark_dirty(frame);
+        }
+        Some(result)
+    }
 }
 
 fn namespace_from_str(namespace: &str) -> Namespace {
@@ -2287,10 +2655,16 @@ impl DomHostBridge for JsHost<'_> {
     }
 
     fn get_document_cookie(&mut self) -> String {
+        if self.opaque_origin {
+            return String::new();
+        }
         self.net.document_cookie(&self.current_url, unix_now_secs())
     }
 
     fn set_document_cookie(&mut self, cookie: &str) -> bool {
+        if self.opaque_origin {
+            return false;
+        }
         self.net
             .set_document_cookie(&self.current_url, cookie, unix_now_secs())
     }
@@ -2598,26 +2972,41 @@ impl DomHostBridge for JsHost<'_> {
     }
 
     fn local_storage_get(&mut self, key: &str) -> Option<String> {
+        if self.opaque_origin {
+            return None;
+        }
         self.local_storage.get(key).cloned()
     }
 
     fn local_storage_set(&mut self, key: &str, value: &str) -> bool {
+        if self.opaque_origin {
+            return false;
+        }
         self.local_storage
             .insert(key.to_string(), value.to_string());
         true
     }
 
     fn local_storage_remove(&mut self, key: &str) -> bool {
+        if self.opaque_origin {
+            return false;
+        }
         self.local_storage.remove(key);
         true
     }
 
     fn local_storage_clear(&mut self) -> bool {
+        if self.opaque_origin {
+            return false;
+        }
         self.local_storage.clear();
         true
     }
 
     fn local_storage_keys(&mut self) -> Vec<String> {
+        if self.opaque_origin {
+            return Vec::new();
+        }
         self.local_storage.keys().cloned().collect()
     }
 
@@ -2793,5 +3182,1283 @@ impl DomHostBridge for JsHost<'_> {
                 true
             }
         }
+    }
+
+    fn frame_op(&mut self, frame: u32, op: &str, args_json: &str) -> String {
+        let args: Vec<serde_json::Value> = serde_json::from_str::<serde_json::Value>(args_json)
+            .ok()
+            .and_then(|value| value.as_array().cloned())
+            .unwrap_or_default();
+        let arg_u32 = |index: usize| -> Option<u32> {
+            args.get(index)
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+        };
+        let arg_str = |index: usize| -> String {
+            args.get(index)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let target = FrameId(frame);
+        let node = NodeId(arg_u32(0).unwrap_or(0));
+        let result = match op {
+            "currentFrameId" => {
+                let value = self
+                    .world
+                    .as_ref()
+                    .map_or(self.frame_id.raw(), |w| w.local_frame.raw());
+                serde_json::json!(value)
+            }
+            "currentOrigin" => {
+                let origin = if self.opaque_origin {
+                    "null".to_string()
+                } else if let Some(world) = self.world.as_ref() {
+                    frame_origin_string(&world.local_origin)
+                } else {
+                    origin_of(&self.current_url).unwrap_or_else(|| "null".to_string())
+                };
+                serde_json::json!(origin)
+            }
+            "frameParent" => {
+                let value = self
+                    .world
+                    .as_ref()
+                    .map_or(-1, |world| world.frame_parent(target));
+                serde_json::json!(value)
+            }
+            "frameChildren" => {
+                let list: Vec<u32> = self
+                    .world
+                    .as_ref()
+                    .map(|world| {
+                        world
+                            .frame_children(target)
+                            .into_iter()
+                            .map(FrameId::raw)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                serde_json::json!(list)
+            }
+            "frameName" => {
+                let value = self
+                    .world
+                    .as_ref()
+                    .map(|world| world.frame_name(target))
+                    .unwrap_or_default();
+                serde_json::json!(value)
+            }
+            "frameUrl" => {
+                let value = self
+                    .world
+                    .as_ref()
+                    .map(|world| world.frame_url(target))
+                    .unwrap_or_else(|| self.current_url.to_string());
+                serde_json::json!(value)
+            }
+            "frameOrigin" => {
+                let value = self
+                    .world
+                    .as_ref()
+                    .and_then(|world| world.frame_origin(target))
+                    .map(|origin| frame_origin_string(&origin))
+                    .unwrap_or_else(|| "null".to_string());
+                serde_json::json!(value)
+            }
+            "frameOwner" => self
+                .world
+                .as_ref()
+                .and_then(|world| world.frame_owner(target))
+                .map(|(parent, owner)| serde_json::json!([parent.raw(), owner.raw()]))
+                .unwrap_or(serde_json::Value::Null),
+            "frameForOwner" => {
+                let owner = NodeId(arg_u32(0).unwrap_or(0));
+                let value = self
+                    .world
+                    .as_ref()
+                    .and_then(|world| world.frame_for_owner(target, owner))
+                    .map_or(-1, |id| id.raw() as i64);
+                serde_json::json!(value)
+            }
+            "frameChildByName" => {
+                let name = arg_str(0);
+                let value = self
+                    .world
+                    .as_ref()
+                    .and_then(|world| world.frame_child_by_name(target, &name))
+                    .map_or(-1, |id| id.raw() as i64);
+                serde_json::json!(value)
+            }
+            "frameTitle" => {
+                let value = self
+                    .world
+                    .as_ref()
+                    .map(|world| world.frame_title(target))
+                    .unwrap_or_default();
+                serde_json::json!(value)
+            }
+            "setFrameTitle" => {
+                let title = arg_str(0);
+                let ok = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            let mut existing = None;
+                            for node in doc.dom.descendants(NodeId::ROOT) {
+                                if doc
+                                    .dom
+                                    .tag_name(node)
+                                    .is_some_and(|tag| tag.eq_ignore_ascii_case("title"))
+                                {
+                                    existing = Some(node);
+                                    break;
+                                }
+                            }
+                            let title_node = match existing {
+                                Some(node) => node,
+                                None => {
+                                    let mut head = None;
+                                    let mut html = None;
+                                    for node in doc.dom.descendants(NodeId::ROOT) {
+                                        let Some(tag) = doc.dom.tag_name(node) else {
+                                            continue;
+                                        };
+                                        if head.is_none() && tag.eq_ignore_ascii_case("head") {
+                                            head = Some(node);
+                                        }
+                                        if html.is_none() && tag.eq_ignore_ascii_case("html") {
+                                            html = Some(node);
+                                        }
+                                    }
+                                    let head = match head {
+                                        Some(head) => head,
+                                        None => {
+                                            let new_head =
+                                                doc.dom.create_element_owned(NodeId::ROOT, "head");
+                                            match html {
+                                                Some(html) => doc.dom.append_child(html, new_head),
+                                                None => {
+                                                    let new_html = doc
+                                                        .dom
+                                                        .create_element_owned(NodeId::ROOT, "html");
+                                                    doc.dom.append_child(NodeId::ROOT, new_html);
+                                                    doc.dom.append_child(new_html, new_head);
+                                                }
+                                            }
+                                            new_head
+                                        }
+                                    };
+                                    let new_title =
+                                        doc.dom.create_element_owned(NodeId::ROOT, "title");
+                                    doc.dom.append_child(head, new_title);
+                                    new_title
+                                }
+                            };
+                            for child in doc.dom.child_ids(title_node) {
+                                doc.dom.destroy_subtree(child);
+                            }
+                            if title.is_empty() {
+                                doc.dom.bump_generation();
+                            } else {
+                                let text = doc.dom.create_text_owned(NodeId::ROOT, &title);
+                                doc.dom.append_child(title_node, text);
+                            }
+                            *doc.title = title.clone();
+                            (true, true)
+                        })
+                    })
+                    .unwrap_or(false);
+                serde_json::json!(ok)
+            }
+            "frameNavigate" => {
+                let raw = arg_str(0);
+                let replace = args
+                    .get(1)
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let ok = if let Some(world) = self.world.as_mut() {
+                    let base = world.frame_base_url(target);
+                    let Some(base) = base else {
+                        return "false".to_string();
+                    };
+                    let Some(url) = resolve_against(&base, &raw) else {
+                        return "false".to_string();
+                    };
+                    if matches!(url.scheme(), "javascript" | "blob" | "filesystem") {
+                        return "false".to_string();
+                    }
+                    if matches!(base.scheme(), "http" | "https")
+                        && !matches!(url.scheme(), "http" | "https" | "data" | "about")
+                    {
+                        return "false".to_string();
+                    }
+                    let source = world.local_frame;
+                    world.remote_navs.push(RemoteFrameNav {
+                        frame: target,
+                        url,
+                        replace,
+                        source,
+                    });
+                    true
+                } else {
+                    false
+                };
+                serde_json::json!(ok)
+            }
+            "postMessage" => {
+                let target_frame = target;
+                let target_origin = arg_str(0);
+                let data_json = arg_str(1);
+                let ok = if let Some(world) = self.world.as_mut() {
+                    let Some(target_origin_value) = world.frame_origin(target_frame) else {
+                        return "false".to_string();
+                    };
+                    let target_origin_text = frame_origin_string(&target_origin_value);
+                    let sender_origin = frame_origin_string(&world.local_origin);
+                    let effective = if target_origin == "/" {
+                        sender_origin.clone()
+                    } else {
+                        target_origin.clone()
+                    };
+                    let allowed = if effective == "*" {
+                        true
+                    } else if target_origin == "/" {
+                        effective != "null" && effective == target_origin_text
+                    } else {
+                        let normalized =
+                            Url::parse(&effective).ok().and_then(|url| origin_of(&url));
+                        match (normalized, target_origin_value.tuple()) {
+                            (Some(sent), Some(target)) => sent == *target,
+                            _ => false,
+                        }
+                    };
+                    if !allowed {
+                        false
+                    } else {
+                        let from = world.local_frame;
+                        let origin = if world.local_origin == FrameOrigin::Opaque {
+                            "null".to_string()
+                        } else {
+                            sender_origin
+                        };
+                        world.messages.push(PendingFrameMessage {
+                            from,
+                            target: target_frame,
+                            data_json,
+                            origin,
+                        });
+                        true
+                    }
+                } else {
+                    false
+                };
+                serde_json::json!(ok)
+            }
+            "frameCookie" => {
+                let (url, origin) = if target == self.frame_id {
+                    (
+                        self.current_url.clone(),
+                        if self.opaque_origin {
+                            FrameOrigin::Opaque
+                        } else {
+                            FrameOrigin::from_url(&self.current_url)
+                        },
+                    )
+                } else if let Some(world) = self.world.as_ref() {
+                    let origin = world.frame_origin(target).unwrap_or(FrameOrigin::Opaque);
+                    let url = world
+                        .frame_url(target)
+                        .parse::<Url>()
+                        .unwrap_or_else(|_| self.current_url.clone());
+                    (url, origin)
+                } else {
+                    (self.current_url.clone(), FrameOrigin::Opaque)
+                };
+                let value = if origin == FrameOrigin::Opaque {
+                    String::new()
+                } else {
+                    self.net.document_cookie(&url, unix_now_secs())
+                };
+                serde_json::json!(value)
+            }
+            "setFrameCookie" => {
+                let cookie = arg_str(0);
+                let (url, origin) = if target == self.frame_id {
+                    (
+                        self.current_url.clone(),
+                        if self.opaque_origin {
+                            FrameOrigin::Opaque
+                        } else {
+                            FrameOrigin::from_url(&self.current_url)
+                        },
+                    )
+                } else if let Some(world) = self.world.as_ref() {
+                    let origin = world.frame_origin(target).unwrap_or(FrameOrigin::Opaque);
+                    let url = world
+                        .frame_url(target)
+                        .parse::<Url>()
+                        .unwrap_or_else(|_| self.current_url.clone());
+                    (url, origin)
+                } else {
+                    (self.current_url.clone(), FrameOrigin::Opaque)
+                };
+                let ok = origin != FrameOrigin::Opaque
+                    && self.net.set_document_cookie(&url, &cookie, unix_now_secs());
+                serde_json::json!(ok)
+            }
+            "nodeKind" => {
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            let kind = if node == NodeId::ROOT {
+                                9u8
+                            } else if let Some(data) = doc.dom.node(node) {
+                                match &data.data {
+                                    NodeData::Document { .. } => 9,
+                                    NodeData::Element(_) => 1,
+                                    NodeData::Text(_) => 3,
+                                    NodeData::Comment(_) => 8,
+                                    NodeData::DocumentFragment | NodeData::ShadowRoot(_) => 11,
+                                    NodeData::Doctype { .. } => 10,
+                                }
+                            } else {
+                                0
+                            };
+                            (kind, false)
+                        })
+                    })
+                    .unwrap_or(0);
+                serde_json::json!(value)
+            }
+            "tagName" => {
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            (doc.dom.tag_name(node).map(str::to_string), false)
+                        })
+                    })
+                    .flatten();
+                serde_json::json!(value)
+            }
+            "namespaceURI" => {
+                let value =
+                    self.world
+                        .as_mut()
+                        .and_then(|world| {
+                            world.with_parts(target, |doc| {
+                                let ns = doc.dom.element_data(node).map(|element| {
+                                    match element.namespace {
+                                        Namespace::Html => {
+                                            "http://www.w3.org/1999/xhtml".to_string()
+                                        }
+                                        Namespace::Svg => "http://www.w3.org/2000/svg".to_string(),
+                                        Namespace::MathMl => {
+                                            "http://www.w3.org/1998/Math/MathML".to_string()
+                                        }
+                                        Namespace::Xml => String::new(),
+                                    }
+                                });
+                                (ns, false)
+                            })
+                        })
+                        .flatten();
+                serde_json::json!(value)
+            }
+            "ownerDocument" => {
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            (doc.dom.owner_document_of(node).map(|id| id.raw()), false)
+                        })
+                    })
+                    .flatten();
+                serde_json::json!(value)
+            }
+            "parentNode" => {
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            (doc.dom.parent(node).map(|id| id.raw()), false)
+                        })
+                    })
+                    .flatten();
+                serde_json::json!(value)
+            }
+            "childNodes" => {
+                let value: Vec<u32> = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            (
+                                doc.dom
+                                    .child_ids(node)
+                                    .into_iter()
+                                    .map(|id| id.raw())
+                                    .collect(),
+                                false,
+                            )
+                        })
+                    })
+                    .unwrap_or_default();
+                serde_json::json!(value)
+            }
+            "nextSibling" => {
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            (doc.dom.next_sibling(node).map(|id| id.raw()), false)
+                        })
+                    })
+                    .flatten();
+                serde_json::json!(value)
+            }
+            "previousSibling" => {
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            (doc.dom.prev_sibling(node).map(|id| id.raw()), false)
+                        })
+                    })
+                    .flatten();
+                serde_json::json!(value)
+            }
+            "textContent" => {
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            let text = doc.dom.node(node).map(|data| match &data.data {
+                                NodeData::Text(value) | NodeData::Comment(value) => value.clone(),
+                                _ => doc.dom.text_content(node),
+                            });
+                            (text, false)
+                        })
+                    })
+                    .flatten();
+                serde_json::json!(value)
+            }
+            "setTextContent" => {
+                let text = arg_str(1);
+                let ok = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            let ok = dom_set_text_content(doc.dom, node, &text);
+                            (ok, ok)
+                        })
+                    })
+                    .unwrap_or(false);
+                serde_json::json!(ok)
+            }
+            "innerHTML" => {
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| (doc.dom.inner_html(node), false))
+                    })
+                    .flatten();
+                serde_json::json!(value)
+            }
+            "setInnerHTML" => {
+                let html = arg_str(1);
+                let ok = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            if doc.dom.node(node).is_none() {
+                                return (false, false);
+                            }
+                            browser_html::parse_fragment_into(doc.dom, node, &html);
+                            (true, true)
+                        })
+                    })
+                    .unwrap_or(false);
+                serde_json::json!(ok)
+            }
+            "outerHTML" => {
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            (
+                                doc.dom.node(node).map(|_| doc.dom.to_html_subtree(node)),
+                                false,
+                            )
+                        })
+                    })
+                    .flatten();
+                serde_json::json!(value)
+            }
+            "getAttribute" => {
+                let name = arg_str(1);
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            (
+                                doc.dom.get_attribute(node, &name).map(str::to_string),
+                                false,
+                            )
+                        })
+                    })
+                    .flatten();
+                serde_json::json!(value)
+            }
+            "setAttribute" => {
+                let name = arg_str(1);
+                let value = arg_str(2);
+                let ok = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            if !doc.dom.is_element(node) {
+                                return (false, false);
+                            }
+                            doc.dom.set_attribute(node, &name, &value);
+                            (true, true)
+                        })
+                    })
+                    .unwrap_or(false);
+                serde_json::json!(ok)
+            }
+            "removeAttribute" => {
+                let name = arg_str(1);
+                let ok = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            if !doc.dom.is_element(node) {
+                                return (false, false);
+                            }
+                            doc.dom.remove_attribute(node, &name);
+                            (true, true)
+                        })
+                    })
+                    .unwrap_or(false);
+                serde_json::json!(ok)
+            }
+            "getAttributeNames" => {
+                let value: Vec<String> = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            (
+                                doc.dom
+                                    .attributes(node)
+                                    .iter()
+                                    .map(|attr| doc.dom.resolve(attr.name).to_string())
+                                    .collect(),
+                                false,
+                            )
+                        })
+                    })
+                    .unwrap_or_default();
+                serde_json::json!(value)
+            }
+            "getStyle" => {
+                let prop = arg_str(1);
+                let value =
+                    self.world
+                        .as_mut()
+                        .and_then(|world| {
+                            world.with_parts(target, |doc| {
+                                if doc.dom.node(node).is_none() {
+                                    return (None, false);
+                                }
+                                let style = doc.dom.get_attribute(node, "style").unwrap_or("");
+                                let want = prop.trim();
+                                let found = style_declarations(style).into_iter().find_map(
+                                    |(name, value)| {
+                                        let matches = if want.starts_with("--") {
+                                            name == want
+                                        } else {
+                                            name.eq_ignore_ascii_case(want)
+                                        };
+                                        matches.then_some(value)
+                                    },
+                                );
+                                (found, false)
+                            })
+                        })
+                        .flatten();
+                serde_json::json!(value)
+            }
+            "setStyle" => {
+                let prop = arg_str(1);
+                let value = arg_str(2);
+                let ok = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            let ok = dom_set_style(doc.dom, node, &prop, &value);
+                            (ok, ok)
+                        })
+                    })
+                    .unwrap_or(false);
+                serde_json::json!(ok)
+            }
+            "getClassList" => {
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            (
+                                doc.dom.get_attribute(node, "class").map(str::to_string),
+                                false,
+                            )
+                        })
+                    })
+                    .flatten();
+                serde_json::json!(value)
+            }
+            "setClassList" => {
+                let classes = arg_str(1);
+                let ok = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            if !doc.dom.is_element(node) {
+                                return (false, false);
+                            }
+                            if classes.trim().is_empty() {
+                                doc.dom.remove_attribute(node, "class");
+                            } else {
+                                doc.dom.set_attribute(node, "class", &classes);
+                            }
+                            (true, true)
+                        })
+                    })
+                    .unwrap_or(false);
+                serde_json::json!(ok)
+            }
+            "querySelectorIn" => {
+                let selector = arg_str(1);
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            (
+                                browser_css::query_selector_in(doc.dom, node, &selector)
+                                    .map(|id| id.raw()),
+                                false,
+                            )
+                        })
+                    })
+                    .flatten();
+                serde_json::json!(value)
+            }
+            "querySelectorAllIn" => {
+                let selector = arg_str(1);
+                let value: Vec<u32> = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            (
+                                browser_css::query_selector_all_in(doc.dom, node, &selector)
+                                    .into_iter()
+                                    .map(|id| id.raw())
+                                    .collect(),
+                                false,
+                            )
+                        })
+                    })
+                    .unwrap_or_default();
+                serde_json::json!(value)
+            }
+            "getElementByIdIn" => {
+                let id = arg_str(1);
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            (
+                                doc.dom.get_element_by_id_in(node, &id).map(|id| id.raw()),
+                                false,
+                            )
+                        })
+                    })
+                    .flatten();
+                serde_json::json!(value)
+            }
+            "getElementsByTagNameIn" => {
+                let tag = arg_str(1);
+                let value: Vec<u32> = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            let want = tag.trim();
+                            (
+                                doc.dom
+                                    .descendants(node)
+                                    .into_iter()
+                                    .filter(|id| {
+                                        doc.dom.tag_name(*id).is_some_and(|name| {
+                                            want == "*" || name.eq_ignore_ascii_case(want)
+                                        })
+                                    })
+                                    .map(|id| id.raw())
+                                    .collect(),
+                                false,
+                            )
+                        })
+                    })
+                    .unwrap_or_default();
+                serde_json::json!(value)
+            }
+            "getElementsByClassNameIn" => {
+                let class = arg_str(1);
+                let value: Vec<u32> = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            let want = class.trim();
+                            if want.is_empty() {
+                                return (Vec::new(), false);
+                            }
+                            (
+                                doc.dom
+                                    .descendants(node)
+                                    .into_iter()
+                                    .filter(|id| {
+                                        doc.dom.get_attribute(*id, "class").is_some_and(|value| {
+                                            value.split_whitespace().any(|token| token == want)
+                                        })
+                                    })
+                                    .map(|id| id.raw())
+                                    .collect(),
+                                false,
+                            )
+                        })
+                    })
+                    .unwrap_or_default();
+                serde_json::json!(value)
+            }
+            "createElement" => {
+                let tag = arg_str(0);
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            let id = doc.dom.create_element_owned(NodeId::ROOT, &tag);
+                            (Some(id.raw()), true)
+                        })
+                    })
+                    .flatten();
+                serde_json::json!(value)
+            }
+            "createElementNS" => {
+                let tag = arg_str(0);
+                let namespace = arg_str(1);
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            let ns = namespace_from_str(&namespace);
+                            let id = doc.dom.create_element_ns_owned(NodeId::ROOT, &tag, ns);
+                            (Some(id.raw()), true)
+                        })
+                    })
+                    .flatten();
+                serde_json::json!(value)
+            }
+            "createTextNode" => {
+                let text = arg_str(0);
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            let id = doc.dom.create_text_owned(NodeId::ROOT, &text);
+                            (Some(id.raw()), true)
+                        })
+                    })
+                    .flatten();
+                serde_json::json!(value)
+            }
+            "createComment" => {
+                let text = arg_str(0);
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            let id = doc.dom.create_comment_owned(NodeId::ROOT, &text);
+                            (Some(id.raw()), true)
+                        })
+                    })
+                    .flatten();
+                serde_json::json!(value)
+            }
+            "createFragment" => {
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            let id = doc.dom.create_fragment_in(NodeId::ROOT);
+                            (Some(id.raw()), true)
+                        })
+                    })
+                    .flatten();
+                serde_json::json!(value)
+            }
+            "appendChild" => {
+                let child = NodeId(arg_u32(1).unwrap_or(0));
+                let ok = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            if doc.dom.node(node).is_none()
+                                || doc.dom.node(child).is_none()
+                                || child == NodeId::ROOT
+                            {
+                                return (false, false);
+                            }
+                            doc.dom.append_child(node, child);
+                            let ok = doc.dom.parent(child) == Some(node);
+                            (ok, ok)
+                        })
+                    })
+                    .unwrap_or(false);
+                serde_json::json!(ok)
+            }
+            "insertBefore" => {
+                let child = NodeId(arg_u32(1).unwrap_or(0));
+                let reference = arg_u32(2).map(NodeId);
+                let ok = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            if doc.dom.node(node).is_none()
+                                || doc.dom.node(child).is_none()
+                                || child == NodeId::ROOT
+                            {
+                                return (false, false);
+                            }
+                            doc.dom.insert_before(node, child, reference);
+                            let ok = doc.dom.parent(child) == Some(node);
+                            (ok, ok)
+                        })
+                    })
+                    .unwrap_or(false);
+                serde_json::json!(ok)
+            }
+            "removeChild" => {
+                let child = NodeId(arg_u32(1).unwrap_or(0));
+                let ok = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            if doc.dom.parent(child) != Some(node) {
+                                return (false, false);
+                            }
+                            doc.dom.remove_child(node, child);
+                            (true, true)
+                        })
+                    })
+                    .unwrap_or(false);
+                serde_json::json!(ok)
+            }
+            "removeNode" => {
+                let ok = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            let Some(parent) = doc.dom.parent(node) else {
+                                return (false, false);
+                            };
+                            doc.dom.remove_child(parent, node);
+                            (true, true)
+                        })
+                    })
+                    .unwrap_or(false);
+                serde_json::json!(ok)
+            }
+            "nodeRectViewport" | "nodeContentRectViewport" => {
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            let rect = if op == "nodeRectViewport" {
+                                doc.layout.node_rect(node)
+                            } else {
+                                doc.layout.node_content_rect(node)
+                            };
+                            (
+                                rect.map(|rect| {
+                                    vec![
+                                        rect.x - doc.scroll.x,
+                                        rect.y - doc.scroll.y,
+                                        rect.width,
+                                        rect.height,
+                                    ]
+                                }),
+                                false,
+                            )
+                        })
+                    })
+                    .flatten();
+                serde_json::json!(value)
+            }
+            "nodeClientRectsViewport" => {
+                let value: Vec<Vec<f32>> = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            let mut fragments = doc.layout.node_fragments(node);
+                            if fragments.is_empty() {
+                                fragments = doc.layout.node_rect(node).into_iter().collect();
+                            }
+                            (
+                                fragments
+                                    .into_iter()
+                                    .map(|rect| {
+                                        vec![
+                                            rect.x - doc.scroll.x,
+                                            rect.y - doc.scroll.y,
+                                            rect.width,
+                                            rect.height,
+                                        ]
+                                    })
+                                    .collect(),
+                                false,
+                            )
+                        })
+                    })
+                    .unwrap_or_default();
+                serde_json::json!(value)
+            }
+            "scrollOffset" => {
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| (vec![doc.scroll.x, doc.scroll.y], false))
+                    })
+                    .unwrap_or_else(|| vec![0.0, 0.0]);
+                serde_json::json!(value)
+            }
+            "isConnected" => {
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            let mut current = node;
+                            let mut connected = false;
+                            for _ in 0..100_000 {
+                                if current == NodeId::ROOT {
+                                    connected = true;
+                                    break;
+                                }
+                                match doc.dom.parent(current) {
+                                    Some(parent) => current = parent,
+                                    None => break,
+                                }
+                            }
+                            (connected, false)
+                        })
+                    })
+                    .unwrap_or(false);
+                serde_json::json!(value)
+            }
+            "activeElement" => {
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            (doc.focused.map_or(-1, |id| id.raw() as i64), false)
+                        })
+                    })
+                    .unwrap_or(-1);
+                serde_json::json!(value)
+            }
+            "matchesSelector" => {
+                let selector = arg_str(1);
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            (
+                                browser_css::matches_selector(doc.dom, node, &selector),
+                                false,
+                            )
+                        })
+                    })
+                    .unwrap_or(false);
+                serde_json::json!(value)
+            }
+            "computedStyle" => {
+                let property = arg_str(1);
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            if !doc.dom.is_element(node) || doc.dom.node(node).is_none() {
+                                return (None, false);
+                            }
+                            let Some(style) = doc.styles.get(node) else {
+                                return (None, false);
+                            };
+                            let mut current = node;
+                            let mut connected = false;
+                            for _ in 0..100_000 {
+                                if current == NodeId::ROOT {
+                                    connected = true;
+                                    break;
+                                }
+                                match doc.dom.parent(current) {
+                                    Some(parent) => current = parent,
+                                    None => break,
+                                }
+                            }
+                            let layout_rect = if connected {
+                                if style.box_sizing() == BoxSizing::BorderBox {
+                                    doc.layout
+                                        .node_border_rect(node)
+                                        .or_else(|| doc.layout.node_content_rect(node))
+                                } else {
+                                    doc.layout.node_content_rect(node)
+                                }
+                            } else {
+                                None
+                            };
+                            (
+                                computed_style_value_for(style, layout_rect, &property),
+                                false,
+                            )
+                        })
+                    })
+                    .flatten();
+                serde_json::json!(value)
+            }
+            "getValue" => {
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            let value = if let Some(state) = doc.dom.form_state(node) {
+                                match state {
+                                    FormControlState::Text { value, .. }
+                                    | FormControlState::TextArea { value, .. } => {
+                                        Some(value.clone())
+                                    }
+                                    FormControlState::Select {
+                                        selected_index,
+                                        options,
+                                        ..
+                                    } => Some(
+                                        options
+                                            .get(*selected_index)
+                                            .map(|option| option.value.clone())
+                                            .unwrap_or_default(),
+                                    ),
+                                    FormControlState::Checkbox { .. }
+                                    | FormControlState::Radio { .. } => None,
+                                }
+                            } else {
+                                None
+                            };
+                            let value = value.or_else(|| {
+                                doc.dom.get_attribute(node, "value").map(str::to_string)
+                            });
+                            (value, false)
+                        })
+                    })
+                    .flatten();
+                serde_json::json!(value)
+            }
+            "setValue" => {
+                let value = arg_str(1);
+                let ok = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            if let Some(state) = doc.dom.form_state(node).cloned() {
+                                let changed = match state {
+                                    FormControlState::Text {
+                                        placeholder,
+                                        input_type,
+                                        ..
+                                    } => {
+                                        doc.dom.set_form_state(
+                                            node,
+                                            FormControlState::Text {
+                                                value: value.clone(),
+                                                cursor: value.chars().count(),
+                                                selection: None,
+                                                placeholder,
+                                                input_type,
+                                            },
+                                        );
+                                        true
+                                    }
+                                    FormControlState::TextArea { scroll_y, .. } => {
+                                        doc.dom.set_form_state(
+                                            node,
+                                            FormControlState::TextArea {
+                                                value: value.clone(),
+                                                cursor: value.chars().count(),
+                                                selection: None,
+                                                scroll_y,
+                                            },
+                                        );
+                                        true
+                                    }
+                                    FormControlState::Select { options, .. } => {
+                                        let selected_index = options
+                                            .iter()
+                                            .position(|option| option.value == value)
+                                            .unwrap_or(0);
+                                        let options = options
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(i, mut option)| {
+                                                option.selected = i == selected_index;
+                                                option
+                                            })
+                                            .collect();
+                                        doc.dom.set_form_state(
+                                            node,
+                                            FormControlState::Select {
+                                                selected_index,
+                                                is_open: false,
+                                                options,
+                                            },
+                                        );
+                                        true
+                                    }
+                                    FormControlState::Checkbox { .. }
+                                    | FormControlState::Radio { .. } => false,
+                                };
+                                return (changed, changed);
+                            }
+                            if !doc.dom.is_element(node) {
+                                return (false, false);
+                            }
+                            doc.dom.set_attribute(node, "value", &value);
+                            (true, true)
+                        })
+                    })
+                    .unwrap_or(false);
+                serde_json::json!(ok)
+            }
+            "getChecked" => {
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            let checked = match doc.dom.form_state(node) {
+                                Some(FormControlState::Checkbox { checked })
+                                | Some(FormControlState::Radio { checked, .. }) => *checked,
+                                _ => doc.dom.has_attribute(node, "checked"),
+                            };
+                            (checked, false)
+                        })
+                    })
+                    .unwrap_or(false);
+                serde_json::json!(value)
+            }
+            "setChecked" => {
+                let checked = args
+                    .get(1)
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let ok = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| match doc.dom.form_state(node).cloned() {
+                            Some(FormControlState::Checkbox { .. }) => {
+                                doc.dom
+                                    .set_form_state(node, FormControlState::Checkbox { checked });
+                                (true, true)
+                            }
+                            Some(FormControlState::Radio { name, .. }) => {
+                                doc.dom.set_form_state(
+                                    node,
+                                    FormControlState::Radio { checked, name },
+                                );
+                                (true, true)
+                            }
+                            _ => {
+                                if !doc.dom.is_element(node) {
+                                    return (false, false);
+                                }
+                                if checked {
+                                    doc.dom.set_attribute(node, "checked", "");
+                                } else {
+                                    doc.dom.remove_attribute(node, "checked");
+                                }
+                                (true, true)
+                            }
+                        })
+                    })
+                    .unwrap_or(false);
+                serde_json::json!(ok)
+            }
+            "focus" => {
+                let target_node = if args.first().is_none_or(serde_json::Value::is_null) {
+                    None
+                } else {
+                    Some(NodeId(arg_u32(0).unwrap_or(0)))
+                };
+                let ok = if let Some(world) = self.world.as_mut() {
+                    world.focus_requests.push((target, target_node));
+                    true
+                } else {
+                    false
+                };
+                serde_json::json!(ok)
+            }
+            _ => serde_json::Value::Null,
+        };
+        serde_json::to_string(&result).unwrap_or_else(|_| "null".to_string())
     }
 }

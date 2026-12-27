@@ -577,6 +577,16 @@ pub struct PageEngine {
     pub(crate) js_timeout_count: u32,
     /// Classic script currently executing (null for modules and callbacks).
     pub(crate) current_script: Option<NodeId>,
+    /// Cross-frame `postMessage` queue awaiting delivery to target realms.
+    pub(crate) pending_frame_messages: Vec<crate::js_host::PendingFrameMessage>,
+    /// Cross-frame location writes queued by WindowProxy/remote proxies.
+    pub(crate) pending_frame_navs: Vec<crate::js_host::RemoteFrameNav>,
+    /// Cross-frame `focus()` calls queued by remote DOM proxies.
+    pub(crate) pending_frame_focus: Vec<(FrameId, Option<NodeId>)>,
+    /// Guard against re-entering child-frame JS initialization.
+    pub(crate) child_js_init_guard: bool,
+    /// Bounded nesting depth for child JS navigation re-initialization.
+    pub(crate) child_js_init_depth: u8,
 
     // Site policy overrides (in-memory, mirrored to storage when available)
     pub(crate) site_blocker: FxHashMap<String, bool>,
@@ -720,6 +730,11 @@ impl PageEngine {
             pending_dynamic_images: Vec::new(),
             js_timeout_count: 0,
             current_script: None,
+            pending_frame_messages: Vec::new(),
+            pending_frame_navs: Vec::new(),
+            pending_frame_focus: Vec::new(),
+            child_js_init_guard: false,
+            child_js_init_depth: 0,
             site_blocker: FxHashMap::default(),
             site_js: FxHashMap::default(),
             applied_blocker: FxHashSet::default(),
@@ -875,14 +890,28 @@ impl PageEngine {
     }
 
     /// Whether JavaScript still has queued timers/scripts/images for the
-    /// current document.
+    /// current document or any child frame.
     pub(crate) fn has_pending_js_work(&self) -> bool {
-        if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
-            return false;
+        if !self.pending_frame_messages.is_empty() || !self.pending_frame_navs.is_empty() {
+            return true;
         }
-        !self.pending_dynamic_scripts.is_empty()
-            || !self.pending_dynamic_images.is_empty()
-            || self.js.as_ref().is_some_and(|js| js.has_pending_work())
+        let root_active = self.js.is_some() && self.js_enabled && !self.js_disabled_for_load;
+        if root_active
+            && (!self.pending_dynamic_scripts.is_empty()
+                || !self.pending_dynamic_images.is_empty()
+                || self.js.as_ref().is_some_and(|js| js.has_pending_work()))
+        {
+            return true;
+        }
+        self.frames.iter().any(|doc| {
+            (doc.js.is_some()
+                && !doc.js_disabled_for_load
+                && (doc.js.as_ref().is_some_and(|js| js.has_pending_work())
+                    || !doc.pending_dynamic_scripts.is_empty()
+                    || !doc.pending_dynamic_images.is_empty()))
+                || !doc.pending_dynamic_scripts.is_empty()
+                || !doc.pending_dynamic_images.is_empty()
+        })
     }
 
     /// Invoke active JS ResizeObserver/IntersectionObserver checks against the
@@ -918,7 +947,13 @@ impl PageEngine {
     /// Bounded headless settle: tick timers/microtasks/dynamic scripts on a
     /// virtual clock up to `max_ms`, stopping as soon as no queued work remains.
     pub(crate) fn settle_js(&mut self, max_ms: u64) {
-        if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
+        let root_active = self.js.is_some() && self.js_enabled && !self.js_disabled_for_load;
+        let has_children = self.frames.iter().any(|doc| {
+            doc.js.as_ref().is_some_and(|js| js.has_pending_work())
+                || !doc.pending_dynamic_scripts.is_empty()
+                || !doc.pending_dynamic_images.is_empty()
+        });
+        if !root_active && !has_children && self.pending_frame_messages.is_empty() {
             return;
         }
         let base = self.timer_origin.unwrap_or_else(unix_now_ms);
@@ -929,13 +964,22 @@ impl PageEngine {
                 break;
             }
             iterations += 1;
-            let _ = self.run_tick_js(base.saturating_add(elapsed));
-            let mut events = Vec::new();
-            let navigated = self.process_js_side_effects(&mut events);
-            if navigated {
-                break;
+            let now = base.saturating_add(elapsed);
+            if self.js.is_some() && self.js_enabled && !self.js_disabled_for_load {
+                let _ = self.run_tick_js(now);
+                let mut events = Vec::new();
+                let navigated = self.process_js_side_effects(&mut events);
+                if navigated {
+                    break;
+                }
             }
-            self.settle_js_observers(2);
+            let _ = self.run_child_js_tick(now);
+            let _ = self.process_pending_frame_navs();
+            let _ = self.deliver_pending_frame_messages();
+            self.process_pending_frame_focus();
+            if self.js.is_some() && self.js_enabled && !self.js_disabled_for_load {
+                self.settle_js_observers(2);
+            }
             if !self.has_pending_js_work() || elapsed >= max_ms {
                 break;
             }

@@ -100,6 +100,9 @@ impl PageEngine {
                 self.visible = false;
                 self.last_frame = None;
                 self.frames.clear();
+                self.pending_frame_messages.clear();
+                self.pending_frame_navs.clear();
+                self.pending_frame_focus.clear();
                 self.focused_frame = FrameId::ROOT;
                 self.pointer_target = None;
                 self.pressed_target = None;
@@ -151,6 +154,13 @@ impl PageEngine {
                 return events;
             }
         }
+        let mut child_js_events = self.run_child_js_tick(now_ms);
+        events.append(&mut child_js_events);
+        let mut frame_nav_events = self.process_pending_frame_navs();
+        events.append(&mut frame_nav_events);
+        let mut message_events = self.deliver_pending_frame_messages();
+        events.append(&mut message_events);
+        self.process_pending_frame_focus();
         let child_hover_changed = if self.visible {
             self.process_child_pending_hover()
         } else {
@@ -592,6 +602,9 @@ impl PageEngine {
                 self.pending_hover_generation = None;
                 let mut tree = std::mem::take(&mut self.frames);
                 for doc in tree.iter_mut() {
+                    if let Some(js) = doc.js.as_mut() {
+                        js.trigger_gc();
+                    }
                     doc.display_list = browser_gfx::DisplayList::new();
                     doc.display_list_valid = false;
                     doc.sheets = None;
@@ -1080,6 +1093,24 @@ impl PageEngine {
         self.pressed_target = target;
         if let Some(HitTarget::Node(frame, node)) = target {
             if frame != FrameId::ROOT {
+                let local = self
+                    .point_in_frame(frame, x, y)
+                    .unwrap_or(Point::new(0.0, 0.0));
+                let mut mousedown = DomEvent::new("mousedown");
+                mousedown.target = node;
+                mousedown.mouse = Some(MouseEventData {
+                    x: local.x,
+                    y: local.y,
+                    button,
+                    modifiers,
+                });
+                let (_prevented, mut side) = self.dispatch_child_js_event(frame, node, &mousedown);
+                events.append(&mut side);
+                if has_navigation(&events) {
+                    self.pressed = None;
+                    self.pressed_target = None;
+                    return events;
+                }
                 let mut changed = false;
                 if button == MouseButton::Left {
                     if self.selection.is_some() {
@@ -1116,7 +1147,14 @@ impl PageEngine {
                     }
                 }
                 self.pressed = None;
-                if changed {
+                let root_dirty = self.dom.generation() != self.last_built_generation;
+                if root_dirty {
+                    let frame_img = self.relayout_and_paint();
+                    events.push(EngineToUi::FrameReady {
+                        tab_id: self.tab_id,
+                        frame: frame_img,
+                    });
+                } else if changed {
                     self.repaint_composed(&mut events);
                 }
                 return events;
@@ -1339,11 +1377,44 @@ impl PageEngine {
         };
         if let HitTarget::Node(frame, node) = target {
             if frame != FrameId::ROOT {
-                let mut produced =
-                    self.perform_child_click_default(frame, node, button, modifiers, Some((x, y)));
+                let local = self
+                    .point_in_frame(frame, x, y)
+                    .unwrap_or(Point::new(0.0, 0.0));
+                let mut click = DomEvent::click(local.x, local.y, button);
+                click.target = node;
+                click.mouse = Some(MouseEventData {
+                    x: local.x,
+                    y: local.y,
+                    button,
+                    modifiers,
+                });
+                let (prevented, mut side) = self.dispatch_child_js_event(frame, node, &click);
+                events.append(&mut side);
+                if has_navigation(&events) {
+                    return events;
+                }
+                let mut produced = if prevented {
+                    Vec::new()
+                } else {
+                    self.perform_child_click_default(frame, node, button, modifiers, Some((x, y)))
+                };
                 events.append(&mut produced);
-                if selection_cleared && !has_navigation(&events) && produced.is_empty() {
-                    self.repaint_composed(&mut events);
+                let dirty = !self.display_list_valid
+                    || self
+                        .frames
+                        .get(frame)
+                        .is_some_and(|doc| !doc.display_list_valid);
+                if !has_navigation(&events) && (dirty || (selection_cleared && produced.is_empty()))
+                {
+                    if self.dom.generation() != self.last_built_generation {
+                        let frame_img = self.relayout_and_paint();
+                        events.push(EngineToUi::FrameReady {
+                            tab_id: self.tab_id,
+                            frame: frame_img,
+                        });
+                    } else {
+                        self.repaint_composed(&mut events);
+                    }
                 }
                 return events;
             }
@@ -1822,7 +1893,26 @@ impl PageEngine {
         if focusable {
             let _ = self.set_focus_in_frame(frame, Some(control));
         }
-        self.perform_child_control_default(frame, control, button, modifiers, coords)
+        let mut click = DomEvent::click(
+            coords.map_or(0.0, |c| c.0),
+            coords.map_or(0.0, |c| c.1),
+            button,
+        );
+        click.target = control;
+        click.mouse = Some(MouseEventData {
+            x: coords.map_or(0.0, |c| c.0),
+            y: coords.map_or(0.0, |c| c.1),
+            button,
+            modifiers,
+        });
+        let (prevented, mut side) = self.dispatch_child_js_event(frame, control, &click);
+        if prevented {
+            return side;
+        }
+        let mut produced =
+            self.perform_child_control_default(frame, control, button, modifiers, coords);
+        side.append(&mut produced);
+        side
     }
 
     fn perform_child_control_default(
@@ -1860,6 +1950,8 @@ impl PageEngine {
                             forms::toggle_checkbox(&mut doc.dom, target);
                         }
                         changed = true;
+                        let mut side = self.dispatch_child_value_change_events(frame, target);
+                        events.append(&mut side);
                     }
                     "radio" => {
                         let _ = self.set_focus_in_frame(frame, Some(target));
@@ -1867,6 +1959,8 @@ impl PageEngine {
                             forms::select_radio(&mut doc.dom, target);
                         }
                         changed = true;
+                        let mut side = self.dispatch_child_value_change_events(frame, target);
+                        events.append(&mut side);
                     }
                     "submit" | "image" => {
                         submit_form = self
@@ -1906,6 +2000,8 @@ impl PageEngine {
             "select" => {
                 let _ = self.set_focus_in_frame(frame, Some(target));
                 changed = true;
+                let mut side = self.dispatch_child_value_change_events(frame, target);
+                events.append(&mut side);
             }
             "button" => {
                 let _ = self.set_focus_in_frame(frame, Some(target));
@@ -2024,7 +2120,7 @@ impl PageEngine {
         }
     }
 
-    fn form_submit_in_frame(
+    pub(crate) fn form_submit_in_frame(
         &mut self,
         frame: FrameId,
         form: NodeId,
@@ -2165,6 +2261,22 @@ impl PageEngine {
                 },
             );
         }
+    }
+
+    fn dispatch_child_value_change_events(
+        &mut self,
+        frame: FrameId,
+        target: NodeId,
+    ) -> Vec<EngineToUi> {
+        let mut events = Vec::new();
+        for event in [DomEvent::input(), DomEvent::new("change")] {
+            let (_, mut side) = self.dispatch_child_js_event(frame, target, &event);
+            events.append(&mut side);
+            if has_navigation(&events) {
+                break;
+            }
+        }
+        events
     }
 
     fn dispatch_value_change_events(&mut self, target: NodeId) -> Vec<EngineToUi> {
@@ -2600,12 +2712,24 @@ impl PageEngine {
             return events;
         }
         let focus = self.frames.get(frame).and_then(|doc| doc.focused);
+        let key_target = focus.unwrap_or(NodeId::ROOT);
+        let mut keydown = DomEvent::keydown(key.clone());
+        keydown.target = key_target;
+        let (keydown_prevented, mut key_side) =
+            self.dispatch_child_js_event(frame, key_target, &keydown);
+        events.append(&mut key_side);
+        if has_navigation(&events) {
+            return events;
+        }
         let editing_focus =
             focus.is_some_and(|node| self.is_text_edit_control_in_frame(frame, node));
         let primary = key.modifiers.ctrl || key.modifiers.meta;
         let is_shortcut_key = |name: &str, code: &str| {
             key_name.eq_ignore_ascii_case(name) || key.code.eq_ignore_ascii_case(code)
         };
+        if keydown_prevented {
+            return events;
+        }
         if primary && !key.modifiers.alt {
             if is_shortcut_key("a", "KeyA") && !editing_focus {
                 let selection = self
@@ -2840,6 +2964,17 @@ impl PageEngine {
         if self.focused_frame != FrameId::ROOT {
             let frame = self.focused_frame;
             let focus = self.frames.get(frame).and_then(|doc| doc.focused);
+            let target = focus.unwrap_or(NodeId::ROOT);
+            let key = synthetic_key_event(text);
+            if text != " " {
+                let mut keydown = DomEvent::keydown(key.clone());
+                keydown.target = target;
+                let (prevented, mut side) = self.dispatch_child_js_event(frame, target, &keydown);
+                events.append(&mut side);
+                if has_navigation(&events) || prevented {
+                    return events;
+                }
+            }
             if let Some(focus) =
                 focus.filter(|node| self.is_text_edit_control_in_frame(frame, *node))
             {
@@ -2852,12 +2987,21 @@ impl PageEngine {
                         if let Some(doc) = self.frames.get_mut(frame) {
                             doc.dom.set_form_state(focus, updated);
                         }
+                        let mut side = self.dispatch_child_value_change_events(frame, focus);
+                        events.append(&mut side);
+                        if has_navigation(&events) {
+                            return events;
+                        }
                         self.relayout_child_frame(frame);
                         self.invalidate_frame_composition();
                         self.repaint_composed(&mut events);
                     }
                 }
             }
+            let mut keyup = DomEvent::keyup(key);
+            keyup.target = target;
+            let (_, mut side) = self.dispatch_child_js_event(frame, target, &keyup);
+            events.append(&mut side);
             return events;
         }
         let focus = self.focused;

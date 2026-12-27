@@ -693,4 +693,11 @@ pub trait DomHostBridge {
             self.computed_style_value(node, property)
         }
     }
+
+    /// Frame-scoped bridge operation used by the bootstrap WindowProxy and
+    /// same-origin cross-frame DOM proxies. `args_json` and the return value
+    /// are JSON. The default returns `"null"` (no frame support).
+    fn frame_op(&mut self, _frame: u32, _op: &str, _args_json: &str) -> String {
+        "null".to_string()
+    }
 }

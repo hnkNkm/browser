@@ -846,6 +846,9 @@
         element.__nodeId < 0 || element.nodeType !== 1) {
       throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.");
     }
+    if (element.__remote === true) {
+      return makeRemoteComputedStyle(element.__frameId, element.__nodeId);
+    }
     let pseudo = '';
     if (pseudoElement !== undefined && pseudoElement !== null) {
       const raw = String(pseudoElement).trim().toLowerCase();
@@ -8171,7 +8174,7 @@
       return parseHref(__native.currentUrl()).hash;
     },
     get origin() {
-      return parseHref(__native.currentUrl()).origin;
+      return currentOriginValue();
     },
     assign(url) {
       __native.navigate(String(url));
@@ -10764,14 +10767,1028 @@
     },
   };
 
+
+  // -------------------------------------------------------------------
+  // Cross-frame browsing contexts (ADR-0007 Phase 3)
+  // -------------------------------------------------------------------
+
+  function frameCall(frameId, op, args) {
+    try {
+      const raw = __native.frameOp(Number(frameId) || 0, String(op), JSON.stringify(args || []));
+      if (raw === undefined || raw === null || raw === '') return null;
+      return JSON.parse(String(raw));
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  let cachedLocalFrameId = -1;
+  function localFrameId() {
+    if (cachedLocalFrameId < 0) {
+      const value = frameCall(0, 'currentFrameId', []);
+      cachedLocalFrameId = typeof value === 'number' && value >= 0 ? value : 0;
+    }
+    return cachedLocalFrameId;
+  }
+
+  function currentOriginValue() {
+    const value = frameCall(0, 'currentOrigin', []);
+    if (typeof value === 'string') return value;
+    return parseHref(__native.currentUrl()).origin;
+  }
+
+  function frameOriginValue(frameId) {
+    const value = frameCall(Number(frameId), 'frameOrigin', []);
+    return typeof value === 'string' ? value : 'null';
+  }
+
+  function sameOriginFrame(frameId) {
+    const a = currentOriginValue();
+    const b = frameOriginValue(frameId);
+    return a !== 'null' && b !== 'null' && a === b;
+  }
+
+  function crossOriginError() {
+    return new DOMException('Blocked a frame with a different origin from accessing a cross-origin frame.', 'SecurityError');
+  }
+
+  const remoteWindowCache = new Map();
+  const remoteFramesCache = new Map();
+  const remoteDocumentCache = new Map();
+  const remoteNodeCache = new Map();
+  const remoteLocationCache = new Map();
+
+  function makeRemoteLocation(frameId, crossOrigin) {
+    const key = String(frameId);
+    if (remoteLocationCache.has(key)) return remoteLocationCache.get(key);
+    function frameUrlText() {
+      const value = frameCall(frameId, 'frameUrl', []);
+      return typeof value === 'string' ? value : 'about:blank';
+    }
+    function navigateTo(value, replace) {
+      frameCall(Number(frameId), 'frameNavigate', [String(value), !!replace]);
+    }
+    const location = {
+      get href() {
+        if (crossOrigin) throw crossOriginError();
+        return frameUrlText();
+      },
+      set href(value) {
+        navigateTo(value, false);
+      },
+      get protocol() { if (crossOrigin) throw crossOriginError(); return parseHref(frameUrlText()).protocol; },
+      get host() { if (crossOrigin) throw crossOriginError(); return parseHref(frameUrlText()).host; },
+      get hostname() { if (crossOrigin) throw crossOriginError(); return parseHref(frameUrlText()).hostname; },
+      get port() { if (crossOrigin) throw crossOriginError(); return parseHref(frameUrlText()).port; },
+      get pathname() { if (crossOrigin) throw crossOriginError(); return parseHref(frameUrlText()).pathname; },
+      get search() { if (crossOrigin) throw crossOriginError(); return parseHref(frameUrlText()).search; },
+      get hash() { if (crossOrigin) throw crossOriginError(); return parseHref(frameUrlText()).hash; },
+      get origin() { if (crossOrigin) throw crossOriginError(); return frameOriginValue(frameId); },
+      assign(url) { navigateTo(url, false); },
+      replace(url) { navigateTo(url, true); },
+      reload() { frameCall(Number(frameId), 'frameNavigate', [frameUrlText(), true]); },
+      toString() {
+        if (crossOrigin) throw crossOriginError();
+        return frameUrlText();
+      },
+    };
+    remoteLocationCache.set(key, location);
+    return location;
+  }
+
+  function makeFramesCollection(frameId) {
+    const cacheKey = String(frameId);
+    if (remoteFramesCache.has(cacheKey)) return remoteFramesCache.get(cacheKey);
+    const target = {
+      item(index) {
+        const children = frameCall(Number(frameId), 'frameChildren', []) || [];
+        const i = Number(index) || 0;
+        return i >= 0 && i < children.length ? makeWindowProxy(children[i]) : null;
+      },
+      namedItem(name) {
+        const id = frameCall(Number(frameId), 'frameChildByName', [String(name)]);
+        return typeof id === 'number' && id >= 0 ? makeWindowProxy(id) : null;
+      },
+    };
+    const proxy = new Proxy(target, {
+      get(t, prop, receiver) {
+        if (prop === 'length') {
+          const children = frameCall(Number(frameId), 'frameChildren', []) || [];
+          return children.length;
+        }
+        if (typeof prop === 'string') {
+          const children = frameCall(Number(frameId), 'frameChildren', []) || [];
+          const index = Number(prop);
+          if (String(index) === prop && index >= 0) {
+            return index < children.length ? makeWindowProxy(children[index]) : undefined;
+          }
+          const named = frameCall(Number(frameId), 'frameChildByName', [prop]);
+          if (typeof named === 'number' && named >= 0) return makeWindowProxy(named);
+        }
+        return Reflect.get(t, prop, receiver);
+      },
+      has(t, prop) {
+        if (prop === 'length') return true;
+        if (typeof prop === 'string') {
+          const children = frameCall(Number(frameId), 'frameChildren', []) || [];
+          const index = Number(prop);
+          if (String(index) === prop && index >= 0 && index < children.length) return true;
+          const named = frameCall(Number(frameId), 'frameChildByName', [prop]);
+          if (typeof named === 'number' && named >= 0) return true;
+        }
+        return Reflect.has(t, prop);
+      },
+      ownKeys(t) {
+        const children = frameCall(Number(frameId), 'frameChildren', []) || [];
+        const keys = [];
+        for (let i = 0; i < children.length; i++) keys.push(String(i));
+        return keys.concat(Reflect.ownKeys(t));
+      },
+      getOwnPropertyDescriptor(t, prop) {
+        if (typeof prop === 'string') {
+          const children = frameCall(Number(frameId), 'frameChildren', []) || [];
+          const index = Number(prop);
+          if (String(index) === prop && index >= 0 && index < children.length) {
+            return { enumerable: true, configurable: true, value: makeWindowProxy(children[index]) };
+          }
+        }
+        return Reflect.getOwnPropertyDescriptor(t, prop);
+      },
+    });
+    remoteFramesCache.set(cacheKey, proxy);
+    return proxy;
+  }
+
+  function topFrameId(frameId) {
+    let current = Number(frameId);
+    for (let guard = 0; guard < 64; guard++) {
+      const parent = frameCall(current, 'frameParent', []);
+      if (typeof parent !== 'number' || parent < 0) break;
+      current = parent;
+    }
+    return current;
+  }
+
+  function frameElementFor(frameId) {
+    const owner = frameCall(Number(frameId), 'frameOwner', []);
+    if (!Array.isArray(owner) || owner.length < 2) return null;
+    const parentFrame = Number(owner[0]);
+    const ownerNode = Number(owner[1]);
+    if (!sameOriginFrame(parentFrame)) return null;
+    return remoteNode(parentFrame, ownerNode);
+  }
+
+  function makeWindowProxy(frameId) {
+    frameId = Number(frameId);
+    if (!Number.isFinite(frameId)) return null;
+    if (frameId === localFrameId()) return windowObj;
+    if (remoteWindowCache.has(frameId)) return remoteWindowCache.get(frameId);
+    const target = Object.create(Window.prototype);
+    defineHidden(target, '__frameId', frameId, false);
+    defineHidden(target, '__remoteWindow', true, false);
+    Object.defineProperty(target, 'window', { value: null, enumerable: true, configurable: true, writable: true });
+    Object.defineProperty(target, 'self', { value: null, enumerable: true, configurable: true, writable: true });
+    Object.defineProperty(target, 'document', {
+      enumerable: true, configurable: true,
+      get: function () {
+        if (!sameOriginFrame(frameId)) throw crossOriginError();
+        return remoteNode(frameId, 0);
+      },
+    });
+    Object.defineProperty(target, 'location', {
+      enumerable: true, configurable: true,
+      get: function () { return makeRemoteLocation(frameId, !sameOriginFrame(frameId)); },
+      set: function (value) {
+        frameCall(frameId, 'frameNavigate', [String(value), false]);
+      },
+    });
+    Object.defineProperty(target, 'parent', {
+      enumerable: true, configurable: true,
+      get: function () {
+        const parent = frameCall(frameId, 'frameParent', []);
+        return typeof parent === 'number' && parent >= 0 ? makeWindowProxy(parent) : target;
+      },
+    });
+    Object.defineProperty(target, 'top', {
+      enumerable: true, configurable: true,
+      get: function () { return makeWindowProxy(topFrameId(frameId)); },
+    });
+    Object.defineProperty(target, 'frames', {
+      enumerable: true, configurable: true,
+      get: function () { return makeFramesCollection(frameId); },
+    });
+    Object.defineProperty(target, 'length', {
+      enumerable: true, configurable: true,
+      get: function () {
+        const children = frameCall(frameId, 'frameChildren', []) || [];
+        return children.length;
+      },
+    });
+    Object.defineProperty(target, 'frameElement', {
+      enumerable: true, configurable: true,
+      get: function () { return frameElementFor(frameId); },
+    });
+    Object.defineProperty(target, 'name', {
+      enumerable: true, configurable: true,
+      get: function () {
+        const value = frameCall(frameId, 'frameName', []);
+        return typeof value === 'string' ? value : '';
+      },
+      set: function (_value) {},
+    });
+    Object.defineProperty(target, 'origin', {
+      enumerable: true, configurable: true,
+      get: function () { return frameOriginValue(frameId); },
+    });
+    Object.defineProperty(target, 'localStorage', {
+      enumerable: true, configurable: true,
+      get: function () {
+        if (!sameOriginFrame(frameId)) throw crossOriginError();
+        return localStorageObj;
+      },
+    });
+    Object.defineProperty(target, 'sessionStorage', {
+      enumerable: true, configurable: true,
+      get: function () {
+        if (!sameOriginFrame(frameId)) throw crossOriginError();
+        return sessionStorageObj;
+      },
+    });
+    target.closed = false;
+    target.postMessage = function (message, targetOrigin) {
+      let json;
+      try {
+        const cloned = structuredCloneFn(message);
+        json = JSON.stringify(cloned === undefined ? null : cloned);
+      } catch (_e) {
+        throw new DOMException('The object could not be cloned.', 'DataCloneError');
+      }
+      if (json === undefined) json = 'null';
+      const origin = arguments.length < 2 ? '/' : String(targetOrigin);
+      frameCall(frameId, 'postMessage', [origin, json]);
+    };
+    target.focus = function () { frameCall(frameId, 'focus', [null]); };
+    target.blur = function () {};
+    target.close = function () {};
+    const proxy = new Proxy(target, {
+      get(t, prop, receiver) {
+        if (typeof prop === 'string' && prop !== 'then' && !(prop in t)) {
+          const children = frameCall(frameId, 'frameChildren', []) || [];
+          const index = Number(prop);
+          if (String(index) === prop && index >= 0 && index < children.length) {
+            return makeWindowProxy(children[index]);
+          }
+          const named = frameCall(frameId, 'frameChildByName', [prop]);
+          if (typeof named === 'number' && named >= 0) return makeWindowProxy(named);
+        }
+        return Reflect.get(t, prop, receiver);
+      },
+    });
+    target.window = proxy;
+    target.self = proxy;
+    remoteWindowCache.set(frameId, proxy);
+    return proxy;
+  }
+
+  function remoteNode(frameId, nodeId) {
+    frameId = Number(frameId);
+    nodeId = Number(nodeId);
+    if (!Number.isFinite(frameId) || !Number.isFinite(nodeId) || nodeId < 0) return null;
+    if (frameId === localFrameId()) {
+      return nodeId === 0 ? documentObj : wrapNode(nodeId);
+    }
+    const key = frameId + ':' + nodeId;
+    if (remoteNodeCache.has(key)) return remoteNodeCache.get(key);
+    const obj = nodeId === 0 ? makeRemoteDocument(frameId) : makeRemoteElement(frameId, nodeId);
+    remoteNodeCache.set(key, obj);
+    return obj;
+  }
+
+  function remoteNodeFromId(frameId, raw) {
+    if (typeof raw !== 'number' || raw < 0) return null;
+    return remoteNode(frameId, raw);
+  }
+
+  function remoteRectObject(values) {
+    if (!Array.isArray(values) || values.length < 4) {
+      return { x: 0, y: 0, width: 0, height: 0, top: 0, right: 0, bottom: 0, left: 0, toJSON: function () { return {}; } };
+    }
+    const x = Number(values[0]) || 0;
+    const y = Number(values[1]) || 0;
+    const width = Number(values[2]) || 0;
+    const height = Number(values[3]) || 0;
+    const rect = {
+      x: x, y: y, width: width, height: height,
+      left: x, top: y, right: x + width, bottom: y + height,
+      toJSON: function () { return { x: x, y: y, width: width, height: height, left: x, top: y, right: x + width, bottom: y + height }; },
+    };
+    return rect;
+  }
+
+  function makeRemoteClassList(frameId, nodeId) {
+    function read() {
+      const value = frameCall(frameId, 'getClassList', [nodeId]);
+      return typeof value === 'string' ? value.split(/\s+/).filter(Boolean) : [];
+    }
+    function write(list) {
+      frameCall(frameId, 'setClassList', [nodeId, list.join(' ')]);
+    }
+    const list = {
+      add() {
+        const cur = read();
+        for (let i = 0; i < arguments.length; i++) {
+          const token = String(arguments[i]);
+          if (token && cur.indexOf(token) < 0) cur.push(token);
+        }
+        write(cur);
+      },
+      remove() {
+        const cur = read().filter(function (token) {
+          for (let i = 0; i < arguments.length; i++) if (String(arguments[i]) === token) return false;
+          return true;
+        });
+        write(cur);
+      },
+      contains(token) { return read().indexOf(String(token)) >= 0; },
+      toggle(token, force) {
+        const t = String(token);
+        const cur = read();
+        const idx = cur.indexOf(t);
+        if (force === undefined) {
+          if (idx >= 0) { cur.splice(idx, 1); write(cur); return false; }
+          cur.push(t); write(cur); return true;
+        }
+        if (force) { if (idx < 0) { cur.push(t); write(cur); } return true; }
+        if (idx >= 0) { cur.splice(idx, 1); write(cur); }
+        return false;
+      },
+      replace(oldToken, newToken) {
+        const cur = read();
+        const idx = cur.indexOf(String(oldToken));
+        if (idx < 0) return false;
+        const next = String(newToken);
+        if (cur.indexOf(next) < 0) cur[idx] = next; else cur.splice(idx, 1);
+        write(cur);
+        return true;
+      },
+      item(index) { const cur = read(); const i = Number(index) || 0; return i >= 0 && i < cur.length ? cur[i] : null; },
+      get length() { return read().length; },
+      get value() { return read().join(' '); },
+      set value(value) { write(String(value).split(/\s+/).filter(Boolean)); },
+      toString() { return read().join(' '); },
+      forEach(cb, thisArg) { const cur = read(); for (let i = 0; i < cur.length; i++) cb.call(thisArg, cur[i], i, list); },
+    };
+    return list;
+  }
+
+  function makeRemoteStyle(frameId, nodeId) {
+    const base = {
+      getPropertyValue(name) {
+        const value = frameCall(frameId, 'getStyle', [nodeId, String(name)]);
+        return typeof value === 'string' ? value : '';
+      },
+      setProperty(name, value) {
+        frameCall(frameId, 'setStyle', [nodeId, String(name), asString(value)]);
+      },
+      removeProperty(name) {
+        const old = base.getPropertyValue(name);
+        frameCall(frameId, 'setStyle', [nodeId, String(name), '']);
+        return old;
+      },
+      get cssText() {
+        const value = frameCall(frameId, 'getAttribute', [nodeId, 'style']);
+        return typeof value === 'string' ? value : '';
+      },
+      set cssText(value) {
+        frameCall(frameId, 'setAttribute', [nodeId, 'style', asString(value)]);
+      },
+    };
+    return new Proxy(base, {
+      get(t, prop, receiver) {
+        if (typeof prop === 'string' && !(prop in t)) {
+          const value = frameCall(frameId, 'getStyle', [nodeId, kebabCase(prop)]);
+          return typeof value === 'string' ? value : '';
+        }
+        return Reflect.get(t, prop, receiver);
+      },
+      set(t, prop, value) {
+        if (typeof prop === 'string' && prop !== 'cssText') {
+          frameCall(frameId, 'setStyle', [nodeId, kebabCase(prop), asString(value)]);
+          return true;
+        }
+        t[prop] = value;
+        return true;
+      },
+    });
+  }
+
+  function makeRemoteDataset(frameId, nodeId) {
+    return new Proxy({}, {
+      get(_t, prop) {
+        if (typeof prop !== 'string') return undefined;
+        const value = frameCall(frameId, 'getAttribute', [nodeId, dataAttr(prop)]);
+        return typeof value === 'string' ? value : undefined;
+      },
+      set(_t, prop, value) {
+        if (typeof prop !== 'string') return true;
+        frameCall(frameId, 'setAttribute', [nodeId, dataAttr(prop), asString(value)]);
+        return true;
+      },
+      deleteProperty(_t, prop) {
+        if (typeof prop === 'string') frameCall(frameId, 'removeAttribute', [nodeId, dataAttr(prop)]);
+        return true;
+      },
+      has(_t, prop) {
+        if (typeof prop !== 'string') return false;
+        return frameCall(frameId, 'getAttribute', [nodeId, dataAttr(prop)]) !== null;
+      },
+    });
+  }
+
+  function makeRemoteComputedStyle(frameId, nodeId) {
+    const base = {
+      getPropertyValue(name) {
+        const value = frameCall(frameId, 'computedStyle', [nodeId, String(name)]);
+        return typeof value === 'string' ? value : '';
+      },
+    };
+    return new Proxy(base, {
+      get(t, prop, receiver) {
+        if (typeof prop === 'string' && !(prop in t)) {
+          const value = frameCall(frameId, 'computedStyle', [nodeId, kebabCase(prop)]);
+          return typeof value === 'string' ? value : '';
+        }
+        return Reflect.get(t, prop, receiver);
+      },
+    });
+  }
+
+  function makeRemoteElement(frameId, nodeId) {
+    function attr(name) {
+      const value = frameCall(frameId, 'getAttribute', [nodeId, name]);
+      return typeof value === 'string' ? value : null;
+    }
+    function setAttr(name, value) {
+      frameCall(frameId, 'setAttribute', [nodeId, name, asString(value)]);
+    }
+    function removeAttr(name) {
+      frameCall(frameId, 'removeAttribute', [nodeId, name]);
+    }
+    function childRemoteNodes() {
+      const ids = frameCall(frameId, 'childNodes', [nodeId]) || [];
+      const out = [];
+      for (let i = 0; i < ids.length; i++) {
+        const child = remoteNodeFromId(frameId, ids[i]);
+        if (child) out.push(child);
+      }
+      return out;
+    }
+    function tagNameText() {
+      const value = frameCall(frameId, 'tagName', [nodeId]);
+      return typeof value === 'string' ? value.toUpperCase() : null;
+    }
+    const el = {
+      __remote: true,
+      __frameId: frameId,
+      __nodeId: nodeId,
+      get nodeType() { return Number(frameCall(frameId, 'nodeKind', [nodeId])) || 1; },
+      get tagName() { return this.nodeType === 1 ? tagNameText() : null; },
+      get nodeName() {
+        const kind = this.nodeType;
+        if (kind === 1) return tagNameText() || '#text';
+        if (kind === 3) return '#text';
+        if (kind === 8) return '#comment';
+        if (kind === 9) return '#document';
+        if (kind === 10) return '#document-type';
+        if (kind === 11) return '#document-fragment';
+        return '#text';
+      },
+      get localName() {
+        if (this.nodeType !== 1) return null;
+        const value = frameCall(frameId, 'tagName', [nodeId]);
+        return typeof value === 'string' ? value : null;
+      },
+      get namespaceURI() {
+        if (this.nodeType !== 1) return null;
+        const value = frameCall(frameId, 'namespaceURI', [nodeId]);
+        if (typeof value === 'string') return value === '' ? null : value;
+        return 'http://www.w3.org/1999/xhtml';
+      },
+      get prefix() { return null; },
+      get ownerDocument() {
+        if (this.nodeType === 9) return null;
+        return remoteNode(frameId, 0);
+      },
+      get parentNode() {
+        const parent = frameCall(frameId, 'parentNode', [nodeId]);
+        return typeof parent === 'number' && parent >= 0 ? remoteNode(frameId, parent) : null;
+      },
+      get parentElement() {
+        const p = this.parentNode;
+        return p && p.nodeType === 1 ? p : null;
+      },
+      get childNodes() {
+        return makeNodeList(childRemoteNodes());
+      },
+      get children() {
+        return makeHTMLCollection(childRemoteNodes().filter(function (n) { return n && n.nodeType === 1; }));
+      },
+      get childElementCount() { return this.children.length; },
+      get firstChild() { const kids = childRemoteNodes(); return kids.length ? kids[0] : null; },
+      get lastChild() { const kids = childRemoteNodes(); return kids.length ? kids[kids.length - 1] : null; },
+      get firstElementChild() { return this.children.length ? this.children[0] : null; },
+      get lastElementChild() { const c = this.children; return c.length ? c[c.length - 1] : null; },
+      get nextSibling() {
+        const id = frameCall(frameId, 'nextSibling', [nodeId]);
+        return typeof id === 'number' && id >= 0 ? remoteNode(frameId, id) : null;
+      },
+      get previousSibling() {
+        const id = frameCall(frameId, 'previousSibling', [nodeId]);
+        return typeof id === 'number' && id >= 0 ? remoteNode(frameId, id) : null;
+      },
+      get nextElementSibling() {
+        let cur = this.nextSibling;
+        for (let guard = 0; cur && guard < 100000; guard++) {
+          if (cur.nodeType === 1) return cur;
+          cur = cur.nextSibling;
+        }
+        return null;
+      },
+      get previousElementSibling() {
+        let cur = this.previousSibling;
+        for (let guard = 0; cur && guard < 100000; guard++) {
+          if (cur.nodeType === 1) return cur;
+          cur = cur.previousSibling;
+        }
+        return null;
+      },
+      get isConnected() { return !!frameCall(frameId, 'isConnected', [nodeId]); },
+      get textContent() {
+        const value = frameCall(frameId, 'textContent', [nodeId]);
+        return value === null || value === undefined ? '' : String(value);
+      },
+      set textContent(value) {
+        frameCall(frameId, 'setTextContent', [nodeId, asString(value)]);
+      },
+      get innerText() { return this.textContent; },
+      set innerText(value) { this.textContent = value; },
+      get innerHTML() {
+        const value = frameCall(frameId, 'innerHTML', [nodeId]);
+        return typeof value === 'string' ? value : '';
+      },
+      set innerHTML(value) {
+        frameCall(frameId, 'setInnerHTML', [nodeId, asString(value)]);
+      },
+      get outerHTML() {
+        const value = frameCall(frameId, 'outerHTML', [nodeId]);
+        return typeof value === 'string' ? value : '';
+      },
+      get nodeValue() {
+        const kind = this.nodeType;
+        return (kind === 1 || kind === 9 || kind === 11 || kind === 10) ? null : this.textContent;
+      },
+      set nodeValue(value) {
+        const kind = this.nodeType;
+        if (kind === 3 || kind === 4 || kind === 7 || kind === 8) this.textContent = value;
+      },
+      get id() { return attr('id') || ''; },
+      set id(value) { setAttr('id', value); },
+      get className() { return attr('class') || ''; },
+      set className(value) { setAttr('class', value); },
+      get classList() { return makeRemoteClassList(frameId, nodeId); },
+      get style() { return makeRemoteStyle(frameId, nodeId); },
+      get dataset() { return makeRemoteDataset(frameId, nodeId); },
+      get title() { return attr('title') || ''; },
+      set title(value) { setAttr('title', value); },
+      get name() { return attr('name') || ''; },
+      set name(value) { setAttr('name', value); },
+      get src() { return attr('src') || ''; },
+      set src(value) { setAttr('src', value); },
+      get href() { return attr('href') || ''; },
+      set href(value) { setAttr('href', value); },
+      get type() { return attr('type') || ''; },
+      set type(value) { setAttr('type', value); },
+      get placeholder() { return attr('placeholder') || ''; },
+      set placeholder(value) { setAttr('placeholder', value); },
+      get disabled() { return attr('disabled') !== null; },
+      set disabled(value) { if (value) setAttr('disabled', ''); else removeAttr('disabled'); },
+      get hidden() { return attr('hidden') !== null; },
+      set hidden(value) { if (value) setAttr('hidden', ''); else removeAttr('hidden'); },
+      get contentWindow() {
+        const tag = tagNameText();
+        if (tag !== 'IFRAME' && tag !== 'FRAME') return undefined;
+        const child = frameCall(frameId, 'frameForOwner', [nodeId]);
+        return typeof child === 'number' && child >= 0 ? makeWindowProxy(child) : null;
+      },
+      get contentDocument() {
+        const tag = tagNameText();
+        if (tag !== 'IFRAME' && tag !== 'FRAME') return undefined;
+        const child = frameCall(frameId, 'frameForOwner', [nodeId]);
+        if (typeof child !== 'number' || child < 0) return null;
+        if (!sameOriginFrame(child)) return null;
+        return remoteNode(child, 0);
+      },
+      get value() {
+        const value = frameCall(frameId, 'getValue', [nodeId]);
+        return value === null || value === undefined ? '' : String(value);
+      },
+      set value(value) { frameCall(frameId, 'setValue', [nodeId, asString(value)]); },
+      get checked() { return !!frameCall(frameId, 'getChecked', [nodeId]); },
+      set checked(value) { frameCall(frameId, 'setChecked', [nodeId, !!value]); },
+      getAttribute(name) {
+        const value = frameCall(frameId, 'getAttribute', [nodeId, String(name)]);
+        return value === null || value === undefined ? null : String(value);
+      },
+      setAttribute(name, value) {
+        frameCall(frameId, 'setAttribute', [nodeId, String(name), asString(value)]);
+      },
+      removeAttribute(name) {
+        frameCall(frameId, 'removeAttribute', [nodeId, String(name)]);
+      },
+      hasAttribute(name) {
+        return frameCall(frameId, 'getAttribute', [nodeId, String(name)]) !== null;
+      },
+      getAttributeNames() {
+        const names = frameCall(frameId, 'getAttributeNames', [nodeId]);
+        return Array.isArray(names) ? names.map(String) : [];
+      },
+      appendChild(child) {
+        if (!child || typeof child.__nodeId !== 'number') throw new TypeError('The provided value is not a Node');
+        if (child.__frameId !== frameId) throw new DOMException('The node is from a different document.', 'WrongDocumentError');
+        if (child.nodeType === 11) {
+          const items = child.childNodes.slice();
+          for (let i = 0; i < items.length; i++) this.appendChild(items[i]);
+          return child;
+        }
+        frameCall(frameId, 'appendChild', [nodeId, child.__nodeId]);
+        return child;
+      },
+      insertBefore(child, reference) {
+        if (!child || typeof child.__nodeId !== 'number') throw new TypeError('The provided value is not a Node');
+        if (child.__frameId !== frameId) throw new DOMException('The node is from a different document.', 'WrongDocumentError');
+        const ref = reference && typeof reference.__nodeId === 'number' ? reference.__nodeId : null;
+        frameCall(frameId, 'insertBefore', [nodeId, child.__nodeId, ref]);
+        return child;
+      },
+      removeChild(child) {
+        if (!child || typeof child.__nodeId !== 'number') throw new TypeError('The provided value is not a Node');
+        if (child.__frameId !== frameId) throw new DOMException('The node is from a different document.', 'WrongDocumentError');
+        frameCall(frameId, 'removeChild', [nodeId, child.__nodeId]);
+        return child;
+      },
+      remove() {
+        frameCall(frameId, 'removeNode', [nodeId]);
+      },
+      replaceChildren() {
+        const kids = childRemoteNodes();
+        for (let i = 0; i < kids.length; i++) frameCall(frameId, 'removeChild', [nodeId, kids[i].__nodeId]);
+        for (let i = 0; i < arguments.length; i++) this.appendChild(arguments[i]);
+      },
+      querySelector(selector) {
+        return remoteNodeFromId(frameId, frameCall(frameId, 'querySelectorIn', [nodeId, String(selector)]));
+      },
+      querySelectorAll(selector) {
+        const ids = frameCall(frameId, 'querySelectorAllIn', [nodeId, String(selector)]) || [];
+        const out = [];
+        for (let i = 0; i < ids.length; i++) {
+          const node = remoteNodeFromId(frameId, ids[i]);
+          if (node) out.push(node);
+        }
+        return makeNodeList(out);
+      },
+      getElementsByTagName(tag) {
+        const ids = frameCall(frameId, 'getElementsByTagNameIn', [nodeId, String(tag)]) || [];
+        const out = [];
+        for (let i = 0; i < ids.length; i++) {
+          const node = remoteNodeFromId(frameId, ids[i]);
+          if (node) out.push(node);
+        }
+        return makeHTMLCollection(out);
+      },
+      getElementsByClassName(cls) {
+        const ids = frameCall(frameId, 'getElementsByClassNameIn', [nodeId, String(cls)]) || [];
+        const out = [];
+        for (let i = 0; i < ids.length; i++) {
+          const node = remoteNodeFromId(frameId, ids[i]);
+          if (node) out.push(node);
+        }
+        return makeHTMLCollection(out);
+      },
+      matches(selector) {
+        return !!frameCall(frameId, 'matchesSelector', [nodeId, String(selector)]);
+      },
+      closest(selector) {
+        let cur = this;
+        for (let guard = 0; cur && cur.nodeType === 1 && guard < 100000; guard++) {
+          if (cur.matches(selector)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      contains(other) {
+        if (!other || typeof other.__nodeId !== 'number') return false;
+        if (other === this) return true;
+        let cur = other.parentNode;
+        for (let guard = 0; cur && guard < 100000; guard++) {
+          if (cur === this) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      },
+      getBoundingClientRect() {
+        return remoteRectObject(frameCall(frameId, 'nodeRectViewport', [nodeId]));
+      },
+      getClientRects() {
+        const rects = frameCall(frameId, 'nodeClientRectsViewport', [nodeId]) || [];
+        const out = [];
+        for (let i = 0; i < rects.length; i++) out.push(remoteRectObject(rects[i]));
+        return out;
+      },
+      get offsetWidth() { return Math.round(this.getBoundingClientRect().width); },
+      get offsetHeight() { return Math.round(this.getBoundingClientRect().height); },
+      get clientWidth() { return Math.round(this.getBoundingClientRect().width); },
+      get clientHeight() { return Math.round(this.getBoundingClientRect().height); },
+      focus() { frameCall(frameId, 'focus', [nodeId]); },
+      blur() { frameCall(frameId, 'focus', [null]); },
+      scrollIntoView() {},
+      click() {
+        frameCall(frameId, 'focus', [nodeId]);
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() { return true; },
+      get defaultView() { return null; },
+    };
+    if (nodeId === 0) return el;
+    return el;
+  }
+
+  function makeRemoteDocument(frameId) {
+    if (remoteDocumentCache.has(frameId)) return remoteDocumentCache.get(frameId);
+    function docNode() { return remoteNode(frameId, 0); }
+    function queryRoot(selector) {
+      return remoteNodeFromId(frameId, frameCall(frameId, 'querySelectorIn', [0, String(selector)]));
+    }
+    function queryAllRoot(selector) {
+      const ids = frameCall(frameId, 'querySelectorAllIn', [0, String(selector)]) || [];
+      const out = [];
+      for (let i = 0; i < ids.length; i++) {
+        const node = remoteNodeFromId(frameId, ids[i]);
+        if (node) out.push(node);
+      }
+      return out;
+    }
+    function elementsByTag(tag) {
+      const ids = frameCall(frameId, 'getElementsByTagNameIn', [0, String(tag)]) || [];
+      const out = [];
+      for (let i = 0; i < ids.length; i++) {
+        const node = remoteNodeFromId(frameId, ids[i]);
+        if (node) out.push(node);
+      }
+      return makeHTMLCollection(out);
+    }
+    function elementsByClass(cls) {
+      const ids = frameCall(frameId, 'getElementsByClassNameIn', [0, String(cls)]) || [];
+      const out = [];
+      for (let i = 0; i < ids.length; i++) {
+        const node = remoteNodeFromId(frameId, ids[i]);
+        if (node) out.push(node);
+      }
+      return makeHTMLCollection(out);
+    }
+    function urlText() {
+      const value = frameCall(frameId, 'frameUrl', []);
+      return typeof value === 'string' ? value : 'about:blank';
+    }
+    const doc = {
+      __remote: true,
+      __frameId: frameId,
+      __nodeId: 0,
+      get nodeType() { return 9; },
+      get nodeName() { return '#document'; },
+      get nodeValue() { return null; },
+      get ownerDocument() { return null; },
+      get parentNode() { return null; },
+      get parentElement() { return null; },
+      get childNodes() {
+        const ids = frameCall(frameId, 'childNodes', [0]) || [];
+        const out = [];
+        for (let i = 0; i < ids.length; i++) {
+          const node = remoteNodeFromId(frameId, ids[i]);
+          if (node) out.push(node);
+        }
+        return makeNodeList(out);
+      },
+      get children() {
+        return makeHTMLCollection(this.childNodes.filter(function (n) { return n && n.nodeType === 1; }));
+      },
+      get firstChild() { return this.childNodes.length ? this.childNodes[0] : null; },
+      get lastChild() { const c = this.childNodes; return c.length ? c[c.length - 1] : null; },
+      get firstElementChild() { return this.children.length ? this.children[0] : null; },
+      get lastElementChild() { const c = this.children; return c.length ? c[c.length - 1] : null; },
+      get documentElement() { return queryRoot('html'); },
+      get head() { return queryRoot('head'); },
+      get body() { return queryRoot('body'); },
+      get title() {
+        const value = frameCall(frameId, 'frameTitle', []);
+        return typeof value === 'string' ? value : '';
+      },
+      set title(value) {
+        frameCall(frameId, 'setFrameTitle', [String(value)]);
+      },
+      get URL() { return urlText(); },
+      get documentURI() { return urlText(); },
+      get baseURI() {
+        const base = queryRoot('base[href]');
+        if (base) {
+          const href = base.getAttribute('href');
+          if (href) {
+            try { return new URL(href, urlText()).href; } catch (_e) {}
+          }
+        }
+        return urlText();
+      },
+      get referrer() { return ''; },
+      get readyState() { return 'complete'; },
+      get defaultView() { return makeWindowProxy(frameId); },
+      get location() { return makeRemoteLocation(frameId, !sameOriginFrame(frameId)); },
+      set location(value) { frameCall(frameId, 'frameNavigate', [String(value), false]); },
+      get activeElement() {
+        const id = frameCall(frameId, 'activeElement', []);
+        return typeof id === 'number' && id >= 0 ? remoteNode(frameId, id) : this.body;
+      },
+      get cookie() {
+        if (!sameOriginFrame(frameId)) throw crossOriginError();
+        const value = frameCall(frameId, 'frameCookie', []);
+        return typeof value === 'string' ? value : '';
+      },
+      set cookie(value) {
+        if (!sameOriginFrame(frameId)) throw crossOriginError();
+        frameCall(frameId, 'setFrameCookie', [String(value)]);
+      },
+      get domain() {
+        try { return new URL(this.URL).hostname || null; } catch (_e) { return null; }
+      },
+      get scripts() { return this.getElementsByTagName('script'); },
+      get forms() { return this.getElementsByTagName('form'); },
+      get images() { return this.getElementsByTagName('img'); },
+      get links() { return this.querySelectorAll('a[href], area[href]'); },
+      get compatMode() { return 'CSS1Compat'; },
+      get characterSet() { return 'UTF-8'; },
+      get charset() { return 'UTF-8'; },
+      get contentType() { return 'text/html'; },
+      get visibilityState() { return 'visible'; },
+      get hidden() { return false; },
+      get styleSheets() { return []; },
+      get adoptedStyleSheets() { return []; },
+      hasFocus() { return false; },
+      getElementById(id) {
+        if (id === undefined || id === null) return null;
+        return remoteNodeFromId(frameId, frameCall(frameId, 'getElementByIdIn', [0, String(id)]));
+      },
+      querySelector(selector) { return queryRoot(selector); },
+      querySelectorAll(selector) { return makeNodeList(queryAllRoot(selector)); },
+      getElementsByTagName(tag) { return elementsByTag(tag); },
+      getElementsByClassName(cls) { return elementsByClass(cls); },
+      getElementsByName(name) {
+        const want = String(name);
+        return makeNodeList(queryAllRoot('[name]').filter(function (el) { return el.getAttribute('name') === want; }));
+      },
+      createElement(tag) {
+        const id = frameCall(frameId, 'createElement', [String(tag)]);
+        return remoteNodeFromId(frameId, id);
+      },
+      createElementNS(namespace, tag) {
+        const id = frameCall(frameId, 'createElementNS', [String(tag), namespace === null || namespace === undefined ? '' : String(namespace)]);
+        return remoteNodeFromId(frameId, id);
+      },
+      createTextNode(text) {
+        const id = frameCall(frameId, 'createTextNode', [asString(text)]);
+        return remoteNodeFromId(frameId, id);
+      },
+      createComment(text) {
+        const id = frameCall(frameId, 'createComment', [asString(text)]);
+        return remoteNodeFromId(frameId, id);
+      },
+      createDocumentFragment() {
+        const id = frameCall(frameId, 'createFragment', []);
+        return remoteNodeFromId(frameId, id);
+      },
+      createEvent() { return new Event(''); },
+      appendChild(child) {
+        if (!child || typeof child.__nodeId !== 'number') throw new TypeError('The provided value is not a Node');
+        frameCall(frameId, 'appendChild', [0, child.__nodeId]);
+        return child;
+      },
+      insertBefore(child, reference) {
+        const ref = reference && typeof reference.__nodeId === 'number' ? reference.__nodeId : null;
+        frameCall(frameId, 'insertBefore', [0, child.__nodeId, ref]);
+        return child;
+      },
+      removeChild(child) {
+        frameCall(frameId, 'removeChild', [0, child.__nodeId]);
+        return child;
+      },
+      contains(other) {
+        return !!(other && other.__frameId === frameId);
+      },
+      getSelection() { return getSelectionInternal(); },
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() { return true; },
+    };
+    remoteDocumentCache.set(frameId, doc);
+    return doc;
+  }
+
+  function frameElementChildId(el) {
+    if (!el || typeof el.__nodeId !== 'number' || el.__nodeId < 0) return -1;
+    const tag = tagLowerOf(el.__nodeId);
+    if (tag !== 'iframe' && tag !== 'frame') return -1;
+    const id = frameCall(localFrameId(), 'frameForOwner', [el.__nodeId]);
+    return typeof id === 'number' ? id : -1;
+  }
+
+  Object.defineProperty(HTMLElement.prototype, 'contentWindow', {
+    enumerable: true, configurable: true,
+    get: function () {
+      const tag = tagLowerOf(nodeIdOf(this));
+      if (tag !== 'iframe' && tag !== 'frame') return undefined;
+      const child = frameElementChildId(this);
+      return child >= 0 ? makeWindowProxy(child) : null;
+    },
+  });
+  Object.defineProperty(HTMLElement.prototype, 'contentDocument', {
+    enumerable: true, configurable: true,
+    get: function () {
+      const tag = tagLowerOf(nodeIdOf(this));
+      if (tag !== 'iframe' && tag !== 'frame') return undefined;
+      const child = frameElementChildId(this);
+      if (child < 0) return null;
+      if (!sameOriginFrame(child)) return null;
+      return remoteNode(child, 0);
+    },
+  });
+
+  function localPostMessage(message, targetOrigin) {
+    let json;
+    try {
+      const cloned = structuredCloneFn(message);
+      json = JSON.stringify(cloned === undefined ? null : cloned);
+    } catch (_e) {
+      throw new DOMException('The object could not be cloned.', 'DataCloneError');
+    }
+    if (json === undefined) json = 'null';
+    const origin = arguments.length < 2 ? '/' : String(targetOrigin);
+    const self = localFrameId();
+    frameCall(self, 'postMessage', [origin, json]);
+  }
+
   windowObj.window = windowObj;
   windowObj.self = windowObj;
-  windowObj.top = windowObj;
-  windowObj.parent = windowObj;
-  windowObj.frames = windowObj;
-  windowObj.frameElement = null;
   windowObj.document = documentObj;
   windowObj.console = consoleObj;
+  windowObj.postMessage = localPostMessage;
+  Object.defineProperty(windowObj, 'parent', {
+    enumerable: true, configurable: true,
+    get: function () {
+      const current = localFrameId();
+      if (current === 0) return windowObj;
+      const parent = frameCall(current, 'frameParent', []);
+      return typeof parent === 'number' && parent >= 0 ? makeWindowProxy(parent) : windowObj;
+    },
+  });
+  Object.defineProperty(windowObj, 'top', {
+    enumerable: true, configurable: true,
+    get: function () { return makeWindowProxy(topFrameId(localFrameId())); },
+  });
+  Object.defineProperty(windowObj, 'frames', {
+    enumerable: true, configurable: true,
+    get: function () { return makeFramesCollection(localFrameId()); },
+  });
+  Object.defineProperty(windowObj, 'length', {
+    enumerable: true, configurable: true,
+    get: function () {
+      const children = frameCall(localFrameId(), 'frameChildren', []) || [];
+      return children.length;
+    },
+  });
+  Object.defineProperty(windowObj, 'frameElement', {
+    enumerable: true, configurable: true,
+    get: function () { return frameElementFor(localFrameId()); },
+  });
+  Object.defineProperty(windowObj, 'name', {
+    enumerable: true, configurable: true,
+    get: function () {
+      const value = frameCall(localFrameId(), 'frameName', []);
+      return typeof value === 'string' ? value : '';
+    },
+    set: function (_value) {},
+  });
+  Object.defineProperty(windowObj, 'origin', {
+    enumerable: true, configurable: true,
+    get: function () { return currentOriginValue(); },
+  });
   Object.defineProperty(windowObj, 'location', {
     get: function () { return locationObj; },
     set: function (value) { __native.navigate(String(value)); },
@@ -10909,6 +11926,25 @@
   windowObj.AbortController = AbortController;
   windowObj.AbortSignal = AbortSignal;
 
+  windowObj.__browser_dispatch_message = function (dataJson, origin, sourceFrame) {
+    let data = null;
+    try {
+      data = JSON.parse(String(dataJson));
+    } catch (_e) {
+      data = null;
+    }
+    const source = typeof sourceFrame === 'number' && sourceFrame >= 0
+      ? makeWindowProxy(sourceFrame)
+      : null;
+    const event = new MessageEvent('message', {
+      data: data,
+      origin: String(origin || ''),
+      source: source,
+      ports: [],
+    });
+    event.isTrusted = true;
+    dispatchEventObject(WINDOW_TARGET, event, true);
+  };
   const windowHandlerNames = ['load', 'error', 'unhandledrejection', 'rejectionhandled', 'resize', 'scroll', 'message', 'pageshow', 'pagehide'];
   for (let i = 0; i < windowHandlerNames.length; i++) {
     if (!(windowHandlerNames[i] in windowObj)) windowObj['on' + windowHandlerNames[i]] = null;

@@ -89,6 +89,16 @@ impl PageEngine {
         self.rebuild_layout();
         self.restore_frame_history(&snapshot.frames);
         self.sync_current_history_frames();
+        let mut frame_messages = self.deliver_pending_frame_messages();
+        events.append(&mut frame_messages);
+        let mut frame_navs = self.process_pending_frame_navs();
+        events.append(&mut frame_navs);
+        self.process_pending_frame_focus();
+        if self.dom.generation() != self.last_built_generation {
+            forms::ensure_form_states(&mut self.dom);
+            self.rebuild_styles();
+            self.rebuild_layout();
+        }
         self.rebuild_display_list();
         let frame = self.paint_frame();
         self.last_built_generation = self.dom.generation();
@@ -121,6 +131,11 @@ impl PageEngine {
         self.loading = false;
         self.suspended = true;
         self.frames.clear();
+        self.pending_frame_messages.clear();
+        self.pending_frame_navs.clear();
+        self.pending_frame_focus.clear();
+        self.child_js_init_guard = false;
+        self.child_js_init_depth = 0;
         self.focused_frame = browser_common::FrameId::ROOT;
         self.hover_frame = browser_common::FrameId::ROOT;
         self.selection_frame = browser_common::FrameId::ROOT;

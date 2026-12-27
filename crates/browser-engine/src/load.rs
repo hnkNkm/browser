@@ -388,6 +388,11 @@ impl PageEngine {
         self.handled_scripts.clear();
         self.pending_dynamic_scripts.clear();
         self.pending_dynamic_images.clear();
+        self.pending_frame_messages.clear();
+        self.pending_frame_navs.clear();
+        self.pending_frame_focus.clear();
+        self.child_js_init_guard = false;
+        self.child_js_init_depth = 0;
         self.js_timeout_count = 0;
 
         let host = normalize_host(url.host_str().unwrap_or(""));
@@ -762,7 +767,12 @@ impl PageEngine {
         }
         self.apply_pending_js_scroll();
 
-        self.title = parsed_title;
+        let dom_title = extract_title(&self.dom);
+        self.title = if dom_title.is_empty() && !parsed_title.is_empty() {
+            parsed_title
+        } else {
+            dom_title
+        };
 
         // Session history and scroll restoration.
         let fragment_scroll = self.fragment_scroll(&final_url);
@@ -869,6 +879,24 @@ impl PageEngine {
                 self.rebuild_layout();
             }
         }
+        let mut frame_messages = self.deliver_pending_frame_messages();
+        let mut frame_navs = self.process_pending_frame_navs();
+        let root_navigated = frame_messages
+            .iter()
+            .chain(frame_navs.iter())
+            .any(|event| matches!(event, EngineToUi::LoadStarted { .. }));
+        events.append(&mut frame_messages);
+        events.append(&mut frame_navs);
+        self.process_pending_frame_focus();
+        if root_navigated {
+            events.extend(std::mem::take(&mut self.pending_events));
+            return events;
+        }
+        if self.dom.generation() != self.last_built_generation {
+            forms::ensure_form_states(&mut self.dom);
+            self.rebuild_styles();
+            self.rebuild_layout();
+        }
         self.rebuild_display_list();
 
         let frame = self.paint_frame();
@@ -915,6 +943,7 @@ impl PageEngine {
             let mut extra = self.process_nav_requests(script_navs);
             events.append(&mut extra);
         }
+        events.extend(std::mem::take(&mut self.pending_events));
         events
     }
 
@@ -1499,6 +1528,9 @@ impl PageEngine {
     ) -> Option<R> {
         let key = local_storage_key(&self.url);
         let history_state = self.history_state_json();
+        let local_origin = crate::frames::FrameOrigin::from_url(&self.url);
+        let local_url = self.url.to_string();
+        let local_title = self.title.clone();
         let js = self.js.as_mut()?;
         let storage_map = self.local_storage.entry(key).or_default();
         let mut host = JsHost {
@@ -1529,8 +1561,29 @@ impl PageEngine {
             base_url: self.base_url.to_string(),
             current_script: self.current_script,
             selection: &mut self.selection,
+            frame_id: FrameId::ROOT,
+            opaque_origin: false,
+            world: Some(crate::js_host::HostWorld {
+                root: None,
+                frames: &mut self.frames,
+                local_frame: FrameId::ROOT,
+                local_parent: None,
+                local_owner: None,
+                local_origin,
+                local_url,
+                local_name: String::new(),
+                local_title,
+                local_children: None,
+                local_child_order: None,
+                messages: Vec::new(),
+                remote_navs: Vec::new(),
+                focus_requests: Vec::new(),
+                dirty_root: false,
+                dirty_frames: Vec::new(),
+            }),
         };
         let result = f(js.as_mut(), &mut host);
+        let world = host.world.take();
         let active = host.active;
         if active != self.focused {
             self.focused = active;
@@ -1542,6 +1595,37 @@ impl PageEngine {
         let scroll_requests = std::mem::take(&mut host.scroll_requests);
         let canvas_commits = std::mem::take(&mut host.canvas_commits);
         drop(host);
+        let world_side = world.map(|mut world| {
+            let messages = std::mem::take(&mut world.messages);
+            let remote_navs = std::mem::take(&mut world.remote_navs);
+            let focus_requests = std::mem::take(&mut world.focus_requests);
+            let dirty_root = world.dirty_root;
+            let dirty_frames = std::mem::take(&mut world.dirty_frames);
+            (
+                messages,
+                remote_navs,
+                focus_requests,
+                dirty_root,
+                dirty_frames,
+            )
+        });
+        if let Some((messages, remote_navs, focus_requests, dirty_root, dirty_frames)) = world_side
+        {
+            self.pending_frame_messages.extend(messages);
+            self.pending_frame_navs.extend(remote_navs);
+            self.pending_frame_focus.extend(focus_requests);
+            if !dirty_frames.is_empty() {
+                for frame in dirty_frames {
+                    self.relayout_child_frame(frame);
+                }
+                self.dom.bump_generation();
+                self.invalidate_frame_composition();
+            }
+            if dirty_root {
+                self.display_list_valid = false;
+                self.invalidate_frame_composition();
+            }
+        }
         self.apply_canvas_commits(canvas_commits);
         self.pending_js_nav.extend(navs);
         if title.is_some() {
@@ -1963,6 +2047,11 @@ impl PageEngine {
             events.extend(self.load_dynamic_images(&final_url, None));
             self.process_js_side_effects(&mut events);
         }
+        let mut frame_navs = self.process_pending_frame_navs();
+        events.append(&mut frame_navs);
+        let mut frame_messages = self.deliver_pending_frame_messages();
+        events.append(&mut frame_messages);
+        self.process_pending_frame_focus();
         (prevented, events)
     }
 
