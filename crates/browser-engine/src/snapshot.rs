@@ -97,10 +97,12 @@ impl PageEngine {
         }
         self.js = None;
         self.js_enabled = false;
+        self.current_script = None;
         self.loading = false;
         self.suspended = true;
         self.dom = DomTree::new();
         self.external_css.clear();
+        self.adopted_stylesheets.clear();
         self.document_font_faces.clear();
         self.blocker_css.clear();
         self.csp = None;

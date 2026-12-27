@@ -17,7 +17,7 @@ use rquickjs::{
     ArrayBuffer, Coerced, Context, Ctx, Error as RqError, FromJs, Function, JobError, Module,
     Object, Runtime, Value,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::Read;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -32,6 +32,8 @@ type ErasedHost = *mut (dyn DomHostBridge + 'static);
 
 thread_local! {
     static ACTIVE_HOST: Cell<Option<ErasedHost>> = const { Cell::new(None) };
+    static ACTIVE_DEADLINE: RefCell<Option<Rc<Cell<Option<Instant>>>>> =
+        const { RefCell::new(None) };
 }
 
 /// Installs the borrowed host for the duration of one engine operation so
@@ -68,7 +70,27 @@ fn with_host<R>(f: impl FnOnce(&mut dyn DomHostBridge) -> R) -> Option<R> {
     // engine never re-enters JS from inside a host callback, so no second
     // mutable borrow of the same host is created.
     let host: &mut (dyn DomHostBridge + 'static) = unsafe { &mut *ptr };
-    Some(f(host))
+    let started = Instant::now();
+    let result = f(host);
+    pause_watchdog_for_host_call(started.elapsed());
+    Some(result)
+}
+
+/// Host bridge calls (network fetches, module loading, file I/O) run outside
+/// QuickJS bytecode execution. Extend the active watchdog deadline by the time
+/// spent in the host so slow network requests do not count as a JS infinite
+/// loop.
+fn pause_watchdog_for_host_call(elapsed: Duration) {
+    if elapsed.is_zero() {
+        return;
+    }
+    ACTIVE_DEADLINE.with(|slot| {
+        if let Some(deadline) = slot.borrow().as_ref() {
+            if let Some(end) = deadline.get() {
+                deadline.set(Some(end + elapsed));
+            }
+        }
+    });
 }
 
 fn host_or<R>(default: R, f: impl FnOnce(&mut dyn DomHostBridge) -> R) -> R {
@@ -180,6 +202,21 @@ impl QuickJsEngine {
         engine.install_bindings()?;
         engine
             .runtime
+            .set_host_promise_rejection_tracker(Some(Box::new(
+                |ctx, promise, reason, is_handled| {
+                    let Ok(hook) = ctx
+                        .globals()
+                        .get::<_, Function>("__browser_rejection_tracker")
+                    else {
+                        return;
+                    };
+                    if hook.call::<_, ()>((promise, reason, is_handled)).is_err() {
+                        let _ = ctx.catch();
+                    }
+                },
+            )));
+        engine
+            .runtime
             .set_memory_limit(engine.limits.max_heap_bytes);
         engine.runtime.run_gc();
         Ok(engine)
@@ -265,6 +302,9 @@ impl QuickJsEngine {
             )
         };
         self.deadline.set(deadline);
+        ACTIVE_DEADLINE.with(|slot| {
+            *slot.borrow_mut() = Some(self.deadline.clone());
+        });
         ExecutionGuard {
             deadline: self.deadline.clone(),
         }
@@ -308,6 +348,9 @@ struct ExecutionGuard {
 impl Drop for ExecutionGuard {
     fn drop(&mut self) {
         self.deadline.set(None);
+        ACTIVE_DEADLINE.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
     }
 }
 
@@ -835,13 +878,36 @@ fn classify_exception<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> JsError {
         }
     }
     if name.is_empty() && message.is_empty() {
-        message = if let Ok(text) = String::from_js(ctx, value.clone()) {
-            text
-        } else if let Ok(coerced) = Coerced::<String>::from_js(ctx, value.clone()) {
-            coerced.0
+        if value.is_null() {
+            message = "null".to_string();
+        } else if value.is_undefined() {
+            message = "undefined".to_string();
+        } else if value.is_object() {
+            let json = match ctx.json_stringify(value.clone()) {
+                Ok(Some(text)) => String::from_js(ctx, text.into()).ok(),
+                Ok(None) => None,
+                Err(_) => {
+                    let _ = ctx.catch();
+                    None
+                }
+            };
+            message = json
+                .or_else(|| {
+                    Coerced::<String>::from_js(ctx, value.clone())
+                        .ok()
+                        .map(|c| c.0)
+                })
+                .unwrap_or_else(|| "<exception>".to_string());
         } else {
-            "<exception>".to_string()
-        };
+            message = String::from_js(ctx, value.clone())
+                .ok()
+                .or_else(|| {
+                    Coerced::<String>::from_js(ctx, value.clone())
+                        .ok()
+                        .map(|c| c.0)
+                })
+                .unwrap_or_else(|| "<exception>".to_string());
+        }
     }
     let lowered = format!("{name} {message}").to_ascii_lowercase();
     if lowered.contains("out of memory") {
@@ -1170,6 +1236,16 @@ fn register_native<'js>(
         host_or(String::new(), |h| h.current_url())
     })?;
     native.set("currentUrl", f)?;
+
+    let f = Function::new(ctx.clone(), || -> String {
+        host_or(String::new(), |h| h.base_url())
+    })?;
+    native.set("baseURL", f)?;
+
+    let f = Function::new(ctx.clone(), || -> i32 {
+        host_or(-1, |h| id_or_none_opt(h.current_script()))
+    })?;
+    native.set("currentScript", f)?;
 
     let f = Function::new(ctx.clone(), |url: String| -> bool {
         host_or(false, |h| h.navigate(&url))
@@ -1555,6 +1631,13 @@ fn register_native<'js>(
         host_or(-1, |h| id_or_none_opt(h.assigned_slot(node_id(node))))
     })?;
     native.set("assignedSlot", f)?;
+
+    let f = Function::new(ctx.clone(), |scope: u32, sheets: Vec<String>| -> bool {
+        host_or(false, |h| {
+            h.set_adopted_style_sheets(node_id(scope), sheets)
+        })
+    })?;
+    native.set("setAdoptedStyleSheets", f)?;
 
     let f = Function::new(ctx.clone(), |node: u32| -> bool {
         host_or(false, |h| h.is_defined(node_id(node)))

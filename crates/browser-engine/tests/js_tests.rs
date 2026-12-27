@@ -2138,6 +2138,101 @@ document.getElementById('out').textContent = path.join('|') + '|LOG:' + window._
 }
 
 #[test]
+fn js_dom_attributes_normalize_style_sheets_adopted_and_clone() {
+    let html = r#"<!doctype html><title>APIs</title><style id="s1">#t { color: rgb(1, 2, 3); }</style><body>
+<div id="t" data-a="1" data-b="2">T</div>
+<form><input name="field" value="v"></form>
+<dialog id="dlg"></dialog>
+<p id="out">pending</p>
+<script>
+const cur = document.currentScript;
+const baseOk = document.baseURI === document.URL;
+const t = document.getElementById('t');
+const attrs = t.attributes;
+const attrOk = attrs.length === 3 && attrs.getNamedItem('data-a').value === '1' &&
+  [...attrs].length === 3 && attrs.getNamedItem('data-b').value === '2' &&
+  attrs[0] instanceof Attr && attrs[0].nodeType === 2;
+const attrNode = attrs.getNamedItem('data-a');
+t.removeAttributeNode(attrNode);
+const attrRemoved = attrs.length === 2 && !t.hasAttribute('data-a');
+const byName = document.getElementsByName('field');
+const byNameOk = byName.length === 1 && byName[0].value === 'v' && byName.namedItem('field') === byName[0];
+const norm = document.createElement('div');
+norm.appendChild(document.createTextNode('x'));
+norm.appendChild(document.createTextNode(''));
+norm.appendChild(document.createTextNode('y'));
+norm.normalize();
+const normOk = norm.childNodes.length === 1 && norm.textContent === 'xy';
+const sheets = document.styleSheets;
+const styleOk = sheets.length >= 1 && sheets[0].ownerNode === document.getElementById('s1') &&
+  sheets[0].type === 'text/css' && sheets[0].href === null;
+const sheet = new CSSStyleSheet();
+sheet.replaceSync('#t { color: rgb(4, 5, 6); }');
+document.adoptedStyleSheets = [sheet];
+const dlg = document.getElementById('dlg');
+let closed = false;
+dlg.addEventListener('close', function () { closed = true; });
+dlg.showModal();
+const dialogOpen = dlg.hasAttribute('open');
+dlg.close('ok');
+const dialogOk = dialogOpen && !dlg.hasAttribute('open') && closed && dlg.returnValue === 'ok';
+const clone = structuredClone({
+  a: [1, { b: 2 }],
+  m: new Map([['x', 3]]),
+  s: new Set([4]),
+  d: new Date(5),
+  r: /ab/gi,
+});
+const cloneOk = clone.a[1].b === 2 && clone.m.get('x') === 3 && clone.s.has(4) &&
+  clone.d.getTime() === 5 && clone.r.source === 'ab' && clone.r.flags === 'gi';
+class XApi extends HTMLElement {
+  constructor() {
+    super();
+    const root = this.attachShadow({mode: 'open'});
+    root.innerHTML = '<style>span { color: rgb(7, 8, 9); }</style><span id="x">X</span>';
+    const shadowSheet = new CSSStyleSheet();
+    shadowSheet.replaceSync('span { color: rgb(10, 11, 12); }');
+    root.adoptedStyleSheets = [shadowSheet];
+  }
+}
+customElements.define('x-api', XApi);
+document.body.appendChild(document.createElement('x-api'));
+let errorMessage = '';
+window.addEventListener('error', function (e) { errorMessage = e.message; });
+window.reportError(new Error('framework-boom'));
+setTimeout(function () {
+  const cs = getComputedStyle(t);
+  const api = document.querySelector('x-api');
+  const shadowSpan = api && api.shadowRoot && api.shadowRoot.getElementById('x');
+  const shadowColor = shadowSpan ? getComputedStyle(shadowSpan).color : '';
+  const flags = [
+    cur && cur.tagName === 'SCRIPT' && cur === document.scripts[0],
+    baseOk,
+    attrOk,
+    attrRemoved,
+    byNameOk,
+    normOk,
+    styleOk,
+    cs.color === 'rgb(4, 5, 6)',
+    dialogOk,
+    cloneOk,
+    errorMessage === 'framework-boom',
+    shadowColor === 'rgb(10, 11, 12)',
+    document.currentScript === null,
+  ];
+  document.getElementById('out').textContent =
+    'API:' + flags.map(function (v) { return v ? '1' : '0'; }).join('');
+}, 20);
+</script></body>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = engine.navigate(server.url("/"), None);
+    let _ = engine.tick(now_ms().saturating_add(200));
+    let out = engine.dom().get_element_by_id("out").unwrap();
+    assert_eq!(engine.dom().text_content(out), "API:1111111111111");
+}
+
+#[test]
 fn js_canvas_2d_compositing_dimensions_and_to_data_url() {
     let html = r#"<!doctype html><title>Canvas</title><style>
 html,body{margin:0}

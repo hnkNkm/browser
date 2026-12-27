@@ -227,6 +227,12 @@ pub(crate) struct JsHost<'a> {
     pub canvas_commits: Vec<(NodeId, u32, u32, Vec<u8>)>,
     /// Current session history length at host creation time.
     pub history_length: usize,
+    /// Constructable stylesheets adopted by document/shadow scopes.
+    pub adopted_stylesheets: &'a mut FxHashMap<NodeId, Vec<String>>,
+    /// Document base URL (after `<base href>` resolution).
+    pub base_url: String,
+    /// Classic script currently executing, if any.
+    pub current_script: Option<NodeId>,
 }
 
 fn namespace_from_str(namespace: &str) -> Namespace {
@@ -1834,6 +1840,25 @@ impl DomHostBridge for JsHost<'_> {
         self.dom.assigned_slot(node)
     }
 
+    fn set_adopted_style_sheets(&mut self, scope: NodeId, sheets: Vec<String>) -> bool {
+        let valid_scope = scope == NodeId::ROOT
+            || self.dom.is_shadow_root(scope)
+            || matches!(
+                self.dom.node(scope).map(|node| &node.data),
+                Some(NodeData::Document { .. })
+            );
+        if !valid_scope {
+            return false;
+        }
+        if sheets.is_empty() {
+            self.adopted_stylesheets.remove(&scope);
+        } else {
+            self.adopted_stylesheets.insert(scope, sheets);
+        }
+        self.dom.bump_generation();
+        true
+    }
+
     fn node_kind(&mut self, node: NodeId) -> u8 {
         match self.dom.node(node).map(|n| &n.data) {
             Some(NodeData::Element(_)) => 1,
@@ -2447,6 +2472,14 @@ impl DomHostBridge for JsHost<'_> {
 
     fn current_url(&mut self) -> String {
         self.current_url.to_string()
+    }
+
+    fn base_url(&mut self) -> String {
+        self.base_url.clone()
+    }
+
+    fn current_script(&mut self) -> Option<NodeId> {
+        self.current_script
     }
 
     fn push_state(&mut self, _state_json: &str, url: Option<&str>) -> bool {

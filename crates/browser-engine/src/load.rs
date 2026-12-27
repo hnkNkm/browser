@@ -460,6 +460,7 @@ impl PageEngine {
         self.failed_background_urls.clear();
         self.next_image_id = 1;
         self.external_css.clear();
+        self.adopted_stylesheets.clear();
         self.document_font_faces.clear();
         self.blocker_css.clear();
         // `rebuild_layout` clamps the scroll offset and writes it back to the
@@ -1823,6 +1824,7 @@ impl PageEngine {
         self.pending_dynamic_scripts.clear();
         self.pending_dynamic_images.clear();
         self.js_timeout_count = 0;
+        self.current_script = None;
         self.loading = false;
         self.set_cancellation(None);
         self.pending_file_input = None;
@@ -1832,6 +1834,7 @@ impl PageEngine {
         self.security = SecurityState::Internal;
         self.csp = None;
         self.external_css.clear();
+        self.adopted_stylesheets.clear();
         self.document_font_faces.clear();
         self.blocker_css.clear();
         self.images.clear();
@@ -1988,6 +1991,9 @@ impl PageEngine {
             dynamic_images: Vec::new(),
             canvas_commits: Vec::new(),
             history_length: self.history.len(),
+            adopted_stylesheets: &mut self.adopted_stylesheets,
+            base_url: self.base_url.to_string(),
+            current_script: self.current_script,
         };
         let result = f(js.as_mut(), &mut host);
         let active = host.active;
@@ -2138,8 +2144,10 @@ impl PageEngine {
         source: &str,
         filename: &str,
         is_module: bool,
+        script_node: Option<NodeId>,
     ) -> Result<(), JsError> {
-        match self.with_js_host(|js, host| {
+        self.current_script = if is_module { None } else { script_node };
+        let result = match self.with_js_host(|js, host| {
             if is_module {
                 js.eval_module(source, filename, host)
             } else {
@@ -2148,7 +2156,9 @@ impl PageEngine {
         }) {
             Some(result) => result,
             None => Ok(()),
-        }
+        };
+        self.current_script = None;
+        result
     }
 
     fn execute_initial_script(
@@ -2174,7 +2184,7 @@ impl PageEngine {
         if !has_src && source.trim().is_empty() {
             return;
         }
-        let result = self.eval_script_source(&source, &filename, is_module);
+        let result = self.eval_script_source(&source, &filename, is_module, Some(node));
         if let Err(error) = result {
             self.note_js_error(error);
         }
@@ -2239,7 +2249,9 @@ impl PageEngine {
                         continue;
                     }
                 };
-                if let Err(error) = self.eval_script_source(&source, &filename, is_module) {
+                if let Err(error) =
+                    self.eval_script_source(&source, &filename, is_module, Some(node))
+                {
                     self.note_js_error(error);
                 }
                 events.extend(self.dispatch_script_event(node, "load"));

@@ -168,6 +168,12 @@ pub trait DomHostBridge {
         None
     }
 
+    /// Replaces the constructable stylesheets adopted by a document or shadow
+    /// root scope. `sheets` contains serialized CSS text.
+    fn set_adopted_style_sheets(&mut self, _scope: NodeId, _sheets: Vec<String>) -> bool {
+        false
+    }
+
     /// Returns the node kind code: 1 element, 3 text, 8 comment, 9 document,
     /// 10 doctype, 11 document fragment / shadow root.
     fn node_kind(&mut self, node: NodeId) -> u8 {
@@ -462,6 +468,16 @@ pub trait DomHostBridge {
 
     /// Returns the current document URL.
     fn current_url(&mut self) -> String;
+
+    /// Returns the current document base URL (after `<base href>`).
+    fn base_url(&mut self) -> String {
+        self.current_url()
+    }
+
+    /// Returns the classic script currently executing, if any.
+    fn current_script(&mut self) -> Option<NodeId> {
+        None
+    }
 
     /// Pushes a history entry. `state_json` is a JSON string; `url` is the
     /// optional new URL. Returns `true` on success.

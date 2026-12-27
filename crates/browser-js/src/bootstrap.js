@@ -1478,6 +1478,12 @@
   }
 
   function reportListenerError(error) {
+    try {
+      reportErrorEvent(error, null);
+      return;
+    } catch (_e) {
+      // fall through to minimal logging
+    }
     let text;
     try {
       text = error && error.stack ? String(error.stack) : String(error);
@@ -1630,8 +1636,17 @@
         }
         if (typeof handler === 'function') {
           try {
-            const ret = handler.call(handlerTarget, event);
-            if (ret === false) event.preventDefault();
+            let ret;
+            if (handlerTarget === windowObj && event.type === 'error' &&
+                event.message !== undefined) {
+              ret = handler.call(handlerTarget, event.message, event.filename || '',
+                event.lineno || 0, event.colno || 0,
+                event.error === undefined ? null : event.error);
+              if (ret === true) event.preventDefault();
+            } else {
+              ret = handler.call(handlerTarget, event);
+              if (ret === false) event.preventDefault();
+            }
           } catch (err) {
             reportListenerError(err);
           }
@@ -1678,6 +1693,246 @@
     event._dispatching = false;
     event._passive = false;
     return !!event.defaultPrevented;
+  }
+
+  let reportingError = false;
+
+  function safeErrorDisplay(value) {
+    try {
+      if (value === null) return 'null';
+      if (value === undefined) return 'undefined';
+      if (typeof value === 'string') return value;
+      if (typeof value === 'object' || typeof value === 'function') {
+        const name = value.name;
+        const message = value.message;
+        if (typeof message === 'string' && message !== '') {
+          let text = message;
+          if (typeof name === 'string' && name !== '' && name !== 'Error') {
+            text = name + ': ' + message;
+          }
+          if (typeof value.stack === 'string' && value.stack !== '') {
+            text += '\n' + value.stack;
+          }
+          return text;
+        }
+        if (typeof name === 'string' && name !== '') return name;
+        try {
+          const json = JSON.stringify(value);
+          if (json !== undefined) return json;
+        } catch (_e) {
+          // fall through to String()
+        }
+      }
+      return String(value);
+    } catch (_e) {
+      return '[unprintable]';
+    }
+  }
+
+  function errorMessageOf(value) {
+    try {
+      if (value === null) return 'null';
+      if (value === undefined) return 'undefined';
+      if (typeof value === 'string') return value;
+      if (typeof value === 'object' || typeof value === 'function') {
+        const name = value.name;
+        const message = value.message;
+        if (typeof message === 'string' && message !== '') {
+          if (typeof name === 'string' && name !== '' && name !== 'Error') {
+            return name + ': ' + message;
+          }
+          return message;
+        }
+        if (typeof name === 'string' && name !== '') return name;
+        try {
+          const json = JSON.stringify(value);
+          if (json !== undefined) return json;
+        } catch (_e) {
+          // fall through to String()
+        }
+      }
+      return String(value);
+    } catch (_e) {
+      return '[unprintable]';
+    }
+  }
+
+  function parseStackLocation(stack, skipInternal) {
+    const lines = String(stack || '').split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      if (skipInternal && /(reportErrorEvent|reportErrorFn|reportListenerError|callerLocation|dispatchEventObject|invokeTimerCallback)/.test(line)) {
+        continue;
+      }
+      let candidate = '';
+      const open = line.lastIndexOf('(');
+      if (open >= 0) {
+        candidate = line.slice(open + 1).replace(/\)\s*$/, '').trim();
+      } else if (line.indexOf('at ') === 0) {
+        candidate = line.slice(3).trim();
+      } else {
+        candidate = line;
+      }
+      const m = /^(.*):(\d+):(\d+)$/.exec(candidate);
+      if (!m) continue;
+      const filename = m[1].trim();
+      if (!filename || filename === '<anonymous>' || filename === 'native') continue;
+      const lineno = Number(m[2]) || 0;
+      const colno = Number(m[3]) || 0;
+      if (lineno <= 0 && colno <= 0) continue;
+      return { filename: filename, lineno: lineno, colno: colno };
+    }
+    return null;
+  }
+
+  function callerLocation() {
+    try {
+      return parseStackLocation(new Error().stack || '', true);
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function reportErrorEvent(value, options) {
+    let message = 'Error';
+    let filename = '';
+    let lineno = 0;
+    let colno = 0;
+    let stack = '';
+    try {
+      message = errorMessageOf(value);
+      if (value && typeof value === 'object') {
+        if (typeof value.stack === 'string') stack = value.stack;
+        if (typeof value.fileName === 'string' && value.fileName !== '') {
+          filename = value.fileName;
+        } else if (typeof value.filename === 'string' && value.filename !== '') {
+          filename = value.filename;
+        }
+        const rawLine = value.lineNumber !== undefined ? value.lineNumber : value.lineno;
+        const rawCol = value.columnNumber !== undefined ? value.columnNumber : value.colno;
+        const ln = Number(rawLine);
+        const cn = Number(rawCol);
+        if (isFinite(ln) && ln > 0) lineno = Math.floor(ln);
+        if (isFinite(cn) && cn > 0) colno = Math.floor(cn);
+      }
+    } catch (_e) {
+      message = 'Error';
+    }
+    if (!filename || lineno === 0 || colno === 0) {
+      let loc = stack ? parseStackLocation(stack, true) : null;
+      if (!loc) loc = callerLocation();
+      if (loc) {
+        if (!filename) filename = loc.filename;
+        if (lineno === 0) lineno = loc.lineno;
+        if (colno === 0) colno = loc.colno;
+      }
+    }
+    if (options && typeof options === 'object') {
+      if (!filename && typeof options.filename === 'string') filename = options.filename;
+      if (lineno === 0 && Number(options.lineno) > 0) lineno = Math.floor(Number(options.lineno));
+      if (colno === 0 && Number(options.colno) > 0) colno = Math.floor(Number(options.colno));
+    }
+    if (!filename && typeof documentObj !== 'undefined' && documentObj) {
+      try {
+        const url = documentObj.URL;
+        if (typeof url === 'string') filename = url;
+      } catch (_e) {
+        // ignore
+      }
+    }
+    let display = 'Uncaught ' + message;
+    if (stack !== '') display += '\n' + stack;
+    try {
+      __native.consoleLog('error', display);
+    } catch (_e) {
+      // ignore logging failures
+    }
+    if (reportingError) return;
+    reportingError = true;
+    try {
+      const event = new ErrorEvent('error', {
+        message: message,
+        filename: filename,
+        lineno: lineno,
+        colno: colno,
+        error: value,
+        cancelable: true,
+      });
+      event.isTrusted = true;
+      dispatchEventObject(windowObj, event, true);
+    } catch (err) {
+      try {
+        __native.consoleLog('error', 'Uncaught ' + safeErrorDisplay(err));
+      } catch (_e) {
+        // ignore logging failures
+      }
+    } finally {
+      reportingError = false;
+    }
+  }
+
+  function reportErrorFn(error) {
+    reportErrorEvent(error, null);
+  }
+
+  const pendingRejections = new Map();
+  const reportedRejections = new Map();
+  const handledRejections = [];
+  let rejectionFlushScheduled = false;
+
+  function scheduleRejectionFlush() {
+    if (rejectionFlushScheduled) return;
+    rejectionFlushScheduled = true;
+    Promise.resolve().then(function () {
+      rejectionFlushScheduled = false;
+      const handled = handledRejections.splice(0, handledRejections.length);
+      for (let i = 0; i < handled.length; i++) {
+        const entry = handled[i];
+        const event = new PromiseRejectionEvent('rejectionhandled', {
+          promise: entry.promise,
+          reason: entry.reason,
+          cancelable: false,
+        });
+        event.isTrusted = true;
+        dispatchEventObject(windowObj, event, true);
+      }
+      const pending = Array.from(pendingRejections.entries());
+      pendingRejections.clear();
+      for (let i = 0; i < pending.length; i++) {
+        const promise = pending[i][0];
+        const reason = pending[i][1];
+        reportedRejections.set(promise, reason);
+        const event = new PromiseRejectionEvent('unhandledrejection', {
+          promise: promise,
+          reason: reason,
+          cancelable: true,
+        });
+        event.isTrusted = true;
+        const prevented = dispatchEventObject(windowObj, event, true);
+        if (!prevented) {
+          try {
+            __native.consoleLog('error', 'Uncaught (in promise) ' + safeErrorDisplay(reason));
+          } catch (_e) {
+            // ignore logging failures
+          }
+        }
+      }
+    });
+  }
+
+  function browserRejectionTracker(promise, reason, isHandled) {
+    if (isHandled) {
+      pendingRejections.delete(promise);
+      if (reportedRejections.has(promise)) {
+        reportedRejections.delete(promise);
+        handledRejections.push({ promise: promise, reason: reason });
+        scheduleRejectionFlush();
+      }
+      return;
+    }
+    if (!pendingRejections.has(promise)) pendingRejections.set(promise, reason);
+    scheduleRejectionFlush();
   }
 
   function dispatchInternal(targetId, type, bubbles, cancelable, detail) {
@@ -2737,6 +2992,38 @@
       }
       return false;
     },
+    normalize() {
+      const id = nodeIdOf(this);
+      const kind = nodeKindOf(id);
+      if (kind !== 1 && kind !== 9 && kind !== 11) return;
+      const walk = function (node) {
+        const kids = node.childNodes;
+        let i = 0;
+        while (i < kids.length) {
+          const kid = kids[i];
+          if (kid.nodeType === 3) {
+            let text = kid.textContent || '';
+            let j = i + 1;
+            while (j < kids.length && kids[j].nodeType === 3) {
+              text += kids[j].textContent || '';
+              node.removeChild(kids[j]);
+              kids.splice(j, 1);
+            }
+            if (text === '') {
+              node.removeChild(kid);
+              kids.splice(i, 1);
+              continue;
+            }
+            if (text !== (kid.textContent || '')) kid.textContent = text;
+            i++;
+          } else {
+            if (kid.nodeType === 1 || kid.nodeType === 11) walk(kid);
+            i++;
+          }
+        }
+      };
+      walk(this);
+    },
     compareDocumentPosition(other) {
       if (other === null || other === undefined || typeof other.__nodeId !== 'number') {
         throw new TypeError("Failed to execute 'compareDocumentPosition' on 'Node': parameter 1 is not of type 'Node'.");
@@ -3031,6 +3318,126 @@
     value: Element, writable: true, enumerable: false, configurable: true,
   });
 
+  function Attr() {
+    throw new TypeError('Illegal constructor');
+  }
+  Attr.prototype = Object.create(NODE_PROTO);
+  Object.defineProperty(Attr.prototype, 'constructor', {
+    value: Attr, writable: true, enumerable: false, configurable: true,
+  });
+  Object.defineProperties(Attr.prototype, {
+    nodeType: {
+      configurable: true, enumerable: true,
+      get: function () { return 2; },
+    },
+    name: {
+      configurable: true, enumerable: true,
+      get: function () { return this._name; },
+    },
+    nodeName: {
+      configurable: true, enumerable: true,
+      get: function () { return this._name; },
+    },
+    localName: {
+      configurable: true, enumerable: true,
+      get: function () { return this._name; },
+    },
+    prefix: {
+      configurable: true, enumerable: true,
+      get: function () { return null; },
+    },
+    namespaceURI: {
+      configurable: true, enumerable: true,
+      get: function () { return null; },
+    },
+    value: {
+      configurable: true, enumerable: true,
+      get: function () {
+        if (this._ownerId >= 0 && typeof __native.getAttribute === 'function') {
+          const current = attrOrNull(__native.getAttribute(this._ownerId, this._name));
+          if (current !== null) return current;
+        }
+        return this._value === undefined ? '' : String(this._value);
+      },
+      set: function (value) {
+        const next = String(value);
+        this._value = next;
+        if (this._ownerId >= 0) setAttributeById(this._ownerId, this._name, next);
+      },
+    },
+    nodeValue: {
+      configurable: true, enumerable: true,
+      get: function () { return this.value; },
+      set: function (value) { this.value = value; },
+    },
+    ownerElement: {
+      configurable: true, enumerable: true,
+      get: function () {
+        if (this._ownerId < 0) return null;
+        const owner = wrapNode(this._ownerId);
+        return owner && owner.nodeType === 1 ? owner : null;
+      },
+    },
+    specified: {
+      configurable: true, enumerable: true,
+      get: function () { return true; },
+    },
+  });
+
+  function makeAttrObject(ownerId, name, value) {
+    const attr = Object.create(Attr.prototype);
+    defineHidden(attr, '_name', String(name), false);
+    defineHidden(attr, '_ownerId', ownerId, false);
+    defineHidden(attr, '_value', value === undefined || value === null ? '' : String(value), true);
+    return attr;
+  }
+
+  function makeAttributes(ownerId) {
+    const list = [];
+    const names = typeof __native.getAttributeNames === 'function'
+      ? __native.getAttributeNames(ownerId)
+      : [];
+    for (let i = 0; i < names.length; i++) {
+      const name = String(names[i]);
+      const value = attrOrNull(__native.getAttribute(ownerId, name));
+      if (value !== null) list.push(makeAttrObject(ownerId, name, value));
+    }
+    for (let i = 0; i < list.length; i++) defineHidden(list[i], '_list', list, false);
+    Object.defineProperty(list, 'item', {
+      configurable: true, enumerable: false,
+      value: function (index) {
+        const i = Number(index);
+        return i >= 0 && i < this.length ? this[i] : null;
+      },
+    });
+    Object.defineProperty(list, 'getNamedItem', {
+      configurable: true, enumerable: false,
+      value: function (name) {
+        const want = String(name);
+        for (let i = 0; i < this.length; i++) {
+          if (this[i].name === want) return this[i];
+        }
+        const lower = want.toLowerCase();
+        for (let i = 0; i < this.length; i++) {
+          if (this[i].name.toLowerCase() === lower) return this[i];
+        }
+        return null;
+      },
+    });
+    Object.defineProperty(list, 'removeNamedItem', {
+      configurable: true, enumerable: false,
+      value: function (name) {
+        const attr = this.getNamedItem(name);
+        if (!attr) throw new DOMException("Failed to execute 'removeNamedItem': No item with name '" + String(name) + "' was found.", 'NotFoundError');
+        removeAttributeById(ownerId, attr.name);
+        const idx = this.indexOf(attr);
+        if (idx >= 0) this.splice(idx, 1);
+        return attr;
+      },
+    });
+    return list;
+  }
+
   function HTMLElement() {
     if (!new.target) {
       throw new TypeError("Failed to construct 'HTMLElement': Please use the 'new' operator.");
@@ -3271,6 +3678,36 @@
       return null;
     },
   });
+  Object.defineProperties(HTMLDialogElement.prototype, {
+    returnValue: {
+      configurable: true, enumerable: true,
+      get: function () { return this.__returnValue === undefined ? '' : String(this.__returnValue); },
+      set: function (value) { defineHidden(this, '__returnValue', String(value), true); },
+    },
+    show: {
+      configurable: true, writable: true, enumerable: true,
+      value: function () {
+        this.setAttribute('open', '');
+      },
+    },
+    showModal: {
+      configurable: true, writable: true, enumerable: true,
+      value: function () {
+        this.setAttribute('open', '');
+        defineHidden(this, '__modal', true, true);
+      },
+    },
+    close: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (returnValue) {
+        if (returnValue !== undefined) defineHidden(this, '__returnValue', String(returnValue), true);
+        if (!this.hasAttribute('open')) return;
+        this.removeAttribute('open');
+        defineHidden(this, '__modal', false, true);
+        dispatchEventObject(this, new Event('close', { bubbles: false, cancelable: false }), false);
+      },
+    },
+  });
   Object.defineProperties(HTMLSlotElement.prototype, {
     assignedNodes: {
       configurable: true, writable: true, enumerable: true,
@@ -3341,6 +3778,52 @@
   }
 
   Object.defineProperties(Element.prototype, {
+    attributes: {
+      configurable: true, enumerable: true,
+      get: function () {
+        return makeAttributes(nodeIdOf(this));
+      },
+    },
+    getAttributeNode: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (name) {
+        if (name === undefined || name === null) return null;
+        const id = nodeIdOf(this);
+        const key = String(name);
+        const value = attrOrNull(__native.getAttribute(id, key));
+        return value === null ? null : makeAttrObject(id, key, value);
+      },
+    },
+    setAttributeNode: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (attr) {
+        if (!attr || typeof attr.name !== 'string') {
+          throw new TypeError("Failed to execute 'setAttributeNode' on 'Element': parameter 1 is not of type 'Attr'.");
+        }
+        const id = nodeIdOf(this);
+        setAttributeById(id, attr.name, attr.value === undefined ? '' : String(attr.value));
+        return null;
+      },
+    },
+    removeAttributeNode: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (attr) {
+        if (!attr || typeof attr.name !== 'string') {
+          throw new TypeError("Failed to execute 'removeAttributeNode' on 'Element': parameter 1 is not of type 'Attr'.");
+        }
+        const id = nodeIdOf(this);
+        const key = String(attr.name);
+        if (attrOrNull(__native.getAttribute(id, key)) === null) {
+          throw new DOMException("Failed to execute 'removeAttributeNode' on 'Element': The node provided is not an attribute of this element.", 'NotFoundError');
+        }
+        removeAttributeById(id, key);
+        if (attr._list && typeof attr._list.indexOf === 'function') {
+          const idx = attr._list.indexOf(attr);
+          if (idx >= 0) attr._list.splice(idx, 1);
+        }
+        return attr;
+      },
+    },
     attachShadow: {
       configurable: true, writable: true, enumerable: true,
       value: function (init) {
@@ -3837,6 +4320,11 @@
     serializable: {
       configurable: true, enumerable: true,
       get: function () { return this.__serializable === true; },
+    },
+    adoptedStyleSheets: {
+      configurable: true, enumerable: true,
+      get: function () { return getAdoptedStyleSheets(nodeIdOf(this)); },
+      set: function (value) { setAdoptedStyleSheetsForScope(nodeIdOf(this), value); },
     },
     activeElement: {
       configurable: true, enumerable: true,
@@ -6149,6 +6637,240 @@
     }
   }
 
+  const adoptedStyleSheetStore = new Map();
+
+  function getAdoptedStyleSheets(scopeId) {
+    const list = adoptedStyleSheetStore.get(scopeId);
+    return list ? list.slice() : [];
+  }
+
+  function syncAdoptedStyleSheets(scopeId) {
+    if (typeof __native.setAdoptedStyleSheets !== 'function') return;
+    const list = adoptedStyleSheetStore.get(scopeId) || [];
+    const css = [];
+    for (let i = 0; i < list.length; i++) {
+      const sheet = list[i];
+      if (sheet && !sheet._disabled) css.push(sheet._cssText);
+    }
+    try {
+      __native.setAdoptedStyleSheets(scopeId, css);
+    } catch (_e) {
+      // ignore host update failures
+    }
+  }
+
+  function setAdoptedStyleSheetsForScope(scopeId, value) {
+    if (value === null || value === undefined || typeof value[Symbol.iterator] !== 'function') {
+      throw new TypeError("Failed to set 'adoptedStyleSheets': The provided value is not iterable.");
+    }
+    const list = Array.from(value);
+    for (let i = 0; i < list.length; i++) {
+      if (!(list[i] instanceof CSSStyleSheet)) {
+        throw new TypeError("Failed to set 'adoptedStyleSheets': The provided value is not a CSSStyleSheet.");
+      }
+    }
+    const previous = adoptedStyleSheetStore.get(scopeId) || [];
+    for (let i = 0; i < previous.length; i++) {
+      if (previous[i] && previous[i]._adoptedScopes) previous[i]._adoptedScopes.delete(scopeId);
+    }
+    adoptedStyleSheetStore.set(scopeId, list);
+    for (let i = 0; i < list.length; i++) {
+      if (list[i]._adoptedScopes) list[i]._adoptedScopes.add(scopeId);
+    }
+    syncAdoptedStyleSheets(scopeId);
+  }
+
+  function splitCssRuleTexts(text) {
+    const out = [];
+    let start = 0;
+    let depth = 0;
+    let quote = '';
+    let comment = false;
+    let escaped = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      const next = text[i + 1];
+      if (comment) {
+        if (ch === '*' && next === '/') {
+          comment = false;
+          i++;
+        }
+        continue;
+      }
+      if (quote) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === quote) {
+          quote = '';
+        }
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        comment = true;
+        i++;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        continue;
+      }
+      if (ch === '{') {
+        depth++;
+        continue;
+      }
+      if (ch === '}') {
+        if (depth > 0) depth--;
+        if (depth === 0) {
+          const rule = text.slice(start, i + 1).trim();
+          if (rule) out.push(rule);
+          start = i + 1;
+        }
+        continue;
+      }
+      if (ch === ';' && depth === 0) {
+        const rule = text.slice(start, i + 1).trim();
+        if (rule) out.push(rule);
+        start = i + 1;
+      }
+    }
+    const tail = text.slice(start).trim();
+    if (tail) out.push(tail);
+    return out;
+  }
+
+  function collectDocumentStyleSheets(doc) {
+    const out = [];
+    const rootId = nodeIdOf(doc);
+    let ids = [];
+    if (typeof __native.querySelectorAllIn === 'function') {
+      ids = __native.querySelectorAllIn(rootId, 'style, link[rel~="stylesheet"]');
+    }
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      const tag = String(__native.tagName(id) || '').toLowerCase();
+      const sheet = new CSSStyleSheet();
+      sheet._ownerNode = wrapNode(id);
+      if (tag === 'style') {
+        sheet._cssText = attrOrNull(__native.textContent(id)) || '';
+      } else {
+        const raw = attrOrNull(__native.getAttribute(id, 'href'));
+        if (raw !== null && raw !== '') {
+          try {
+            defineHidden(sheet, '_href', new URL(raw, doc.baseURI).href, true);
+          } catch (_e) {
+            defineHidden(sheet, '_href', raw, true);
+          }
+        }
+      }
+      out.push(sheet);
+    }
+    return out;
+  }
+
+  function CSSStyleSheet() {
+    if (!(this instanceof CSSStyleSheet)) {
+      throw new TypeError("Failed to construct 'CSSStyleSheet': Please use the 'new' operator.");
+    }
+    defineHidden(this, '_cssText', '', true);
+    defineHidden(this, '_rules', null, true);
+    defineHidden(this, '_adoptedScopes', new Set(), true);
+    defineHidden(this, '_disabled', false, true);
+    defineHidden(this, '_ownerNode', null, true);
+  }
+  CSSStyleSheet.prototype = Object.create(Object.prototype);
+  Object.defineProperty(CSSStyleSheet.prototype, 'constructor', {
+    value: CSSStyleSheet, writable: true, enumerable: false, configurable: true,
+  });
+  CSSStyleSheet.prototype._getRules = function () {
+    if (this._rules === null) {
+      const parts = splitCssRuleTexts(this._cssText);
+      this._rules = parts.map(function (cssText) {
+        return { cssText: cssText, type: 1, parentStyleSheet: null };
+      });
+    }
+    return this._rules;
+  };
+  CSSStyleSheet.prototype._sync = function () {
+    const scopes = this._adoptedScopes;
+    if (!scopes) return;
+    const list = Array.from(scopes);
+    for (let i = 0; i < list.length; i++) syncAdoptedStyleSheets(list[i]);
+  };
+  CSSStyleSheet.prototype.replaceSync = function (text) {
+    this._cssText = text === undefined || text === null ? '' : String(text);
+    this._rules = null;
+    this._sync();
+  };
+  CSSStyleSheet.prototype.replace = function (text) {
+    this.replaceSync(text);
+    return Promise.resolve(this);
+  };
+  CSSStyleSheet.prototype.insertRule = function (rule, index) {
+    const rules = this._getRules();
+    let idx = index === undefined ? 0 : Number(index);
+    if (!isFinite(idx)) idx = 0;
+    idx = Math.floor(idx);
+    if (idx < 0 || idx > rules.length) {
+      throw new DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided (" + String(index) + ') is larger than the maximum allowed index (' + rules.length + ').', 'IndexSizeError');
+    }
+    rules.splice(idx, 0, { cssText: String(rule), type: 1, parentStyleSheet: null });
+    this._cssText = rules.map(function (entry) { return entry.cssText; }).join('\n');
+    this._sync();
+    return idx;
+  };
+  CSSStyleSheet.prototype.deleteRule = function (index) {
+    const rules = this._getRules();
+    const idx = Math.floor(Number(index));
+    if (!isFinite(idx) || idx < 0 || idx >= rules.length) {
+      throw new DOMException("Failed to execute 'deleteRule' on 'CSSStyleSheet': The index provided (" + String(index) + ') is larger than the maximum allowed index (' + rules.length + ').', 'IndexSizeError');
+    }
+    rules.splice(idx, 1);
+    this._cssText = rules.map(function (entry) { return entry.cssText; }).join('\n');
+    this._sync();
+  };
+  Object.defineProperties(CSSStyleSheet.prototype, {
+    cssRules: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const rules = this._getRules().slice();
+        for (let i = 0; i < rules.length; i++) rules[i].parentStyleSheet = this;
+        Object.defineProperty(rules, 'item', {
+          configurable: true, enumerable: false,
+          value: function (i) { return this[Number(i)] || null; },
+        });
+        return rules;
+      },
+    },
+    rules: {
+      configurable: true, enumerable: true,
+      get: function () { return this.cssRules; },
+    },
+    disabled: {
+      configurable: true, enumerable: true,
+      get: function () { return this._disabled === true; },
+      set: function (value) {
+        const next = !!value;
+        if (this._disabled === next) return;
+        this._disabled = next;
+        this._sync();
+      },
+    },
+    ownerNode: {
+      configurable: true, enumerable: true,
+      get: function () { return this._ownerNode; },
+    },
+    href: {
+      configurable: true, enumerable: true,
+      get: function () { return this._href === undefined ? null : this._href; },
+    },
+    type: {
+      configurable: true, enumerable: true,
+      get: function () { return 'text/css'; },
+    },
+  });
+
   const documentMethods = {
     createNodeIterator(root, whatToShow, filter, _entityReferenceExpansion) {
       if (!root || typeof root !== 'object' || typeof root.__nodeId !== 'number') {
@@ -6200,6 +6922,18 @@
       }
       if (rootId === DOCUMENT_TARGET) return __native.getElementsByTagName(String(tag)).map(wrapNode);
       return [];
+    },
+    getElementsByName(name) {
+      if (name === undefined || name === null) return [];
+      const want = String(name);
+      const out = this.querySelectorAll('[name]').filter(function (el) {
+        return el.getAttribute('name') === want;
+      });
+      Object.defineProperty(out, 'namedItem', {
+        configurable: true, enumerable: false,
+        value: function (value) { return this.find(function (el) { return el.getAttribute('name') === String(value); }) || null; },
+      });
+      return out;
     },
     createElement(tag) {
       const owner = nodeIdOf(this);
@@ -6308,8 +7042,34 @@
     get URL() {
       return nodeIdOf(this) === DOCUMENT_TARGET ? __native.currentUrl() : 'about:blank';
     },
+    get baseURI() {
+      const id = nodeIdOf(this);
+      if (id === DOCUMENT_TARGET && typeof __native.baseURL === 'function') {
+        const base = String(__native.baseURL() || '');
+        if (base) return base;
+      }
+      const url = this.URL;
+      const baseEl = this.querySelector ? this.querySelector('base[href]') : null;
+      if (baseEl) {
+        const href = baseEl.getAttribute('href');
+        if (href) {
+          try {
+            return new URL(href, url).href;
+          } catch (_e) {
+            // fall through
+          }
+        }
+      }
+      return url;
+    },
     get documentURI() {
       return nodeIdOf(this) === DOCUMENT_TARGET ? __native.currentUrl() : 'about:blank';
+    },
+    get currentScript() {
+      if (nodeIdOf(this) !== DOCUMENT_TARGET) return null;
+      if (typeof __native.currentScript !== 'function') return null;
+      const id = Number(__native.currentScript());
+      return id >= 0 ? wrapNode(id) : null;
     },
     get referrer() {
       return '';
@@ -6328,6 +7088,27 @@
       if (nodeIdOf(this) !== DOCUMENT_TARGET) return;
       __native.setCookie(asString(value));
     },
+    get domain() {
+      if (nodeIdOf(this) !== DOCUMENT_TARGET) return null;
+      if (this.__domainOverride) return this.__domainOverride;
+      try {
+        const host = new URL(this.URL).hostname;
+        return host ? host : null;
+      } catch (_e) {
+        return null;
+      }
+    },
+    set domain(value) {
+      if (nodeIdOf(this) !== DOCUMENT_TARGET) return;
+      const current = this.domain;
+      if (current === null || current === undefined) return;
+      const next = String(value).toLowerCase();
+      if (next === current || current.endsWith('.' + next)) {
+        defineHidden(this, '__domainOverride', next, true);
+      } else {
+        throw new DOMException("Failed to set the 'domain' property on 'Document': '" + next + "' is not a suffix of the current host '" + current + "'.", 'SecurityError');
+      }
+    },
     get scripts() {
       return this.getElementsByTagName('script');
     },
@@ -6342,6 +7123,15 @@
     },
     get compatMode() {
       return 'CSS1Compat';
+    },
+    get adoptedStyleSheets() {
+      return getAdoptedStyleSheets(nodeIdOf(this));
+    },
+    set adoptedStyleSheets(value) {
+      setAdoptedStyleSheetsForScope(nodeIdOf(this), value);
+    },
+    get styleSheets() {
+      return collectDocumentStyleSheets(this);
     },
     get characterSet() {
       return 'UTF-8';
@@ -6764,6 +7554,7 @@
 
   let lastNow = 0;
   let nextTimerId = 1;
+  let timerRunGeneration = 0;
   const timers = new Map();
 
   function normalizeDelay(delay) {
@@ -6797,6 +7588,7 @@
       due: lastNow + d,
       interval: interval,
       passTime: passTime,
+      createdRun: timerRunGeneration,
     });
     return id;
   }
@@ -6833,18 +7625,90 @@
       due: lastNow + 1,
       interval: 0,
       passTime: false,
+      createdRun: timerRunGeneration,
     });
     return id;
   }
 
+  function structuredCloneFn(value) {
+    const seen = new Map();
+    const clone = function (input) {
+      if (input === null || typeof input !== 'object') {
+        if (typeof input === 'function' || typeof input === 'symbol') {
+          throw new DOMException('The object could not be cloned.', 'DataCloneError');
+        }
+        return input;
+      }
+      if (seen.has(input)) return seen.get(input);
+      if (input instanceof Date) return new Date(input.getTime());
+      if (input instanceof RegExp) {
+        const copy = new RegExp(input.source, input.flags);
+        copy.lastIndex = input.lastIndex;
+        return copy;
+      }
+      if (input instanceof ArrayBuffer) return input.slice(0);
+      if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(input)) {
+        const buffer = input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength);
+        if (input instanceof DataView) return new DataView(buffer);
+        if (typeof input.constructor === 'function') {
+          try {
+            return new input.constructor(buffer);
+          } catch (_e) {
+            // fall through
+          }
+        }
+        return buffer;
+      }
+      if (input instanceof Map) {
+        const copy = new Map();
+        seen.set(input, copy);
+        input.forEach(function (v, k) { copy.set(clone(k), clone(v)); });
+        return copy;
+      }
+      if (input instanceof Set) {
+        const copy = new Set();
+        seen.set(input, copy);
+        input.forEach(function (v) { copy.add(clone(v)); });
+        return copy;
+      }
+      if (Array.isArray(input)) {
+        const copy = new Array(input.length);
+        seen.set(input, copy);
+        for (let i = 0; i < input.length; i++) {
+          if (i in input) copy[i] = clone(input[i]);
+        }
+        return copy;
+      }
+      if (typeof input.nodeType === 'number' && typeof input.__nodeId === 'number') {
+        throw new DOMException('The object could not be cloned.', 'DataCloneError');
+      }
+      const copy = {};
+      seen.set(input, copy);
+      const keys = Object.keys(input);
+      for (let i = 0; i < keys.length; i++) {
+        copy[keys[i]] = clone(input[keys[i]]);
+      }
+      return copy;
+    };
+    return clone(value);
+  }
+
   function queueMicrotaskFn(callback) {
     if (typeof callback !== 'function') throw new TypeError('queueMicrotask requires a function');
-    Promise.resolve().then(callback);
+    Promise.resolve().then(function () {
+      try {
+        callback();
+      } catch (err) {
+        reportErrorEvent(err, null);
+      }
+    });
   }
 
   function runTimersInternal(nowValue) {
     const now = Number(nowValue);
     lastNow = now;
+    timerRunGeneration++;
+    const runId = timerRunGeneration;
     let budget = 10000;
     for (;;) {
       let nextId = -1;
@@ -6852,6 +7716,7 @@
       for (const entry of timers) {
         const id = entry[0];
         const t = entry[1];
+        if (t.createdRun === runId) continue;
         if (t.due <= now) {
           if (nextTimer === null || t.due < nextTimer.due || (t.due === nextTimer.due && id < nextId)) {
             nextTimer = t;
@@ -6866,10 +7731,18 @@
       } else {
         timers.delete(nextId);
       }
-      if (nextTimer.passTime) {
-        nextTimer.callback.call(null, now);
-      } else {
-        nextTimer.callback.apply(null, nextTimer.args);
+      try {
+        if (nextTimer.passTime) {
+          nextTimer.callback.call(null, now);
+        } else {
+          nextTimer.callback.apply(null, nextTimer.args);
+        }
+      } catch (err) {
+        try {
+          reportErrorEvent(err, null);
+        } catch (_e) {
+          // ignore reporting failures and keep draining timers
+        }
       }
     }
   }
@@ -9027,6 +9900,9 @@
   windowObj.requestIdleCallback = requestIdleCallbackFn;
   windowObj.cancelIdleCallback = clearTimerFn;
   windowObj.queueMicrotask = queueMicrotaskFn;
+  windowObj.reportError = reportErrorFn;
+  windowObj.structuredClone = structuredCloneFn;
+  defineHidden(windowObj, '__browser_rejection_tracker', browserRejectionTracker, false);
   windowObj.addEventListener = windowAddEventListener;
   windowObj.removeEventListener = windowRemoveEventListener;
   windowObj.dispatchEvent = function (event) {
@@ -9050,6 +9926,7 @@
   windowObj.CustomElementRegistry = CustomElementRegistry;
   windowObj.DOMParser = DOMParser;
   windowObj.CSS = cssObj;
+  windowObj.CSSStyleSheet = CSSStyleSheet;
   windowObj.Event = Event;
   windowObj.CustomEvent = CustomEvent;
   windowObj.UIEvent = UIEvent;
@@ -9078,6 +9955,7 @@
   windowObj.HTMLElement = HTMLElement;
   windowObj.Text = Text;
   windowObj.Document = Document;
+  windowObj.Attr = Attr;
   windowObj.DocumentFragment = DocumentFragment;
   windowObj.ShadowRoot = ShadowRoot;
   windowObj.Image = Image;

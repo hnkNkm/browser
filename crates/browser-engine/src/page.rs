@@ -472,6 +472,9 @@ pub struct PageEngine {
     pub(crate) next_image_id: u64,
     pub(crate) csp: Option<CspPolicy>,
     pub(crate) external_css: Vec<(String, Origin, Option<String>)>,
+    /// Constructable stylesheets adopted by the document or a shadow root,
+    /// keyed by scope node (`NodeId::ROOT` for the document).
+    pub(crate) adopted_stylesheets: FxHashMap<NodeId, Vec<String>>,
     /// `@font-face` rules for the current document paired with the base URL of
     /// the stylesheet that declared them (document base URL for `<style>`).
     pub(crate) document_font_faces: Vec<(FontFace, Url)>,
@@ -544,6 +547,8 @@ pub struct PageEngine {
     /// Watchdog timeouts observed in the current document (to avoid letting a
     /// repeatedly timing-out page monopolize the tab).
     pub(crate) js_timeout_count: u32,
+    /// Classic script currently executing (null for modules and callbacks).
+    pub(crate) current_script: Option<NodeId>,
 
     // Site policy overrides (in-memory, mirrored to storage when available)
     pub(crate) site_blocker: FxHashMap<String, bool>,
@@ -626,6 +631,7 @@ impl PageEngine {
             next_image_id: 1,
             csp: None,
             external_css: Vec::new(),
+            adopted_stylesheets: FxHashMap::default(),
             document_font_faces: Vec::new(),
             loaded_web_fonts: FxHashMap::default(),
             web_font_bytes: 0,
@@ -671,6 +677,7 @@ impl PageEngine {
             pending_dynamic_scripts: Vec::new(),
             pending_dynamic_images: Vec::new(),
             js_timeout_count: 0,
+            current_script: None,
             site_blocker: FxHashMap::default(),
             site_js: FxHashMap::default(),
             applied_blocker: FxHashSet::default(),
@@ -1063,11 +1070,44 @@ impl PageEngine {
             &media,
             Some(self.base_url.as_str()),
         );
+        if let Some(adopted) = self.adopted_stylesheets.get(&NodeId::ROOT) {
+            for css in adopted {
+                if css.trim().is_empty() {
+                    continue;
+                }
+                let mut sheet = browser_css::parse_stylesheet_with_base(
+                    css,
+                    Origin::Author,
+                    Some(self.base_url.as_str()),
+                );
+                sheet.scope = None;
+                sheets.push(sheet);
+            }
+        }
         sheets.extend(browser_css::build_shadow_stylesheets(
             &self.dom,
             &media,
             Some(self.base_url.as_str()),
         ));
+        for root in self.dom.shadow_roots() {
+            if !self.dom.is_connected(root) {
+                continue;
+            }
+            if let Some(adopted) = self.adopted_stylesheets.get(&root) {
+                for css in adopted {
+                    if css.trim().is_empty() {
+                        continue;
+                    }
+                    let mut sheet = browser_css::parse_stylesheet_with_base(
+                        css,
+                        Origin::Author,
+                        Some(self.base_url.as_str()),
+                    );
+                    sheet.scope = Some(root);
+                    sheets.push(sheet);
+                }
+            }
+        }
         let index = browser_css::StyleIndex::new(&sheets);
         // Any full style rebuild (navigation, resize, DOM mutation, snapshot
         // restore) invalidates cached container dimensions; rebuild_layout

@@ -1967,6 +1967,102 @@ globalThis.__report = function () { console.log('afterTick', got, idleRan, xhr.r
     }
 
     #[test]
+    fn report_error_events_console_and_rejections() {
+        let mut host = MockHost::with_html("<body></body>");
+        let mut engine = new_engine(JsLimits::default());
+        engine
+            .eval_script(
+                r#"
+const checks = [];
+let lastEvent = null;
+window.addEventListener('error', function (e) { lastEvent = e; });
+window.onerror = function (msg, src, line, col, err) {
+  checks.push('onerror:' + msg + ':' + (typeof line) + ':' + (err === window.__err));
+  return true;
+};
+const err = new Error('boom');
+window.__err = err;
+window.reportError(err);
+checks.push('err:' + lastEvent.message + ':' + (lastEvent.error === err) + ':' + lastEvent.cancelable + ':' + lastEvent.bubbles);
+window.reportError('plain');
+checks.push('str:' + lastEvent.message + ':' + lastEvent.error);
+window.reportError(null);
+checks.push('null:' + lastEvent.message + ':' + lastEvent.error);
+window.reportError({ code: 1 });
+checks.push('obj:' + lastEvent.message + ':' + lastEvent.cancelable);
+console.log('report', checks.join('|'));
+let rejection = null;
+let handled = null;
+window.addEventListener('unhandledrejection', function (e) { rejection = e; });
+window.addEventListener('rejectionhandled', function (e) { handled = e; });
+globalThis.p = Promise.reject(new Error('rej'));
+"#,
+                "report.js",
+                &mut host,
+            )
+            .unwrap();
+        let error_logs: Vec<&str> = host
+            .logs
+            .iter()
+            .filter(|(level, _)| level == "error")
+            .map(|(_, message)| message.as_str())
+            .collect();
+        assert!(error_logs.len() >= 4, "error logs: {error_logs:?}");
+        assert!(error_logs[0].starts_with("Uncaught boom"), "{error_logs:?}");
+        assert!(
+            error_logs[1].starts_with("Uncaught plain"),
+            "{error_logs:?}"
+        );
+        assert!(error_logs[2].starts_with("Uncaught null"), "{error_logs:?}");
+        assert!(
+            error_logs[3].starts_with("Uncaught {\"code\":1}"),
+            "{error_logs:?}"
+        );
+        let report_message = host
+            .messages()
+            .into_iter()
+            .find(|message| message.starts_with("report "))
+            .expect("report log");
+        assert_eq!(
+            report_message,
+            "report onerror:boom:number:true|err:boom:true:true:false|onerror:plain:number:false|str:plain:plain|onerror:null:number:false|null:null:null|onerror:{\"code\":1}:number:false|obj:{\"code\":1}:true"
+        );
+        engine.run_microtasks(&mut host).unwrap();
+        assert!(
+            host.logs.iter().any(|(level, message)| level == "error"
+                && message.starts_with("Uncaught (in promise) rej")),
+            "rejection log: {:?}",
+            host.logs
+        );
+        engine
+            .eval_script(
+                "console.log('unhandled', !!rejection, rejection && rejection.reason.message, rejection && rejection.cancelable, rejection && rejection.promise === p); p.catch(function () {});",
+                "rej.js",
+                &mut host,
+            )
+            .unwrap();
+        engine.run_microtasks(&mut host).unwrap();
+        engine
+            .eval_script(
+                "console.log('handled', !!handled, handled && handled.reason.message, handled && handled.promise === p);",
+                "handled.js",
+                &mut host,
+            )
+            .unwrap();
+        let messages = host.messages();
+        assert!(
+            messages
+                .iter()
+                .any(|m| *m == "unhandled true rej true true"),
+            "{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| *m == "handled true rej true"),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
     fn console_error_formatting_includes_name_message_and_stack() {
         let mut host = MockHost::with_html("<body></body>");
         let mut engine = new_engine(JsLimits::default());
