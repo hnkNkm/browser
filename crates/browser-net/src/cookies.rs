@@ -2,6 +2,7 @@
 //!
 //! Third-party cookies are blocked by default; when blocking is disabled only
 //! `SameSite=None; Secure` cookies are sent on cross-site requests.
+//! `SameSite=None` without `Secure` is rejected when parsing and storing.
 
 use std::net::IpAddr;
 
@@ -201,6 +202,11 @@ impl CookieJar {
             }
         }
 
+        // RFC 6265bis: `SameSite=None` requires the `Secure` attribute.
+        if same_site == SameSite::None && !secure {
+            return None;
+        }
+
         let (domain, host_only) = match domain_attr {
             Some(attr_domain) => {
                 let host_is_ip = is_ip_literal(&request_host);
@@ -264,6 +270,9 @@ impl CookieJar {
         if cookie.path.is_empty() || !cookie.path.starts_with('/') {
             cookie.path = "/".to_string();
         }
+        if cookie.same_site == SameSite::None && !cookie.secure {
+            return false;
+        }
         self.purge_expired(now);
 
         let expired = cookie.expires.is_some_and(|expires| expires <= now);
@@ -319,10 +328,34 @@ impl CookieJar {
     ///   no cookies are returned. Otherwise third-party requests only receive
     ///   `SameSite=None; Secure` cookies.
     pub fn cookie_header(&self, url: &Url, is_third_party: bool, now: u64) -> Option<String> {
+        let matched = self.matching_cookies(url, is_third_party, now, true);
+        format_cookie_header(&matched)
+    }
+
+    /// Build the `document.cookie` string for `url`.
+    ///
+    /// `HttpOnly` cookies are excluded, matching the script-visible view of
+    /// the jar. Domain, path, expiry and `Secure` matching are the same as
+    /// for network requests; third-party blocking does not apply because
+    /// `document.cookie` is always scoped to the current document's origin.
+    pub fn document_cookie_header(&self, url: &Url, now: u64) -> Option<String> {
+        let matched = self.matching_cookies(url, false, now, false);
+        format_cookie_header(&matched)
+    }
+
+    fn matching_cookies(
+        &self,
+        url: &Url,
+        is_third_party: bool,
+        now: u64,
+        include_http_only: bool,
+    ) -> Vec<&Cookie> {
         if is_third_party && self.block_third_party_cookies {
-            return None;
+            return Vec::new();
         }
-        let host = normalized_request_host(url)?;
+        let Some(host) = normalized_request_host(url) else {
+            return Vec::new();
+        };
         let is_https = url.scheme().eq_ignore_ascii_case("https");
         let path = {
             let path = url.path();
@@ -333,6 +366,9 @@ impl CookieJar {
             .cookies
             .iter()
             .filter(|cookie| {
+                if !include_http_only && cookie.http_only {
+                    return false;
+                }
                 if cookie.expires.is_some_and(|expires| expires <= now) {
                     return false;
                 }
@@ -354,18 +390,23 @@ impl CookieJar {
             })
             .collect();
 
-        if matched.is_empty() {
-            return None;
-        }
         // Longer paths first; stable order preserves creation order on ties.
         matched.sort_by_key(|cookie| std::cmp::Reverse(cookie.path.len()));
-        let header = matched
+        matched
+    }
+}
+
+fn format_cookie_header(matched: &[&Cookie]) -> Option<String> {
+    if matched.is_empty() {
+        return None;
+    }
+    Some(
+        matched
             .iter()
             .map(|cookie| format!("{}={}", cookie.name, cookie.value))
             .collect::<Vec<_>>()
-            .join("; ");
-        Some(header)
-    }
+            .join("; "),
+    )
 }
 
 fn normalized_request_host(url: &Url) -> Option<String> {
@@ -664,8 +705,8 @@ mod tests {
     fn third_party_cookies_blocked_by_default() {
         let mut jar = CookieJar::new();
         let request = url("https://tracker.example/");
-        let plain = CookieJar::parse_set_cookie_at("t=1; SameSite=None", &request, 0).unwrap();
-        jar.store(plain, 0);
+        // SameSite=None without Secure is rejected per RFC 6265bis.
+        assert!(CookieJar::parse_set_cookie_at("t=1; SameSite=None", &request, 0).is_none());
         let secure_none =
             CookieJar::parse_set_cookie_at("cross=1; SameSite=None; Secure", &request, 0).unwrap();
         jar.store(secure_none, 0);
@@ -675,7 +716,7 @@ mod tests {
         // First-party gets everything appropriate for https.
         assert_eq!(
             jar.cookie_header(&request, false, 10).as_deref(),
-            Some("t=1; cross=1; lax=1")
+            Some("cross=1; lax=1")
         );
         // Third-party: blocked by default.
         assert_eq!(jar.cookie_header(&request, true, 10), None);
@@ -685,6 +726,61 @@ mod tests {
         assert_eq!(
             jar.cookie_header(&request, true, 10).as_deref(),
             Some("cross=1")
+        );
+
+        // Programmatic cookies with SameSite=None must also be Secure.
+        let insecure = Cookie {
+            name: "bad".to_string(),
+            value: "1".to_string(),
+            domain: "tracker.example".to_string(),
+            path: "/".to_string(),
+            expires: None,
+            secure: false,
+            http_only: false,
+            same_site: SameSite::None,
+            host_only: true,
+        };
+        assert!(!jar.store(insecure, 0));
+    }
+
+    #[test]
+    fn document_cookie_header_excludes_http_only_and_matches_scope() {
+        let mut jar = CookieJar::new();
+        let https = url("https://www.example.com/app/page");
+        for raw in [
+            "plain=1; Path=/",
+            "httponly=2; Path=/; HttpOnly",
+            "scoped=3; Path=/app",
+            "dom=4; Domain=example.com; Path=/",
+            "sec=5; Path=/; Secure",
+            "expired=6; Path=/; Max-Age=1",
+        ] {
+            let cookie = CookieJar::parse_set_cookie_at(raw, &https, 100).unwrap();
+            assert!(jar.store(cookie, 100));
+        }
+        assert_eq!(
+            jar.document_cookie_header(&https, 100).as_deref(),
+            Some("scoped=3; plain=1; dom=4; sec=5; expired=6")
+        );
+        assert_eq!(
+            jar.document_cookie_header(&url("http://www.example.com/app/page"), 100)
+                .as_deref(),
+            Some("scoped=3; plain=1; dom=4; expired=6")
+        );
+        assert_eq!(
+            jar.document_cookie_header(&url("https://www.example.com/application"), 100)
+                .as_deref(),
+            Some("plain=1; dom=4; sec=5; expired=6")
+        );
+        assert_eq!(
+            jar.document_cookie_header(&url("https://www.example.com/app/page"), 102)
+                .as_deref(),
+            Some("scoped=3; plain=1; dom=4; sec=5")
+        );
+        assert_eq!(
+            jar.document_cookie_header(&url("https://sub.example.com/app/page"), 100)
+                .as_deref(),
+            Some("dom=4")
         );
     }
 

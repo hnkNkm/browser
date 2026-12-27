@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use browser_blocker::BlockerEngine;
+use browser_common::url::origin_of;
 use browser_common::{ResourceType, SecurityState, Url};
 use browser_storage::{DownloadStatus as StorageDownloadStatus, Storage};
 use bytes::Bytes;
@@ -27,7 +28,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::download::{DownloadEvent, DownloadManager, DownloadState, DownloadStatusSnapshot};
-use crate::{CancellationToken, FetchRequest, NetClient, NetConfig, NetError};
+use crate::{
+    CancellationToken, CorsMode, CorsRequest, CredentialsMode, FetchRequest, HttpMethod, NetClient,
+    NetConfig, NetError,
+};
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type Handler = Arc<dyn Fn(RecordedRequest) -> BoxFuture<Response<Full<Bytes>>> + Send + Sync>;
@@ -752,6 +756,621 @@ fn persistent_cookies_roundtrip_through_storage() {
             .unwrap();
         assert_eq!(response.body, b"persist=yes");
     }
+}
+
+#[test]
+fn document_cookie_api_shares_jar_with_network_and_storage() {
+    let server = TestServer::start(handler_sync(|req| match req.target.as_str() {
+        "/set" => reply(
+            200,
+            &[
+                ("Set-Cookie", "net=1; Path=/; Max-Age=3600"),
+                ("Set-Cookie", "httponly=2; Path=/; HttpOnly; Max-Age=3600"),
+                ("Set-Cookie", "session=3; Path=/"),
+            ],
+            "set",
+        ),
+        "/echo" => reply(
+            200,
+            &[],
+            req.header("cookie")
+                .unwrap_or("none")
+                .to_string()
+                .into_bytes(),
+        ),
+        _ => reply(404, &[], "missing"),
+    }));
+    let temp = TempDir::new("document-cookie");
+    let db_path = temp.path().join("browser.sqlite3");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    {
+        let storage = Storage::open(&db_path).unwrap();
+        let client = NetClient::with_storage(client_config(None), storage).unwrap();
+        let page = server.url("/dir/page");
+        assert_eq!(client.document_cookie(&page, now), "");
+        assert!(client.set_document_cookie(&page, "doc=4; Max-Age=3600", now));
+        assert!(client.set_document_cookie(&page, "root=5; Path=/; Max-Age=3600", now));
+        assert!(client.set_document_cookie(&page, "script=6; Path=/; HttpOnly; Max-Age=3600", now));
+        assert!(!client.set_document_cookie(&page, "bad=1; Path=/; SameSite=None", now));
+        assert!(!client.set_document_cookie(&page, "bad name=1", now));
+
+        let cookie = client.document_cookie(&page, now);
+        assert!(cookie.contains("doc=4"), "{cookie}");
+        assert!(cookie.contains("root=5"), "{cookie}");
+        assert!(cookie.contains("script=6"), "{cookie}");
+        // Default path is the request directory.
+        assert!(
+            !client
+                .document_cookie(&server.url("/other"), now)
+                .contains("doc=4")
+        );
+
+        // Network `Set-Cookie` is visible to script unless HttpOnly.
+        let response = client
+            .fetch_blocking(FetchRequest::get(server.url("/set")))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let cookie = client.document_cookie(&server.url("/"), now);
+        assert!(cookie.contains("net=1"), "{cookie}");
+        assert!(cookie.contains("session=3"), "{cookie}");
+        assert!(!cookie.contains("httponly=2"), "{cookie}");
+
+        let response = client
+            .fetch_blocking(FetchRequest::get(server.url("/echo")))
+            .unwrap();
+        let sent = String::from_utf8_lossy(&response.body).into_owned();
+        for expected in ["net=1", "httponly=2", "session=3", "root=5"] {
+            assert!(sent.contains(expected), "missing {expected} in {sent}");
+        }
+        // `doc=4` used the default path `/dir`, so it is not sent to `/echo`.
+        assert!(!sent.contains("doc=4"), "{sent}");
+
+        // Secure cookies require https and SameSite=None requires Secure.
+        let https = Url::parse("https://example.test/a").unwrap();
+        assert!(client.set_document_cookie(
+            &https,
+            "sec=1; Secure; SameSite=None; Max-Age=3600",
+            now
+        ));
+        assert_eq!(client.document_cookie(&https, now), "sec=1");
+        assert_eq!(
+            client.document_cookie(&Url::parse("http://example.test/a").unwrap(), now),
+            ""
+        );
+        assert!(!client.set_document_cookie(&https, "bad=1; SameSite=None", now));
+
+        // Deletion through document.cookie removes the persistent row.
+        assert!(client.set_document_cookie(&server.url("/"), "net=; Path=/; Max-Age=0", now));
+        assert!(
+            !client
+                .document_cookie(&server.url("/"), now)
+                .contains("net=1")
+        );
+    }
+    {
+        let storage = Storage::open(&db_path).unwrap();
+        let client = NetClient::with_storage(client_config(None), storage).unwrap();
+        let cookie = client.document_cookie(&server.url("/dir/page"), now);
+        assert!(cookie.contains("doc=4"), "{cookie}");
+        assert!(cookie.contains("root=5"), "{cookie}");
+        assert!(cookie.contains("script=6"), "{cookie}");
+        assert!(!cookie.contains("httponly=2"), "{cookie}");
+        assert!(!cookie.contains("session=3"), "{cookie}");
+        assert!(!cookie.contains("net=1"), "{cookie}");
+
+        let response = client
+            .fetch_blocking(FetchRequest::get(server.url("/echo")))
+            .unwrap();
+        let sent = String::from_utf8_lossy(&response.body).into_owned();
+        assert!(sent.contains("httponly=2"), "{sent}");
+        assert!(sent.contains("root=5"), "{sent}");
+        assert!(!sent.contains("doc=4"), "{sent}");
+        assert!(!sent.contains("session=3"), "{sent}");
+        assert!(!sent.contains("net=1"), "{sent}");
+    }
+}
+
+#[test]
+fn net_client_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<NetClient>();
+}
+
+// ---------------------------------------------------------------------------
+// CORS
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cors_simple_get_filters_headers_and_requires_acao() {
+    let server = TestServer::start(handler_sync(|req| match req.target.as_str() {
+        "/wild" => reply(
+            200,
+            &[
+                ("Access-Control-Allow-Origin", "*"),
+                ("Access-Control-Expose-Headers", "X-Custom"),
+                ("X-Custom", "yes"),
+                ("X-Hidden", "no"),
+                ("Set-Cookie", "s=1; Path=/"),
+                ("Content-Type", "text/plain"),
+            ],
+            "wild",
+        ),
+        "/missing" => reply(200, &[("Content-Type", "text/plain")], "no"),
+        "/exact" => reply(
+            200,
+            &[
+                ("Access-Control-Allow-Origin", "https://app.example"),
+                ("Access-Control-Allow-Credentials", "true"),
+                ("X-Custom", "yes"),
+                ("Content-Type", "text/plain"),
+            ],
+            "exact",
+        ),
+        _ => reply(404, &[], "missing"),
+    }));
+    let client = NetClient::new(client_config(None)).unwrap();
+    let app = "https://app.example";
+
+    let wild = FetchRequest::get(server.url("/wild")).with_cors(CorsRequest::new(
+        CorsMode::Cors,
+        CredentialsMode::SameOrigin,
+        app,
+    ));
+    let response = client.fetch_blocking(wild.clone()).unwrap();
+    assert_eq!(response.body, b"wild");
+    assert_eq!(response.header("x-custom"), Some("yes"));
+    assert_eq!(response.header("x-hidden"), None);
+    assert_eq!(response.header("set-cookie"), None);
+    assert_eq!(response.content_type.as_deref(), Some("text/plain"));
+    let recorded = server.recorded_for("/wild");
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].header("origin"), Some(app));
+    assert_eq!(recorded[0].header("cookie"), None);
+
+    // CORS responses bypass the shared cache for now.
+    let _ = client.fetch_blocking(wild).unwrap();
+    assert_eq!(server.recorded_for("/wild").len(), 2);
+
+    let missing = FetchRequest::get(server.url("/missing")).with_cors(CorsRequest::new(
+        CorsMode::Cors,
+        CredentialsMode::SameOrigin,
+        app,
+    ));
+    assert!(matches!(
+        client.fetch_blocking(missing).unwrap_err(),
+        NetError::Cors(_)
+    ));
+
+    let exact = FetchRequest::get(server.url("/exact")).with_cors(CorsRequest::new(
+        CorsMode::Cors,
+        CredentialsMode::Include,
+        app,
+    ));
+    assert_eq!(client.fetch_blocking(exact).unwrap().body, b"exact");
+
+    let wild_credentials = FetchRequest::get(server.url("/wild")).with_cors(CorsRequest::new(
+        CorsMode::Cors,
+        CredentialsMode::Include,
+        app,
+    ));
+    assert!(matches!(
+        client.fetch_blocking(wild_credentials).unwrap_err(),
+        NetError::Cors(_)
+    ));
+
+    // Non-CORS requests keep raw headers and do not send Origin.
+    let raw = client
+        .fetch_blocking(FetchRequest::get(server.url("/wild")))
+        .unwrap();
+    assert_eq!(raw.header("x-hidden"), Some("no"));
+    assert!(raw.header("set-cookie").is_some());
+    assert_eq!(
+        server
+            .recorded_for("/wild")
+            .last()
+            .and_then(|req| req.header("origin")),
+        None
+    );
+}
+
+#[test]
+fn cors_preflight_for_put_custom_headers_and_cache() {
+    let server = TestServer::start(handler_sync(|req| match req.target.as_str() {
+        "/api" | "/deny" => {
+            if req.method == "OPTIONS" {
+                if req.target == "/deny" {
+                    reply(
+                        204,
+                        &[
+                            ("Access-Control-Allow-Origin", "https://app.example"),
+                            ("Access-Control-Allow-Methods", "GET"),
+                            ("Access-Control-Allow-Headers", "content-type, x-token"),
+                            ("Access-Control-Max-Age", "60"),
+                        ],
+                        "",
+                    )
+                } else {
+                    reply(
+                        204,
+                        &[
+                            ("Access-Control-Allow-Origin", "https://app.example"),
+                            ("Access-Control-Allow-Methods", "PUT"),
+                            ("Access-Control-Allow-Headers", "content-type, x-token"),
+                            ("Access-Control-Max-Age", "60"),
+                        ],
+                        "",
+                    )
+                }
+            } else if req.method == "PUT" {
+                reply(
+                    200,
+                    &[
+                        ("Access-Control-Allow-Origin", "https://app.example"),
+                        ("Content-Type", "text/plain"),
+                    ],
+                    "put-ok",
+                )
+            } else {
+                reply(405, &[], "no")
+            }
+        }
+        _ => reply(404, &[], "missing"),
+    }));
+    let client = NetClient::new(client_config(None)).unwrap();
+    let app = "https://app.example";
+    let request = || {
+        FetchRequest::get(server.url("/api"))
+            .with_method(HttpMethod::Put)
+            .with_body(b"{\"a\":1}".to_vec())
+            .with_header("content-type", "application/json")
+            .with_header("x-token", "secret")
+            .with_cors(CorsRequest::new(
+                CorsMode::Cors,
+                CredentialsMode::SameOrigin,
+                app,
+            ))
+    };
+    let response = client.fetch_blocking(request()).unwrap();
+    assert_eq!(response.body, b"put-ok");
+    let requests = server.recorded_for("/api");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method, "OPTIONS");
+    assert_eq!(
+        requests[0].header("access-control-request-method"),
+        Some("PUT")
+    );
+    let acrh = requests[0]
+        .header("access-control-request-headers")
+        .unwrap_or("");
+    assert!(acrh.contains("content-type"), "{acrh}");
+    assert!(acrh.contains("x-token"), "{acrh}");
+    assert_eq!(requests[0].header("origin"), Some(app));
+    assert_eq!(requests[0].header("cookie"), None);
+    assert_eq!(requests[1].method, "PUT");
+    assert_eq!(requests[1].header("x-token"), Some("secret"));
+    assert_eq!(requests[1].header("content-type"), Some("application/json"));
+    assert_eq!(requests[1].header("origin"), Some(app));
+    assert_eq!(requests[1].body, b"{\"a\":1}");
+
+    // Cached preflight: the second PUT skips OPTIONS.
+    assert_eq!(client.fetch_blocking(request()).unwrap().body, b"put-ok");
+    let requests = server.recorded_for("/api");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|req| req.method == "OPTIONS")
+            .count(),
+        1
+    );
+    assert_eq!(requests.iter().filter(|req| req.method == "PUT").count(), 2);
+
+    // Denied preflight stops before the actual request.
+    let denied = FetchRequest::get(server.url("/deny"))
+        .with_method(HttpMethod::Put)
+        .with_header("x-token", "secret")
+        .with_cors(CorsRequest::new(
+            CorsMode::Cors,
+            CredentialsMode::SameOrigin,
+            app,
+        ));
+    assert!(matches!(
+        client.fetch_blocking(denied).unwrap_err(),
+        NetError::Cors(_)
+    ));
+    let requests = server.recorded_for("/deny");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "OPTIONS");
+}
+
+#[test]
+fn cors_preflight_cache_separates_credentials() {
+    let server = TestServer::start(handler_sync(|req| match req.target.as_str() {
+        "/cred" => {
+            if req.method == "OPTIONS" {
+                reply(
+                    204,
+                    &[
+                        ("Access-Control-Allow-Origin", "https://app.example"),
+                        ("Access-Control-Allow-Credentials", "true"),
+                        ("Access-Control-Allow-Methods", "PUT"),
+                        ("Access-Control-Allow-Headers", "x-token"),
+                        ("Access-Control-Max-Age", "60"),
+                    ],
+                    "",
+                )
+            } else {
+                reply(
+                    200,
+                    &[
+                        ("Access-Control-Allow-Origin", "https://app.example"),
+                        ("Access-Control-Allow-Credentials", "true"),
+                        ("Content-Type", "text/plain"),
+                    ],
+                    "cred-ok",
+                )
+            }
+        }
+        _ => reply(404, &[], "missing"),
+    }));
+    let client = NetClient::new(client_config(None)).unwrap();
+    let app = "https://app.example";
+    let request = |credentials| {
+        FetchRequest::get(server.url("/cred"))
+            .with_method(HttpMethod::Put)
+            .with_header("x-token", "secret")
+            .with_cors(CorsRequest::new(CorsMode::Cors, credentials, app))
+    };
+    assert_eq!(
+        client
+            .fetch_blocking(request(CredentialsMode::Include))
+            .unwrap()
+            .body,
+        b"cred-ok"
+    );
+    assert_eq!(
+        client
+            .fetch_blocking(request(CredentialsMode::Omit))
+            .unwrap()
+            .body,
+        b"cred-ok"
+    );
+    assert_eq!(
+        client
+            .fetch_blocking(request(CredentialsMode::Omit))
+            .unwrap()
+            .body,
+        b"cred-ok"
+    );
+    let requests = server.recorded_for("/cred");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|req| req.method == "OPTIONS")
+            .count(),
+        2
+    );
+    assert_eq!(requests.iter().filter(|req| req.method == "PUT").count(), 3);
+}
+
+#[test]
+fn cors_credentials_and_modes() {
+    let server = TestServer::start(handler_sync(|req| match req.target.as_str() {
+        "/set" => reply(200, &[("Set-Cookie", "sid=1; Path=/")], "set"),
+        "/echo" => reply(
+            200,
+            &[
+                ("Access-Control-Allow-Origin", "*"),
+                ("Content-Type", "text/plain"),
+            ],
+            req.header("cookie")
+                .unwrap_or("none")
+                .to_string()
+                .into_bytes(),
+        ),
+        "/cred" => reply(
+            200,
+            &[
+                ("Access-Control-Allow-Origin", "https://app.example"),
+                ("Access-Control-Allow-Credentials", "true"),
+                ("Content-Type", "text/plain"),
+            ],
+            req.header("cookie")
+                .unwrap_or("none")
+                .to_string()
+                .into_bytes(),
+        ),
+        _ => reply(404, &[], "missing"),
+    }));
+    let client = NetClient::new(client_config(None)).unwrap();
+    let _ = client
+        .fetch_blocking(FetchRequest::get(server.url("/set")))
+        .unwrap();
+    let target_origin = origin_of(&server.url("/")).unwrap();
+
+    let omit = FetchRequest::get(server.url("/echo")).with_cors(CorsRequest::new(
+        CorsMode::Cors,
+        CredentialsMode::Omit,
+        target_origin.clone(),
+    ));
+    assert_eq!(client.fetch_blocking(omit).unwrap().body, b"none");
+
+    let same_origin = FetchRequest::get(server.url("/echo")).with_cors(CorsRequest::new(
+        CorsMode::Cors,
+        CredentialsMode::SameOrigin,
+        target_origin.clone(),
+    ));
+    assert_eq!(client.fetch_blocking(same_origin).unwrap().body, b"sid=1");
+
+    let include = FetchRequest::get(server.url("/cred")).with_cors(CorsRequest::new(
+        CorsMode::Cors,
+        CredentialsMode::Include,
+        "https://app.example",
+    ));
+    assert_eq!(client.fetch_blocking(include).unwrap().status, 200);
+
+    let wildcard_include = FetchRequest::get(server.url("/echo")).with_cors(CorsRequest::new(
+        CorsMode::Cors,
+        CredentialsMode::Include,
+        "https://app.example",
+    ));
+    assert!(matches!(
+        client.fetch_blocking(wildcard_include).unwrap_err(),
+        NetError::Cors(_)
+    ));
+
+    // Same-origin mode rejects cross-origin requests before any I/O.
+    let before = server.request_count();
+    let blocked = FetchRequest::get(server.url("/echo")).with_cors(CorsRequest::new(
+        CorsMode::SameOrigin,
+        CredentialsMode::SameOrigin,
+        "https://app.example",
+    ));
+    assert!(matches!(
+        client.fetch_blocking(blocked).unwrap_err(),
+        NetError::Cors(_)
+    ));
+    assert_eq!(server.request_count(), before);
+
+    // Cross-origin no-cors GET yields an opaque response without Origin.
+    let no_cors = FetchRequest::get(server.url("/echo")).with_cors(CorsRequest::new(
+        CorsMode::NoCors,
+        CredentialsMode::SameOrigin,
+        "https://app.example",
+    ));
+    let response = client.fetch_blocking(no_cors).unwrap();
+    assert_eq!(response.status, 0);
+    assert!(response.headers.is_empty());
+    assert!(response.body.is_empty());
+    let last = server
+        .recorded_for("/echo")
+        .last()
+        .cloned()
+        .unwrap_or_else(|| panic!("no /echo request recorded"));
+    assert_eq!(last.header("origin"), None);
+
+    // no-cors rejects non-simple methods before I/O.
+    let before = server.request_count();
+    let no_cors_put = FetchRequest::get(server.url("/echo"))
+        .with_method(HttpMethod::Put)
+        .with_cors(CorsRequest::new(
+            CorsMode::NoCors,
+            CredentialsMode::SameOrigin,
+            "https://app.example",
+        ));
+    assert!(matches!(
+        client.fetch_blocking(no_cors_put).unwrap_err(),
+        NetError::Cors(_)
+    ));
+    assert_eq!(server.request_count(), before);
+}
+
+#[test]
+fn cors_redirects_are_validated_per_hop() {
+    let other = TestServer::start(handler_sync(|req| match req.target.as_str() {
+        "/final" => reply(
+            200,
+            &[
+                ("Access-Control-Allow-Origin", "https://app.example"),
+                ("Content-Type", "text/plain"),
+            ],
+            "final",
+        ),
+        "/final-noacao" => reply(200, &[("Content-Type", "text/plain")], "no"),
+        "/final-wild" => reply(
+            200,
+            &[
+                ("Access-Control-Allow-Origin", "*"),
+                ("Content-Type", "text/plain"),
+            ],
+            "wild-final",
+        ),
+        _ => reply(404, &[], "missing"),
+    }));
+    let other_final = other.url("/final");
+    let other_noacao = other.url("/final-noacao");
+    let other_wild = other.url("/final-wild");
+    let server = TestServer::start(handler_sync(move |req| match req.target.as_str() {
+        "/start" => reply(
+            302,
+            &[
+                ("Location", other_final.as_str()),
+                ("Access-Control-Allow-Origin", "https://app.example"),
+            ],
+            "",
+        ),
+        "/start-noacao" => reply(302, &[("Location", other_final.as_str())], ""),
+        "/start-final-noacao" => reply(
+            302,
+            &[
+                ("Location", other_noacao.as_str()),
+                ("Access-Control-Allow-Origin", "https://app.example"),
+            ],
+            "",
+        ),
+        "/same-start" => reply(302, &[("Location", other_final.as_str())], ""),
+        "/same-wild" => reply(302, &[("Location", other_wild.as_str())], ""),
+        _ => reply(404, &[], "missing"),
+    }));
+    let client = NetClient::new(client_config(None)).unwrap();
+    let app = "https://app.example";
+
+    let ok = FetchRequest::get(server.url("/start")).with_cors(CorsRequest::new(
+        CorsMode::Cors,
+        CredentialsMode::SameOrigin,
+        app,
+    ));
+    assert_eq!(client.fetch_blocking(ok).unwrap().body, b"final");
+    assert_eq!(other.recorded_for("/final").len(), 1);
+
+    let bad_redirect = FetchRequest::get(server.url("/start-noacao")).with_cors(CorsRequest::new(
+        CorsMode::Cors,
+        CredentialsMode::SameOrigin,
+        app,
+    ));
+    assert!(matches!(
+        client.fetch_blocking(bad_redirect).unwrap_err(),
+        NetError::Cors(_)
+    ));
+    assert_eq!(other.recorded_for("/final").len(), 1);
+
+    let bad_final = FetchRequest::get(server.url("/start-final-noacao")).with_cors(
+        CorsRequest::new(CorsMode::Cors, CredentialsMode::SameOrigin, app),
+    );
+    assert!(matches!(
+        client.fetch_blocking(bad_final).unwrap_err(),
+        NetError::Cors(_)
+    ));
+    assert_eq!(other.recorded_for("/final-noacao").len(), 1);
+
+    // Same-origin mode must not follow a cross-origin redirect.
+    let target_origin = origin_of(&server.url("/")).unwrap();
+    let same = FetchRequest::get(server.url("/same-start")).with_cors(CorsRequest::new(
+        CorsMode::SameOrigin,
+        CredentialsMode::SameOrigin,
+        target_origin.clone(),
+    ));
+    assert!(matches!(
+        client.fetch_blocking(same).unwrap_err(),
+        NetError::Cors(_)
+    ));
+    assert_eq!(other.recorded_for("/final").len(), 1);
+
+    // A same-origin redirect response is basic and needs no ACAO; the final
+    // cross-origin response is validated (wildcard allowed with omitted
+    // cross-origin credentials).
+    let same_wild = FetchRequest::get(server.url("/same-wild")).with_cors(CorsRequest::new(
+        CorsMode::Cors,
+        CredentialsMode::SameOrigin,
+        target_origin,
+    ));
+    assert_eq!(
+        client.fetch_blocking(same_wild).unwrap().body,
+        b"wild-final"
+    );
+    assert_eq!(other.recorded_for("/final-wild").len(), 1);
 }
 
 // ---------------------------------------------------------------------------

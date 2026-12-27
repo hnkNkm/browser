@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use browser_common::{ResourceType, SecurityState, Url};
 use tokio::sync::watch;
 
+use crate::cors::CorsRequest;
 use crate::error::NetError;
 use crate::util::{
     parse_content_disposition_filename, parse_content_disposition_type, parse_content_type,
@@ -19,6 +20,16 @@ pub enum HttpMethod {
     Get,
     /// POST request.
     Post,
+    /// HEAD request.
+    Head,
+    /// PUT request.
+    Put,
+    /// DELETE request.
+    Delete,
+    /// PATCH request.
+    Patch,
+    /// OPTIONS request (used for CORS preflight).
+    Options,
 }
 
 impl HttpMethod {
@@ -27,7 +38,22 @@ impl HttpMethod {
         match self {
             Self::Get => "GET",
             Self::Post => "POST",
+            Self::Head => "HEAD",
+            Self::Put => "PUT",
+            Self::Delete => "DELETE",
+            Self::Patch => "PATCH",
+            Self::Options => "OPTIONS",
         }
+    }
+
+    /// Whether this method may carry a request body.
+    pub const fn allows_body(self) -> bool {
+        !matches!(self, Self::Get | Self::Head)
+    }
+
+    /// Whether this method is CORS-safelisted (does not trigger a preflight).
+    pub const fn is_simple_cors(self) -> bool {
+        matches!(self, Self::Get | Self::Head | Self::Post)
     }
 }
 
@@ -140,6 +166,8 @@ pub struct FetchRequest {
     pub upgrade_https: bool,
     /// Attach cookies from the cookie jar and store `Set-Cookie`.
     pub use_credentials: bool,
+    /// Optional CORS policy. `None` keeps non-CORS internal request behavior.
+    pub cors: Option<CorsRequest>,
     /// Optional cancellation token.
     pub cancellation: Option<CancellationToken>,
 }
@@ -147,7 +175,7 @@ pub struct FetchRequest {
 impl FetchRequest {
     /// A GET request for a document.
     pub fn get(url: Url) -> Self {
-        Self::with_method(url, HttpMethod::Get)
+        Self::new_with_method(url, HttpMethod::Get)
     }
 
     /// A document navigation request.
@@ -157,13 +185,13 @@ impl FetchRequest {
 
     /// A POST request with a body and content type.
     pub fn post(url: Url, body: Vec<u8>, content_type: &str) -> Self {
-        let mut request = Self::with_method(url, HttpMethod::Post);
+        let mut request = Self::new_with_method(url, HttpMethod::Post);
         request.body = Some(body);
         request = request.with_header("content-type", content_type);
         request
     }
 
-    fn with_method(url: Url, method: HttpMethod) -> Self {
+    fn new_with_method(url: Url, method: HttpMethod) -> Self {
         Self {
             url,
             method,
@@ -175,6 +203,7 @@ impl FetchRequest {
             bypass_cache: false,
             upgrade_https: true,
             use_credentials: true,
+            cors: None,
             cancellation: None,
         }
     }
@@ -197,9 +226,15 @@ impl FetchRequest {
         self
     }
 
-    /// Set or replace the request body (POST).
+    /// Set or replace the request body.
     pub fn with_body(mut self, body: Vec<u8>) -> Self {
         self.body = Some(body);
+        self
+    }
+
+    /// Set the HTTP method.
+    pub fn with_method(mut self, method: HttpMethod) -> Self {
+        self.method = method;
         self
     }
 
@@ -224,6 +259,12 @@ impl FetchRequest {
     /// Enable or disable credentials (cookies) for this request.
     pub fn with_credentials(mut self, use_credentials: bool) -> Self {
         self.use_credentials = use_credentials;
+        self
+    }
+
+    /// Attach a CORS policy to this request.
+    pub fn with_cors(mut self, cors: CorsRequest) -> Self {
+        self.cors = Some(cors);
         self
     }
 
@@ -318,6 +359,7 @@ mod tests {
         assert!(get.upgrade_https);
         assert!(get.use_credentials);
         assert!(!get.bypass_cache);
+        assert!(get.cors.is_none());
 
         let post = FetchRequest::post(
             url("https://example.com/form"),
@@ -343,6 +385,32 @@ mod tests {
         assert!(!req.upgrade_https);
         assert!(!req.use_credentials);
         assert!(req.cancellation.is_some());
+
+        let cors = crate::CorsRequest::new(
+            crate::CorsMode::Cors,
+            crate::CredentialsMode::SameOrigin,
+            "https://app.example",
+        );
+        let put = FetchRequest::get(url("https://api.example/x"))
+            .with_method(HttpMethod::Put)
+            .with_body(b"{}".to_vec())
+            .with_cors(cors.clone());
+        assert_eq!(put.method, HttpMethod::Put);
+        assert_eq!(put.cors, Some(cors));
+        assert!(HttpMethod::Put.allows_body());
+        assert!(!HttpMethod::Head.allows_body());
+        assert!(!HttpMethod::Put.is_simple_cors());
+    }
+
+    #[test]
+    fn http_method_names() {
+        assert_eq!(HttpMethod::Get.as_str(), "GET");
+        assert_eq!(HttpMethod::Post.as_str(), "POST");
+        assert_eq!(HttpMethod::Head.as_str(), "HEAD");
+        assert_eq!(HttpMethod::Put.as_str(), "PUT");
+        assert_eq!(HttpMethod::Delete.as_str(), "DELETE");
+        assert_eq!(HttpMethod::Patch.as_str(), "PATCH");
+        assert_eq!(HttpMethod::Options.as_str(), "OPTIONS");
     }
 
     #[test]

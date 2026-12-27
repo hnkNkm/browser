@@ -26,6 +26,9 @@ pub enum NetError {
     /// Certificate, origin or policy violation.
     #[error("security error: {0}")]
     Security(String),
+    /// Cross-origin resource sharing policy violation.
+    #[error("CORS error: {0}")]
+    Cors(String),
     /// URL could not be parsed or resolved.
     #[error("invalid URL: {0}")]
     InvalidUrl(String),
@@ -62,6 +65,7 @@ impl From<NetError> for LoadError {
             NetError::Timeout => LoadError::Timeout,
             NetError::TooLarge => LoadError::TooLarge,
             NetError::Security(message) => LoadError::Security(message),
+            NetError::Cors(message) => LoadError::Security(message),
             NetError::InvalidUrl(message) => LoadError::InvalidUrl(message),
             NetError::UnsupportedScheme(scheme) => {
                 LoadError::InvalidUrl(format!("unsupported scheme: {scheme}"))
@@ -92,6 +96,10 @@ mod tests {
         assert_eq!(NetError::Http(404).to_string(), "HTTP error 404");
         assert_eq!(NetError::Timeout.to_string(), "request timed out");
         assert_eq!(NetError::TooLarge.to_string(), "resource too large");
+        assert_eq!(
+            NetError::Cors("missing header".into()).to_string(),
+            "CORS error: missing header"
+        );
     }
 
     #[test]
@@ -106,6 +114,10 @@ mod tests {
         assert_eq!(
             LoadError::from(NetError::Security("tls".into())),
             LoadError::Security("tls".into())
+        );
+        assert_eq!(
+            LoadError::from(NetError::Cors("denied".into())),
+            LoadError::Security("denied".into())
         );
         assert_eq!(
             LoadError::from(NetError::InvalidUrl("bad".into())),

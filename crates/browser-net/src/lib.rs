@@ -7,6 +7,7 @@ mod cache;
 mod client;
 mod config;
 pub mod cookies;
+mod cors;
 pub mod csp;
 mod data_url;
 mod decompress;
@@ -29,6 +30,7 @@ pub use config::{
     DEFAULT_REQUEST_TIMEOUT_MS, NetConfig,
 };
 pub use cookies::{Cookie, CookieJar, SameSite};
+pub use cors::{CorsMode, CorsRequest, CredentialsMode};
 pub use csp::{CspPolicy, CspSource};
 pub use download::{
     DownloadEvent, DownloadId, DownloadManager, DownloadState, DownloadStatusSnapshot,

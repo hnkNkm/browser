@@ -449,6 +449,11 @@ fn build_request(
     let method = match method {
         HttpMethod::Get => Method::GET,
         HttpMethod::Post => Method::POST,
+        HttpMethod::Head => Method::HEAD,
+        HttpMethod::Put => Method::PUT,
+        HttpMethod::Delete => Method::DELETE,
+        HttpMethod::Patch => Method::PATCH,
+        HttpMethod::Options => Method::OPTIONS,
     };
     let mut request = Request::new(Full::new(body));
     *request.method_mut() = method;

@@ -23,7 +23,7 @@ pub use display_list::{
 pub use error::GfxError;
 pub use image::{
     DEFAULT_IMAGE_CACHE_BYTES, ImageCache, ImageData, MAX_IMAGE_BYTES, MAX_IMAGE_DIMENSION,
-    decode_image, decode_svg,
+    decode_image, decode_svg, encode_rgba_png,
 };
 pub use raster::{
     CanvasBackend, DEFAULT_GLYPH_CACHE_BYTES, MAX_FRAME_DIMENSION, MAX_FRAME_PIXELS, RasterStats,

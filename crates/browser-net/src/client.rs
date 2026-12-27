@@ -1,12 +1,12 @@
 //! `NetClient`: the full fetch pipeline (blocker -> cache -> cookies ->
 //! HTTPS-First -> hyper/rustls -> decompress -> cache/cookie storage).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use browser_blocker::{BlockDecision, BlockerEngine, RequestContext};
-use browser_common::url::{is_local_host, is_private_ipv4};
+use browser_common::url::{is_local_host, is_private_ipv4, origin_of};
 use browser_common::{ResourceType, SecurityState, Url};
 use browser_storage::{CookieRecord, Storage};
 use bytes::Bytes;
@@ -22,6 +22,7 @@ use crate::cache::{
 };
 use crate::config::NetConfig;
 use crate::cookies::{Cookie, CookieJar, SameSite};
+use crate::cors::{self, CorsMode, CorsRequest, CredentialsMode, MAX_PREFLIGHT_CACHE_ENTRIES};
 use crate::data_url::load_data_url;
 use crate::decompress::decompress_response;
 use crate::error::NetError;
@@ -42,6 +43,16 @@ pub(crate) struct Inner {
     storage: Option<Arc<Mutex<Storage>>>,
     transport: Arc<Transport>,
     cookie_hosts: Mutex<HashSet<String>>,
+    preflight_cache: Mutex<HashMap<PreflightKey, u64>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PreflightKey {
+    origin: String,
+    url: String,
+    method: HttpMethod,
+    headers: Vec<String>,
+    credentials: CredentialsMode,
 }
 
 /// Response returned by [`NetClient::open_stream`] for streaming consumers
@@ -110,6 +121,7 @@ impl NetClient {
             storage: storage.map(|storage| Arc::new(Mutex::new(storage))),
             transport,
             cookie_hosts: Mutex::new(HashSet::new()),
+            preflight_cache: Mutex::new(HashMap::new()),
         };
         Ok(Self {
             inner: Arc::new(inner),
@@ -272,6 +284,47 @@ impl NetClient {
         jar.block_third_party_cookies = block;
     }
 
+    /// Return the script-visible `document.cookie` string for `url`.
+    ///
+    /// Persistent cookies for the URL's host are hydrated from storage first
+    /// so cache-hit pages see cookies written by earlier sessions. `HttpOnly`
+    /// cookies are excluded; `Secure`, domain, path and expiry matching use
+    /// the same jar rules as network requests. Non-HTTP(S) URLs return an
+    /// empty string.
+    pub fn document_cookie(&self, url: &Url, now: u64) -> String {
+        if !matches!(url.scheme(), "http" | "https") {
+            return String::new();
+        }
+        self.hydrate_cookies_at(url, now);
+        let jar = self
+            .inner
+            .cookies
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        jar.document_cookie_header(url, now).unwrap_or_default()
+    }
+
+    /// Apply one `document.cookie` setter value for `url`.
+    ///
+    /// Returns `true` when `raw` parsed and was applied (stored or deleted via
+    /// an expired `Max-Age`/`Expires`), or `false` for unsupported schemes,
+    /// malformed input or a rejected cookie. The `HttpOnly` attribute is
+    /// ignored because scripts cannot create `HttpOnly` cookies; persistent
+    /// non-session cookies are written through to SQLite storage.
+    pub fn set_document_cookie(&self, url: &Url, raw: &str, now: u64) -> bool {
+        if !matches!(url.scheme(), "http" | "https") {
+            return false;
+        }
+        self.hydrate_cookies_at(url, now);
+        let Some(mut cookie) = CookieJar::parse_set_cookie_at(raw, url, now) else {
+            return false;
+        };
+        // `document.cookie` cannot create HttpOnly cookies (RFC 6265 §5.3
+        // ignores the attribute for script-set cookies).
+        cookie.http_only = false;
+        self.store_and_persist_cookie(cookie, now)
+    }
+
     pub(crate) fn check_blocked(
         &self,
         url: &Url,
@@ -330,7 +383,10 @@ impl NetClient {
         self.check_blocked(&req.url, &blocker_source, req.resource_type)?;
 
         let (mut bypass_cache, allow_store) = request_cache_flags(&req.headers);
-        if req.bypass_cache {
+        // CORS responses are origin-sensitive; skip the shared HTTP cache
+        // until cache keys are partitioned by CORS origin/credentials.
+        let allow_store = allow_store && req.cors.is_none();
+        if req.bypass_cache || req.cors.is_some() {
             bypass_cache = true;
         }
 
@@ -459,6 +515,7 @@ impl NetClient {
                     https_fallback,
                 };
                 response.apply_content_type();
+                cors::apply_cors_response(req, &mut response)?;
                 return Ok(response);
             }
         }
@@ -502,6 +559,7 @@ impl NetClient {
             https_fallback,
         };
         response.apply_content_type();
+        cors::apply_cors_response(req, &mut response)?;
 
         if req.method == HttpMethod::Get && allow_store && status == 200 {
             let cache_headers: Vec<(String, String)> = response
@@ -557,6 +615,7 @@ impl NetClient {
 
         loop {
             check_cancelled(req.cancellation.as_ref())?;
+            self.check_blocked(&current_url, blocker_source, req.resource_type)?;
             let upgraded = if req.upgrade_https
                 && config.https_first
                 && current_url.scheme() == "http"
@@ -577,6 +636,10 @@ impl NetClient {
                     &[]
                 };
             let primary_url = upgraded.as_ref().unwrap_or(&current_url);
+            if let Some(cors) = &req.cors {
+                self.prepare_cors_hop(primary_url, req, method, &custom_headers, cors)
+                    .await?;
+            }
             let opened = self
                 .open_hop(
                     primary_url,
@@ -596,6 +659,10 @@ impl NetClient {
                         url = %primary_url,
                         "HTTPS-First upgrade failed; falling back to http://"
                     );
+                    if let Some(cors) = &req.cors {
+                        self.prepare_cors_hop(&current_url, req, method, &custom_headers, cors)
+                            .await?;
+                    }
                     let (response, lease) = self
                         .open_hop(
                             &current_url,
@@ -648,8 +715,11 @@ impl NetClient {
                     if !visited.insert(next.as_str().to_string()) {
                         return Err(NetError::Network("redirect loop detected".to_string()));
                     }
+                    if req.cors.is_some() {
+                        cors::check_redirect_cors(&headers, req, &used_url, &next)?;
+                    }
                     match status {
-                        303 => {
+                        303 if !matches!(method, HttpMethod::Get | HttpMethod::Head) => {
                             method = HttpMethod::Get;
                             body = None;
                             strip_body_headers(&mut custom_headers);
@@ -664,6 +734,16 @@ impl NetClient {
                     // Custom cookies must not leak across hops; jar cookies
                     // are recomputed for each target URL.
                     custom_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("cookie"));
+                    let cross_origin_redirect = match (origin_of(&used_url), origin_of(&next)) {
+                        (Some(from), Some(to)) => !from.eq_ignore_ascii_case(&to),
+                        _ => true,
+                    };
+                    if cross_origin_redirect {
+                        custom_headers.retain(|(name, _)| {
+                            !name.eq_ignore_ascii_case("authorization")
+                                && !name.eq_ignore_ascii_case("proxy-authorization")
+                        });
+                    }
                     redirects += 1;
                     current_url = next;
                     continue;
@@ -678,6 +758,139 @@ impl NetClient {
                 redirected: redirects > 0,
             });
         }
+    }
+
+    async fn prepare_cors_hop(
+        &self,
+        url: &Url,
+        req: &FetchRequest,
+        method: HttpMethod,
+        custom_headers: &[(String, String)],
+        cors: &CorsRequest,
+    ) -> Result<(), NetError> {
+        if cors.mode == CorsMode::SameOrigin && !cors.is_same_origin(url) {
+            return Err(NetError::Cors(format!(
+                "blocked by CORS policy: {url} is not same-origin"
+            )));
+        }
+        if cors.mode == CorsMode::NoCors && !cors::is_simple_request(method, custom_headers) {
+            return Err(NetError::Cors(
+                "blocked by CORS policy: non-simple request in no-cors mode".to_string(),
+            ));
+        }
+        self.ensure_cors_preflight(url, req, method, custom_headers, cors)
+            .await
+    }
+
+    async fn ensure_cors_preflight(
+        &self,
+        url: &Url,
+        req: &FetchRequest,
+        method: HttpMethod,
+        custom_headers: &[(String, String)],
+        cors: &CorsRequest,
+    ) -> Result<(), NetError> {
+        if cors.mode != CorsMode::Cors
+            || cors.is_same_origin(url)
+            || cors::is_simple_request(method, custom_headers)
+        {
+            return Ok(());
+        }
+        let requested_headers = cors::non_simple_request_headers(custom_headers);
+        let effective = cors::effective_credentials(req, url);
+        let key = PreflightKey {
+            origin: cors.serialized_origin().to_string(),
+            url: url.as_str().to_string(),
+            method,
+            headers: requested_headers.clone(),
+            credentials: effective,
+        };
+        let now = now_epoch_secs();
+        {
+            let mut cache = self
+                .inner
+                .preflight_cache
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(expires_at) = cache.get(&key).copied() {
+                if expires_at > now {
+                    return Ok(());
+                }
+                cache.remove(&key);
+            }
+        }
+
+        let config = &self.inner.config;
+        let mut headers: Vec<(String, String)> = Vec::new();
+        set_header(&mut headers, "user-agent", &config.user_agent);
+        set_header(&mut headers, "accept", "*/*");
+        set_header(&mut headers, "accept-encoding", "gzip, deflate, br");
+        if config.send_dnt {
+            set_header(&mut headers, "dnt", "1");
+        }
+        for (name, value) in
+            cors::preflight_request_headers(cors.serialized_origin(), method, &requested_headers)
+        {
+            set_header(&mut headers, &name, &value);
+        }
+        let header_map = build_header_map(&headers);
+        let (response, lease) = self
+            .inner
+            .transport
+            .request(
+                url,
+                HttpMethod::Options,
+                &header_map,
+                None,
+                timeout_from_ms(config.connect_timeout_ms),
+                req.cancellation.as_ref(),
+            )
+            .await?;
+        let status = response.status().as_u16();
+        let response_headers = collect_headers(response.headers());
+        let keep_alive = !connection_close(&response_headers);
+        let _ = read_raw_body(
+            response.into_body(),
+            config.max_response_bytes,
+            None,
+            req.cancellation.as_ref(),
+        )
+        .await?;
+        lease.finish(keep_alive);
+        if !(200..300).contains(&status) {
+            return Err(NetError::Cors(format!(
+                "preflight failed with HTTP status {status}"
+            )));
+        }
+        let max_age = cors::validate_preflight_response(
+            &response_headers,
+            cors.serialized_origin(),
+            method,
+            &requested_headers,
+            effective,
+        )
+        .map_err(|message| {
+            NetError::Cors(format!("blocked by CORS policy: preflight: {message}"))
+        })?;
+        if max_age > 0 {
+            let mut cache = self
+                .inner
+                .preflight_cache
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            cache.retain(|_, expires_at| *expires_at > now);
+            if cache.len() >= MAX_PREFLIGHT_CACHE_ENTRIES {
+                if let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, expires_at)| **expires_at)
+                    .map(|(key, _)| key.clone())
+                {
+                    cache.remove(&oldest);
+                }
+            }
+            cache.insert(key, now.saturating_add(max_age));
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -700,7 +913,7 @@ impl NetClient {
             document_source,
         );
         let header_map = build_header_map(&headers);
-        let bytes = if method == HttpMethod::Post {
+        let bytes = if method.allows_body() {
             body.map(Bytes::copy_from_slice)
         } else {
             None
@@ -749,9 +962,27 @@ impl NetClient {
             referer.set_fragment(None);
             set_header(&mut headers, "referer", referer.as_str());
         }
+        let cors = req.cors.as_ref();
+        let effective_credentials = cors::effective_credentials(req, attempt_url);
         for (name, value) in custom_headers {
+            if cors.is_some() {
+                let lower = name.trim().to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "origin" | "cookie" | "host" | "content-length"
+                ) {
+                    continue;
+                }
+            }
             if let Some((name, value)) = sanitize_header(name, value) {
                 set_header(&mut headers, &name, &value);
+            }
+        }
+        if let Some(cors) = cors {
+            if cors.mode == CorsMode::Cors {
+                if let Some((name, value)) = sanitize_header("origin", cors.serialized_origin()) {
+                    set_header(&mut headers, &name, &value);
+                }
             }
         }
         if method == HttpMethod::Get {
@@ -759,7 +990,7 @@ impl NetClient {
                 set_header(&mut headers, name, value);
             }
         }
-        if req.use_credentials
+        if effective_credentials != CredentialsMode::Omit
             && !headers
                 .iter()
                 .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
@@ -782,6 +1013,10 @@ impl NetClient {
     }
 
     fn hydrate_cookies(&self, url: &Url) {
+        self.hydrate_cookies_at(url, now_epoch_secs());
+    }
+
+    fn hydrate_cookies_at(&self, url: &Url, now: u64) {
         let Some(storage) = &self.inner.storage else {
             return;
         };
@@ -805,7 +1040,6 @@ impl NetClient {
         };
         match records {
             Ok(records) => {
-                let now = now_epoch_secs();
                 let mut jar = self
                     .inner
                     .cookies
@@ -827,15 +1061,32 @@ impl NetClient {
         let Some(cookie) = CookieJar::parse_set_cookie_at(header, request_url, now) else {
             return;
         };
+        let _ = self.store_and_persist_cookie(cookie, now);
+    }
+
+    /// Store a parsed cookie in the shared jar and persist non-session
+    /// cookies (including deletion directives) through SQLite storage.
+    fn store_and_persist_cookie(&self, cookie: Cookie, now: u64) -> bool {
         let expired = cookie.expires.is_some_and(|expires| expires <= now);
-        {
+        let stored = {
             let mut jar = self
                 .inner
                 .cookies
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            jar.store(cookie.clone(), now);
+            jar.store(cookie.clone(), now)
+        };
+        if expired {
+            self.persist_cookie(&cookie, true);
+            return true;
         }
+        if stored {
+            self.persist_cookie(&cookie, false);
+        }
+        stored
+    }
+
+    fn persist_cookie(&self, cookie: &Cookie, expired: bool) {
         let Some(storage) = &self.inner.storage else {
             return;
         };

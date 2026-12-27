@@ -137,6 +137,32 @@ pub fn decode_image(bytes: &[u8]) -> Result<ImageData, GfxError> {
     })
 }
 
+/// Encode straight RGBA8 pixels as a PNG byte stream.
+///
+/// Dimensions and buffer length are validated against [`MAX_IMAGE_DIMENSION`]
+/// and [`MAX_IMAGE_BYTES`] before encoding; invalid input returns an error and
+/// never panics. Used by Canvas `toDataURL` / `toBlob`.
+pub fn encode_rgba_png(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, GfxError> {
+    use image::ImageEncoder;
+    check_dimensions(width, height)?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|count| count.checked_mul(4))
+        .ok_or_else(|| GfxError::TooLarge("image dimensions overflow".into()))?;
+    if pixels.len() != expected {
+        return Err(GfxError::InvalidInput(format!(
+            "RGBA buffer length {} does not match {width}x{height}x4 ({expected})",
+            pixels.len()
+        )));
+    }
+    let mut out = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut out);
+    encoder
+        .write_image(pixels, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|error| GfxError::Encode(error.to_string()))?;
+    Ok(out)
+}
+
 fn check_dimensions(width: u32, height: u32) -> Result<(), GfxError> {
     if width == 0 || height == 0 {
         return Err(GfxError::Decode(format!(
@@ -769,5 +795,48 @@ impl ImageCache {
 impl MemoryUsage for ImageCache {
     fn estimated_bytes(&self) -> usize {
         ImageCache::estimated_bytes(self)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_rgba_png_roundtrips_straight_pixels() {
+        let pixels = vec![
+            255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 10, 20, 30, 0,
+        ];
+        let png = encode_rgba_png(2, 2, &pixels).unwrap();
+        assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        let decoded = decode_image(&png).unwrap();
+        assert_eq!(decoded.width, 2);
+        assert_eq!(decoded.height, 2);
+        assert_eq!(decoded.pixels, pixels);
+    }
+
+    #[test]
+    fn encode_rgba_png_rejects_invalid_inputs() {
+        assert!(matches!(
+            encode_rgba_png(0, 1, &[]),
+            Err(GfxError::Decode(_))
+        ));
+        assert!(matches!(
+            encode_rgba_png(1, 1, &[1, 2, 3]),
+            Err(GfxError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            encode_rgba_png(1, 1, &[1, 2, 3, 4, 5]),
+            Err(GfxError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            encode_rgba_png(MAX_IMAGE_DIMENSION + 1, 1, &[]),
+            Err(GfxError::TooLarge(_))
+        ));
+        assert!(matches!(
+            encode_rgba_png(MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION, &[]),
+            Err(GfxError::TooLarge(_))
+        ));
     }
 }
