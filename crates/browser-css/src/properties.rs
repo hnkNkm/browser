@@ -1609,9 +1609,10 @@ pub(crate) fn apply_property(
         "text-align" => {
             if let [Token::Ident(s)] = trim_ws(value) {
                 inherited.text_align = match s.to_ascii_lowercase().as_str() {
-                    "left" => TextAlign::Left,
-                    "right" => TextAlign::Right,
+                    "left" | "-webkit-left" | "-moz-left" => TextAlign::Left,
+                    "right" | "-webkit-right" | "-moz-right" => TextAlign::Right,
                     "center" => TextAlign::Center,
+                    "-webkit-center" | "-moz-center" => TextAlign::WebkitCenter,
                     "justify" => TextAlign::Justify,
                     "start" => TextAlign::Start,
                     "end" => TextAlign::End,
@@ -3818,14 +3819,29 @@ pub(crate) fn presentational_hints(dom: &DomTree, node: NodeId) -> Vec<Declarati
 
     if let Some(align) = dom.get_attribute(node, "align") {
         let lower = align.to_ascii_lowercase();
-        if tag == "img" || tag == "object" || tag == "table" {
+        if tag == "img" || tag == "object" {
             match lower.as_str() {
                 "left" => push("float", tokenize_value("left")),
                 "right" => push("float", tokenize_value("right")),
                 _ => {}
             }
+        } else if tag == "table" {
+            match lower.as_str() {
+                "left" => push("float", tokenize_value("left")),
+                "right" => push("float", tokenize_value("right")),
+                "center" => {
+                    push("margin-left", tokenize_value("auto"));
+                    push("margin-right", tokenize_value("auto"));
+                }
+                _ => {}
+            }
         } else if matches!(lower.as_str(), "left" | "right" | "center" | "justify") {
-            push("text-align", vec![Token::Ident(lower)]);
+            let value = if lower == "center" {
+                "-webkit-center"
+            } else {
+                lower.as_str()
+            };
+            push("text-align", vec![Token::Ident(value.to_string())]);
         }
     }
 
@@ -3856,7 +3872,59 @@ pub(crate) fn presentational_hints(dom: &DomTree, node: NodeId) -> Vec<Declarati
         }
     }
 
+    if tag == "table" {
+        if let Some(spacing) = dom.get_attribute(node, "cellspacing") {
+            if let Some(toks) = dimension_attr_value(spacing) {
+                push("border-spacing", toks);
+            }
+        }
+    }
+
+    if matches!(tag.as_str(), "td" | "th") {
+        if let Some(table) = nearest_table_ancestor(dom, node) {
+            if let Some(padding) = dom.get_attribute(table, "cellpadding") {
+                if let Some(toks) = dimension_attr_value(padding) {
+                    push("padding", toks);
+                }
+            }
+        }
+        if dom.has_attribute(node, "nowrap") {
+            push("white-space", tokenize_value("nowrap"));
+        }
+    }
+
+    if matches!(
+        tag.as_str(),
+        "td" | "th" | "tr" | "thead" | "tbody" | "tfoot"
+    ) {
+        if let Some(valign) = dom.get_attribute(node, "valign") {
+            let lower = valign.to_ascii_lowercase();
+            if matches!(lower.as_str(), "top" | "middle" | "bottom" | "baseline") {
+                push("vertical-align", vec![Token::Ident(lower)]);
+            }
+        }
+    }
+
     out
+}
+
+fn nearest_table_ancestor(dom: &DomTree, node: NodeId) -> Option<NodeId> {
+    let mut current = dom.parent(node);
+    let mut guard = 0usize;
+    while let Some(id) = current {
+        guard += 1;
+        if guard > 1024 {
+            break;
+        }
+        if dom
+            .tag_name(id)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("table"))
+        {
+            return Some(id);
+        }
+        current = dom.parent(id);
+    }
+    None
 }
 
 #[cfg(test)]

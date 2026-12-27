@@ -282,6 +282,9 @@ pub enum TextAlign {
     Left,
     Right,
     Center,
+    /// `-webkit-center` / `-moz-center`: centers inline content and
+    /// block-level descendants (used by `<center>` and `align="center"`).
+    WebkitCenter,
     Justify,
 }
 

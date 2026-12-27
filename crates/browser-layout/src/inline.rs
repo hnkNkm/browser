@@ -497,7 +497,7 @@ impl<'a> LayoutState<'a> {
         let align = effective_text_align(style.text_align());
         let offset = match align {
             TextAlign::Right | TextAlign::End => free.max(0.0),
-            TextAlign::Center => (free / 2.0).max(0.0),
+            TextAlign::Center | TextAlign::WebkitCenter => (free / 2.0).max(0.0),
             TextAlign::Left | TextAlign::Start | TextAlign::Justify => 0.0,
         };
         let justify = matches!(align, TextAlign::Justify)

@@ -27,7 +27,7 @@ blockquote { display: block; margin: 1em 40px; }
 pre { display: block; font-family: monospace; white-space: pre; margin: 1em 0; }
 hr { display: block; margin: 0.5em auto; border-style: inset; border-width: 1px; }
 div, center, form, fieldset, legend, dl, dt, dd, menu, dir { display: block; }
-center { text-align: center; }
+center { text-align: -webkit-center; }
 fieldset { margin: 0 2px; padding: 0.35em 0.75em 0.625em; border: 2px groove #c0c0c0; }
 legend { padding: 0 2px; }
 
@@ -85,32 +85,53 @@ form { display: block; margin-top: 0; }
 label { display: inline; cursor: default; }
 input, select, button, textarea {
   display: inline-block;
-  box-sizing: border-box;
   font-family: inherit;
   font-size: inherit;
   font-weight: inherit;
   font-style: inherit;
   color: black;
   background-color: white;
-  background-color: white;
-  border: 1px solid #767676;
-  padding: 2px 4px;
   margin: 0;
+}
+input, textarea {
+  box-sizing: content-box;
+  border: 2px inset #767676;
+  padding: 1px 2px;
 }
 input { line-height: normal; }
 input[type="hidden"] { display: none; }
-input[type="checkbox"], input[type="radio"] { width: 13px; height: 13px; padding: 0; }
+input[type="checkbox"], input[type="radio"] {
+  box-sizing: border-box;
+  width: 13px;
+  height: 13px;
+  padding: 0;
+  border: 1px solid #767676;
+}
 input[type="submit"], input[type="button"], input[type="reset"], button {
+  box-sizing: border-box;
+  border: 2px outset #767676;
   background-color: #efefef;
-  padding: 2px 8px;
+  padding: 1px 6px;
   text-align: center;
   cursor: default;
 }
 input[type="file"] { padding: 0; }
 input[type="image"] { padding: 0; border: 0; }
 button { display: inline-block; }
-textarea { white-space: pre-wrap; font-family: monospace; vertical-align: text-bottom; }
-select { white-space: nowrap; vertical-align: text-bottom; }
+textarea {
+  white-space: pre-wrap;
+  font-family: monospace;
+  vertical-align: text-bottom;
+  border: 1px solid #767676;
+  padding: 2px;
+}
+select {
+  box-sizing: border-box;
+  border: 1px solid #767676;
+  padding: 0;
+  white-space: nowrap;
+  vertical-align: text-bottom;
+}
 option { display: block; white-space: nowrap; padding: 0; }
 optgroup { display: block; font-weight: bold; }
 optgroup option { font-weight: normal; padding-left: 12px; }

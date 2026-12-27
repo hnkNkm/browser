@@ -551,6 +551,74 @@ fn table_auto_width_shrinks() {
 }
 
 #[test]
+fn webkit_center_centers_block_children_but_plain_center_does_not() {
+    let f = doc(
+        r#"<div id="plain"><table id="pt" style="width:100px"><tr><td>x</td></tr></table></div>
+           <div id="webkit"><table id="wt" style="width:100px"><tr><td>x</td></tr></table></div>
+           <center><div id="cd" style="width:100px;height:10px"></div></center>
+           <table id="at" align="center" style="width:100px"><tr><td>x</td></tr></table>"#,
+        r#"
+        #plain { text-align: center; }
+        #webkit { text-align: -webkit-center; }
+        "#,
+        600.0,
+        300.0,
+    );
+    ap(r(&f, "pt").x, 0.0);
+    ap(r(&f, "wt").x, 250.0);
+    ap(r(&f, "cd").x, 250.0);
+    ap(r(&f, "at").x, 250.0);
+}
+
+#[test]
+fn centered_table_form_percent_columns_keep_options_link_outside_input() {
+    let f = doc(
+        r#"<center><form id="f" action="/search"><table id="t" cellpadding="0" cellspacing="0"><tr valign="top"><td width="25%">&nbsp;</td><td id="mid" align="center" nowrap=""><div class="ds" style="height:32px;margin:4px 0"><input id="q" class="lst" style="margin:0;padding:5px 8px 0 6px;vertical-align:top" size="57"></div><br style="line-height:0"><span class="ds"><span class="lsbb"><input id="b1" class="lsb" value="Google 検索" type="submit"></span></span><span class="ds"><span class="lsbb"><input id="b2" class="lsb" value="I'm Feeling Lucky" type="submit"></span></span></td><td class="fl sblc" align="left" nowrap="" width="25%"><a id="opt" href="/advanced_search">検索オプション</a></td></tr></table></form></center>"#,
+        r#"
+        body { margin: 0; }
+        td { line-height: .8em; }
+        form { margin-bottom: 20px; }
+        .lst { height: 25px; width: 496px; font: 18px sans-serif; }
+        .ds { display: inline-block; margin: 3px 0 4px; margin-left: 4px; }
+        .sblc { padding-top: 5px; }
+        .sblc a { display: block; margin: 2px 0; margin-left: 13px; font-size: 11px; }
+        .lsbb { background: #f3f5f6; border: solid 1px; border-color: #d2d2d2 #70757a #70757a #d2d2d2; height: 30px; display: block; }
+        .lsb { color: #1f1f1f; border: none; cursor: pointer; height: 30px; margin: 0; outline: 0; font: 15px sans-serif; vertical-align: top; }
+        "#,
+        1280.0,
+        800.0,
+    );
+    let t = r(&f, "t");
+    let mid = r(&f, "mid");
+    let q = r(&f, "q");
+    let opt = r(&f, "opt");
+    let b1 = r(&f, "b1");
+    let b2 = r(&f, "b2");
+    // The 25%/50%/25% columns keep the middle column under the centered logo.
+    ap(t.x + t.width / 2.0, 640.0);
+    ap(t.width, 1028.0);
+    ap(mid.x + mid.width / 2.0, 640.0);
+    ap(q.x + q.width / 2.0, 640.0);
+    // Content-box input: 496 content + 14 padding + 4 border.
+    ap(q.width, 514.0);
+    ap(q.height, 34.0);
+    // The options link lives in the right column, clear of the input.
+    assert!(
+        opt.x >= q.right(),
+        "options link {:?} overlaps search input {:?}",
+        opt,
+        q
+    );
+    let buttons_center = (b1.x + b2.right()) / 2.0;
+    assert!(
+        (buttons_center - 640.0).abs() < 3.0,
+        "buttons should be centered under the input, center={buttons_center}"
+    );
+    // A forced <br> must not make the table as wide as both lines combined.
+    assert!(t.width < 1100.0, "table width {}", t.width);
+}
+
+#[test]
 fn grid_explicit_placement_auto_rows_and_column_flow() {
     let f = doc(
         r#"<div id="g"><div id="a"></div><div id="b"></div><div id="c"></div></div>"#,
@@ -810,7 +878,7 @@ line2</textarea><input id="ck" type="checkbox" checked>"#,
         300.0,
     );
     let sz = r(&f, "sz");
-    ap(sz.width, 80.0);
+    ap(sz.width, 88.0);
     let texts = draw_texts(&f);
     assert!(
         texts.iter().any(|t| t == "Search here"),

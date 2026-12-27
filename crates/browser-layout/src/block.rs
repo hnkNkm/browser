@@ -414,7 +414,7 @@ impl<'a> LayoutState<'a> {
         let children = self.children(id);
         let first_blk = self.first_block_child(id);
         let last_blk = self.last_block_child(id);
-        let _ = style;
+        let center_blocks = matches!(style.text_align(), browser_css::TextAlign::WebkitCenter);
         let mut y = content_y;
         let mut pending = 0.0f32;
         let mut has_any = false;
@@ -487,6 +487,9 @@ impl<'a> LayoutState<'a> {
                     collapse_bottom: false,
                 };
                 self.layout_box(c, child_cb, floats);
+                if center_blocks {
+                    self.center_block_child(c, content_w);
+                }
                 pending = combined;
                 has_any = true;
                 last_baseline =
@@ -520,6 +523,9 @@ impl<'a> LayoutState<'a> {
                 collapse_bottom: ignore_last && is_last,
             };
             self.layout_box(c, child_cb, floats);
+            if center_blocks {
+                self.center_block_child(c, content_w);
+            }
             let cb_box = &self.boxes[c as usize];
             y = cb_box.rect.bottom();
             last_baseline = Some(cb_box.rect.y + cb_box.baseline);
@@ -533,6 +539,17 @@ impl<'a> LayoutState<'a> {
             h += pending.max(0.0);
         }
         (h, last_baseline)
+    }
+
+    /// Center an in-flow block-level child's margin box in the parent's
+    /// content box (Blink's `-webkit-center` / `<center>` behavior).
+    fn center_block_child(&mut self, id: BoxId, content_w: f32) {
+        let b = &self.boxes[id as usize];
+        let margin_box = b.margin.left + b.rect.width + b.margin.right;
+        let delta = ((content_w - margin_box) / 2.0).max(0.0);
+        if delta > 0.0 {
+            self.translate_subtree(id, delta, 0.0);
+        }
     }
 
     /// Lay out a floated box, positioning it around existing floats.

@@ -928,7 +928,7 @@ fn form_controls_geometry_and_paint() {
         400.0,
     );
     let t = rect_of(&f, "t");
-    approx(t.width, 170.0);
+    approx(t.width, 178.0);
     approx(t.height, 16.0 * 1.2 + 4.0 + 2.0);
     let cb = rect_of(&f, "cb");
     approx(cb.width, 13.0);

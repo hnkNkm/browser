@@ -547,6 +547,7 @@ fn text_align_name(value: TextAlign) -> &'static str {
         TextAlign::Left => "left",
         TextAlign::Right => "right",
         TextAlign::Center => "center",
+        TextAlign::WebkitCenter => "-webkit-center",
         TextAlign::Justify => "justify",
     }
 }

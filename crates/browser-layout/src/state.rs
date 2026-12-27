@@ -391,9 +391,12 @@ impl<'a> LayoutState<'a> {
         let unclamped_w = content_w;
         content_w = clamp_width(style, content_w, pad_h, border_h, cb_width);
         // A max-width clamp on an auto-width block makes the used width
-        // definite for auto-margin resolution (CSS 2.1 §10.3.3).
-        let width_definite =
-            spec.is_some() || (!shrink_to_fit && (content_w - unclamped_w).abs() > 0.001);
+        // definite for auto-margin resolution (CSS 2.1 §10.3.3). An
+        // auto-width block-level table is shrink-to-fit and still honors
+        // auto horizontal margins (CSS 2.1 §17.5.2).
+        let width_definite = spec.is_some()
+            || (!shrink_to_fit && (content_w - unclamped_w).abs() > 0.001)
+            || (shrink_to_fit && matches!(style.display(), Display::Table));
         if width_definite {
             let outer = content_w + pad_h + border_h;
             let remaining = cb_width - outer - ml - mr;
@@ -591,6 +594,10 @@ impl<'a> LayoutState<'a> {
                     if is_out_of_flow(&c_style) {
                         continue;
                     }
+                    let is_br = self.boxes[c as usize]
+                        .tag
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case("br"));
                     let (cmax, cmin) = self.child_intrinsic(c, depth + 1);
                     let is_text = self.boxes[c as usize].kind == BoxKind::Text;
                     let (extra_h, extra_v) = if is_text {
@@ -627,6 +634,16 @@ impl<'a> LayoutState<'a> {
                             }
                             max_total = max_total.max(outer_max);
                             min_total = min_total.max(outer_min);
+                        } else if is_br {
+                            // A forced line break ends the current max-content
+                            // line; the next inline content starts a new line.
+                            if has_inline {
+                                max_total = max_total.max(inline_max);
+                                min_total = min_total.max(inline_min);
+                                inline_max = 0.0;
+                                inline_min = 0.0;
+                                has_inline = false;
+                            }
                         } else {
                             has_inline = true;
                             inline_max += outer_max;

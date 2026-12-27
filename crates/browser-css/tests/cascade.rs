@@ -145,8 +145,8 @@ fn ua_defaults_for_common_elements() {
 
     assert_eq!(st(input).display(), Display::InlineBlock);
     assert_eq!(st(hidden_input).display(), Display::None);
-    assert_eq!(st(input).box_model.border_width.top, 1.0);
-    assert_eq!(st(input).box_model.border_style.top, BorderStyle::Solid);
+    assert_eq!(st(input).box_model.border_width.top, 2.0);
+    assert_eq!(st(input).box_model.border_style.top, BorderStyle::Inset);
     assert_eq!(st(input).background_color(), Color::WHITE);
     assert_eq!(st(button).background_color(), Color::rgb(0xef, 0xef, 0xef));
     assert_eq!(st(textarea).white_space(), WhiteSpace::PreWrap);
@@ -536,7 +536,10 @@ fn presentational_hints_low_priority() {
         tree.get(body).unwrap().background_color(),
         Color::rgb(255, 0, 0)
     );
-    assert_eq!(tree.get(body).unwrap().text_align(), TextAlign::Center);
+    assert_eq!(
+        tree.get(body).unwrap().text_align(),
+        TextAlign::WebkitCenter
+    );
     // Author `img { width: auto }` overrides the width attribute hint.
     assert_eq!(tree.get(img).unwrap().width(), &LengthValue::Auto);
     assert_eq!(tree.get(img).unwrap().height(), &LengthValue::Percent(50.0));
@@ -561,6 +564,61 @@ fn compute_styles_with_hints(dom: &DomTree) -> StyleTree {
     let media = MediaContext::default();
     let ua = parse_stylesheet(default_ua_css(), Origin::UserAgent);
     compute_styles(dom, &[ua], &media)
+}
+
+#[test]
+fn prefixed_text_align_and_table_attribute_hints() {
+    let (mut dom, _, body) = make_dom();
+    let center = add(&mut dom, body, "center", &[]);
+    let table = add(
+        &mut dom,
+        center,
+        "table",
+        &[("cellpadding", "0"), ("cellspacing", "3")],
+    );
+    let tr = add(&mut dom, table, "tr", &[("valign", "top")]);
+    let td = add(
+        &mut dom,
+        tr,
+        "td",
+        &[("align", "center"), ("nowrap", ""), ("width", "25%")],
+    );
+    let centered_table = add(&mut dom, body, "table", &[("align", "center")]);
+
+    let tree = compute_styles_with_hints(&dom);
+    assert_eq!(
+        tree.get(center).unwrap().text_align(),
+        TextAlign::WebkitCenter
+    );
+    let table_style = tree.get(table).unwrap();
+    assert_eq!(table_style.box_model.border_spacing, (3.0, 3.0));
+    let td_style = tree.get(td).unwrap();
+    assert_eq!(px(&td_style.padding().top), Some(0.0));
+    assert_eq!(px(&td_style.padding().left), Some(0.0));
+    assert_eq!(td_style.white_space(), WhiteSpace::Nowrap);
+    assert_eq!(td_style.text_align(), TextAlign::WebkitCenter);
+    assert_eq!(td_style.width(), &LengthValue::Percent(25.0));
+    assert_eq!(
+        tree.get(tr).unwrap().box_model.vertical_align,
+        VerticalAlign::Top
+    );
+    let centered_style = tree.get(centered_table).unwrap();
+    assert_eq!(centered_style.margin().left, LengthValue::Auto);
+    assert_eq!(centered_style.margin().right, LengthValue::Auto);
+}
+
+#[test]
+fn text_align_webkit_center_is_distinct_from_plain_center() {
+    let (mut dom, _, body) = make_dom();
+    let plain = add(&mut dom, body, "div", &[("id", "plain")]);
+    let prefixed = add(&mut dom, body, "div", &[("id", "prefixed")]);
+    let css = "#plain { text-align: center; } #prefixed { text-align: -webkit-center; }";
+    let tree = compute(&dom, css);
+    assert_eq!(tree.get(plain).unwrap().text_align(), TextAlign::Center);
+    assert_eq!(
+        tree.get(prefixed).unwrap().text_align(),
+        TextAlign::WebkitCenter
+    );
 }
 
 #[test]
