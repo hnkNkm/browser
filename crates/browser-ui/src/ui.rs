@@ -736,11 +736,7 @@ impl BrowserUi {
                     let was_focused = state.omnibox.focused;
                     Self::blur_find(state);
                     if state.omnibox.text.is_empty() {
-                        if let Some(url) = state
-                            .active_tab_info()
-                            .map(|tab| tab.url.clone())
-                            .filter(|url| !url.is_empty())
-                        {
+                        if let Some(url) = state.active_omnibox_url().map(str::to_string) {
                             state.omnibox.set_text(url);
                         }
                     }

@@ -728,6 +728,8 @@ impl BrowserUi {
             .unwrap_or("");
         let display_text: &str = if state.omnibox.focused || !state.omnibox.text.is_empty() {
             &state.omnibox.text
+        } else if is_new_tab_url(active_url) {
+            ""
         } else {
             active_url
         };
@@ -743,7 +745,7 @@ impl BrowserUi {
             state.omnibox.selection_range(),
             state.omnibox.preedit.as_deref(),
             state.omnibox.focused,
-            &state.omnibox.placeholder,
+            state.omnibox_placeholder(),
             &field_style,
             &placeholder_style,
             palette,
@@ -1843,21 +1845,21 @@ fn draw_input_contents(
     let preedit_w = measure_text(engine, preedit_text, &preedit_style).width;
 
     if text.is_empty() && preedit_text.is_empty() {
+        let (ph, _) = fit_text(engine, placeholder, placeholder_style, area.width)
+            .unwrap_or_else(|| (String::new(), 0.0));
+        if !ph.is_empty() {
+            draw_text_at(
+                list,
+                engine,
+                &ph,
+                placeholder_style,
+                text_x,
+                area.y,
+                area.height,
+                None,
+            );
+        }
         if focused {
-            let (ph, _) = fit_text(engine, placeholder, placeholder_style, area.width)
-                .unwrap_or_else(|| (String::new(), 0.0));
-            if !ph.is_empty() {
-                draw_text_at(
-                    list,
-                    engine,
-                    &ph,
-                    placeholder_style,
-                    text_x,
-                    area.y,
-                    area.height,
-                    None,
-                );
-            }
             fill(
                 list,
                 Rect::new(text_x, area.y + 4.0, 1.5, (area.height - 8.0).max(2.0)),

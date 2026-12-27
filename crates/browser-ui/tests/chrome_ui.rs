@@ -717,6 +717,110 @@ fn omnibox_keyboard_editing_submit_selection_and_escape() {
 }
 
 #[test]
+fn omnibox_sync_keeps_new_tab_empty_and_page_urls_editable() {
+    assert!(browser_ui::is_new_tab_url("about:newtab"));
+    assert!(browser_ui::is_new_tab_url("about:newtab/"));
+    assert!(!browser_ui::is_new_tab_url("about:settings"));
+    assert_eq!(browser_ui::omnibox_text_for_url("about:newtab"), None);
+    assert_eq!(
+        browser_ui::omnibox_text_for_url("https://www.google.com/"),
+        Some("https://www.google.com/")
+    );
+
+    let mut state = UiState::new();
+    state.tabs = vec![
+        TabInfo::new(TabId(1), "New Tab", "about:newtab"),
+        TabInfo::new(TabId(2), "Google", "https://www.google.com/"),
+    ];
+    state.active_tab = Some(TabId(1));
+    state.omnibox.set_text("stale");
+    assert!(state.sync_omnibox_from_active());
+    assert_eq!(state.omnibox.text, "");
+    assert_eq_usize(state.omnibox.cursor, 0);
+    assert_eq!(state.active_omnibox_url(), None);
+    assert_eq!(state.omnibox_placeholder(), "about:newtab");
+    assert!(!state.sync_omnibox_from_active());
+
+    // A normal page keeps its URL as real editable input text.
+    state.active_tab = Some(TabId(2));
+    assert!(state.sync_omnibox_from_active());
+    assert_eq!(state.omnibox.text, "https://www.google.com/");
+    assert_eq_usize(state.omnibox.cursor, state.omnibox.char_len());
+    assert_eq!(state.active_omnibox_url(), Some("https://www.google.com/"));
+    assert_eq!(state.omnibox_placeholder(), "Search or enter address");
+
+    // Focused input is never overwritten by the active URL.
+    state.omnibox.focused = true;
+    state.omnibox.set_text("typing");
+    assert!(!state.sync_omnibox_from_active());
+    assert_eq!(state.omnibox.text, "typing");
+
+    // Returning to the new tab clears stale URL text.
+    state.omnibox.focused = false;
+    state.active_tab = Some(TabId(1));
+    assert!(state.sync_omnibox_from_active());
+    assert_eq!(state.omnibox.text, "");
+}
+
+#[test]
+fn clicking_and_typing_on_new_tab_does_not_use_about_newtab() {
+    let mut state = UiState::new();
+    state.tabs = vec![TabInfo::new(TabId(1), "New Tab", "about:newtab")];
+    state.active_tab = Some(TabId(1));
+    let mut engine = TextEngine::new();
+    let mut ui = BrowserUi::new(Theme::Light);
+    let _ = build(&mut ui, &state, &mut engine);
+    let omni = ui.layout().omnibox;
+    let text_x = ui.layout().omnibox_text_x;
+    let click = Point::new(text_x + 4.0, omni.y + omni.height * 0.5);
+    let actions = ui.handle_pointer_down(click, MouseButton::Left, Modifiers::NONE, &mut state);
+    assert_eq!(actions, vec![UiAction::FocusOmnibox]);
+    assert!(state.omnibox.focused);
+    assert_eq!(state.omnibox.text, "");
+    assert_eq_usize(state.omnibox.cursor, 0);
+
+    let actions = ui.handle_text("rust", &mut state);
+    assert_eq!(
+        actions,
+        vec![UiAction::OmniboxTextChanged("rust".to_string())]
+    );
+    assert_eq!(state.omnibox.text, "rust");
+
+    // Keyboard focus (Ctrl+L) also leaves the new-tab input empty.
+    let mut state = UiState::new();
+    state.tabs = vec![TabInfo::new(TabId(1), "New Tab", "about:newtab")];
+    state.active_tab = Some(TabId(1));
+    let mut ui = BrowserUi::new(Theme::Light);
+    let actions = ui.handle_key(&key("KeyL", "l", primary()), &mut state);
+    assert_eq!(
+        actions,
+        vec![UiAction::FocusOmnibox, UiAction::SelectAllOmnibox]
+    );
+    assert!(state.omnibox.focused);
+    assert_eq!(state.omnibox.text, "");
+}
+
+#[test]
+fn new_tab_placeholder_does_not_affect_navigation() {
+    let mut state = UiState::new();
+    state.tabs = vec![TabInfo::new(TabId(1), "New Tab", "about:newtab")];
+    state.active_tab = Some(TabId(1));
+    state.omnibox.focused = true;
+    let mut ui = BrowserUi::new(Theme::Light);
+
+    assert!(state.omnibox.submit().is_none());
+    let actions = ui.handle_key(&key("Enter", "Enter", Modifiers::NONE), &mut state);
+    assert!(actions.is_empty());
+    assert!(state.omnibox.focused);
+
+    ui.handle_text("example.com", &mut state);
+    let actions = ui.handle_key(&key("Enter", "Enter", Modifiers::NONE), &mut state);
+    assert_eq!(actions, vec![UiAction::Navigate("example.com".to_string())]);
+    assert!(!state.omnibox.focused);
+    assert_eq!(state.omnibox.text, "example.com");
+}
+
+#[test]
 fn ime_preedit_tracking_without_commit() {
     let mut ui = BrowserUi::new(Theme::Light);
     let mut state = sample_state();
@@ -1030,6 +1134,103 @@ fn long_omnibox_text_is_clipped_with_cursor_kept_visible() {
             && rect.right() <= ox.right()
     });
     assert!(cursor.is_some(), "cursor must be visible inside omnibox");
+}
+
+#[test]
+fn new_tab_renders_muted_placeholder_with_empty_input() {
+    let mut state = UiState::new();
+    state.tabs = vec![TabInfo::new(TabId(1), "New Tab", "about:newtab")];
+    state.active_tab = Some(TabId(1));
+    assert_eq!(state.omnibox.text, "");
+    let palette = Palette::for_theme(Theme::Light);
+    let mut engine = TextEngine::new();
+    let mut ui = BrowserUi::new(Theme::Light);
+
+    // Unfocused new tab: the URL is drawn only in placeholder color.
+    let list = build(&mut ui, &state, &mut engine);
+    let placeholder_colors: Vec<Color> = list
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::DrawText { text, style, .. } if text == "about:newtab" => {
+                Some(style.color)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(placeholder_colors, vec![palette.text_muted]);
+    assert!(!list.items().iter().any(|item| matches!(
+        item,
+        DisplayItem::DrawText { text, style, .. }
+            if text == "about:newtab" && style.color == palette.text
+    )));
+    assert_eq!(state.omnibox.text, "");
+
+    // Focused empty new tab: placeholder stays muted and the caret appears.
+    state.omnibox.focused = true;
+    let list = build(&mut ui, &state, &mut engine);
+    assert!(list.items().iter().any(|item| matches!(
+        item,
+        DisplayItem::DrawText { text, style, .. }
+            if text == "about:newtab" && style.color == palette.text_muted
+    )));
+    let omni = ui.layout().omnibox;
+    let accent = palette.accent;
+    let caret = fill_rects(&list).into_iter().any(|(rect, color)| {
+        color == accent
+            && (rect.width - 1.5).abs() < 1e-3
+            && rect.x >= omni.x
+            && rect.right() <= omni.right()
+    });
+    assert!(caret, "focused empty new-tab omnibox must draw a caret");
+}
+
+#[test]
+fn normal_page_url_renders_as_input_text() {
+    let mut state = UiState::new();
+    state.tabs = vec![TabInfo::new(TabId(1), "Google", "https://www.google.com/")];
+    state.active_tab = Some(TabId(1));
+    state.omnibox.set_text("https://www.google.com/");
+    let palette = Palette::for_theme(Theme::Light);
+    let mut engine = TextEngine::new();
+    let mut ui = BrowserUi::new(Theme::Light);
+
+    let list = build(&mut ui, &state, &mut engine);
+    assert!(list.items().iter().any(|item| matches!(
+        item,
+        DisplayItem::DrawText { text, style, .. }
+            if text == "https://www.google.com/" && style.color == palette.text
+    )));
+    assert!(!texts(&list).iter().any(|t| t == "Search or enter address"));
+
+    // Unfocused fallback with an empty input still shows the page URL as text.
+    state.omnibox.clear();
+    let list = build(&mut ui, &state, &mut engine);
+    assert!(list.items().iter().any(|item| matches!(
+        item,
+        DisplayItem::DrawText { text, style, .. }
+            if text == "https://www.google.com/" && style.color == palette.text
+    )));
+}
+
+#[test]
+fn typing_on_new_tab_hides_placeholder() {
+    let mut state = UiState::new();
+    state.tabs = vec![TabInfo::new(TabId(1), "New Tab", "about:newtab")];
+    state.active_tab = Some(TabId(1));
+    state.omnibox.focused = true;
+    let mut ui = BrowserUi::new(Theme::Light);
+    ui.handle_text("rust", &mut state);
+    assert_eq!(state.omnibox.text, "rust");
+
+    let mut engine = TextEngine::new();
+    let list = build(&mut ui, &state, &mut engine);
+    let palette = Palette::for_theme(Theme::Light);
+    assert!(list.items().iter().any(|item| matches!(
+        item,
+        DisplayItem::DrawText { text, style, .. } if text == "rust" && style.color == palette.text
+    )));
+    assert!(!texts(&list).iter().any(|t| t == "about:newtab"));
 }
 
 #[test]

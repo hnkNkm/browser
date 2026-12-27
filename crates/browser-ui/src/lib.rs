@@ -26,8 +26,9 @@ pub use layout::{
 };
 pub use state::{
     CHROME_HEIGHT, DownloadAction, DownloadRow, FIND_BAR_HEIGHT, FindUiState, MenuItem,
-    NAV_BAR_HEIGHT, OmniboxState, Panel, PanelRow, PanelState, SuggestionItem, SuggestionKind,
-    TAB_BAR_HEIGHT, TabInfo, UiAction, UiState, content_viewport,
+    NAV_BAR_HEIGHT, NEW_TAB_URL, OmniboxState, Panel, PanelRow, PanelState, SuggestionItem,
+    SuggestionKind, TAB_BAR_HEIGHT, TabInfo, UiAction, UiState, content_viewport, is_new_tab_url,
+    omnibox_text_for_url,
 };
 pub use theme::Palette;
 pub use ui::{BrowserUi, mod_pressed, primary_modifiers};

@@ -27,6 +27,7 @@ use browser_storage::{Config, DownloadStatus, JsMode, Storage, ThemeMode};
 use browser_ui::{
     BrowserUi, DownloadAction, DownloadRow, FindUiState, Palette, Panel, PanelRow, PanelState,
     SuggestionItem, TabInfo, UiAction, UiState, content_viewport, mod_pressed,
+    omnibox_text_for_url,
 };
 use softbuffer::{Context as SoftContext, Surface};
 use tracing::{debug, error, warn};
@@ -958,10 +959,7 @@ impl App {
                     .is_bookmarked(url.as_str())
                     .unwrap_or(false);
                 if !self.ui_state.omnibox.focused {
-                    let text = url.to_string();
-                    if self.ui_state.omnibox.text != text {
-                        self.ui_state.omnibox.set_text(text);
-                    }
+                    self.ui_state.sync_omnibox_from_active();
                     self.ui_state.omnibox.suggestions.clear();
                     self.ui_state.omnibox.selected_suggestion = None;
                     if self.ui_state.panel == Panel::Suggestions {
@@ -1150,6 +1148,13 @@ impl App {
         if let Some(slot) = self.tabs.slots.get(self.tabs.active) {
             let _ = slot.send(make(slot.id));
         }
+    }
+
+    /// Omnibox input text for the active tab, or `None` when the address bar
+    /// should stay empty (e.g. the built-in new-tab page).
+    fn active_omnibox_url(&self) -> Option<String> {
+        let slot = self.tabs.slots.get(self.tabs.active)?;
+        omnibox_text_for_url(slot.url.as_str()).map(str::to_string)
     }
 
     fn navigate_active(&mut self, url: Url) {
@@ -1825,8 +1830,7 @@ impl App {
             UiAction::FocusOmnibox => {
                 self.ui_state.status_url = None;
                 if self.ui_state.omnibox.text.is_empty() {
-                    if let Some(slot) = self.tabs.slots.get(self.tabs.active) {
-                        let url = slot.url.to_string();
+                    if let Some(url) = self.active_omnibox_url() {
                         self.ui_state.omnibox.set_text(url);
                     }
                 }
@@ -2054,8 +2058,7 @@ impl App {
             UiAction::SelectAllOmnibox => {
                 if self.ui_state.omnibox.focused {
                     if self.ui_state.omnibox.text.is_empty() {
-                        if let Some(slot) = self.tabs.active_slot() {
-                            let url = slot.url.to_string();
+                        if let Some(url) = self.active_omnibox_url() {
                             self.ui_state.omnibox.set_text(url);
                         }
                     }

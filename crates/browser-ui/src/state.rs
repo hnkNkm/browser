@@ -15,6 +15,28 @@ pub const CHROME_HEIGHT: f32 = TAB_BAR_HEIGHT + NAV_BAR_HEIGHT;
 /// Maximum number of omnibox suggestions shown in the dropdown.
 pub const MAX_SUGGESTIONS: usize = 8;
 
+/// URL of the built-in new-tab page.
+pub const NEW_TAB_URL: &str = "about:newtab";
+
+/// Whether `url` refers to the built-in new-tab page.
+///
+/// The new-tab page keeps the omnibox input empty; its URL is rendered only as
+/// muted placeholder text rather than editable input.
+pub fn is_new_tab_url(url: &str) -> bool {
+    let url = url.trim();
+    url.eq_ignore_ascii_case(NEW_TAB_URL) || url.eq_ignore_ascii_case("about:newtab/")
+}
+
+/// Editable omnibox text for `url`, or `None` when the address bar should stay
+/// empty (empty URLs and the built-in new-tab page).
+pub fn omnibox_text_for_url(url: &str) -> Option<&str> {
+    if url.is_empty() || is_new_tab_url(url) {
+        None
+    } else {
+        Some(url)
+    }
+}
+
 /// Page viewport rectangle below the chrome (and below the find bar when open).
 ///
 /// Negative sizes are clamped to zero so tiny/zero viewports are safe.
@@ -175,7 +197,7 @@ pub struct OmniboxState {
     pub cursor: usize,
     /// Selected range `(start, end)` in char indices, with `start <= end`.
     pub selection: Option<(usize, usize)>,
-    /// Placeholder shown while focused and empty.
+    /// Placeholder shown while the field is empty.
     pub placeholder: String,
     /// Current suggestion list (rendered up to [`MAX_SUGGESTIONS`]).
     pub suggestions: Vec<SuggestionItem>,
@@ -932,6 +954,41 @@ impl UiState {
     pub fn active_tab_index(&self) -> Option<usize> {
         let id = self.active_tab?;
         self.tabs.iter().position(|tab| tab.id == id)
+    }
+
+    /// URL to display as editable omnibox text for the active tab.
+    ///
+    /// Returns `None` for the built-in new-tab page so the omnibox stays empty
+    /// and shows placeholder text instead of treating `about:newtab` as input.
+    pub fn active_omnibox_url(&self) -> Option<&str> {
+        omnibox_text_for_url(self.active_tab_info()?.url.as_str())
+    }
+
+    /// Placeholder text to draw in an empty omnibox.
+    ///
+    /// The built-in new-tab page shows its internal URL as a muted placeholder;
+    /// other states use [`OmniboxState::placeholder`].
+    pub fn omnibox_placeholder(&self) -> &str {
+        match self.active_tab_info() {
+            Some(tab) if is_new_tab_url(&tab.url) => tab.url.as_str(),
+            _ => self.omnibox.placeholder.as_str(),
+        }
+    }
+
+    /// Synchronize the unfocused omnibox input with the active tab URL.
+    ///
+    /// Does nothing while the omnibox is focused. Returns whether the input
+    /// text changed.
+    pub fn sync_omnibox_from_active(&mut self) -> bool {
+        if self.omnibox.focused {
+            return false;
+        }
+        let text = self.active_omnibox_url().unwrap_or("").to_string();
+        if self.omnibox.text == text {
+            return false;
+        }
+        self.omnibox.set_text(text);
+        true
     }
 
     /// Replace/insert the active tab's display title.
