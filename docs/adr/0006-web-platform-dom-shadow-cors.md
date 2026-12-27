@@ -1,6 +1,6 @@
 # ADR-0006: Web プラットフォームサブセット（Arena DOM / Shadow DOM / CORS / Cookie / Canvas / 選択）
 
-- **ステータス**: Accepted
+- **ステータス**: Accepted（iframe ブラウジングコンテキストは [ADR-0007](./0007-lightweight-web-standards-and-frames.md) で実装済み）
 - **日付**: 2026-12-27
 
 ## コンテキスト
@@ -35,10 +35,11 @@
    - `<canvas>` を `img` / `svg` と同じ置換リーフとして扱い、既定 300×150、属性サイズと CSS サイズをレイアウトへ反映する。JS のピクセルバッファはブリッジ経由で `ImageId` にコミットし、DisplayList の `DrawImage` として通常のクリップ / 変換 / 不透明度の下で描画する。
    - `toDataURL` / `toBlob` は `browser-gfx::encode_rgba_png`（64 MiB / 16,384 px 上限）を使う。`Path2D`、`getTransform` / `reset`、`createPattern` を追加する。WebGL / OffscreenCanvas は対象外とする。
 5. **明示的な延期・対象外**
-   - CSS keyframes / animation timeline / Web Animations API、iframe のブラウジングコンテキスト、contenteditable / popover、手動スロット割り当て / `slot.assign` / 実 `delegatesFocus` / `:host-context` / `::part` / `exportparts` / シャドウ `<link>`・`@import` / `clonable`・`serializable`、完全なフォーム検証（step / tooLong / tooShort / badInput / radio リスト / 制約検証 API）、WebAssembly / WebGL / WebGPU / WebRTC / メディア・MSE / Service Worker / IndexedDB / Web Push / `crypto.subtle` / 拡張機能 / 開発者ツールは延期または v1 対象外とする。WPT 完全準拠は目標にしない。
+   - CSS keyframes / animation timeline / Web Animations API、contenteditable / popover、手動スロット割り当て / `slot.assign` / 実 `delegatesFocus` / `:host-context` / `::part` / `exportparts` / シャドウ `<link>`・`@import` / `clonable`・`serializable`、完全なフォーム検証（step / tooLong / tooShort / badInput / radio リスト / 制約検証 API）、WebAssembly / WebGL / WebGPU / WebRTC / メディア・MSE / Service Worker / IndexedDB / Web Push / `crypto.subtle` / 拡張機能 / 開発者ツールは延期または v1 対象外とする。WPT 完全準拠は目標にしない。
+   - 本 ADR で延期した iframe のブラウジングコンテキストは、その後 [ADR-0007](./0007-lightweight-web-standards-and-frames.md)（Accepted / 実装済み）で frameset / frame / iframe の Phase 1〜3 を実装した。残存制限（sandbox 4 フラグ、子 select オーバーレイ / フレーム内スクロールバー未描画、joint session history 近似、リモート DOM プロキシの範囲など）は ADR-0007 §5 を参照。
 
 ## 結果・トレードオフ
 
 - **利点**: 既存の Arena DOM と `browser-net` の上に、実サイトで必要なコンポーネント / Shadow DOM / CORS / Cookie / Canvas / 選択を段階的に追加できる。フルスクラッチ方針と単一バイナリを維持し、失敗時は従来どおり静的表示へ劣化する。
 - **欠点・リスク**: Shadow DOM とカスケードの組み合わせは複雑で、手動スロットや `::part` 等の未実装 API により一部コンポーネントが動作しない。CORS のキャッシュ / Vary 対応と公開サフィックスリストは限定的である。Canvas のテキストは簡易ビットマップ近似で、重い JS / Canvas ページは Watchdog（3 回タイムアウトで JS 無効化）や 32 MB ヒープ上限に達し得る。CharacterData/Text/Comment/CDATASection/ProcessingInstruction のグローバル/プロトタイプと Text/Comment データ操作、スナップショット `NodeList`/`HTMLCollection` は実装済みだが、パーサは CDATASection/PI ノードを生成せず、コレクションは live ではない。
-- **検証**: `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test --workspace --all-features`、`--no-default-features`、リリースビルド、およびローカル / 実サイトのヘッドレス QA で確認する。リリースバイナリは約 15.4 MB。
+- **検証**: `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test --workspace --all-features`、`--no-default-features`、リリースビルド、およびローカル / 実サイトのヘッドレス QA で確認する。当時のリリースバイナリは約 15.4 MB（ADR-0007 実装後の現行は 15,947,072 bytes / 約 15.9 MB）。

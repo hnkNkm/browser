@@ -11,6 +11,7 @@
 - **走査順**: ペイント順（Stacking Context / Display 順）の **完全逆順** で最前面の Fragment から判定する。
 - クリップ領域（`overflow: hidden / scroll`）の外側にある子要素はヒットさせない。
 - `pointer-events: none` の要素は透過して背面を判定する。
+- フレーム要素に当たった場合は `HitTarget::Node(FrameId, NodeId)` / `HitTarget::Frame(FrameId, NodeId)` へ一般化し、`LayoutTree::frame_local_point(node, viewport_point, scroll)` で親の transform / clip / sticky / fixed を逆変換した子 content box ローカル座標（子ビューポート原点、未ズーム CSS px）を子の `hit_test(local, child.scroll)`（子 `zoom = 1.0`）へ渡す。入れ子フレームは深さ上限 8 まで再帰し、`pointer-events: none` のフレーム要素は子へルーティングしない。子にヒットがなければフレーム要素自体を返す。
 
 ### 1.2 DOM イベントモデル
 イベントは以下の 3 フェーズ（W3C UI Events 準拠）で伝播する：
@@ -24,12 +25,15 @@
   - `<label for="...">` クリック: 対応するフォームコントロールへフォーカス/トグル転送。
   - `<input type="submit">` / `<button type="submit">` クリック、またはテキスト入力中の `Enter`: 所属 `<form>` を送信。
   - ページ本文のマウスドラッグ選択・ハイライト、`Ctrl/Cmd+C` コピー、`Ctrl/Cmd+A` 全選択、`selectionchange`、`getSelection().toString()` / `removeAllRanges()`（フォーム入力内の選択・編集も対応）。コピーは `EngineToUi::CopyText` 経由でシステムクリップボードへ送る。
+  - リンク / フォーム送信の `target` 解決: 空 / `_self` は現在フレーム、`_parent` は親（ルートなら自身）、`_top` はルート文書、`_blank` は `OpenNewTab`、名前付きは `FrameTree` の `name` 完全一致（見つからなければ新規タブ）。sandbox 付きフレームの `_top` / `_parent` / 祖先ターゲットは `allow-top-navigation-by-user-activation` + ユーザー操作時のみ許可し、`allow-forms` がなければ送信を拒否する。
+  - クロスフレームの `postMessage(message, targetOrigin)` は `targetOrigin` を検証して対象リアルムの `message` イベントへ配信し、`source` に WindowProxy を設定する。同一オリジンの DOM アクセスはリモートプロキシ、クロスオリジンは `SecurityError` / `contentDocument === null` で拒否する。
 
 ### 1.3 動的擬似クラスと再描画
 - ポインタ移動時に前回の `:hover` チェーンと新しい `:hover` チェーンの差分を検出し、ホバー変更をティックに合流させる。
 - フォーカス移動時（クリック / `Tab` / `Shift+Tab`）に `:focus` / `:focus-visible` を更新する。
 - スタイル計算はキャッシュ済み `StyleIndex` を再利用するが、ホバー時の再計算はスタイルツリー全体を再評価する（dirty-subtree の増分スタイリングは未実装）。計算スタイルが不変ならレイアウト/ペイントを省略する。大規模 CSS ページではホバーに数百 ms かかることがある。
 - リンクホバー時は `EngineToUi::HoverUrlChanged` と `CursorChanged(Pointer)` を UI へ通知する。
+- 子フレームのホバーチェーンは子ごとに保持し、変更を tick へ合流させて子の再スタイル / display list 再構築後に親を再合成する。クリックでフォーカスを子へ移し（`focused_frame`）、親の選択を解除して子の選択をアクティブにする。`FindInPage` はルート→子の文書順に一致を集計して該当フレームを可視化し、ホイールスクロールはポインタ上の子を先にスクロールして余分を親へチェインする。キー入力はフォーカス中フレームへ送る。
 
 ---
 
@@ -48,7 +52,7 @@ JS が無くても検索・ログイン・コメント投稿・設定変更が�
 | `<input type="submit/button/reset">` / `<button>` | ラベル | クリック / Enter でフォーム送信・リセット |
 | `<input type="hidden">` | `value: String` | 非表示・送信データのみ含める |
 | `<textarea>` | `value: String`, `cursor`, `scroll` | 複数行テキスト編集・折返し・縦スクロール |
-| `<select>` / `<option>` | `selected_index: usize`, `is_open: bool` | クリック時にドロップダウンオーバーレイを展開して選択 |
+| `<select>` / `<option>` | `selected_index: usize`, `is_open: bool` | クリック時にドロップダウンオーバーレイを展開して選択（子フレーム内ではオーバーレイを描画しない） |
 | `<input type="file">` | `input_type: "file"`, 選択パス | ネイティブファイルピッカーで選択し、multipart ファイルパートとして送信 |
 
  ### 2.2 フォーム送信（Form Submission）
@@ -61,7 +65,7 @@ JS が無くても検索・ログイン・コメント投稿・設定変更が�
 - `<dialog>` は `show` / `showModal` / `close` / Escape と `close` イベント、`returnValue` を提供する。トップレイヤーは UA CSS の `position: absolute` + `z-index` による簡易表現で、`::backdrop` は未対応。
 
 ### 2.3 サスペンド時のフォーム状態保持
-- タブが自動サスペンドされる際、各フォームコントロールの入力内容（**`type="password"` を除く！セキュリティ上の理由でパスワード値は保持しない**）を `(element_name_or_path, value)` として `TabSnapshot` に退避し、復元時に再適用する。
+- タブが自動サスペンドされる際、各フォームコントロールの入力内容（**`type="password"` を除く！セキュリティ上の理由でパスワード値は保持しない**）を `(element_name_or_path, value)` として `TabSnapshot` に退避し、復元時に再適用する。子フレームのフォーム入力はスナップショットに保存せず、フレームの URL / スクロール位置マップ（`TabSnapshot.frames` / `SessionHistoryEntry.frames`、最大 16 件）のみ保存する。
 
 ---
 
@@ -77,7 +81,7 @@ JS が無くても検索・ログイン・コメント投稿・設定変更が�
 | **Stage 1 (M5 前半)** | 超軽量 JS ランタイム（**第一採用: `rquickjs` / QuickJS-ng**、参照カウント GC・空ランタイム < 1 MB・起動 < 1 ms）を `JsEngine` トレイト裏に接続。最小 DOM/Event/Timer/Console バインディングを実装。 | **< 5〜12 MB** |
 | **Stage 2 (M5 後半〜v1.0)** | `fetch`, `localStorage`, `history.pushState`, `MutationObserver` 基本, `classList`, `dataset`, `innerHTML`（`browser-html` フラグメントパーサ呼び出し）を拡充し、Tier 3 サイトに対応。 | **< 32 MB（上限キャップ）** |
 
-現状は Stage 0〜2 の主要部分を実装済みです。ES modules / importmap（scopes 含む）、`fetch`/XHR/モジュール CORS、共有 Cookie、`customElements` / `template.content` / `DOMParser`、Shadow DOM（open/closed、スロット、フラットツリー、`:host`/`::slotted`、イベント再ターゲット、宣言的 Shadow DOM）、`CSSStyleSheet` / `adoptedStyleSheets`、Observer、本文選択・コピー、フォーム検証サブセット、Canvas 2D のレイアウト/ペイント合成まで動作します。CharacterData/Text/Comment/CDATASection/ProcessingInstruction のグローバルとプロトタイプ、CharacterData の data 操作、Text.wholeText/splitText、配列ベースのスナップショット `NodeList`/`HTMLCollection`（instanceof/item/namedItem/forEach/iterator、live ではない）を実装しています（パーサは現状 Text/Comment のみ生成し CDATASection/PI ノードは未生成）。CSS keyframes / Web Animations API、iframe、contenteditable/popover、手動スロット / `delegatesFocus` / `:host-context` / `::part`、WebAssembly / WebGL / Service Worker / IndexedDB / MSE / 動画は未対応（または v1 対象外）です。
+現状は Stage 0〜2 の主要部分を実装済みです。ES modules / importmap（scopes 含む）、`fetch`/XHR/モジュール CORS、共有 Cookie、`customElements` / `template.content` / `DOMParser`、Shadow DOM（open/closed、スロット、フラットツリー、`:host`/`::slotted`、イベント再ターゲット、宣言的 Shadow DOM）、`CSSStyleSheet` / `adoptedStyleSheets`、Observer、本文選択・コピー、フォーム検証サブセット、Canvas 2D のレイアウト/ペイント合成、子フレームの独立 QuickJS リアルム / クロスフレーム API まで動作します。CharacterData/Text/Comment/CDATASection/ProcessingInstruction のグローバルとプロトタイプ、CharacterData の data 操作、Text.wholeText/splitText、配列ベースのスナップショット `NodeList`/`HTMLCollection`（instanceof/item/namedItem/forEach/iterator、live ではない）を実装しています（パーサは現状 Text/Comment のみ生成し CDATASection/PI ノードは未生成）。CSS keyframes / Web Animations API、contenteditable/popover、手動スロット / `delegatesFocus` / `:host-context` / `::part`、WebAssembly / WebGL / Service Worker / IndexedDB / MSE / 動画は未対応（または v1 対象外）です。
 
 ### 3.2 `JsEngine` 抽象トレイト
 
@@ -105,6 +109,8 @@ pub trait JsEngine: Send {
 }
 ```
 
+- ルートの `max_heap_bytes` は `javascript.max_heap_mb`（既定 32 MiB）、子フレームは `javascript.frame_max_heap_mb`（既定 4 MiB、4〜8 MiB に clamp）で生成する。子は最大 4 リアルム（`max_frame_js_frames`、プール / ヒープ比でも制限）、子プールは `frame_js_pool_bytes`（既定 16 MiB、`min(16 MiB, total/2)`）。子リアルムが 1 つ以上アクティブな間はルート上限を `total - pool` へ下げ、0 個に戻ると `total` へ復元する。サイト JS 無効・sandbox に `allow-scripts` なし・予算超過の子は静的表示のまま。
+
 ### 3.3 `DomHostBridge`（DOM 公開 API の最小実用セット）
 
 DOM ツリー本体は `browser-dom` の Arena に置いたまま、JS 側には軽量な `NodeId` ラッパーハンドルのみを渡す。
@@ -118,13 +124,15 @@ DOM ツリー本体は `browser-dom` の Arena に置いたまま、JS 側には
 - **DOM ジオメトリ / 選択**: `DOMRect`、`getBoundingClientRect`、`getClientRects`、`offset*` / `client*` / `scroll*`、`scrollIntoView`、`scrollX` / `scrollY`、`scrollTo` / `scrollBy`、`getComputedStyle`（拡張プロパティ、`::before` / `::after`）、`Range` / `Selection`、本文選択・コピー（`getSelection().toString()` / `removeAllRanges()` とエンジン選択の連携）、`createNodeIterator` / `NodeFilter`
 - **Observer / Canvas**: `MutationObserver`、`ResizeObserver`（`box` オプション: content-box / border-box / device-pixel-content-box）、`IntersectionObserver`（`rootMargin` の px / % / 負値、ルートスクロールポート）、Canvas 2D（レイアウト/ペイントへ合成、`toDataURL` / `toBlob` / `Path2D` / `getTransform` / `reset` / `createPattern`、簡易ビットマップ文字、WebGL なし）
 - **コンストラクタ**: `HTML*Element` / `SVGElement` / `Attr` / `ShadowRoot` / `Path2D` / `CSSStyleSheet` 等
+- **クロスフレーム API（Phase 3）**: `js_host.rs` の `JsHost` / `HostWorld` と `quickjs.rs` の `frameOp` ネイティブ関数、`bootstrap.js` の `frameCall` / `frame_op` ブリッジがフレーム文脈の操作を処理する。同一オリジンに限り `iframe.contentWindow` / `contentDocument`、`frame.contentWindow` / `contentDocument`、`window.parent` / `top` / `frames` / `length` / `frameElement`、`document.defaultView` を提供する。同一オリジンのリモート DOM は `remoteNode` / `makeRemoteDocument` / `makeRemoteElement` プロキシで、文書クエリ（`getElementById` / `querySelector` / `querySelectorAll` / `getElementsBy*`）、`body` / `documentElement` / `head` / `title` / `textContent` / `innerHTML` / 属性 / 生成（`createElement` / `createTextNode` / `createComment` / `createDocumentFragment`）/ 挿入・削除 / `children` / `parentNode` / `style` / `classList` / `dataset` / `getBoundingClientRect` 等の必要サーフェスを扱う。クロスオリジンは `contentDocument === null`、`contentWindow.document` / `location.href` / 子の `parent.document` は `SecurityError`。`postMessage` / `message` は `targetOrigin` を検証し、`source` に WindowProxy を設定する。リモートプロキシは必要サーフェスのみで、任意のクロスリアルムグローバル変数共有、クロスリアルムのイベントリスナー登録、リアルム間で共有される `sessionStorage` は未実装（リモートプロキシの `addEventListener` は no-op）。子フレームの `location` / タイトル / ナビゲーション / Canvas / 動的ネストフレームは親のフレームツリーへ反映される。
 
 ### 3.4 スクリプト制御・省リソース保護
 - **ブロッカー連携**: `<script src="...">` は `browser-blocker` により広告・トラッカースクリプトが事前遮断されるため、JS エンジンが不要な重スクリプトを実行すること自体を防ぐ。
 - **サイト単位 JS トグル（デフォルト `allowlist` モード）**:
   - 初期ポリシーは `javascript.mode = "allowlist"`（デフォルト OFF・`<noscript>` 表示・アドレスバーの `[JS]` バッジ 1 クリックでそのホストを恒久許可）とする。これにより、日常閲覧の大多数を占める記事・ドキュメントサイトで JS VM 自体を起動せず、起動時間・CPU・メモリ消費を極限まで抑えられる。
   - 設定ファイル `config.toml` で `"enabled"`（全サイトデフォルト ON・サイト単位で OFF 可能）や `"disabled"` へ変更可能とする。
-- **Watchdog（暴走防御）**: スクリプト実行が `max_execution_ms` を超えるかヒープが `max_heap_bytes` に達したら安全に中断し、タブをフリーズさせない。`max_execution_ms` は小規模スクリプトの基本予算とし、大きなスクリプト/モジュールにはソースサイズに比例した追加予算（512 バイトあたり 1 ms、上限 8 秒）を与える（YouTube の 1.26 MB バンドル対策）。単発のタイムアウトでは VM を破棄せず残りのスクリプトと `DOMContentLoaded`/`load` を継続し、同一ロードで 3 回タイムアウトした場合に JS を無効化する。ヒープ上限超過（OOM）時は即座に無効化する。ブートストラップ API の初期化中のみ最低 8 MiB のヒープを許可し、完了後に設定された `max_heap_bytes` を適用する。
+- **Watchdog（暴走防御）**: スクリプト実行が `max_execution_ms` を超えるかヒープが `max_heap_bytes` に達したら安全に中断し、タブをフリーズさせない。`max_execution_ms` は小規模スクリプトの基本予算とし、大きなスクリプト/モジュールにはソースサイズに比例した追加予算（512 バイトあたり 1 ms、上限 8 秒）を与える（YouTube の 1.26 MB バンドル対策）。単発のタイムアウトでは VM を破棄せず残りのスクリプトと `DOMContentLoaded`/`load` を継続し、同一ロードで 3 回タイムアウトした場合に JS を無効化する。ヒープ上限超過（OOM）時は即座に無効化する。ブートストラップ API の初期化中のみ最低 8 MiB のヒープを許可し、完了後に設定された `max_heap_bytes` を適用する。QuickJS のウォッチドッグは 1 ms を超える OS スケジューリング停止をプリエンプションとして実行時間から差し引き（`WATCHDOG_PREEMPTION_GRACE = 1 ms`）、ホストブリッジ呼び出しの時間も差し引く。子フレームは自文書のタイムアウト回数を持ち、3 回タイムアウトまたは OOM でその子リアルムのみ無効化してルート JS と他フレームを継続する。子 JS の 1 tick あたり実行は 16 ms で打ち切る。
+- **sandbox / オリジン**: 子フレームの QuickJS リアルムは `sandbox` に `ALLOW_SCRIPTS` がない場合生成しない。`ALLOW_SAME_ORIGIN` がない場合は opaque origin とし、親 DOM アクセス・同一オリジンストレージ（`localStorage` / `sessionStorage`）・`document.cookie` を拒否する。`ALLOW_FORMS` がなければ子フォーム送信を拒否し、`ALLOW_TOP_NAVIGATION_BY_USER_ACTIVATION` がなければ `_top` / `_parent` / 祖先ターゲット遷移をユーザー操作時のみに制限する。`allow-scripts` + `allow-same-origin` の併用は仕様どおり許可するがサンドボックスを実質無効化し得る。
 - **サスペンド時の完全破棄**: タブサスペンド時に `JsEngine` インスタンスを丸ごと `drop()` し、タイマー・クロージャ・JS ヒープを 100% 解放する。
 - **ヘッドレス**: ヘッドレス実行では 2 秒の仮想 settle を実行してから結果を取得する。
 
@@ -132,4 +140,4 @@ DOM ツリー本体は `browser-dom` の Arena に置いたまま、JS 側には
 - クラシックスクリプトは初回レイアウト前に実行し、初期 `defer` スクリプトと `type="module"` スクリプトは初回レイアウト後に実行する。`DOMContentLoaded` / `load` / `readyState` を発火・更新し、動的 `<script>` / `<img>` の追加にも対応する。
 - ES modules と importmap（exact/prefix + scopes）に対応する。`fetch` / XHR / モジュール取得は CORS（プリフライト、credentials、リダイレクト、公開ヘッダ、opaque no-cors）で処理し、`browser-net` の単一 Cookie ジャーを `document.cookie` と共有する。CORS レスポンスは共有 HTTP キャッシュをバイパスする。
 - スクリプト読み込み・実行の失敗やタイムアウトは残りのスクリプトとライフサイクルイベントを継続できる範囲でフォールバックし、同一ロードで 3 回のタイムアウトまたは OOM で JS を無効化する。
-- **制約**: CharacterData/Text/Comment/CDATASection/ProcessingInstruction のグローバル/プロトタイプと Text/Comment データ操作は実装済み（パーサは CDATASection/PI ノードを未生成）、`NodeList` / `HTMLCollection` は live ではないスナップショット。CSS keyframes / animation timeline / Web Animations API、iframe、contenteditable / popover、手動スロット / `slot.assign` / 実 `delegatesFocus` / `:host-context` / `::part` / `exportparts` / シャドウ内 `<link>`・`@import` / `clonable`・`serializable`、WebAssembly / WebGL / Service Worker / IndexedDB / MSE / 動画は未対応または v1 対象外。実サイトでは Google トップと FreeBSD の静的表示は良好、GitHub は SSR が良好だが JS 有効時は 32 MB ヒープ上限と React コミット再帰/タイムアウトで hydration が完了せず、YouTube は静的スケルトン（JS 有効時は未実装 API 等で停止）、blood-lang は Canvas 2D が合成されるが重いエフェクトが Watchdog に達する。
+- **制約**: CharacterData/Text/Comment/CDATASection/ProcessingInstruction のグローバル/プロトタイプと Text/Comment データ操作は実装済み（パーサは CDATASection/PI ノードを未生成）、`NodeList` / `HTMLCollection` は live ではないスナップショット。CSS keyframes / animation timeline / Web Animations API、contenteditable / popover、手動スロット / `slot.assign` / 実 `delegatesFocus` / `:host-context` / `::part` / `exportparts` / シャドウ内 `<link>`・`@import` / `clonable`・`serializable`、WebAssembly / WebGL / Service Worker / IndexedDB / MSE / 動画は未対応または v1 対象外。フレームは ADR-0007 の範囲で実装済みだが、リモート DOM プロキシは必要サーフェスのみ、子フレーム内 `<select>` オーバーレイ / フレーム内スクロールバーは未描画、sandbox は 4 フラグのみ、子遷移はトップレベル履歴を push しない近似。実サイトでは Google トップ、FreeBSD、abehiroshi の frameset ページ（Shift_JIS の左右フレームと `target="right"` 遷移）の表示は良好、GitHub は SSR が良好だが JS 有効時は 32 MB ヒープ上限と React コミット再帰/タイムアウトで hydration が完了せず、YouTube は静的スケルトン（JS 有効時は未実装 API 等で停止）、blood-lang は Canvas 2D が合成されるが重いエフェクトが Watchdog に達する。

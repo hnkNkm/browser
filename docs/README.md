@@ -53,7 +53,7 @@ Chromium 系ブラウザのような大規模ランタイム（起動時数百 M
 | [ADR-0004](./adr/0004-javascript-strategy.md) | JavaScript 対応の段階的戦略（No-JS ファースト + プラガブル軽量ランタイム） |
 | [ADR-0005](./adr/0005-web-fonts.md) | Web フォント（WOFF1 / WOFF2 / `local()`）対応と上限 |
 | [ADR-0006](./adr/0006-web-platform-dom-shadow-cors.md) | Web プラットフォームサブセット（Arena DOM / Shadow DOM / CORS / Cookie / Canvas / 選択） |
-| [ADR-0007](./adr/0007-lightweight-web-standards-and-frames.md) | 軽量 Web 標準準拠のフレーミング（frameset / frame / iframe ブラウジングコンテキスト） |
+| [ADR-0007](./adr/0007-lightweight-web-standards-and-frames.md) | 軽量 Web 標準準拠のフレーミング（frameset / frame / iframe ブラウジングコンテキスト、Accepted / Phase 1〜3 実装済み） |
 
 ---
 

@@ -93,13 +93,13 @@ WHATWG HTML Living Standard の構文解析仕様に準拠した **ストリー�
 - HTML 文字実体参照（Named entities: `&amp;`, `&lt;`, `&nbsp;` 等 + 数値実体 `&#123;`, `&#x1F600;`）をコンパイル時生成テーブル（PHF 等）で高速デコードする。
 
 ### 2.3 ツリービルダー（エラー回復含む）
-- WHATWG の主要 Insertion Modes（`Initial`, `BeforeHtml`, `BeforeHead`, `InHead`, `AfterHead`, `InBody`, `Text`, `InTable`, `InTableBody`, `InRow`, `InCell`, `AfterBody`）を実装する。
+- WHATWG の主要 Insertion Modes（`Initial`, `BeforeHtml`, `BeforeHead`, `InHead`, `AfterHead`, `InBody`, `Text`, `InTable`, `InTableBody`, `InRow`, `InCell`, `AfterBody`）に加え、frameset 用の `InFrameset` / `AfterFrameset` / `AfterAfterFrameset` を実装する（`ParseOptions.frames_enabled`、既定 `true`）。
 - **実用上必須のエラー回復**:
   - 閉じタグ省略（`<p>`, `<li>`, `<dt>`, `<dd>`, `<tr>`, `<td>`, `</head>`, `</body>`）の自動クローズ。
-  - Void 要素（`meta`, `link`, `img`, `br`, `hr`, `input`, `source`, `area`, `base`, `col`, `embed`, `param`, `track`, `wbr`）の扱い。
+  - Void 要素（`meta`, `link`, `img`, `br`, `hr`, `input`, `source`, `area`, `base`, `col`, `embed`, `param`, `track`, `wbr`, `<frame>`）の扱い。`<noframes>` は raw text として保持し UA CSS で常に非表示、`<iframe>` の raw text フォールバックは維持する。
   - 簡易 Adoption Agency Algorithm（`<b><i>text</b></i>` のような交差インラインタグ修復）。
 - **外部リソース発見フック**:
-  - `<link rel="stylesheet">`, `<img src="...">`, `<link rel="icon">`, `<script src="...">`（JS有効時）をパース中に発見したら、ツリー構築完了を待たずに並列プリフェッチ要求を `browser-net` へ発行する。
+  - `<link rel="stylesheet">`, `<img src="...">`, `<link rel="icon">`, `<script src="...">`（JS有効時）をパース中に発見したら、ツリー構築完了を待たずに並列プリフェッチ要求を `browser-net` へ発行する。`<frame src>` と `srcdoc` を持たない `<iframe src>` は `ResourceType::Frame` として発見する（`srcdoc` はローカル文書としてエンジンがパース）。
   - JS 無効時（Stage 0）は `<noscript>` 内部を通常 HTML としてパースし、`<script>` 内部はテキストとして無視する。
 
 ---
@@ -152,6 +152,8 @@ WHATWG HTML Living Standard の構文解析仕様に準拠した **ストリー�
 - Block コンテナ内に Block と Inline が混在する場合は **Anonymous Block Box** を自動挿入する（CSS 2.1 準拠）。Flex/Grid アイテムのブロック化後にも混在インライン子の正規化を行う。
 - ブロック子を未知のインライン要素内に含む場合は、匿名ブロック分割相当として包含ブロック幅でレイアウトする。インライン要素の絶対配置子はインラインフラグメント矩形を包含ブロックにする。
 - テキストボックスは親の `position`/`float` を継承せず、独立した abspos としてスキップされない。すべての Box はアリーナ `Vec<LayoutBox>` に格納する。
+- `<iframe>` / `<frame>` は置換リーフ（`is_frame_tag`）として子ボックスを生成しない。`iframe` の既定サイズは 300×150 CSS px（`width` / `height` 属性と CSS で上書き可能）、`frame` は frameset セル矩形がサイズを与える。`LayoutTree::frame_local_point` / `frame_content_rect` が親座標から子 content box ローカル座標・content rect を返す。
+- **frameset レイアウト（`browser-layout/src/frameset.rs`）**: ルート frameset はビューポート全体（未ズーム CSS px）を埋め、入れ子 frameset は割り当てセル内で再帰分割する（深さ上限 32、1 属性最大 256 トラック）。`rows` / `cols` は裸の数値と `Npx` を絶対長、`N%` を割合、`*` / `N*` を重み付き star として解釈し、両方指定時は 2D グリッドへ `frame` / `frameset` を文書順（行優先）に割り当てる。トラック解決は Chrome 互換で、fixed → percent → star の順に確保し、余剰は percent トラック優先・次に fixed トラックへ比例配分する（全裸数値の `cols="18,82"` は 18% / 82%、混在の `cols="100, 50%, *"` は 100px を固定維持）。`border`（既定 1px、`frameborder="0"` で 0）と `framespacing`（最大 64px）は列間・行間の分離線としてセルから差し引く。`frame` の content box（セルから border/padding を除く）が子ビューポートになる。
 
 ### 4.2 レイアウトアルゴリズム実装計画
 
@@ -164,11 +166,13 @@ WHATWG HTML Living Standard の構文解析仕様に準拠した **ストリー�
 | **Float & Clear** | M2 | `float: left/right`, `clear: left/right/both`（Wikipedia・旧来ブログの回り込み表示に必須） |
 | **Table Layout** | M3 | `display: table / table-row / table-cell`, `border-collapse`, 列幅自動配分、`colspan` / `rowspan` |
 | **CSS Grid** | M4 | `grid-template-columns/rows/areas`, `grid-template`, `fr`, `px`, `%`, `repeat()`, `minmax()`, `auto-fit`, `gap`, 数値/負値/span の `grid-area`/`grid-column`/`grid-row`、auto トラックの min-content ベースと max-content 伸長・auto stretch、`aspect-ratio` |
+| **Frameset / Frame** | ADR-0007 | `frameset` の `rows`/`cols` 2D グリッド（絶対長・`%`・重み付き `*`）、Chrome 互換トラック配分、`border` / `frameborder` / `framespacing` 近似、`frame` セル配置、`iframe` 既定 300×150、子 content box と親 zoom の分離 |
 
 ### 4.3 再レイアウトの範囲と制約
 - 現在は dirty-subtree のホバー増分スタイリングを行わない。`StyleIndex` を再利用し、ホバー等のスタイル変更時はスタイルツリー全体を再評価する。計算スタイルが不変ならレイアウト/ペイントをスキップし、ホバー変更はティックに合流させるが、大規模 CSS ページでは数百 ms かかることがある。
 - リサイズはフルレイアウト/ラスタライズで、GitHub では約 1 秒かかることがある。古いジオメトリのフレームは拒否され、合流後のリサイズフレームが届くまでページ領域が一時的に空白になることがある（旧 `last_frame` は内部的に保持されても不一致ジオメトリでは提示しない）。
 - `aspect-ratio` は置換要素と片軸が確定したボックスに適用し、`object-fit` は `object-position` なしで画像をフィットする。`box-shadow` は近似ブラー/角丸インセット、`outline` はアウトラインとして描画する。`text-overflow: ellipsis` は 1 行の溢れに省略記号を付ける。
+- 子フレームのレイアウトは `viewport = frame content rect`、`zoom = 1.0`、`MediaContext` も content rect 基準で行う（親の全体ズームは親 display list の transform が子にも掛かるため、子側で再適用しない）。content rect の変化が 0.5px 未満なら子の再レイアウトを省略する。子のスクロール / 再レイアウト / ナビゲーションは `invalidate_frame_composition()` で親 display list・overlay layer・タイルキャッシュを全体リセットする（子矩形の部分無効化は未実装）。
 - CSS keyframes / animation timeline は未対応で、アニメーションは静的状態で描画する。
 
 ---
@@ -186,6 +190,9 @@ pub enum DisplayItem {
     PopOpacity,
     PushTransform { matrix: Affine2D },
     PopTransform,
+    PushViewport { viewport: Size, scroll: Point },
+    PopViewport,
+    DrawFrame { node: NodeId, content_rect: Rect },
     FillRect { rect: Rect, color: Color, border_radius: BorderRadii },
     StrokeBorder { rect: Rect, widths: EdgeSizes, colors: EdgeColors, styles: EdgeStyles, radii: BorderRadii },
     BoxShadow { rect: Rect, offset: Point, blur: f32, spread: f32, color: Color, inset: bool },
@@ -194,9 +201,22 @@ pub enum DisplayItem {
 }
 ```
 
+- **フレームの埋込**: `browser-layout/src/paint.rs` は `iframe` / `frame` の装飾を描いた後、`DisplayItem::DrawFrame { node, content_rect }` を親の transform / opacity / clip の内側に出力する（`browser-layout` は子 display list を知らない）。エンジンの `expand_root_frames` が `DrawFrame` を次の形へ再帰展開する（深さ上限 8）:
+  ```text
+  PushClip { rect: content_rect }
+  PushViewport { viewport: content_rect.size(), scroll: child.scroll }
+  PushTransform { matrix: translate(content_rect.x, content_rect.y) }
+  ... child.display_list.items（子の PushViewport を含む）...
+  PopTransform
+  PopViewport
+  PopClip
+  ```
+  未ロード・lazy 待機・失敗フレームは同じ clip の下に有界の placeholder（`FillRect` + `DrawText`）を出力し、展開後の項目数が上限を超えた場合は残りを placeholder に落とす。ラスタライザの `PushViewport` は子ビューポートのローカル座標系を確立して `translate(-scroll)` を適用し、内側の `PushFixed` は子スクロールだけを打ち消し、`PushSticky` は子ビューポートと子スクロールでオフセットを計算する。`PushViewport` / `PushFixed` / `PushSticky` はビューポートスタックで管理し、`RenderPass::StaticOnly` は子の fixed/sticky もスキップする。`DrawFrame` 自体はラスタライザでは no-op。
+
 ### 5.2 ビューポートカリングとタイルラスタライズ
 - 縦に長いページ全体を 1 枚の巨大ビットマップに描くと数十〜数百 MB のメモリを消費する。
 - **固定サイズタイル（256×128 物理ピクセル）単位でラスタライズ**し、可視タイルグリッド最大 + 予備 2 行をクランプした 64–256 MiB の適応 LRU 予算で画面外タイルを破棄する。`sticky`/`fixed` はタイルに焼き込まず、キャッシュしたオーバーレイ層として合成する。
+- **親タイルキャッシュ所有**: `ScrollTileCache` はタブの `PageEngine` に 1 つだけ存在し、子フレームは独自のタイルキャッシュや `RenderedFrame` を持たない。子 display list は親の `DrawFrame` 展開で親 display list に埋め込まれ、親のラスタライザが 1 回だけ描画する。子のスクロール・可視性変化・再レイアウトは親のタイルキャッシュ / overlay layer を全体リセットする。
 - 描画バックエンドは初期フェーズで `tiny-skia`（CPU SIMD 最適化済み 2D パス・矩形・角丸・クリップ描画）+ `softbuffer`（OS ウィンドウへのゼロコピーに近いブリット）を採用する（[ADR-0003](./adr/0003-rendering-backend.md)）。
 - レンダリング抽象トレイト `CanvasBackend` を設けることで、将来的に `vello` / `wgpu` 等の GPU バックエンドへ差し替え可能とする。
 
@@ -208,8 +228,8 @@ pub enum DisplayItem {
 
 ### 5.4 画像・背景・SVG パイプライン
 - **対応フォーマット**: PNG, JPEG, WebP, GIF（`image` クレート群の最小フィーチャのみ有効化）、インライン `<svg>`（`browser-gfx` の `svg` 機能で resvg を採用）。インライン SVG はレイアウト上は置換リーフとして扱い、`<text>` はシステムフォント、ルート `currentColor` は文書側の計算色を利用する。外部文書 CSS・登録済み Web フォントは resvg に渡さず、外部 href 解決も無効化する。
-- **背景**: グラデーション（linear/radial/repeating）と URL 画像を描画し、repeat/size/position に対応する。複数レイヤーは現在 1 組の repeat/size/position を共有し、レイヤーごとのロングハンドや `background-clip`/`background-origin` は未対応。
+- **背景**: グラデーション（linear/radial/repeating）と URL 画像を描画し、repeat/size/position に対応する。複数レイヤーは現在 1 組の repeat/size/position を共有し、レイヤーごとのロングハンドや `background-clip`/`background-origin` は未対応。`body` の `background` 属性は presentational hint として `background-image: url(...)` に写像し、`html` が透明で `body` に背景がある場合はビューポート全面へキャンバス伝播させる（古典的フレームページの背景用の近似）。
 - **メモリ上限付きデコードキャッシュ**:
   - ネットワークから取得した圧縮バイト列は HTTP キャッシュに置き、デコード済み RGBA ピクセルは `ImageCache`（グローバル上限 **32 MB** LRU）に保持する。
   - 異常に大きい画像（例: 展開後 64 MB 超過、または 16384x16384 超過）はデコード前にヘッダ検査で拒否またはダウンサンプルし、OOM を防止する。
-- **Canvas 2D**: JS からはピクセルバッファとして利用できるが、現在はレイアウト/ペイントに合成されない。簡易ビットマップ文字のみ提供し、WebGL は未対応。
+- **Canvas 2D**: JS のピクセルバッファは `ImageId` にコミットされ、`DrawImage` としてレイアウト / ペイントへ合成される（`toDataURL` / `toBlob` / `Path2D` / `getTransform` / `reset` / `createPattern`、簡易ビットマップ文字、WebGL は未対応）。

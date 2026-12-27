@@ -31,9 +31,12 @@ flowchart TB
         Css["CSS3 Parser + Style Cascade"]
         Layout["Layout Engine (Block/Inline/Flex/Table/Grid)"]
         Paint["Paint -> DisplayList -> Tile Rasterizer"]
-        Js["Optional JsEngine Sandbox (Phase 4+)"]
+        Frames["FrameTree / FrameDocument<br/>(shared NetClient / Storage / Rasterizer / tile cache)"]
+        Js["Optional JsEngine Sandbox<br/>(QuickJS; per-child realms)"]
         Html --> Css --> Layout --> Paint
+        Frames --> Paint
         Js <--> Html
+        Js <--> Frames
     end
 
     Winit --> Chrome
@@ -137,6 +140,14 @@ UI の応答性（60 fps）をネットワーク待ちや重い HTML/CSS パー�
 - そのため、**論理的な `TabDocument` 構造体** を固定サイズのスレッドプール（例: CPU コア数の半分、最小 2・最大 4）上の Actor / Task として処理する設計とする。
 - アクティブなタブのタスクに高優先度を与え、バックグラウンドタブの描画・再レイアウトは一時停止する。
 
+### フレームモデル（ADR-0007）
+
+- **1 タブ = 1 ワーカースレッドを維持**: 子フレーム用の OS スレッド、Tokio ランタイム、プロセス、`PageEngine` 複製は作らない。`PageEngine.frames: FrameTree` がルート直下・子文書内の `<frame>` / `<iframe>` ごとに `FrameDocument` を保持し、`FrameId(0)` はルート予約（子は 1 から）。`FrameDocument` は DOM / style / layout / display list / URL / title / origin / security / CSP / stylesheet / image 参照 / ロード状態 / 任意の子 JS リアルムだけを持ち、共有サービスへの参照は保持しない（`FrameServices` で分割借用）。
+- **タブ単位で共有する資源**: `NetClient`（アプリ全体の `Arc<Inner>` を共有）、`Storage`（`Arc<Mutex<Storage>>`）、`Rasterizer`（画像キャッシュ・グリフキャッシュ・`TextEngine`）、Web フォント予算（8 MiB）、画像 ID、`ScrollTileCache`（親タブに 1 つ、64–256 MiB 適応）、ブロッカーカウンタ、`EngineConfig`。子フレームごとのタイルキャッシュ、フル解像度バッファ、`RenderedFrame` は持たない。
+- **フロー**: ルート文書のパース / 初期スタイル / レイアウト後、`sync_frames_after_layout`（`FrameTree::sync_with_dom`）がルート DOM と子 DOM の `frame` / `iframe` を文書順に走査してスロットを作成・再利用し、削除された owner のフレームを破棄する（深さ上限 8）。子は `FetchRequest::frame`（`ResourceType::Frame`）でタブワーカー上を逐次取得し、親 CSP `frame-src` → `child-src` → `default-src`、子の `frame-ancestors`、`X-Frame-Options`、`sandbox` を確認してから子スタイル / レイアウト（viewport = frame content rect、`zoom = 1.0`）/ display list を構築する。`expand_root_frames` が親の `DisplayItem::DrawFrame` を `PushClip` + `PushViewport` + `PushTransform` + 子 items へ再帰展開し、親のラスタライザと親タイルキャッシュが 1 回だけ描画する。`LoadFinished` / `FrameReady` はトップレベルで 1 回だけ送出する。
+- **更新・履歴・ライフサイクル**: 子スクロール / ナビゲーション / 再レイアウト / 可視性変化は `invalidate_frame_composition()` で親 display list・overlay layer・タイルキャッシュを全体リセットする（部分タイル無効化は未実装）。子ナビゲーションは同じ `FrameId` / owner を維持して `FrameDocument` を差し替え、トップレベル履歴を push しない近似（`SessionHistoryEntry.frames` / `TabSnapshot.frames` に `FrameHistoryEntry { name, index_path, url, scroll_x, scroll_y }` を最大 16 件保存）。`SuspendTab` はスナップショット後に `FrameTree` 全体を drop する。非表示 / Warm / Cold trim は子 display list（Cold は sheets / style_index も）を破棄し、オフスクリーン 10 秒で子 display list を破棄する。
+- **子 JS（Phase 3）**: サイト JS 許可・`ALLOW_SCRIPTS`・予算が揃った子だけ独立した QuickJS リアルムを持つ（既定 4 MiB、`javascript.frame_max_heap_mb` 4〜8 MiB、最大 4 リアルム、子プール 16 MiB、タブ合計 `javascript.max_heap_mb` 既定 32 MiB、ルート上限は子リアルム有無で動的調整）。`js_host.rs` の `JsHost` / `HostWorld` と `frame_op` ブリッジ、`bootstrap.js` の WindowProxy / リモート DOM プロキシが同一オリジン API を提供し、クロスオリジンは `contentDocument === null` / `SecurityError` で隔離する。
+
 ---
 
 ## 4. UI ⇔ Engine 間のメッセージプロトコル
@@ -212,6 +223,8 @@ pub enum EngineToUi {
 }
 ```
 
+> フレーム関連の新規 IPC は不要。`SessionHistoryEntry` と `TabSnapshot` に `frames: Vec<FrameHistoryEntry>` を `#[serde(default)]` で追加し、`LoadFailed.security` / `LoadFinished.same_document` / `CopyText` 等の既存 IPC で UI と連携する。
+
 ---
 
 ## 5. エラー処理とクラッシュ耐性
@@ -219,6 +232,9 @@ pub enum EngineToUi {
 - **エンジンクレートのパニック禁止方針**:
   - 外部入力（壊れた HTML、不正な CSS、異常な UTF-8、巨大な画像サイズ）に対して `.unwrap()` / `.expect()` を禁止する。
   - タブワーカーの境界で `std::panic::catch_unwind` を設置し、万が一特定タブのレイアウトやパースでパニックが発生してもブラウザ全体が落ちず、該当タブのみ「タブがクラッシュしました（再読み込みボタン）」エラー画面にフォールバックする。
+- **フレームの失敗と劣化**:
+  - フレームの取得失敗・ブロック・CSP / XFO 拒否・サイズ / ノード / ボックス / display list 上限超過・深さ / 件数上限・タイムアウトは `FrameFailure`（`Network` / `Blocked` / `Csp` / `XFrameOptions` / `TooLarge` / `NodeCap` / `BoxCap` / `DepthCap` / `CountCap` / `Timeout` / `Unsupported`）として placeholder を描画し、親ページと他フレームを継続する。パニックはタブ境界の `catch_unwind` で隔離する。
 - **メモリ統計の可視化**:
   - 各サブシステム（DOM Arena、Style、Layout、画像キャッシュ、グリフキャッシュ、HTTP キャッシュ、ブロッカー）が自身の推定メモリ使用量を返すトレイト `MemoryUsage { fn estimated_bytes(&self) -> usize; }` を実装する。
+  - `PageEngine::memory_stats()` は子フレームの DOM / style / layout / display list / JS を既存カテゴリへ合算し、`TabMemoryStats` の `frame_count: u32` と `frame_overhead_bytes: usize`（`FrameDocument::estimated_bytes()` / `overhead_bytes()` のフレーム構造体・URL・stylesheet キャッシュ等）を追加する（`#[serde(default)]`）。`about:memory` に "Frames" / "Frame metadata" 行を表示し、`Rasterizer` キャッシュはタブで 1 回だけ計上する。
   - `about:memory` ページで内訳を常時確認でき、メモリ回帰テストやサスペンド判断に利用する。
