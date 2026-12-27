@@ -66,6 +66,12 @@ impl<'a> LayoutState<'a> {
         if b.laid_out {
             return;
         }
+        if b.kind == BoxKind::Element && b.tag.as_deref().is_some_and(crate::util::is_frameset_tag)
+        {
+            let viewport = Rect::new(0.0, 0.0, self.viewport_w, self.viewport_h);
+            self.layout_frameset(id, viewport);
+            return;
+        }
         self.boxes[id as usize].laid_out = true;
         self.depth += 1;
 

@@ -35,6 +35,7 @@
 mod config;
 mod error;
 mod forms;
+pub mod frames;
 pub mod headless;
 mod interact;
 mod js_host;
@@ -46,6 +47,10 @@ mod worker;
 
 pub use config::EngineConfig;
 pub use error::EngineError;
+pub use frames::{
+    FrameBudget, FrameDocument, FrameFailure, FrameKind, FrameLoadState, FrameOrigin, FrameTree,
+    HitTarget, LazyState,
+};
 pub use headless::{HeadlessOptions, dump_dom, dump_layout, load_page, render_png, resolve_input};
 pub use page::{PageEngine, SELECT_OPTION_HEIGHT};
 pub use worker::TabWorker;

@@ -943,7 +943,10 @@ impl NetClient {
         let config = &self.inner.config;
         let mut headers: Vec<(String, String)> = Vec::new();
         set_header(&mut headers, "user-agent", &config.user_agent);
-        let accept = if req.resource_type == ResourceType::Document {
+        let accept = if matches!(
+            req.resource_type,
+            ResourceType::Document | ResourceType::Frame
+        ) {
             "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
         } else {
             "*/*"

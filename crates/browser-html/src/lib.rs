@@ -37,6 +37,11 @@ pub struct ParseOptions {
     pub max_nodes: usize,
     /// Maximum element nesting depth (clamped to [`MAX_DEPTH`]).
     pub max_depth: usize,
+    /// When true (default), parse `<frameset>` / `<frame>` browsing contexts
+    /// and treat `<noframes>` as raw text; when false, ignore
+    /// `frameset`/`frame` tokens and parse `<noframes>` children as normal
+    /// HTML.
+    pub frames_enabled: bool,
 }
 
 impl Default for ParseOptions {
@@ -45,6 +50,7 @@ impl Default for ParseOptions {
             scripting_enabled: false,
             max_nodes: MAX_NODES,
             max_depth: MAX_DEPTH,
+            frames_enabled: true,
         }
     }
 }

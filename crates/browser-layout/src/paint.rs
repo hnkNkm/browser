@@ -1,6 +1,8 @@
 //! Display list construction in CSS 2.1 stacking order.
 
-use browser_common::{Affine2D, BorderRadii, Color, CornerRadii, EdgeSizes, Point, Rect, Size};
+use browser_common::{
+    Affine2D, BorderRadii, Color, CornerRadii, EdgeSizes, NodeId, Point, Rect, Size,
+};
 use browser_css::{
     BackgroundImage, BackgroundPosition, BackgroundRepeat, BackgroundSize, BorderStyle,
     BoxShadow as CssBoxShadow, Display, GradientKind as CssGradientKind,
@@ -23,16 +25,34 @@ pub(crate) fn build_display_list(
     highlight: Option<&FindHighlight>,
     selection: Option<&SelectionHighlight>,
 ) -> DisplayList {
+    let (canvas_bg_box, canvas_bg_node) = find_canvas_background(tree);
     let mut painter = Painter {
         tree,
         list: DisplayList::with_capacity(tree.boxes.len().saturating_mul(2)),
         clips: Vec::new(),
         selection,
+        canvas_bg_node,
     };
     if tree.zoom != 1.0 {
         painter.list.push(DisplayItem::PushTransform {
             matrix: Affine2D::scale(tree.zoom, tree.zoom),
         });
+    }
+    if let Some(body_id) = canvas_bg_box {
+        if let Some(body) = tree.boxes.get(body_id as usize) {
+            let width = tree.viewport.width.max(tree.content_size.width).max(1.0);
+            let height = tree.viewport.height.max(tree.content_size.height).max(1.0);
+            let canvas_rect = Rect::new(0.0, 0.0, width, height);
+            let bg = body.style.background_color();
+            if bg.a > 0 {
+                painter.list.push(DisplayItem::FillRect {
+                    rect: canvas_rect,
+                    color: bg,
+                    border_radius: BorderRadii::ZERO,
+                });
+            }
+            paint_background_layers(&mut painter.list, body, canvas_rect, BorderRadii::ZERO);
+        }
     }
     if tree.boxes.get(tree.root as usize).is_some() {
         // Paint the root's children through the root's stacking order.
@@ -72,6 +92,8 @@ struct Painter<'a> {
     /// Overflow clip frames currently emitted into `list`.
     clips: Vec<ClipFrame>,
     selection: Option<&'a SelectionHighlight>,
+    /// Body box whose background was propagated to the canvas.
+    canvas_bg_node: Option<NodeId>,
 }
 
 impl<'a> Painter<'a> {
@@ -282,6 +304,14 @@ impl<'a> Painter<'a> {
             }
             BoxKind::Element | BoxKind::Pseudo(_) => {
                 self.paint_box_decoration(b);
+                if b.kind == BoxKind::Element
+                    && b.tag.as_deref().is_some_and(crate::util::is_frame_tag)
+                {
+                    self.list.push(DisplayItem::DrawFrame {
+                        node: b.node,
+                        content_rect: b.content_rect(),
+                    });
+                }
                 if let Some(img) = b.image {
                     let content = b.content_rect();
                     if content.width > 0.0 && content.height > 0.0 {
@@ -340,14 +370,17 @@ impl<'a> Painter<'a> {
             for shadow in style.box_shadows().iter().rev().filter(|s| !s.inset) {
                 push_box_shadow(&mut self.list, *rect, shadow, false, r);
             }
-            if bg.a > 0 {
+            let skip_canvas_bg = b.kind == BoxKind::Element && self.canvas_bg_node == Some(b.node);
+            if bg.a > 0 && !skip_canvas_bg {
                 self.list.push(DisplayItem::FillRect {
                     rect: *rect,
                     color: bg,
                     border_radius: r,
                 });
             }
-            paint_background_layers(&mut self.list, b, *rect, r);
+            if !skip_canvas_bg {
+                paint_background_layers(&mut self.list, b, *rect, r);
+            }
             for shadow in style.box_shadows().iter().rev().filter(|s| s.inset) {
                 push_box_shadow(&mut self.list, *rect, shadow, true, r);
             }
@@ -963,6 +996,42 @@ fn tile_positions(start: f32, length: f32, tile: f32, offset: f32, repeat: bool)
         out.push(start + offset);
     }
     out
+}
+
+fn box_has_background(b: &LayoutBox) -> bool {
+    b.style.background_color().a != 0
+        || !b.style.box_model.background_layers.is_empty()
+        || b.style.box_model.background_image.is_some()
+}
+
+/// Return the body box whose background propagates to the canvas when the
+/// root `html` element has no background of its own.
+fn find_canvas_background(tree: &LayoutTree) -> (Option<BoxId>, Option<NodeId>) {
+    let mut html_has_bg = false;
+    let mut body: Option<BoxId> = None;
+    for (idx, b) in tree.boxes.iter().enumerate() {
+        if !b.laid_out || b.kind != BoxKind::Element {
+            continue;
+        }
+        let Some(tag) = b.tag.as_deref() else {
+            continue;
+        };
+        if tag.eq_ignore_ascii_case("html") {
+            html_has_bg = box_has_background(b);
+        } else if tag.eq_ignore_ascii_case("body") && body.is_none() {
+            body = Some(idx as BoxId);
+        }
+    }
+    let Some(body_id) = body else {
+        return (None, None);
+    };
+    let Some(body_box) = tree.boxes.get(body_id as usize) else {
+        return (None, None);
+    };
+    if html_has_bg || !box_has_background(body_box) {
+        return (None, None);
+    }
+    (Some(body_id), Some(body_box.node))
 }
 
 fn paint_background_layers(list: &mut DisplayList, b: &LayoutBox, rect: Rect, radius: BorderRadii) {

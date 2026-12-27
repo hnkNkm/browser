@@ -94,6 +94,32 @@ enum RenderPass {
     StaticOnly,
 }
 
+/// Active nested child viewport state (unzoomed CSS pixels).
+#[derive(Clone, Copy, Debug)]
+struct ViewportState {
+    viewport: Size,
+    scroll: Point,
+}
+
+fn sanitize_viewport_state(viewport: Size, scroll: Point) -> ViewportState {
+    let width = if viewport.width.is_finite() {
+        viewport.width.max(0.0)
+    } else {
+        0.0
+    };
+    let height = if viewport.height.is_finite() {
+        viewport.height.max(0.0)
+    } else {
+        0.0
+    };
+    let sx = if scroll.x.is_finite() { scroll.x } else { 0.0 };
+    let sy = if scroll.y.is_finite() { scroll.y } else { 0.0 };
+    ViewportState {
+        viewport: Size::new(width, height),
+        scroll: Point::new(sx, sy),
+    }
+}
+
 const MAX_PATH_COORD: f32 = 1_000_000.0;
 const MAX_TRANSLATION: f32 = 1.0e8;
 const MAX_GLYPH_FONT_SIZE: f32 = 4096.0;
@@ -608,6 +634,7 @@ impl Rasterizer {
         let mut current_clip: Option<Rect> = None;
         let mut clip_stack: Vec<Option<Rect>> = Vec::new();
         let mut overlay_depth = 0u32;
+        let mut viewports: Vec<ViewportState> = Vec::new();
         let mut scope_bounds: Option<Rect> = None;
         let mut scope_raw_bounds: Option<Rect> = None;
         let mut out: Vec<(u32, u32, u32, u32)> = Vec::new();
@@ -667,13 +694,19 @@ impl Rasterizer {
                     }
                     overlay_depth = overlay_depth.saturating_add(1);
                     transform_stack.push(current_transform);
-                    let effective = effective_scroll(current_transform, 0.0, 0.0);
+                    let (viewport_size, scroll) = match viewports.last() {
+                        Some(vp) => (vp.viewport, vp.scroll),
+                        None => (
+                            *sticky_viewport,
+                            effective_scroll(current_transform, 0.0, 0.0),
+                        ),
+                    };
                     let delta = compute_sticky_offset(
                         *normal_rect,
                         *containing_rect,
                         *insets,
-                        *sticky_viewport,
-                        effective,
+                        viewport_size,
+                        scroll,
                     );
                     current_transform = current_transform * Affine2D::translate(delta.x, delta.y);
                 }
@@ -696,7 +729,10 @@ impl Rasterizer {
                     }
                     overlay_depth = overlay_depth.saturating_add(1);
                     transform_stack.push(current_transform);
-                    let effective = effective_scroll(current_transform, 0.0, 0.0);
+                    let effective = match viewports.last() {
+                        Some(vp) => vp.scroll,
+                        None => effective_scroll(current_transform, 0.0, 0.0),
+                    };
                     current_transform =
                         current_transform * Affine2D::translate(effective.x, effective.y);
                 }
@@ -710,6 +746,18 @@ impl Rasterizer {
                             &mut out,
                             &mut signature,
                         );
+                    }
+                }
+                DisplayItem::PushViewport { viewport, scroll } => {
+                    transform_stack.push(current_transform);
+                    let state = sanitize_viewport_state(*viewport, *scroll);
+                    viewports.push(state);
+                    current_transform =
+                        current_transform * Affine2D::translate(-state.scroll.x, -state.scroll.y);
+                }
+                DisplayItem::PopViewport => {
+                    if viewports.pop().is_some() {
+                        current_transform = transform_stack.pop().unwrap_or(base_transform);
                     }
                 }
                 DisplayItem::PushClip { rect, .. } => {
@@ -1340,6 +1388,7 @@ impl Rasterizer {
         let mut opacity_stack: Vec<f32> = Vec::new();
         let mut current_clip = ClipState::full(width, height);
         let mut clip_stack: Vec<ClipState> = Vec::new();
+        let mut viewports: Vec<ViewportState> = Vec::new();
         let mut scratch = std::mem::take(&mut self.scratch);
         let mut skip_depth = 0u32;
 
@@ -1367,12 +1416,18 @@ impl Rasterizer {
                     viewport,
                 } => {
                     transform_stack.push(current_transform);
-                    let effective = effective_scroll(current_transform, offset_x, offset_y);
+                    let (viewport_size, effective) = match viewports.last() {
+                        Some(vp) => (vp.viewport, vp.scroll),
+                        None => (
+                            *viewport,
+                            effective_scroll(current_transform, offset_x, offset_y),
+                        ),
+                    };
                     let delta = compute_sticky_offset(
                         *normal_rect,
                         *containing_rect,
                         *insets,
-                        *viewport,
+                        viewport_size,
                         effective,
                     );
                     current_transform = current_transform * Affine2D::translate(delta.x, delta.y);
@@ -1382,13 +1437,29 @@ impl Rasterizer {
                 }
                 DisplayItem::PushFixed => {
                     transform_stack.push(current_transform);
-                    let effective = effective_scroll(current_transform, offset_x, offset_y);
+                    let effective = match viewports.last() {
+                        Some(vp) => vp.scroll,
+                        None => effective_scroll(current_transform, offset_x, offset_y),
+                    };
                     current_transform =
                         current_transform * Affine2D::translate(effective.x, effective.y);
                 }
                 DisplayItem::PopFixed => {
                     current_transform = transform_stack.pop().unwrap_or(base_transform);
                 }
+                DisplayItem::PushViewport { viewport, scroll } => {
+                    transform_stack.push(current_transform);
+                    let state = sanitize_viewport_state(*viewport, *scroll);
+                    viewports.push(state);
+                    current_transform =
+                        current_transform * Affine2D::translate(-state.scroll.x, -state.scroll.y);
+                }
+                DisplayItem::PopViewport => {
+                    if viewports.pop().is_some() {
+                        current_transform = transform_stack.pop().unwrap_or(base_transform);
+                    }
+                }
+                DisplayItem::DrawFrame { .. } => {}
                 DisplayItem::PushClip {
                     rect,
                     border_radius,

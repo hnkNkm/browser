@@ -3,16 +3,20 @@
 
 use browser_common::url::{is_local_host, is_private_ipv4, origin_of, site_key};
 use browser_common::{
-    EngineToUi, LoadError, NodeId, Point, ResourceType, SecurityState, SessionHistoryEntry, Size,
-    Url,
+    EngineToUi, FrameId, ImageId, LoadError, NodeId, Point, ResourceType, SecurityState,
+    SessionHistoryEntry, Size, Url,
 };
-use browser_css::{BackgroundImage, Display, FontFaceSource, LengthValue, MediaContext, Origin};
+use browser_css::{
+    BackgroundImage, Display, FontFace, FontFaceSource, LengthValue, MediaContext, Origin,
+};
 use browser_dom::DomTree;
+use browser_gfx::Rasterizer;
 use browser_html::{ParseOptions, decode_html_bytes, parse_document_with_options};
 use browser_js::{DomEvent, JsEngine, JsError, JsLimits, LifecyclePhase};
 use browser_net::about::{AboutContext, about_page};
-use browser_net::{CancellationToken, FetchRequest, NetError};
+use browser_net::{CancellationToken, CspPolicy, FetchRequest, NetClient, NetError};
 use browser_storage::JsMode;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::forms;
 use crate::js_host::{ImportMap, JsHost, NavRequest, local_storage_key};
@@ -21,10 +25,10 @@ use crate::util::{
     decode_text_bytes, escape_html, media_query_to_css, normalize_host, percent_decode, unix_now_ms,
 };
 
-const MAX_STYLESHEET_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_STYLESHEET_BYTES: usize = 10 * 1024 * 1024;
 const MAX_IMPORT_DEPTH: usize = 8;
-const MAX_IMAGES: usize = 500;
-const MAX_BACKGROUND_IMAGES: usize = 200;
+pub(crate) const MAX_IMAGES: usize = 500;
+pub(crate) const MAX_BACKGROUND_IMAGES: usize = 200;
 const MAX_JS_DEPTH: usize = 256;
 /// A single script may time out (watchdog) without discarding the runtime;
 /// repeated timeouts on the same document disable JavaScript for the load.
@@ -162,6 +166,7 @@ impl PageEngine {
             return Vec::new();
         }
         self.update_history_scroll();
+        self.sync_current_history_frames();
         let index = target as usize;
         let entry = self.history[index].clone();
         let current_doc = self
@@ -198,6 +203,7 @@ impl PageEngine {
                 self.rebuild_styles();
                 self.rebuild_layout();
             }
+            self.restore_frame_history(&entry.frames);
             self.rebuild_display_list();
             let frame = self.paint_frame();
             self.last_built_generation = self.dom.generation();
@@ -291,7 +297,8 @@ impl PageEngine {
             let entry =
                 SessionHistoryEntry::new(url, self.title.clone(), self.scroll.x, self.scroll.y)
                     .with_state(state)
-                    .with_document_id(document_id);
+                    .with_document_id(document_id)
+                    .with_frames(self.frames.history_entries());
             if self.history.is_empty() {
                 self.history.push(entry);
                 self.history_index = 0;
@@ -306,12 +313,14 @@ impl PageEngine {
                 entry.url = url;
                 entry.title = self.title.clone();
                 entry.state = state;
+                entry.frames = self.frames.history_entries();
             }
         } else {
             let entry =
                 SessionHistoryEntry::new(url, self.title.clone(), self.scroll.x, self.scroll.y)
                     .with_state(state)
-                    .with_document_id(document_id);
+                    .with_document_id(document_id)
+                    .with_frames(self.frames.history_entries());
             self.history.push(entry);
             self.history_index = 0;
         }
@@ -506,6 +515,14 @@ impl PageEngine {
 
         // Reset the per-document state.
         let had_find = !self.find_query.is_empty();
+        let history_frames_to_restore = match &mode {
+            LoadMode::History { index, .. } => self
+                .history
+                .get(*index)
+                .map(|entry| entry.frames.clone())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
         self.url = final_url.clone();
         self.base_url = final_url.clone();
         self.has_base_element = false;
@@ -529,8 +546,17 @@ impl PageEngine {
             None
         } else {
             self.update_history_scroll();
+            self.sync_current_history_frames();
             Some((self.history_index, self.scroll))
         };
+        self.frames.clear();
+        self.focused_frame = FrameId::ROOT;
+        self.hover_frame = FrameId::ROOT;
+        self.selection_frame = FrameId::ROOT;
+        self.pointer_target = None;
+        self.pressed_target = None;
+        self.pending_file_input_frame = FrameId::ROOT;
+        self.user_activated = false;
         self.scroll = Point::ZERO;
         self.hover_chain.clear();
         self.hover_url = None;
@@ -557,6 +583,7 @@ impl PageEngine {
         self.find_query.clear();
         self.find_case_sensitive = false;
         self.find_matches.clear();
+        self.find_match_frames.clear();
         self.find_current = None;
         if had_find {
             events.push(EngineToUi::FindResults {
@@ -741,12 +768,14 @@ impl PageEngine {
         let fragment_scroll = self.fragment_scroll(&final_url);
         let is_reload = matches!(&mode, LoadMode::Reload);
         let is_history = matches!(&mode, LoadMode::History { .. });
+        let loaded_frame_entries = self.frames.history_entries();
         let target_scroll = match &mode {
             LoadMode::Normal => {
                 let document_id = self.allocate_document_id();
                 let entry =
                     SessionHistoryEntry::new(final_url.clone(), self.title.clone(), 0.0, 0.0)
-                        .with_document_id(document_id);
+                        .with_document_id(document_id)
+                        .with_frames(loaded_frame_entries.clone());
                 if self.history.is_empty() {
                     self.history.push(entry);
                     self.history_index = 0;
@@ -763,7 +792,8 @@ impl PageEngine {
                 if self.history.is_empty() {
                     let entry =
                         SessionHistoryEntry::new(final_url.clone(), self.title.clone(), 0.0, 0.0)
-                            .with_document_id(document_id);
+                            .with_document_id(document_id)
+                            .with_frames(loaded_frame_entries.clone());
                     self.history.push(entry);
                     self.history_index = 0;
                 } else if let Some(entry) = self.history.get_mut(self.history_index) {
@@ -772,6 +802,7 @@ impl PageEngine {
                     entry.scroll_x = 0.0;
                     entry.scroll_y = 0.0;
                     entry.document_id = document_id;
+                    entry.frames = loaded_frame_entries.clone();
                     if !is_reload {
                         entry.state = "null".to_string();
                     }
@@ -808,6 +839,15 @@ impl PageEngine {
         self.clamp_scroll();
         if self.apply_pending_js_scroll() {
             self.clamp_scroll();
+        }
+        if is_history {
+            if !history_frames_to_restore.is_empty() {
+                self.restore_frame_history(&history_frames_to_restore);
+            }
+            let entries = self.frames.history_entries();
+            if let Some(entry) = self.history.get_mut(self.history_index) {
+                entry.frames = entries;
+            }
         }
         let mut pop_events = Vec::new();
         if is_history {
@@ -905,587 +945,60 @@ impl PageEngine {
         token: &CancellationToken,
         media: &MediaContext,
     ) {
-        let link_nodes: Vec<NodeId> = self
-            .dom
-            .descendants(NodeId::ROOT)
-            .into_iter()
-            .filter(|node| {
-                self.dom
-                    .tag_name(*node)
-                    .is_some_and(|tag| tag.eq_ignore_ascii_case("link"))
-            })
-            .collect();
-        let mut visited = rustc_hash::FxHashSet::default();
-        let mut total_bytes = 0usize;
-        for node in link_nodes {
-            if token.is_cancelled() {
-                break;
-            }
-            let rel = self
-                .dom
-                .get_attribute(node, "rel")
-                .unwrap_or("")
-                .to_string();
-            if !rel
-                .split_whitespace()
-                .any(|token| token.eq_ignore_ascii_case("stylesheet"))
-            {
-                continue;
-            }
-            if let Some(media_attr) = self.dom.get_attribute(node, "media") {
-                if !media_attr_matches(media_attr, media) {
-                    continue;
-                }
-            }
-            let Some(href) = self
-                .dom
-                .get_attribute(node, "href")
-                .map(str::trim)
-                .filter(|href| !href.is_empty())
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            let Some(abs) = resolve_url(&self.base_url, &href) else {
-                continue;
-            };
-            if let Some(csp) = &self.csp {
-                if !csp.allows(ResourceType::Stylesheet, &abs, doc_url) {
-                    continue;
-                }
-            }
-            if let Some(sheets) = self.load_stylesheet_recursive(
-                abs,
-                0,
-                &mut visited,
-                &mut total_bytes,
-                token,
-                doc_url,
-            ) {
-                for (css, base) in sheets {
-                    if !css.trim().is_empty() {
-                        self.external_css.push((
-                            css,
-                            Origin::Author,
-                            Some(base.as_str().to_string()),
-                        ));
-                    }
-                }
-            }
-        }
-
-        // Inline `<style>` blocks: their base URL is the document base URL.
-        let style_nodes: Vec<NodeId> = self
-            .dom
-            .descendants(NodeId::ROOT)
-            .into_iter()
-            .filter(|node| {
-                self.dom
-                    .tag_name(*node)
-                    .is_some_and(|tag| tag.eq_ignore_ascii_case("style"))
-            })
-            .collect();
-        let style_base = self.base_url.clone();
-        for node in style_nodes {
-            if token.is_cancelled() {
-                break;
-            }
-            if let Some(media_attr) = self.dom.get_attribute(node, "media") {
-                if !media_attr_matches(media_attr, media) {
-                    continue;
-                }
-            }
-            let css = self.dom.text_content(node);
-            if css.trim().is_empty() {
-                continue;
-            }
-            let sheet = browser_css::parse_stylesheet(&css, Origin::Author);
-            for face in sheet.font_faces {
-                self.document_font_faces.push((face, style_base.clone()));
-            }
-        }
-    }
-
-    fn load_stylesheet_recursive(
-        &mut self,
-        url: Url,
-        depth: usize,
-        visited: &mut rustc_hash::FxHashSet<String>,
-        total_bytes: &mut usize,
-        token: &CancellationToken,
-        doc_url: &Url,
-    ) -> Option<Vec<(String, Url)>> {
-        if depth > MAX_IMPORT_DEPTH {
-            return None;
-        }
-        if !visited.insert(url.as_str().to_string()) {
-            return None;
-        }
-        if let Some(csp) = &self.csp {
-            if !csp.allows(ResourceType::Stylesheet, &url, doc_url) {
-                return None;
-            }
-        }
-        let request = FetchRequest::document(url.clone())
-            .with_resource_type(ResourceType::Stylesheet)
-            .with_source_url(doc_url.clone())
-            .with_cancellation(token.clone());
-        let response = match self.net.fetch_blocking(request) {
-            Ok(response) => response,
-            Err(NetError::Blocked { .. }) => {
-                self.blocked_count = self.blocked_count.saturating_add(1);
-                return None;
-            }
-            Err(_) => return None,
-        };
-        if token.is_cancelled() {
-            return None;
-        }
-        let css = decode_text_bytes(&response.body, response.charset.as_deref());
-        if css.len() > MAX_STYLESHEET_BYTES.saturating_sub(*total_bytes) {
-            return None;
-        }
-        *total_bytes = total_bytes.saturating_add(css.len());
-        // Resolve `@import` and font URLs against the final (post-redirect)
-        // stylesheet URL.
-        let final_url = response.url.clone();
-        let sheet = browser_css::parse_stylesheet(&css, Origin::Author);
-        for face in &sheet.font_faces {
-            self.document_font_faces
-                .push((face.clone(), final_url.clone()));
-        }
-        let imports: Vec<(String, Option<browser_css::MediaQuery>)> = sheet.imports().to_vec();
-        let mut out: Vec<(String, Url)> = Vec::new();
-        for (import_url, media_query) in imports {
-            let Some(abs) = resolve_url(&final_url, &import_url) else {
-                continue;
-            };
-            let Some(imported) = self.load_stylesheet_recursive(
-                abs,
-                depth + 1,
-                visited,
-                total_bytes,
-                token,
-                doc_url,
-            ) else {
-                continue;
-            };
-            for (imported_css, imported_base) in imported {
-                if imported_css.trim().is_empty() {
-                    continue;
-                }
-                let wrapped = match &media_query {
-                    Some(query) => format!(
-                        "@media {} {{\n{}\n}}\n",
-                        media_query_to_css(query),
-                        imported_css
-                    ),
-                    None => format!("{imported_css}\n"),
-                };
-                out.push((wrapped, imported_base));
-            }
-        }
-        if !css.trim().is_empty() {
-            out.push((css, final_url));
-        }
-        Some(out)
+        load_document_stylesheets_into(StylesheetLoadInput {
+            net: &self.net,
+            dom: &self.dom,
+            base_url: &self.base_url,
+            csp: self.csp.as_ref(),
+            doc_url,
+            token,
+            media,
+            external_css: &mut self.external_css,
+            document_font_faces: &mut self.document_font_faces,
+            blocked_count: &mut self.blocked_count,
+        });
     }
 
     /// Fetch, decode and register `@font-face` sources for the current
     /// document before scripts or layout measure text.
     fn load_document_web_fonts(&mut self, doc_url: &Url, token: &CancellationToken) {
-        if !self.cfg.config.general.load_web_fonts {
-            self.document_font_faces.clear();
-            return;
-        }
-        let budget = crate::config::mib(self.cfg.config.memory.web_font_cache_mb);
         let faces = std::mem::take(&mut self.document_font_faces);
-        for (face, base) in faces {
-            if token.is_cancelled() {
-                break;
-            }
-            let Some(family) = face
-                .family
-                .as_deref()
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-            else {
-                continue;
-            };
-            // Sources are tried in CSS order. A failure (format, CSP, fetch,
-            // decode, registration or budget exhaustion) moves to the next
-            // source in the same face instead of abandoning the face.
-            for source in &face.sources {
-                if token.is_cancelled() {
-                    break;
-                }
-                match source {
-                    FontFaceSource::Local(local_name) => {
-                        // Local faces use no network or byte budget. Record
-                        // the resolved face under a non-URL key so repeat
-                        // navigations can re-apply the alias idempotently.
-                        let key = format!("local\0{family}\0{local_name}");
-                        if let Some(entry) = self.loaded_web_fonts.get(&key).cloned() {
-                            if let Some(actual) = entry.family.as_deref() {
-                                let _ = self
-                                    .rasterizer
-                                    .text_engine_mut()
-                                    .register_font_family_alias(family, actual);
-                                break;
-                            }
-                        }
-                        let Some(actual) = self
-                            .rasterizer
-                            .text_engine_mut()
-                            .register_local_font(family, local_name)
-                        else {
-                            continue;
-                        };
-                        self.loaded_web_fonts.insert(
-                            key,
-                            LoadedWebFont {
-                                family: Some(actual),
-                            },
-                        );
-                        break;
-                    }
-                    FontFaceSource::Url { url, format } => {
-                        if !web_font_format_supported(format.as_deref(), url) {
-                            continue;
-                        }
-                        let Some(url) = resolve_url(&base, url) else {
-                            continue;
-                        };
-                        let key = url.as_str().to_string();
-                        if let Some(entry) = self.loaded_web_fonts.get(&key).cloned() {
-                            if let Some(actual) = entry.family.as_deref() {
-                                let _ = self
-                                    .rasterizer
-                                    .text_engine_mut()
-                                    .register_font_family_alias(family, actual);
-                                break;
-                            }
-                            continue;
-                        }
-                        if let Some(csp) = &self.csp {
-                            if !csp.allows(ResourceType::Font, &url, doc_url) {
-                                continue;
-                            }
-                        }
-                        let remaining = budget.saturating_sub(self.web_font_bytes);
-                        if remaining == 0 {
-                            continue;
-                        }
-                        let request = FetchRequest::get(url.clone())
-                            .with_resource_type(ResourceType::Font)
-                            .with_source_url(doc_url.clone())
-                            .with_cancellation(token.clone());
-                        let response = match self.net.fetch_blocking(request) {
-                            Ok(response) => response,
-                            Err(NetError::Blocked { .. }) => {
-                                self.blocked_count = self.blocked_count.saturating_add(1);
-                                continue;
-                            }
-                            Err(_) => continue,
-                        };
-                        if token.is_cancelled() {
-                            break;
-                        }
-                        let body = response.body;
-                        let decoded = if body.starts_with(b"wOFF") {
-                            browser_gfx::decode_woff1(&body, remaining)
-                        } else if body.starts_with(b"wOF2") {
-                            browser_gfx::decode_woff2(&body, remaining)
-                        } else if is_sfnt_magic(&body) {
-                            if body.len() > remaining {
-                                continue;
-                            }
-                            Ok(body)
-                        } else {
-                            continue;
-                        };
-                        let Ok(font_bytes) = decoded else {
-                            continue;
-                        };
-                        let byte_len = font_bytes.len();
-                        if byte_len == 0 || byte_len > remaining {
-                            continue;
-                        }
-                        let Some(actual) = self
-                            .rasterizer
-                            .text_engine_mut()
-                            .register_web_font(family, font_bytes)
-                        else {
-                            continue;
-                        };
-                        self.web_font_bytes = self.web_font_bytes.saturating_add(byte_len);
-                        self.loaded_web_fonts.insert(
-                            key,
-                            LoadedWebFont {
-                                family: Some(actual),
-                            },
-                        );
-                        break;
-                    }
-                }
-            }
-        }
+        let budget = crate::config::mib(self.cfg.config.memory.web_font_cache_mb);
+        load_document_web_fonts_into(WebFontLoadInput {
+            load_web_fonts: self.cfg.config.general.load_web_fonts,
+            budget_bytes: budget,
+            net: &self.net,
+            csp: self.csp.as_ref(),
+            doc_url,
+            token,
+            rasterizer: &mut self.rasterizer,
+            loaded_web_fonts: &mut self.loaded_web_fonts,
+            web_font_bytes: &mut self.web_font_bytes,
+            blocked_count: &mut self.blocked_count,
+            faces,
+        });
     }
 
-    fn image_src_for_node(&self, node: NodeId) -> Option<String> {
-        self.dom
-            .get_attribute(node, "src")
-            .map(str::trim)
-            .filter(|src| !src.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                self.dom
-                    .get_attribute(node, "srcset")
-                    .and_then(first_srcset_url)
-            })
-    }
-
-    /// Fetches and decodes one image element. Returns `None` when the element
-    /// has no usable source, `Some(true)` on decode success and `Some(false)`
-    /// on fetch/decode failure.
-    fn load_image_element(
-        &mut self,
-        node: NodeId,
-        doc_url: &Url,
-        token: Option<&CancellationToken>,
-    ) -> Option<bool> {
-        let src = self.image_src_for_node(node)?;
-        if src.to_ascii_lowercase().starts_with("javascript:") {
-            return Some(false);
+    fn image_loader<'a>(
+        &'a mut self,
+        doc_url: &'a Url,
+        token: Option<&'a CancellationToken>,
+    ) -> DocumentImageLoader<'a> {
+        DocumentImageLoader {
+            dom: &self.dom,
+            styles: &self.styles,
+            base_url: &self.base_url,
+            csp: self.csp.as_ref(),
+            doc_url,
+            token,
+            net: &self.net,
+            rasterizer: &mut self.rasterizer,
+            next_image_id: &mut self.next_image_id,
+            blocked_count: &mut self.blocked_count,
+            images: &mut self.images,
+            url_images: &mut self.url_images,
+            failed_background_urls: &mut self.failed_background_urls,
         }
-        let Some(abs) = resolve_url(&self.base_url, &src) else {
-            return Some(false);
-        };
-        if let Some(csp) = &self.csp {
-            if !csp.allows(ResourceType::Image, &abs, doc_url) {
-                return Some(false);
-            }
-        }
-        let mut request = FetchRequest::document(abs.clone())
-            .with_resource_type(ResourceType::Image)
-            .with_source_url(doc_url.clone());
-        if let Some(token) = token {
-            request = request.with_cancellation(token.clone());
-        }
-        match self.net.fetch_blocking(request) {
-            Ok(response) => {
-                let mime = response.mime().to_ascii_lowercase();
-                let is_svg =
-                    mime.contains("svg") || abs.path().to_ascii_lowercase().ends_with(".svg");
-                let decoded = if is_svg {
-                    browser_gfx::decode_svg(&response.body, Some(4096), Some(4096))
-                } else {
-                    browser_gfx::decode_image(&response.body)
-                };
-                match decoded {
-                    Ok(image) => {
-                        let id = browser_common::ImageId(self.next_image_id.max(1));
-                        self.next_image_id = id.0.wrapping_add(1).max(1);
-                        let size = Size::new(image.width as f32, image.height as f32);
-                        self.rasterizer.insert_image(id, image);
-                        self.images.insert(node, (id, size));
-                        Some(true)
-                    }
-                    Err(_) => Some(false),
-                }
-            }
-            Err(NetError::Blocked { .. }) => {
-                self.blocked_count = self.blocked_count.saturating_add(1);
-                Some(false)
-            }
-            Err(_) => Some(false),
-        }
-    }
-
-    fn has_svg_ancestor(&self, node: NodeId) -> bool {
-        let mut current = self.dom.parent(node);
-        while let Some(parent) = current {
-            if self
-                .dom
-                .tag_name(parent)
-                .is_some_and(|tag| tag.eq_ignore_ascii_case("svg"))
-            {
-                return true;
-            }
-            current = self.dom.parent(parent);
-        }
-        false
-    }
-
-    fn svg_attr(&self, node: NodeId, name: &str) -> Option<String> {
-        self.dom
-            .get_attribute(node, name)
-            .map(str::to_string)
-            .or_else(|| {
-                self.dom
-                    .attributes(node)
-                    .iter()
-                    .find(|attr| self.dom.resolve(attr.name).eq_ignore_ascii_case(name))
-                    .map(|attr| attr.value.clone())
-            })
-    }
-
-    fn load_inline_svg_element(
-        &mut self,
-        node: NodeId,
-        token: Option<&CancellationToken>,
-    ) -> Option<bool> {
-        if token.is_some_and(CancellationToken::is_cancelled) {
-            return None;
-        }
-        let style = self.styles.get(node).cloned();
-        let mut extra: Vec<(&str, String)> = Vec::new();
-        let width_attr = self
-            .svg_attr(node, "width")
-            .and_then(|s| parse_svg_len_attr(&s));
-        let height_attr = self
-            .svg_attr(node, "height")
-            .and_then(|s| parse_svg_len_attr(&s));
-        let view_box = self
-            .svg_attr(node, "viewBox")
-            .and_then(|s| parse_view_box(&s));
-        let css_w = style.as_ref().and_then(|s| fixed_px_length(s.width()));
-        let css_h = style.as_ref().and_then(|s| fixed_px_length(s.height()));
-        let mut w = css_w.or(width_attr);
-        let mut h = css_h.or(height_attr);
-        if let Some((_, _, vb_w, vb_h)) = view_box {
-            match (css_w, css_h) {
-                (Some(cw), None) => {
-                    w = Some(cw);
-                    h = Some(cw * vb_h / vb_w);
-                }
-                (None, Some(ch)) => {
-                    h = Some(ch);
-                    w = Some(ch * vb_w / vb_h);
-                }
-                _ => {
-                    if w.is_none() && h.is_none() {
-                        w = Some(vb_w);
-                        h = Some(vb_h);
-                    } else if let (Some(width), None) = (w, h) {
-                        h = Some(width * vb_h / vb_w);
-                    } else if let (None, Some(height)) = (w, h) {
-                        w = Some(height * vb_w / vb_h);
-                    }
-                }
-            }
-        } else if let (Some(cw), None, Some(aw), Some(ah)) = (css_w, css_h, width_attr, height_attr)
-        {
-            w = Some(cw);
-            h = Some(cw * ah / aw);
-        } else if let (None, Some(ch), Some(aw), Some(ah)) = (css_w, css_h, width_attr, height_attr)
-        {
-            h = Some(ch);
-            w = Some(ch * aw / ah);
-        }
-        if let Some(width) = w {
-            extra.push(("width", format!("{width}")));
-        }
-        if let Some(height) = h {
-            extra.push(("height", format!("{height}")));
-        }
-        if let Some(style) = style.as_ref() {
-            let color = style.color();
-            let color_css = format!("color:#{:02x}{:02x}{:02x}", color.r, color.g, color.b);
-            let existing = self.svg_attr(node, "style").unwrap_or_default();
-            let merged = if existing.trim().is_empty() {
-                color_css
-            } else {
-                format!("{};{color_css}", existing.trim_end_matches(';'))
-            };
-            extra.push(("style", merged));
-        }
-        let attr_refs: Vec<(&str, &str)> = extra
-            .iter()
-            .map(|(name, value)| (*name, value.as_str()))
-            .collect();
-        let xml = self.dom.to_xml_subtree_with_attrs(node, &attr_refs)?;
-        let image = browser_gfx::decode_svg(xml.as_bytes(), Some(4096), Some(4096)).ok()?;
-        let id = browser_common::ImageId(self.next_image_id.max(1));
-        self.next_image_id = id.0.wrapping_add(1).max(1);
-        let size = Size::new(image.width as f32, image.height as f32);
-        self.rasterizer.insert_image(id, image);
-        self.images.insert(node, (id, size));
-        Some(true)
-    }
-
-    fn canvas_dimension_attr(&self, node: NodeId, name: &str, default: u32) -> u32 {
-        let raw = self.dom.get_attribute(node, name).unwrap_or("");
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return default;
-        }
-        match trimmed.parse::<u32>() {
-            Ok(value) => value,
-            Err(_) => default,
-        }
-    }
-
-    fn canvas_dimensions(&self, node: NodeId) -> (u32, u32) {
-        (
-            self.canvas_dimension_attr(node, "width", 300),
-            self.canvas_dimension_attr(node, "height", 150),
-        )
-    }
-
-    /// Ensure a canvas node has a registered image matching its current
-    /// width/height attributes. `reset` forces transparent pixels even when
-    /// the size already matches (used for attribute-driven resets).
-    fn ensure_canvas_image(&mut self, node: NodeId, reset: bool) -> bool {
-        if !self.tag_is_node(node, "canvas") {
-            return false;
-        }
-        let (width, height) = self.canvas_dimensions(node);
-        let valid = width > 0
-            && height > 0
-            && width <= browser_gfx::MAX_IMAGE_DIMENSION
-            && height <= browser_gfx::MAX_IMAGE_DIMENSION
-            && (width as usize)
-                .checked_mul(height as usize)
-                .and_then(|count| count.checked_mul(4))
-                .is_some_and(|bytes| bytes <= browser_gfx::MAX_IMAGE_BYTES);
-        if !valid {
-            if let Some((id, _)) = self.images.remove(&node) {
-                self.rasterizer.image_cache_mut().remove(id);
-                return true;
-            }
-            return false;
-        }
-        let size = Size::new(width as f32, height as f32);
-        if let Some((id, existing)) = self.images.get(&node).copied() {
-            if !reset && existing.width == size.width && existing.height == size.height {
-                return false;
-            }
-            let pixels = vec![0u8; (width as usize) * (height as usize) * 4];
-            self.rasterizer.insert_image(
-                id,
-                browser_gfx::ImageData {
-                    width,
-                    height,
-                    pixels,
-                },
-            );
-            self.images.insert(node, (id, size));
-            return true;
-        }
-        let id = browser_common::ImageId(self.next_image_id.max(1));
-        self.next_image_id = id.0.wrapping_add(1).max(1);
-        let pixels = vec![0u8; (width as usize) * (height as usize) * 4];
-        self.rasterizer.insert_image(
-            id,
-            browser_gfx::ImageData {
-                width,
-                height,
-                pixels,
-            },
-        );
-        self.images.insert(node, (id, size));
-        true
     }
 
     fn apply_canvas_commits(&mut self, commits: Vec<(NodeId, u32, u32, Vec<u8>)>) {
@@ -1543,150 +1056,13 @@ impl PageEngine {
     }
 
     fn load_document_images(&mut self, doc_url: &Url, token: &CancellationToken) {
-        let nodes: Vec<NodeId> = self
-            .dom
-            .descendants(NodeId::ROOT)
-            .into_iter()
-            .filter(|node| {
-                self.dom.tag_name(*node).is_some_and(|tag| {
-                    tag.eq_ignore_ascii_case("canvas")
-                        || tag.eq_ignore_ascii_case("img")
-                        || (tag.eq_ignore_ascii_case("svg") && !self.has_svg_ancestor(*node))
-                        || (tag.eq_ignore_ascii_case("input")
-                            && self
-                                .dom
-                                .get_attribute(*node, "type")
-                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("image")))
-                })
-            })
-            .collect();
-        let mut count = 0usize;
-        for node in nodes {
-            if count >= MAX_IMAGES || token.is_cancelled() {
-                break;
-            }
-            if self.tag_is_node(node, "canvas") {
-                if self.ensure_canvas_image(node, false) {
-                    count += 1;
-                }
-                continue;
-            }
-            if self.images.contains_key(&node) {
-                continue;
-            }
-            let is_svg = self
-                .dom
-                .tag_name(node)
-                .is_some_and(|tag| tag.eq_ignore_ascii_case("svg"));
-            if is_svg && self.has_svg_ancestor(node) {
-                continue;
-            }
-            if is_svg {
-                count += 1;
-                let _ = self.load_inline_svg_element(node, Some(token));
-                continue;
-            }
-            if self.image_src_for_node(node).is_none() {
-                continue;
-            }
-            count += 1;
-            let _ = self.load_image_element(node, doc_url, Some(token));
-        }
+        self.image_loader(doc_url, Some(token)).load_images();
     }
 
     /// Fetch and decode unique CSS `background-image: url(...)` resources
     /// referenced by the current computed style tree.
     fn load_background_images(&mut self, doc_url: &Url, token: &CancellationToken) {
-        let mut seen = rustc_hash::FxHashSet::default();
-        let mut pending: Vec<(String, Url)> = Vec::new();
-        let style_layers = self
-            .styles
-            .iter()
-            .flat_map(|(_, style)| {
-                let rendered = !matches!(style.display(), Display::None | Display::Contents);
-                style
-                    .box_model
-                    .background_layers
-                    .iter()
-                    .filter(move |_| rendered)
-            })
-            .chain(self.styles.iter_pseudo().flat_map(|(_, style)| {
-                let rendered = !matches!(style.display(), Display::None | Display::Contents);
-                style
-                    .box_model
-                    .background_layers
-                    .iter()
-                    .filter(move |_| rendered)
-            }));
-        for layer in style_layers {
-            let BackgroundImage::Url { url, base } = layer else {
-                continue;
-            };
-            let base_url = base
-                .as_deref()
-                .and_then(|b| Url::parse(b).ok())
-                .unwrap_or_else(|| self.base_url.clone());
-            let Some(abs) = resolve_url(&base_url, url) else {
-                continue;
-            };
-            let key = abs.as_str().to_string();
-            if self.url_images.contains_key(&key)
-                || self.failed_background_urls.contains(&key)
-                || !seen.insert(key.clone())
-            {
-                continue;
-            }
-            pending.push((key, abs));
-            if pending.len() >= MAX_BACKGROUND_IMAGES {
-                break;
-            }
-        }
-        for (count, (key, abs)) in pending.into_iter().enumerate() {
-            if count >= MAX_BACKGROUND_IMAGES || token.is_cancelled() {
-                break;
-            }
-            if let Some(csp) = &self.csp {
-                if !csp.allows(ResourceType::Image, &abs, doc_url) {
-                    self.failed_background_urls.insert(key);
-                    continue;
-                }
-            }
-            let request = FetchRequest::document(abs.clone())
-                .with_resource_type(ResourceType::Image)
-                .with_source_url(doc_url.clone())
-                .with_cancellation(token.clone());
-            match self.net.fetch_blocking(request) {
-                Ok(response) => {
-                    let mime = response.mime().to_ascii_lowercase();
-                    let is_svg =
-                        mime.contains("svg") || abs.path().to_ascii_lowercase().ends_with(".svg");
-                    let decoded = if is_svg {
-                        browser_gfx::decode_svg(&response.body, Some(4096), Some(4096))
-                    } else {
-                        browser_gfx::decode_image(&response.body)
-                    };
-                    match decoded {
-                        Ok(image) => {
-                            let id = browser_common::ImageId(self.next_image_id.max(1));
-                            self.next_image_id = id.0.wrapping_add(1).max(1);
-                            let size = Size::new(image.width as f32, image.height as f32);
-                            self.rasterizer.insert_image(id, image);
-                            self.url_images.insert(key, (id, size));
-                        }
-                        Err(_) => {
-                            self.failed_background_urls.insert(key);
-                        }
-                    }
-                }
-                Err(NetError::Blocked { .. }) => {
-                    self.blocked_count = self.blocked_count.saturating_add(1);
-                    self.failed_background_urls.insert(key);
-                }
-                Err(_) => {
-                    self.failed_background_urls.insert(key);
-                }
-            }
-        }
+        self.image_loader(doc_url, Some(token)).load_backgrounds();
     }
 
     fn load_dynamic_images(
@@ -1714,11 +1090,12 @@ impl PageEngine {
                     continue;
                 }
                 if self.tag_is_node(node, "canvas") {
-                    self.ensure_canvas_image(node, false);
+                    self.image_loader(doc_url, token)
+                        .ensure_canvas_image(node, false);
                     continue;
                 }
                 if self.tag_is_node(node, "svg") {
-                    if self.has_svg_ancestor(node) {
+                    if self.image_loader(doc_url, token).has_svg_ancestor(node) {
                         continue;
                     }
                     if !svg_styles_refreshed {
@@ -1726,7 +1103,9 @@ impl PageEngine {
                         svg_styles_refreshed = true;
                     }
                     if !self.images.contains_key(&node) {
-                        let _ = self.load_inline_svg_element(node, token);
+                        let _ = self
+                            .image_loader(doc_url, token)
+                            .load_inline_svg_element(node);
                     }
                     continue;
                 }
@@ -1736,7 +1115,10 @@ impl PageEngine {
                 if self.images.contains_key(&node) {
                     continue;
                 }
-                let Some(loaded) = self.load_image_element(node, doc_url, token) else {
+                let Some(loaded) = ({
+                    let mut loader = self.image_loader(doc_url, token);
+                    loader.load_image_element(node)
+                }) else {
                     continue;
                 };
                 let mut event = DomEvent::new(if loaded { "load" } else { "error" });
@@ -1864,7 +1246,8 @@ impl PageEngine {
             self.scroll.x,
             self.scroll.y,
         )
-        .with_document_id(document_id);
+        .with_document_id(document_id)
+        .with_frames(self.frames.history_entries());
         if self.history.is_empty() {
             self.history.push(entry);
             self.history_index = 0;
@@ -1965,6 +1348,14 @@ impl PageEngine {
         self.next_image_id = 1;
         self.title = title.to_string();
         self.favicon_png = None;
+        self.frames.clear();
+        self.focused_frame = FrameId::ROOT;
+        self.hover_frame = FrameId::ROOT;
+        self.selection_frame = FrameId::ROOT;
+        self.pointer_target = None;
+        self.pressed_target = None;
+        self.pending_file_input_frame = FrameId::ROOT;
+        self.user_activated = false;
         self.scroll = Point::ZERO;
         self.hover_chain.clear();
         self.hover_url = None;
@@ -1978,6 +1369,7 @@ impl PageEngine {
         self.find_query.clear();
         self.find_case_sensitive = false;
         self.find_matches.clear();
+        self.find_match_frames.clear();
         self.find_current = None;
 
         match mode {
@@ -2616,12 +2008,796 @@ impl PageEngine {
     }
 }
 
+/// Input for the shared document stylesheet loader (root and child frames).
+pub(crate) struct StylesheetLoadInput<'a> {
+    pub net: &'a NetClient,
+    pub dom: &'a DomTree,
+    pub base_url: &'a Url,
+    pub csp: Option<&'a CspPolicy>,
+    pub doc_url: &'a Url,
+    pub token: &'a CancellationToken,
+    pub media: &'a MediaContext,
+    pub external_css: &'a mut Vec<(String, Origin, Option<String>)>,
+    pub document_font_faces: &'a mut Vec<(FontFace, Url)>,
+    pub blocked_count: &'a mut u32,
+}
+
+/// Collect external stylesheets, `@import`s and inline `<style>` font faces
+/// for one document (root or child frame).
+pub(crate) fn load_document_stylesheets_into(input: StylesheetLoadInput<'_>) {
+    let StylesheetLoadInput {
+        net,
+        dom,
+        base_url,
+        csp,
+        doc_url,
+        token,
+        media,
+        external_css,
+        document_font_faces,
+        blocked_count,
+    } = input;
+    let link_nodes: Vec<NodeId> = dom
+        .descendants(NodeId::ROOT)
+        .into_iter()
+        .filter(|node| {
+            dom.tag_name(*node)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("link"))
+        })
+        .collect();
+    let mut visited = FxHashSet::default();
+    let mut total_bytes = 0usize;
+    for node in link_nodes {
+        if token.is_cancelled() {
+            break;
+        }
+        let rel = dom.get_attribute(node, "rel").unwrap_or("").to_string();
+        if !rel
+            .split_whitespace()
+            .any(|part| part.eq_ignore_ascii_case("stylesheet"))
+        {
+            continue;
+        }
+        if let Some(media_attr) = dom.get_attribute(node, "media") {
+            if !media_attr_matches(media_attr, media) {
+                continue;
+            }
+        }
+        let Some(href) = dom
+            .get_attribute(node, "href")
+            .map(str::trim)
+            .filter(|href| !href.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let Some(abs) = resolve_url(base_url, &href) else {
+            continue;
+        };
+        if let Some(csp) = csp {
+            if !csp.allows(ResourceType::Stylesheet, &abs, doc_url) {
+                continue;
+            }
+        }
+        if let Some(sheets) = load_stylesheet_recursive_into(
+            net,
+            csp,
+            doc_url,
+            token,
+            abs,
+            0,
+            &mut visited,
+            &mut total_bytes,
+            document_font_faces,
+            blocked_count,
+        ) {
+            for (css, base) in sheets {
+                if !css.trim().is_empty() {
+                    external_css.push((css, Origin::Author, Some(base.as_str().to_string())));
+                }
+            }
+        }
+    }
+
+    // Inline `<style>` blocks: their base URL is the document base URL.
+    let style_nodes: Vec<NodeId> = dom
+        .descendants(NodeId::ROOT)
+        .into_iter()
+        .filter(|node| {
+            dom.tag_name(*node)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("style"))
+        })
+        .collect();
+    let style_base = base_url.clone();
+    for node in style_nodes {
+        if token.is_cancelled() {
+            break;
+        }
+        if let Some(media_attr) = dom.get_attribute(node, "media") {
+            if !media_attr_matches(media_attr, media) {
+                continue;
+            }
+        }
+        let css = dom.text_content(node);
+        if css.trim().is_empty() {
+            continue;
+        }
+        let sheet = browser_css::parse_stylesheet(&css, Origin::Author);
+        for face in sheet.font_faces {
+            document_font_faces.push((face, style_base.clone()));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_stylesheet_recursive_into(
+    net: &NetClient,
+    csp: Option<&CspPolicy>,
+    doc_url: &Url,
+    token: &CancellationToken,
+    url: Url,
+    depth: usize,
+    visited: &mut FxHashSet<String>,
+    total_bytes: &mut usize,
+    document_font_faces: &mut Vec<(FontFace, Url)>,
+    blocked_count: &mut u32,
+) -> Option<Vec<(String, Url)>> {
+    if depth > MAX_IMPORT_DEPTH {
+        return None;
+    }
+    if !visited.insert(url.as_str().to_string()) {
+        return None;
+    }
+    if let Some(csp) = csp {
+        if !csp.allows(ResourceType::Stylesheet, &url, doc_url) {
+            return None;
+        }
+    }
+    let request = FetchRequest::document(url.clone())
+        .with_resource_type(ResourceType::Stylesheet)
+        .with_source_url(doc_url.clone())
+        .with_cancellation(token.clone());
+    let response = match net.fetch_blocking(request) {
+        Ok(response) => response,
+        Err(NetError::Blocked { .. }) => {
+            *blocked_count = blocked_count.saturating_add(1);
+            return None;
+        }
+        Err(_) => return None,
+    };
+    if token.is_cancelled() {
+        return None;
+    }
+    let css = decode_text_bytes(&response.body, response.charset.as_deref());
+    if css.len() > MAX_STYLESHEET_BYTES.saturating_sub(*total_bytes) {
+        return None;
+    }
+    *total_bytes = total_bytes.saturating_add(css.len());
+    let final_url = response.url.clone();
+    let sheet = browser_css::parse_stylesheet(&css, Origin::Author);
+    for face in &sheet.font_faces {
+        document_font_faces.push((face.clone(), final_url.clone()));
+    }
+    let imports: Vec<(String, Option<browser_css::MediaQuery>)> = sheet.imports().to_vec();
+    let mut out: Vec<(String, Url)> = Vec::new();
+    for (import_url, media_query) in imports {
+        let Some(abs) = resolve_url(&final_url, &import_url) else {
+            continue;
+        };
+        let Some(imported) = load_stylesheet_recursive_into(
+            net,
+            csp,
+            doc_url,
+            token,
+            abs,
+            depth + 1,
+            visited,
+            total_bytes,
+            document_font_faces,
+            blocked_count,
+        ) else {
+            continue;
+        };
+        for (imported_css, imported_base) in imported {
+            if imported_css.trim().is_empty() {
+                continue;
+            }
+            let wrapped = match &media_query {
+                Some(query) => format!(
+                    "@media {} {{\n{}\n}}\n",
+                    media_query_to_css(query),
+                    imported_css
+                ),
+                None => format!("{imported_css}\n"),
+            };
+            out.push((wrapped, imported_base));
+        }
+    }
+    if !css.trim().is_empty() {
+        out.push((css, final_url));
+    }
+    Some(out)
+}
+
+/// Input for the shared `@font-face` loader.
+pub(crate) struct WebFontLoadInput<'a> {
+    pub load_web_fonts: bool,
+    pub budget_bytes: usize,
+    pub net: &'a NetClient,
+    pub csp: Option<&'a CspPolicy>,
+    pub doc_url: &'a Url,
+    pub token: &'a CancellationToken,
+    pub rasterizer: &'a mut Rasterizer,
+    pub loaded_web_fonts: &'a mut FxHashMap<String, LoadedWebFont>,
+    pub web_font_bytes: &'a mut usize,
+    pub blocked_count: &'a mut u32,
+    pub faces: Vec<(FontFace, Url)>,
+}
+
+/// Fetch, decode and register `@font-face` sources for one document using the
+/// tab-shared web font cache and byte budget.
+pub(crate) fn load_document_web_fonts_into(input: WebFontLoadInput<'_>) {
+    if !input.load_web_fonts {
+        return;
+    }
+    let WebFontLoadInput {
+        budget_bytes,
+        net,
+        csp,
+        doc_url,
+        token,
+        rasterizer,
+        loaded_web_fonts,
+        web_font_bytes,
+        blocked_count,
+        faces,
+        ..
+    } = input;
+    for (face, base) in faces {
+        if token.is_cancelled() {
+            break;
+        }
+        let Some(family) = face
+            .family
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        for source in &face.sources {
+            if token.is_cancelled() {
+                break;
+            }
+            match source {
+                FontFaceSource::Local(local_name) => {
+                    let key = format!("local\0{family}\0{local_name}");
+                    if let Some(entry) = loaded_web_fonts.get(&key).cloned() {
+                        if let Some(actual) = entry.family.as_deref() {
+                            let _ = rasterizer
+                                .text_engine_mut()
+                                .register_font_family_alias(family, actual);
+                            break;
+                        }
+                    }
+                    let Some(actual) = rasterizer
+                        .text_engine_mut()
+                        .register_local_font(family, local_name)
+                    else {
+                        continue;
+                    };
+                    loaded_web_fonts.insert(
+                        key,
+                        LoadedWebFont {
+                            family: Some(actual),
+                        },
+                    );
+                    break;
+                }
+                FontFaceSource::Url { url, format } => {
+                    if !web_font_format_supported(format.as_deref(), url) {
+                        continue;
+                    }
+                    let Some(url) = resolve_url(&base, url) else {
+                        continue;
+                    };
+                    let key = url.as_str().to_string();
+                    if let Some(entry) = loaded_web_fonts.get(&key).cloned() {
+                        if let Some(actual) = entry.family.as_deref() {
+                            let _ = rasterizer
+                                .text_engine_mut()
+                                .register_font_family_alias(family, actual);
+                            break;
+                        }
+                        continue;
+                    }
+                    if let Some(csp) = csp {
+                        if !csp.allows(ResourceType::Font, &url, doc_url) {
+                            continue;
+                        }
+                    }
+                    let remaining = budget_bytes.saturating_sub(*web_font_bytes);
+                    if remaining == 0 {
+                        continue;
+                    }
+                    let request = FetchRequest::get(url.clone())
+                        .with_resource_type(ResourceType::Font)
+                        .with_source_url(doc_url.clone())
+                        .with_cancellation(token.clone());
+                    let response = match net.fetch_blocking(request) {
+                        Ok(response) => response,
+                        Err(NetError::Blocked { .. }) => {
+                            *blocked_count = blocked_count.saturating_add(1);
+                            continue;
+                        }
+                        Err(_) => continue,
+                    };
+                    if token.is_cancelled() {
+                        break;
+                    }
+                    let body = response.body;
+                    let decoded = if body.starts_with(b"wOFF") {
+                        browser_gfx::decode_woff1(&body, remaining)
+                    } else if body.starts_with(b"wOF2") {
+                        browser_gfx::decode_woff2(&body, remaining)
+                    } else if is_sfnt_magic(&body) {
+                        if body.len() > remaining {
+                            continue;
+                        }
+                        Ok(body)
+                    } else {
+                        continue;
+                    };
+                    let Ok(font_bytes) = decoded else {
+                        continue;
+                    };
+                    let byte_len = font_bytes.len();
+                    if byte_len == 0 || byte_len > remaining {
+                        continue;
+                    }
+                    let Some(actual) = rasterizer
+                        .text_engine_mut()
+                        .register_web_font(family, font_bytes)
+                    else {
+                        continue;
+                    };
+                    *web_font_bytes = web_font_bytes.saturating_add(byte_len);
+                    loaded_web_fonts.insert(
+                        key,
+                        LoadedWebFont {
+                            family: Some(actual),
+                        },
+                    );
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Shared image/background loader for a document (root or child frame).
+pub(crate) struct DocumentImageLoader<'a> {
+    pub dom: &'a DomTree,
+    pub styles: &'a browser_css::StyleTree,
+    pub base_url: &'a Url,
+    pub csp: Option<&'a CspPolicy>,
+    pub doc_url: &'a Url,
+    pub token: Option<&'a CancellationToken>,
+    pub net: &'a NetClient,
+    pub rasterizer: &'a mut Rasterizer,
+    pub next_image_id: &'a mut u64,
+    pub blocked_count: &'a mut u32,
+    pub images: &'a mut FxHashMap<NodeId, (ImageId, Size)>,
+    pub url_images: &'a mut FxHashMap<String, (ImageId, Size)>,
+    pub failed_background_urls: &'a mut FxHashSet<String>,
+}
+
+impl DocumentImageLoader<'_> {
+    fn tag_is_node(&self, node: NodeId, want: &str) -> bool {
+        self.dom
+            .tag_name(node)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case(want))
+    }
+
+    fn image_src_for_node(&self, node: NodeId) -> Option<String> {
+        self.dom
+            .get_attribute(node, "src")
+            .map(str::trim)
+            .filter(|src| !src.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.dom
+                    .get_attribute(node, "srcset")
+                    .and_then(first_srcset_url)
+            })
+    }
+
+    pub(crate) fn load_image_element(&mut self, node: NodeId) -> Option<bool> {
+        let src = self.image_src_for_node(node)?;
+        if src.to_ascii_lowercase().starts_with("javascript:") {
+            return Some(false);
+        }
+        let Some(abs) = resolve_url(self.base_url, &src) else {
+            return Some(false);
+        };
+        if let Some(csp) = self.csp {
+            if !csp.allows(ResourceType::Image, &abs, self.doc_url) {
+                return Some(false);
+            }
+        }
+        let mut request = FetchRequest::document(abs.clone())
+            .with_resource_type(ResourceType::Image)
+            .with_source_url(self.doc_url.clone());
+        if let Some(token) = self.token {
+            request = request.with_cancellation(token.clone());
+        }
+        match self.net.fetch_blocking(request) {
+            Ok(response) => {
+                let mime = response.mime().to_ascii_lowercase();
+                let is_svg =
+                    mime.contains("svg") || abs.path().to_ascii_lowercase().ends_with(".svg");
+                let decoded = if is_svg {
+                    browser_gfx::decode_svg(&response.body, Some(4096), Some(4096))
+                } else {
+                    browser_gfx::decode_image(&response.body)
+                };
+                match decoded {
+                    Ok(image) => {
+                        let id = ImageId((*self.next_image_id).max(1));
+                        *self.next_image_id = id.0.wrapping_add(1).max(1);
+                        let size = Size::new(image.width as f32, image.height as f32);
+                        self.rasterizer.insert_image(id, image);
+                        self.images.insert(node, (id, size));
+                        Some(true)
+                    }
+                    Err(_) => Some(false),
+                }
+            }
+            Err(NetError::Blocked { .. }) => {
+                *self.blocked_count = self.blocked_count.saturating_add(1);
+                Some(false)
+            }
+            Err(_) => Some(false),
+        }
+    }
+
+    pub(crate) fn has_svg_ancestor(&self, node: NodeId) -> bool {
+        let mut current = self.dom.parent(node);
+        while let Some(parent) = current {
+            if self
+                .dom
+                .tag_name(parent)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("svg"))
+            {
+                return true;
+            }
+            current = self.dom.parent(parent);
+        }
+        false
+    }
+
+    fn svg_attr(&self, node: NodeId, name: &str) -> Option<String> {
+        self.dom
+            .get_attribute(node, name)
+            .map(str::to_string)
+            .or_else(|| {
+                self.dom
+                    .attributes(node)
+                    .iter()
+                    .find(|attr| self.dom.resolve(attr.name).eq_ignore_ascii_case(name))
+                    .map(|attr| attr.value.clone())
+            })
+    }
+
+    pub(crate) fn load_inline_svg_element(&mut self, node: NodeId) -> Option<bool> {
+        if self.token.is_some_and(CancellationToken::is_cancelled) {
+            return None;
+        }
+        let style = self.styles.get(node).cloned();
+        let mut extra: Vec<(&str, String)> = Vec::new();
+        let width_attr = self
+            .svg_attr(node, "width")
+            .and_then(|s| parse_svg_len_attr(&s));
+        let height_attr = self
+            .svg_attr(node, "height")
+            .and_then(|s| parse_svg_len_attr(&s));
+        let view_box = self
+            .svg_attr(node, "viewBox")
+            .and_then(|s| parse_view_box(&s));
+        let css_w = style.as_ref().and_then(|s| fixed_px_length(s.width()));
+        let css_h = style.as_ref().and_then(|s| fixed_px_length(s.height()));
+        let mut w = css_w.or(width_attr);
+        let mut h = css_h.or(height_attr);
+        if let Some((_, _, vb_w, vb_h)) = view_box {
+            match (css_w, css_h) {
+                (Some(cw), None) => {
+                    w = Some(cw);
+                    h = Some(cw * vb_h / vb_w);
+                }
+                (None, Some(ch)) => {
+                    h = Some(ch);
+                    w = Some(ch * vb_w / vb_h);
+                }
+                _ => {
+                    if w.is_none() && h.is_none() {
+                        w = Some(vb_w);
+                        h = Some(vb_h);
+                    } else if let (Some(width), None) = (w, h) {
+                        h = Some(width * vb_h / vb_w);
+                    } else if let (None, Some(height)) = (w, h) {
+                        w = Some(height * vb_w / vb_h);
+                    }
+                }
+            }
+        } else if let (Some(cw), None, Some(aw), Some(ah)) = (css_w, css_h, width_attr, height_attr)
+        {
+            w = Some(cw);
+            h = Some(cw * ah / aw);
+        } else if let (None, Some(ch), Some(aw), Some(ah)) = (css_w, css_h, width_attr, height_attr)
+        {
+            h = Some(ch);
+            w = Some(ch * aw / ah);
+        }
+        if let Some(width) = w {
+            extra.push(("width", format!("{width}")));
+        }
+        if let Some(height) = h {
+            extra.push(("height", format!("{height}")));
+        }
+        if let Some(style) = style.as_ref() {
+            let color = style.color();
+            let color_css = format!("color:#{:02x}{:02x}{:02x}", color.r, color.g, color.b);
+            let existing = self.svg_attr(node, "style").unwrap_or_default();
+            let merged = if existing.trim().is_empty() {
+                color_css
+            } else {
+                format!("{};{color_css}", existing.trim_end_matches(';'))
+            };
+            extra.push(("style", merged));
+        }
+        let attr_refs: Vec<(&str, &str)> = extra
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        let xml = self.dom.to_xml_subtree_with_attrs(node, &attr_refs)?;
+        let image = browser_gfx::decode_svg(xml.as_bytes(), Some(4096), Some(4096)).ok()?;
+        let id = ImageId((*self.next_image_id).max(1));
+        *self.next_image_id = id.0.wrapping_add(1).max(1);
+        let size = Size::new(image.width as f32, image.height as f32);
+        self.rasterizer.insert_image(id, image);
+        self.images.insert(node, (id, size));
+        Some(true)
+    }
+
+    fn canvas_dimension_attr(&self, node: NodeId, name: &str, default: u32) -> u32 {
+        let raw = self.dom.get_attribute(node, name).unwrap_or("");
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return default;
+        }
+        match trimmed.parse::<u32>() {
+            Ok(value) => value,
+            Err(_) => default,
+        }
+    }
+
+    fn canvas_dimensions(&self, node: NodeId) -> (u32, u32) {
+        (
+            self.canvas_dimension_attr(node, "width", 300),
+            self.canvas_dimension_attr(node, "height", 150),
+        )
+    }
+
+    pub(crate) fn ensure_canvas_image(&mut self, node: NodeId, reset: bool) -> bool {
+        if !self.tag_is_node(node, "canvas") {
+            return false;
+        }
+        let (width, height) = self.canvas_dimensions(node);
+        let valid = width > 0
+            && height > 0
+            && width <= browser_gfx::MAX_IMAGE_DIMENSION
+            && height <= browser_gfx::MAX_IMAGE_DIMENSION
+            && (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|count| count.checked_mul(4))
+                .is_some_and(|bytes| bytes <= browser_gfx::MAX_IMAGE_BYTES);
+        if !valid {
+            if let Some((id, _)) = self.images.remove(&node) {
+                self.rasterizer.image_cache_mut().remove(id);
+                return true;
+            }
+            return false;
+        }
+        let size = Size::new(width as f32, height as f32);
+        if let Some((id, existing)) = self.images.get(&node).copied() {
+            if !reset && existing.width == size.width && existing.height == size.height {
+                return false;
+            }
+            let pixels = vec![0u8; (width as usize) * (height as usize) * 4];
+            self.rasterizer.insert_image(
+                id,
+                browser_gfx::ImageData {
+                    width,
+                    height,
+                    pixels,
+                },
+            );
+            self.images.insert(node, (id, size));
+            return true;
+        }
+        let id = ImageId((*self.next_image_id).max(1));
+        *self.next_image_id = id.0.wrapping_add(1).max(1);
+        let pixels = vec![0u8; (width as usize) * (height as usize) * 4];
+        self.rasterizer.insert_image(
+            id,
+            browser_gfx::ImageData {
+                width,
+                height,
+                pixels,
+            },
+        );
+        self.images.insert(node, (id, size));
+        true
+    }
+
+    pub(crate) fn load_images(&mut self) {
+        let nodes: Vec<NodeId> = self
+            .dom
+            .descendants(NodeId::ROOT)
+            .into_iter()
+            .filter(|node| {
+                self.dom.tag_name(*node).is_some_and(|tag| {
+                    tag.eq_ignore_ascii_case("canvas")
+                        || tag.eq_ignore_ascii_case("img")
+                        || (tag.eq_ignore_ascii_case("svg") && !self.has_svg_ancestor(*node))
+                        || (tag.eq_ignore_ascii_case("input")
+                            && self
+                                .dom
+                                .get_attribute(*node, "type")
+                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("image")))
+                })
+            })
+            .collect();
+        let mut count = 0usize;
+        for node in nodes {
+            if count >= MAX_IMAGES || self.token.is_some_and(CancellationToken::is_cancelled) {
+                break;
+            }
+            if self.tag_is_node(node, "canvas") {
+                if self.ensure_canvas_image(node, false) {
+                    count += 1;
+                }
+                continue;
+            }
+            if self.images.contains_key(&node) {
+                continue;
+            }
+            let is_svg = self
+                .dom
+                .tag_name(node)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("svg"));
+            if is_svg && self.has_svg_ancestor(node) {
+                continue;
+            }
+            if is_svg {
+                count += 1;
+                let _ = self.load_inline_svg_element(node);
+                continue;
+            }
+            if self.image_src_for_node(node).is_none() {
+                continue;
+            }
+            count += 1;
+            let _ = self.load_image_element(node);
+        }
+    }
+
+    pub(crate) fn load_backgrounds(&mut self) {
+        let mut seen = FxHashSet::default();
+        let mut pending: Vec<(String, Url)> = Vec::new();
+        {
+            let style_layers = self
+                .styles
+                .iter()
+                .flat_map(|(_, style)| {
+                    let rendered = !matches!(style.display(), Display::None | Display::Contents);
+                    style
+                        .box_model
+                        .background_layers
+                        .iter()
+                        .filter(move |_| rendered)
+                })
+                .chain(self.styles.iter_pseudo().flat_map(|(_, style)| {
+                    let rendered = !matches!(style.display(), Display::None | Display::Contents);
+                    style
+                        .box_model
+                        .background_layers
+                        .iter()
+                        .filter(move |_| rendered)
+                }));
+            for layer in style_layers {
+                let BackgroundImage::Url { url, base } = layer else {
+                    continue;
+                };
+                let base_url = base
+                    .as_deref()
+                    .and_then(|b| Url::parse(b).ok())
+                    .unwrap_or_else(|| self.base_url.clone());
+                let Some(abs) = resolve_url(&base_url, url) else {
+                    continue;
+                };
+                let key = abs.as_str().to_string();
+                if self.url_images.contains_key(&key)
+                    || self.failed_background_urls.contains(&key)
+                    || !seen.insert(key.clone())
+                {
+                    continue;
+                }
+                pending.push((key, abs));
+                if pending.len() >= MAX_BACKGROUND_IMAGES {
+                    break;
+                }
+            }
+        }
+        for (count, (key, abs)) in pending.into_iter().enumerate() {
+            if count >= MAX_BACKGROUND_IMAGES
+                || self.token.is_some_and(CancellationToken::is_cancelled)
+            {
+                break;
+            }
+            if let Some(csp) = self.csp {
+                if !csp.allows(ResourceType::Image, &abs, self.doc_url) {
+                    self.failed_background_urls.insert(key);
+                    continue;
+                }
+            }
+            let mut request = FetchRequest::document(abs.clone())
+                .with_resource_type(ResourceType::Image)
+                .with_source_url(self.doc_url.clone());
+            if let Some(token) = self.token {
+                request = request.with_cancellation(token.clone());
+            }
+            match self.net.fetch_blocking(request) {
+                Ok(response) => {
+                    let mime = response.mime().to_ascii_lowercase();
+                    let is_svg =
+                        mime.contains("svg") || abs.path().to_ascii_lowercase().ends_with(".svg");
+                    let decoded = if is_svg {
+                        browser_gfx::decode_svg(&response.body, Some(4096), Some(4096))
+                    } else {
+                        browser_gfx::decode_image(&response.body)
+                    };
+                    match decoded {
+                        Ok(image) => {
+                            let id = ImageId((*self.next_image_id).max(1));
+                            *self.next_image_id = id.0.wrapping_add(1).max(1);
+                            let size = Size::new(image.width as f32, image.height as f32);
+                            self.rasterizer.insert_image(id, image);
+                            self.url_images.insert(key, (id, size));
+                        }
+                        Err(_) => {
+                            self.failed_background_urls.insert(key);
+                        }
+                    }
+                }
+                Err(NetError::Blocked { .. }) => {
+                    *self.blocked_count = self.blocked_count.saturating_add(1);
+                    self.failed_background_urls.insert(key);
+                }
+                Err(_) => {
+                    self.failed_background_urls.insert(key);
+                }
+            }
+        }
+    }
+}
+
 /// Whether a web page is forbidden from navigating to a local/internal URL.
 pub(crate) fn web_to_local_blocked(from: &Url, to: &Url) -> bool {
     matches!(from.scheme(), "http" | "https") && matches!(to.scheme(), "file" | "about")
 }
 
-fn same_origin(a: &Url, b: &Url) -> bool {
+pub(crate) fn same_origin(a: &Url, b: &Url) -> bool {
     match (origin_of(a), origin_of(b)) {
         (Some(left), Some(right)) => left == right,
         (None, None) => a.scheme() == b.scheme(),
@@ -2733,7 +2909,7 @@ fn media_attr_matches(media_attr: &str, media: &MediaContext) -> bool {
     }
 }
 
-fn extract_title(dom: &DomTree) -> String {
+pub(crate) fn extract_title(dom: &DomTree) -> String {
     for node in dom.descendants(NodeId::ROOT) {
         if dom
             .tag_name(node)
@@ -2746,7 +2922,7 @@ fn extract_title(dom: &DomTree) -> String {
     String::new()
 }
 
-fn security_for_url(url: &Url, https_fallback: bool) -> SecurityState {
+pub(crate) fn security_for_url(url: &Url, https_fallback: bool) -> SecurityState {
     match url.scheme() {
         "https" => SecurityState::Secure,
         "http" => {

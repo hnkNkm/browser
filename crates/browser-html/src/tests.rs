@@ -744,7 +744,7 @@ fn resource_discovery_of_links_images_scripts_sources_iframes() {
     assert!(urls.contains(&("img/a.png", ResourceType::Image)));
     assert!(urls.contains(&("img/b.png", ResourceType::Image)));
     assert!(urls.contains(&("img/p.webp", ResourceType::Image)));
-    assert!(urls.contains(&("frame.html", ResourceType::Other)));
+    assert!(urls.contains(&("frame.html", ResourceType::Frame)));
     assert!(urls.contains(&("s.js", ResourceType::Script)));
     assert!(!urls.iter().any(|(u, _)| *u == "rss.xml"));
     // data: URLs are recorded verbatim.
@@ -765,6 +765,183 @@ fn resource_discovery_of_links_images_scripts_sources_iframes() {
     );
     assert_eq!(sink.len(), 1);
     assert!(find_tag(&dom, NodeId::ROOT, "html").is_some());
+}
+
+#[test]
+fn frameset_document_inserts_frames_as_void_and_discovers_resources() {
+    let html = "<!DOCTYPE html><html><head><title>Frames</title></head><frameset cols=\"18,82\"><frame src=\"menu.htm\" name=\"left\"><frame src=\"top.htm\" name=\"right\"></frameset></html>";
+    let out = parse_document_with_options(html, &ParseOptions::default());
+    let dom = &out.dom;
+    let html_el = find_tag(dom, NodeId::ROOT, "html").unwrap_or(NodeId::ROOT);
+    assert_eq!(child_tags(dom, html_el), vec!["head", "frameset"]);
+    assert!(find_tag(dom, NodeId::ROOT, "body").is_none());
+
+    let frameset = find_tag(dom, NodeId::ROOT, "frameset").unwrap_or(NodeId::ROOT);
+    assert_eq!(dom.get_attribute(frameset, "cols"), Some("18,82"));
+    let frames = find_all(dom, frameset, "frame");
+    assert_eq!(frames.len(), 2);
+    assert_eq!(dom.get_attribute(frames[0], "src"), Some("menu.htm"));
+    assert_eq!(dom.get_attribute(frames[0], "name"), Some("left"));
+    assert_eq!(dom.get_attribute(frames[1], "src"), Some("top.htm"));
+    assert_eq!(dom.get_attribute(frames[1], "name"), Some("right"));
+    assert!(dom.element_children(frames[0]).is_empty());
+    assert!(dom.element_children(frames[1]).is_empty());
+    let serialized = dom.to_html();
+    assert!(!serialized.contains("</frame>"));
+
+    let resources: Vec<(&str, ResourceType)> = out
+        .resources
+        .iter()
+        .map(|r| (r.url.as_str(), r.kind))
+        .collect();
+    assert_eq!(
+        resources,
+        vec![
+            ("menu.htm", ResourceType::Frame),
+            ("top.htm", ResourceType::Frame),
+        ]
+    );
+}
+
+#[test]
+fn nested_framesets_insert_children_in_source_order() {
+    let html = "<!DOCTYPE html><frameset rows=\"50%,50%\"><frame src=\"a.htm\"><frameset cols=\"50%,50%\"><frame src=\"b.htm\"><frame src=\"c.htm\"></frameset></frameset>";
+    let out = parse_document_with_options(html, &ParseOptions::default());
+    let dom = &out.dom;
+    let outer = find_tag(dom, NodeId::ROOT, "frameset").unwrap_or(NodeId::ROOT);
+    assert_eq!(child_tags(dom, outer), vec!["frame", "frameset"]);
+    let inner = find_all(dom, outer, "frameset")
+        .into_iter()
+        .find(|&n| n != outer)
+        .unwrap_or(NodeId::ROOT);
+    assert_eq!(child_tags(dom, inner), vec!["frame", "frame"]);
+    assert_eq!(find_all(dom, outer, "frame").len(), 3);
+    assert!(find_tag(dom, NodeId::ROOT, "body").is_none());
+    let urls: Vec<&str> = out.resources.iter().map(|r| r.url.as_str()).collect();
+    assert_eq!(urls, vec!["a.htm", "b.htm", "c.htm"]);
+    assert!(out.resources.iter().all(|r| r.kind == ResourceType::Frame));
+}
+
+#[test]
+fn in_body_frameset_replaces_implied_body() {
+    let html = "<!DOCTYPE html><html><head></head><div></div><frameset cols=\"100%\"><frame src=\"only.htm\"></frameset></html>";
+    let out = parse_document_with_options(html, &ParseOptions::default());
+    let dom = &out.dom;
+    let html_el = find_tag(dom, NodeId::ROOT, "html").unwrap_or(NodeId::ROOT);
+    assert_eq!(child_tags(dom, html_el), vec!["head", "frameset"]);
+    assert!(find_tag(dom, NodeId::ROOT, "body").is_none());
+    assert!(find_tag(dom, NodeId::ROOT, "div").is_none());
+    let frameset = find_tag(dom, NodeId::ROOT, "frameset").unwrap_or(NodeId::ROOT);
+    assert_eq!(child_tags(dom, frameset), vec!["frame"]);
+    assert_eq!(out.resources.len(), 1);
+    assert_eq!(out.resources[0].url, "only.htm");
+    assert_eq!(out.resources[0].kind, ResourceType::Frame);
+}
+
+#[test]
+fn frameset_and_frame_ignored_when_body_content_locks_frameset_ok() {
+    let html = "<!DOCTYPE html><html><head></head><body><p>text</p><frameset><frame src=\"ignored.htm\"></frameset><frame src=\"stray.htm\"></body></html>";
+    let out = parse_document_with_options(html, &ParseOptions::default());
+    let dom = &out.dom;
+    assert!(find_tag(dom, NodeId::ROOT, "body").is_some());
+    assert!(find_tag(dom, NodeId::ROOT, "frameset").is_none());
+    assert!(find_tag(dom, NodeId::ROOT, "frame").is_none());
+    assert!(out.resources.is_empty());
+}
+
+#[test]
+fn noframes_is_raw_text_with_frames_enabled_and_locks_frameset_ok() {
+    let html = "<!DOCTYPE html><frameset cols=\"100%\"><frame src=\"a.htm\"><noframes><p>fallback</p></noframes></frameset>";
+    let out = parse_document_with_options(html, &ParseOptions::default());
+    let dom = &out.dom;
+    let noframes = find_tag(dom, NodeId::ROOT, "noframes").unwrap_or(NodeId::ROOT);
+    assert_eq!(dom.text_content(noframes), "<p>fallback</p>");
+    assert!(dom.element_children(noframes).is_empty());
+    assert!(find_tag(dom, NodeId::ROOT, "p").is_none());
+    let frameset = find_tag(dom, NodeId::ROOT, "frameset").unwrap_or(NodeId::ROOT);
+    assert_eq!(child_tags(dom, frameset), vec!["frame", "noframes"]);
+
+    // noframes in body sets frameset_ok=false, preventing a later frameset.
+    let html2 = "<!DOCTYPE html><html><head></head><div></div><noframes>x</noframes><frameset><frame src=\"a.htm\"></frameset></html>";
+    let out2 = parse_document_with_options(html2, &ParseOptions::default());
+    assert!(find_tag(&out2.dom, NodeId::ROOT, "body").is_some());
+    assert!(find_tag(&out2.dom, NodeId::ROOT, "frameset").is_none());
+    assert!(find_tag(&out2.dom, NodeId::ROOT, "frame").is_none());
+    assert_eq!(text_of(&out2.dom, "noframes"), "x");
+    assert!(out2.resources.is_empty());
+}
+
+#[test]
+fn frames_disabled_ignores_frameset_and_parses_noframes_children() {
+    let opts = ParseOptions {
+        frames_enabled: false,
+        ..ParseOptions::default()
+    };
+    let html = "<!DOCTYPE html><html><head></head><frameset cols=\"50,50\"><frame src=\"a.htm\"><frame src=\"b.htm\"></frameset></html>";
+    let out = parse_document_with_options(html, &opts);
+    let dom = &out.dom;
+    assert!(find_tag(dom, NodeId::ROOT, "frameset").is_none());
+    assert!(find_tag(dom, NodeId::ROOT, "frame").is_none());
+    assert!(find_tag(dom, NodeId::ROOT, "body").is_some());
+    assert!(out.resources.is_empty());
+
+    let html2 = "<!DOCTYPE html><body><noframes><p>fallback</p></noframes></body>";
+    let out2 = parse_document_with_options(html2, &opts);
+    let noframes = find_tag(&out2.dom, NodeId::ROOT, "noframes").unwrap_or(NodeId::ROOT);
+    assert_eq!(child_tags(&out2.dom, noframes), vec!["p"]);
+    assert_eq!(text_of(&out2.dom, "p"), "fallback");
+
+    // With frames enabled the same markup keeps noframes as raw text.
+    let out3 = parse_document_with_options(html2, &ParseOptions::default());
+    let noframes3 = find_tag(&out3.dom, NodeId::ROOT, "noframes").unwrap_or(NodeId::ROOT);
+    assert!(out3.dom.element_children(noframes3).is_empty());
+    assert_eq!(out3.dom.text_content(noframes3), "<p>fallback</p>");
+}
+
+#[test]
+fn iframe_raw_text_fallback_and_frame_resource_discovery() {
+    let html = "<!DOCTYPE html><body><iframe src=\"a.htm\"><p>fallback</p></iframe><iframe srcdoc=\"<p>inline</p>\" src=\"ignored.htm\"></iframe><iframe src=\"\"></iframe><iframe></iframe></body>";
+    let out = parse_document_with_options(html, &ParseOptions::default());
+    let dom = &out.dom;
+    let iframes = find_all(dom, NodeId::ROOT, "iframe");
+    assert_eq!(iframes.len(), 4);
+    assert_eq!(dom.text_content(iframes[0]), "<p>fallback</p>");
+    assert!(dom.element_children(iframes[0]).is_empty());
+    assert_eq!(
+        dom.get_attribute(iframes[1], "srcdoc"),
+        Some("<p>inline</p>")
+    );
+    assert!(find_tag(dom, NodeId::ROOT, "p").is_none());
+    let resources: Vec<(&str, ResourceType)> = out
+        .resources
+        .iter()
+        .map(|r| (r.url.as_str(), r.kind))
+        .collect();
+    assert_eq!(resources, vec![("a.htm", ResourceType::Frame)]);
+}
+
+#[test]
+fn after_frameset_and_after_after_frameset_ignore_stray_content() {
+    let html = "<!DOCTYPE html><html><frameset><frame src=\"a.htm\"></frameset><div>ignored</div><frame src=\"b.htm\"><noframes>after</noframes></html><noframes>tail</noframes><div>ignored2</div><!-- end -->";
+    let out = parse_document_with_options(html, &ParseOptions::default());
+    let dom = &out.dom;
+    let html_el = find_tag(dom, NodeId::ROOT, "html").unwrap_or(NodeId::ROOT);
+    assert!(find_tag(dom, NodeId::ROOT, "div").is_none());
+    assert_eq!(find_all(dom, NodeId::ROOT, "frame").len(), 1);
+    assert_eq!(out.resources.len(), 1);
+    assert_eq!(out.resources[0].url, "a.htm");
+    let noframes = find_all(dom, NodeId::ROOT, "noframes");
+    assert_eq!(noframes.len(), 2);
+    assert_eq!(dom.text_content(noframes[0]), "after");
+    assert_eq!(dom.text_content(noframes[1]), "tail");
+    assert_eq!(dom.parent(noframes[0]), Some(html_el));
+    assert_eq!(dom.parent(noframes[1]), Some(html_el));
+    let root_children = dom.child_ids(NodeId::ROOT);
+    let last = *root_children.last().unwrap_or(&NodeId::ROOT);
+    assert!(matches!(
+        dom.node(last).map(|n| &n.data),
+        Some(NodeData::Comment(text)) if text.trim() == "end"
+    ));
 }
 
 #[test]

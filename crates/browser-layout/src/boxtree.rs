@@ -10,7 +10,7 @@ use browser_css::{
 use browser_dom::{DomTree, FormControlState, NodeData};
 use browser_gfx::StickyInsets;
 
-use crate::util::{anonymous_block_style, is_block_level_display, is_out_of_flow};
+use crate::util::{anonymous_block_style, is_block_level_display, is_frame_tag, is_out_of_flow};
 
 /// Index into the layout box arena.
 pub(crate) type BoxId = u32;
@@ -333,10 +333,18 @@ impl<'a> BoxTreeBuilder<'a> {
             return Vec::new();
         };
         let style = self.style_of(node);
-        let display = effective_element_display(&style, style.display());
-        if matches!(style.display(), Display::None) {
+        let raw_display = style.display();
+        // Frames are replaced leaves whose UA presentation is structural:
+        // fall back to block/inline-block even when a UA rule is absent.
+        let raw_display = match (raw_display, tag.as_str()) {
+            (Display::Inline, "frameset" | "frame") => Display::Block,
+            (Display::Inline, "iframe") => Display::InlineBlock,
+            _ => raw_display,
+        };
+        if matches!(raw_display, Display::None) {
             return Vec::new();
         }
+        let display = effective_element_display(&style, raw_display);
         if matches!(display, Display::Contents) {
             let mut out = Vec::new();
             for child in self.dom.flat_child_ids(node) {
@@ -353,6 +361,11 @@ impl<'a> BoxTreeBuilder<'a> {
                 b.bfc_root = true;
                 b.clips = false;
             }
+        }
+        // `<frame>` and `<iframe>` are replaced leaves; their fallback
+        // children (raw text in `<iframe>`, etc.) must not enter layout.
+        if is_frame_tag(&tag) {
+            return vec![id];
         }
         // Inline `<svg>` and `<canvas>` are rendered as replaced leaves from
         // decoded/committed images; their fallback children must not leak

@@ -40,6 +40,7 @@
 mod block;
 mod boxtree;
 mod flex;
+mod frameset;
 mod grid;
 mod inline;
 mod inline_tokens;
@@ -453,7 +454,7 @@ impl LayoutTree {
         let mut out: Option<Rect> = None;
         let mut found = false;
         for b in &self.boxes {
-            if b.node != node {
+            if b.node != node || !b.laid_out {
                 continue;
             }
             // Prefer the primary element box over anonymous wrappers.
@@ -632,6 +633,28 @@ impl LayoutTree {
     /// nearest element ancestor).
     pub fn hit_test(&self, viewport_point: Point, scroll: Point) -> Option<NodeId> {
         inspect::hit_test(self, viewport_point, scroll)
+    }
+
+    /// Map a root viewport point (logical post-zoom pixels) into the content
+    /// box local coordinates (unzoomed CSS px, origin at the child viewport
+    /// top-left) of a `<frame>`/`<iframe>` element.
+    ///
+    /// Accounts for ancestor transforms, clips, sticky and fixed translations.
+    /// Returns `None` when the node has no laid-out frame box or the point is
+    /// clipped out by an ancestor.
+    pub fn frame_local_point(
+        &self,
+        node: NodeId,
+        viewport_point: Point,
+        scroll: Point,
+    ) -> Option<Point> {
+        inspect::frame_local_point(self, node, viewport_point, scroll)
+    }
+
+    /// Content-box rectangle of a laid-out `<frame>`/`<iframe>` element in
+    /// unzoomed content CSS pixels.
+    pub fn frame_content_rect(&self, node: NodeId) -> Option<Rect> {
+        inspect::frame_content_rect(self, node)
     }
 
     /// Find all occurrences of `query` in visible rendered text.

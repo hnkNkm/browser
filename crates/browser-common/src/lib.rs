@@ -22,10 +22,12 @@ pub use color::Color;
 pub use error::{BrowserError, LoadError};
 pub use frame::RenderedFrame;
 pub use geometry::{Affine2D, BorderRadii, CornerRadii, EdgeSizes, Point, Rect, Size};
-pub use ids::{Atom, ImageId, NodeId, TabId};
+pub use ids::{Atom, FrameId, ImageId, NodeId, TabId};
 pub use input::{CursorIcon, KeyEvent, Modifiers, MouseButton};
 pub use ipc::{EngineToUi, UiToEngine};
 pub use memory::MemoryUsage;
-pub use security::{MemoryTrimLevel, ResourceType, SecurityState};
-pub use session::{FormDraftEntry, SessionHistoryEntry, TabMemoryStats, TabSnapshot};
+pub use security::{MemoryTrimLevel, ResourceType, SandboxFlags, SecurityState};
+pub use session::{
+    FormDraftEntry, FrameHistoryEntry, SessionHistoryEntry, TabMemoryStats, TabSnapshot,
+};
 pub use url::Url;

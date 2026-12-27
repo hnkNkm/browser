@@ -630,6 +630,83 @@ fn presentational_hints_low_priority() {
     assert_eq!(tree2.get(cell).unwrap().text_align(), TextAlign::Right);
 }
 
+#[test]
+fn frameset_frame_noframes_and_iframe_ua_rules() {
+    let (mut dom, _html, body) = make_dom();
+    let frameset = add(&mut dom, body, "frameset", &[]);
+    let frame = add(&mut dom, frameset, "frame", &[]);
+    let noframes = add(&mut dom, frameset, "noframes", &[]);
+    let iframe = add(&mut dom, body, "iframe", &[]);
+
+    let tree = ua_only(&dom);
+    assert_eq!(tree.get(frameset).unwrap().display(), Display::Block);
+    assert_eq!(tree.get(frame).unwrap().display(), Display::Block);
+    assert_eq!(tree.get(noframes).unwrap().display(), Display::None);
+    let iframe_style = tree.get(iframe).unwrap();
+    assert_eq!(iframe_style.display(), Display::InlineBlock);
+    assert_eq!(iframe_style.box_model.border_width.top, 2.0);
+    assert_eq!(iframe_style.box_model.border_width.left, 2.0);
+    assert_eq!(iframe_style.box_model.border_style.top, BorderStyle::Inset);
+    assert_eq!(
+        iframe_style.box_model.border_color.top,
+        Color::rgb(0x76, 0x76, 0x76)
+    );
+    assert_eq!(iframe_style.overflow_x(), Overflow::Hidden);
+    assert_eq!(iframe_style.overflow_y(), Overflow::Hidden);
+}
+
+#[test]
+fn body_background_attribute_maps_to_background_image_hint() {
+    let (mut dom, _html, body) = make_dom();
+    dom.set_attribute(body, "background", " images/bg.png ");
+    dom.set_attribute(body, "bgcolor", "#112233");
+    let tree = compute_styles_with_hints(&dom);
+    let style = tree.get(body).unwrap();
+    assert_eq!(
+        style.box_model.background_image.as_deref(),
+        Some("url(images/bg.png)")
+    );
+    assert_eq!(style.background_color(), Color::rgb(0x11, 0x22, 0x33));
+    assert_eq!(
+        style.box_model.background_layers,
+        vec![BackgroundImage::Url {
+            url: "images/bg.png".to_string(),
+            base: None,
+        }]
+    );
+
+    // Empty background attribute is ignored.
+    let (mut dom2, _html2, body2) = make_dom();
+    dom2.set_attribute(body2, "background", "   ");
+    let tree2 = compute_styles_with_hints(&dom2);
+    assert!(
+        tree2
+            .get(body2)
+            .unwrap()
+            .box_model
+            .background_image
+            .is_none()
+    );
+
+    // Author declarations still override the presentational hint.
+    let (mut dom3, _html3, body3) = make_dom();
+    dom3.set_attribute(body3, "background", "hint.png");
+    let sheet = parse_stylesheet(
+        "body { background-image: url(author.png); }",
+        Origin::Author,
+    );
+    let tree3 = compute_styles(&dom3, &[sheet], &MediaContext::default());
+    assert_eq!(
+        tree3
+            .get(body3)
+            .unwrap()
+            .box_model
+            .background_image
+            .as_deref(),
+        Some("url(author.png)")
+    );
+}
+
 fn compute_styles_with_hints(dom: &DomTree) -> StyleTree {
     let media = MediaContext::default();
     let ua = parse_stylesheet(default_ua_css(), Origin::UserAgent);

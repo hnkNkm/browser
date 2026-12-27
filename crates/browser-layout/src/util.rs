@@ -253,6 +253,16 @@ pub(crate) fn is_image_tag(tag: &str) -> bool {
         || tag.eq_ignore_ascii_case("canvas")
 }
 
+/// True for frame elements laid out as replaced leaves.
+pub(crate) fn is_frame_tag(tag: &str) -> bool {
+    tag.eq_ignore_ascii_case("iframe") || tag.eq_ignore_ascii_case("frame")
+}
+
+/// True for `<frameset>` elements that partition their area into frame cells.
+pub(crate) fn is_frameset_tag(tag: &str) -> bool {
+    tag.eq_ignore_ascii_case("frameset")
+}
+
 /// True for out-of-flow positioned boxes.
 pub(crate) fn is_out_of_flow(style: &ComputedStyle) -> bool {
     matches!(style.position(), Position::Absolute | Position::Fixed)

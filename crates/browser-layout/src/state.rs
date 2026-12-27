@@ -12,8 +12,8 @@ use crate::boxtree::{
     BoxId, BoxKind, FormWidget, ImageInfo, LayoutBox, MAX_BOXES, box_escapes_clip,
 };
 use crate::util::{
-    edge_px, edges_px, gfx_text_style, is_block_level_display, is_image_tag, is_out_of_flow,
-    line_height_px, non_negative, resolve_len, used_border,
+    edge_px, edges_px, gfx_text_style, is_block_level_display, is_frame_tag, is_image_tag,
+    is_out_of_flow, line_height_px, non_negative, resolve_len, used_border,
 };
 use crate::{ImageResolver, LayoutTree, TextFragment};
 
@@ -179,7 +179,7 @@ impl<'a> LayoutState<'a> {
         self.boxes[id as usize].children.clone()
     }
 
-    /// True for replaced images and native form widgets.
+    /// True for replaced images, frames and native form widgets.
     pub(crate) fn is_leaf(&self, id: BoxId) -> bool {
         let b = &self.boxes[id as usize];
         if b.kind != BoxKind::Element {
@@ -188,7 +188,9 @@ impl<'a> LayoutState<'a> {
         if b.form.is_some() {
             return !b.has_button_children();
         }
-        self.dom.tag_name(b.node).is_some_and(is_image_tag)
+        self.dom
+            .tag_name(b.node)
+            .is_some_and(|tag| is_image_tag(tag) || is_frame_tag(tag))
     }
 
     /// Resolve the intrinsic content size of a replaced element/form widget.
@@ -203,6 +205,17 @@ impl<'a> LayoutState<'a> {
         }
         let node = self.boxes[id as usize].node;
         let style = Arc::clone(&self.boxes[id as usize].style);
+        if let Some(tag) = self.dom.tag_name(node) {
+            if tag.eq_ignore_ascii_case("iframe") {
+                return Some((300.0, 150.0));
+            }
+            if tag.eq_ignore_ascii_case("frame") {
+                // `<frame>` content geometry is assigned by the enclosing
+                // frameset cell; standalone frames collapse to zero unless
+                // CSS gives them a definite size.
+                return Some((0.0, 0.0));
+            }
+        }
         let is_img = self.dom.tag_name(node).is_some_and(is_image_tag);
         if is_img {
             if self.boxes[id as usize].image.is_none() {

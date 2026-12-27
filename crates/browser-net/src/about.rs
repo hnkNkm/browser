@@ -237,6 +237,12 @@ fn memory_body(ctx: &AboutContext) -> String {
             row(&mut out, "Images", &format_bytes(stats.image_bytes as u64));
             row(&mut out, "JavaScript", &format_bytes(stats.js_bytes as u64));
             row(&mut out, "Other", &format_bytes(stats.other_bytes as u64));
+            row(&mut out, "Frames", &stats.frame_count.to_string());
+            row(
+                &mut out,
+                "Frame metadata",
+                &format_bytes(stats.frame_overhead_bytes as u64),
+            );
             row(&mut out, "Total", &format_bytes(stats.total_bytes() as u64));
             out.push_str("</table>");
         }
@@ -363,6 +369,8 @@ mod tests {
                 image_bytes: 0,
                 js_bytes: 0,
                 other_bytes: 10,
+                frame_count: 2,
+                frame_overhead_bytes: 4096,
             }),
             rss_bytes: Some(64 * 1024 * 1024),
             cache_stats: Some(CacheStats {
@@ -376,6 +384,10 @@ mod tests {
         let response = about_page(&url("about:memory"), &ctx).unwrap();
         let html = String::from_utf8(response.body).unwrap();
         assert!(html.contains("DOM"));
+        assert!(html.contains("Frames"));
+        assert!(html.contains("Frame metadata"));
+        assert!(html.contains(">2</td>"));
+        assert!(html.contains("4.0 KiB"));
         assert!(html.contains("3 entries"));
         assert!(html.contains("7 entries"));
         assert!(html.contains("64.0 MiB"));

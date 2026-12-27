@@ -14,6 +14,7 @@ use crate::{
 #[derive(Clone)]
 struct HitEntry {
     node: NodeId,
+    box_id: BoxId,
     rects: Vec<Rect>,
     clip: Option<Rect>,
     inverse: Option<Affine2D>,
@@ -177,6 +178,7 @@ fn collect_hit_entries(
             if !rects.is_empty() {
                 out.push(HitEntry {
                     node: host.unwrap_or(b.node),
+                    box_id: id,
                     rects,
                     clip,
                     inverse,
@@ -195,6 +197,7 @@ fn collect_hit_entries(
             if !rects.is_empty() {
                 out.push(HitEntry {
                     node: b.node,
+                    box_id: id,
                     rects,
                     clip,
                     inverse,
@@ -292,6 +295,66 @@ fn collect_hit_entries(
     for frame in popped_clips.into_iter().rev() {
         clips.push(frame);
     }
+}
+
+/// Map a root viewport point (logical post-zoom pixels) into the content-box
+/// local coordinates (unzoomed CSS px, origin at the child viewport top-left)
+/// of a frame element, accounting for ancestor transforms, clips, sticky and
+/// fixed translations.
+pub(crate) fn frame_local_point(
+    tree: &LayoutTree,
+    node: NodeId,
+    viewport_point: Point,
+    scroll: Point,
+) -> Option<Point> {
+    let zoom = tree.zoom;
+    if !viewport_point.x.is_finite() || !viewport_point.y.is_finite() || zoom <= 0.0 {
+        return None;
+    }
+    let scx = if scroll.x.is_finite() { scroll.x } else { 0.0 };
+    let scy = if scroll.y.is_finite() { scroll.y } else { 0.0 };
+    let point = Point::new(viewport_point.x / zoom + scx, viewport_point.y / zoom + scy);
+    let mut entries: Vec<HitEntry> = Vec::new();
+    let mut clips: Vec<HitClip> = Vec::new();
+    collect_hit_entries(
+        tree,
+        tree.root,
+        &mut clips,
+        Affine2D::IDENTITY,
+        Point::new(scx, scy),
+        &mut entries,
+        0,
+    );
+    let entry = entries.iter().rev().find(|entry| {
+        entry.node == node
+            && tree.boxes.get(entry.box_id as usize).is_some_and(|b| {
+                b.kind == BoxKind::Element
+                    && b.tag.as_deref().is_some_and(crate::util::is_frame_tag)
+            })
+    })?;
+    if let Some(clip) = entry.clip {
+        if !clip.contains(point) {
+            return None;
+        }
+    }
+    let local = entry.inverse?.transform_point(point);
+    let content = tree.boxes.get(entry.box_id as usize)?.content_rect();
+    Some(Point::new(local.x - content.x, local.y - content.y))
+}
+
+/// Content-box rectangle of a laid-out `<frame>`/`<iframe>` element in
+/// unzoomed content CSS pixels.
+pub(crate) fn frame_content_rect(tree: &LayoutTree, node: NodeId) -> Option<Rect> {
+    for b in &tree.boxes {
+        if b.laid_out
+            && b.kind == BoxKind::Element
+            && b.node == node
+            && b.tag.as_deref().is_some_and(crate::util::is_frame_tag)
+        {
+            return Some(b.content_rect());
+        }
+    }
+    None
 }
 
 // ---- Find in page ----

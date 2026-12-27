@@ -1,0 +1,1936 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use browser_common::{
+    EngineToUi, FrameId, KeyEvent, MemoryTrimLevel, MemoryUsage, Modifiers, MouseButton, NodeId,
+    Size, TabId, UiToEngine,
+};
+use browser_engine::{EngineConfig, PageEngine};
+use browser_net::NetClient;
+use browser_storage::Config;
+use support::{TestResponse, TestServer, has_event, last_frame, make_engine, pixel};
+
+fn tab() -> TabId {
+    TabId(1)
+}
+
+fn make_engine_with_config(config: Config, cfg: EngineConfig) -> PageEngine {
+    let net = NetClient::new(browser_net::NetConfig::from_config(&config).with_caches_disabled())
+        .unwrap();
+    PageEngine::new(TabId(1), cfg, net, None)
+}
+
+fn click_at(
+    engine: &mut PageEngine,
+    x: f32,
+    y: f32,
+    button: MouseButton,
+    modifiers: Modifiers,
+) -> Vec<EngineToUi> {
+    let mut events = engine.handle_command(UiToEngine::PointerDown {
+        tab_id: tab(),
+        x,
+        y,
+        button,
+        modifiers,
+    });
+    events.extend(engine.handle_command(UiToEngine::PointerUp {
+        tab_id: tab(),
+        x,
+        y,
+        button,
+        modifiers,
+    }));
+    events
+}
+
+fn child_center(engine: &PageEngine, frame: FrameId, node: NodeId) -> (f32, f32) {
+    let doc = engine.frame_document(frame).unwrap();
+    let rect = doc.layout.node_rect(node).unwrap();
+    // Map child content coords to root viewport coords for a direct child.
+    let parent_rect = engine
+        .layout()
+        .frame_content_rect(doc.owner_node.unwrap())
+        .unwrap();
+    let x = parent_rect.x + rect.x + rect.width / 2.0 - doc.scroll.x;
+    let y = parent_rect.y + rect.y + rect.height / 2.0 - doc.scroll.y;
+    (x * engine.zoom(), y * engine.zoom())
+}
+
+fn frame_id_by_name(engine: &PageEngine, name: &str) -> FrameId {
+    engine
+        .frames()
+        .document_order()
+        .into_iter()
+        .find(|id| engine.frame_document(*id).unwrap().name == name)
+        .unwrap()
+}
+
+#[test]
+fn shift_jis_frameset_loads_layouts_composes_and_navigates_child() {
+    let menu = b"<!doctype html><meta charset=\"shift_jis\"><style>body{margin:0;background:#ff0000}</style><a id=\"go\" href=\"top2.htm\" target=\"right\" style=\"display:block;width:100%;height:100px\">".to_vec();
+    let mut menu_html = menu;
+    menu_html.extend_from_slice(&[0x83, 0x81, 0x83, 0x6a, 0x83, 0x85, 0x81, 0x5b]);
+    menu_html.extend_from_slice(b"</a>");
+    let top = b"<!doctype html><meta charset=\"shift_jis\"><style>body{margin:0;background:#0000ff}</style><p id=\"hello\">".to_vec();
+    let mut top_html = top;
+    top_html.extend_from_slice(&[0x96, 0x7b, 0x95, 0xb6]);
+    top_html.extend_from_slice(b"</p>");
+    let index = b"<!doctype html><meta charset=\"shift_jis\"><title>".to_vec();
+    let mut index_html = index;
+    index_html.extend_from_slice(&[0x83, 0x81, 0x83, 0x6a, 0x83, 0x85, 0x81, 0x5b]);
+    index_html.extend_from_slice(
+        b"</title><frameset cols=\"18,82\"><frame src=\"menu.htm\" name=\"left\"><frame src=\"top.htm\" name=\"right\"></frameset>",
+    );
+
+    let server = TestServer::start(move |request| match request.path() {
+        "/index" => TestResponse::bytes(index_html.clone(), "text/html"),
+        "/menu.htm" => TestResponse::bytes(menu_html.clone(), "text/html"),
+        "/top.htm" => TestResponse::bytes(top_html.clone(), "text/html"),
+        "/top2.htm" => TestResponse::html(
+            "<!doctype html><style>body{margin:0;background:#00ff00}</style><p id=\"changed\">changed</p>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+
+    let mut engine = make_engine(Config::default());
+    let events = engine.navigate(server.url("/index"), None);
+    let finished = has_event(&events, |event| match event {
+        EngineToUi::LoadFinished { .. } => Some(()),
+        _ => None,
+    });
+    assert!(finished.is_some(), "root load finished");
+    assert_eq!(engine.frame_count(), 2);
+    let left_id = frame_id_by_name(&engine, "left");
+    let right_id = frame_id_by_name(&engine, "right");
+    let left = engine.frame_document(left_id).unwrap();
+    let right = engine.frame_document(right_id).unwrap();
+    assert!(left.is_loaded(), "left loaded: {:?}", left.load);
+    assert!(right.is_loaded(), "right loaded: {:?}", right.load);
+    assert!(left.title.is_empty());
+    assert!(right.dom.get_element_by_id("hello").is_some());
+    let left_rect = engine
+        .layout()
+        .frame_content_rect(left.owner_node.unwrap())
+        .unwrap();
+    let right_rect = engine
+        .layout()
+        .frame_content_rect(right.owner_node.unwrap())
+        .unwrap();
+    assert!(
+        (left_rect.width - 182.14).abs() < 1.0,
+        "left width {}",
+        left_rect.width
+    );
+    assert!(
+        (right_rect.width - 836.86).abs() < 1.0,
+        "right width {}",
+        right_rect.width
+    );
+    assert_eq!(left.viewport, left_rect.size());
+    assert_eq!(right.viewport, right_rect.size());
+    assert_eq!(
+        server.requests_for("/menu.htm")[0].header("referer"),
+        Some(server.url("/index").as_str())
+    );
+    assert_eq_accept_html(server.requests_for("/menu.htm")[0].header("accept"));
+
+    // Composed frame pixels: left red, right blue.
+    let frame = last_frame(&events).unwrap();
+    let left_px = pixel(&frame, (left_rect.x + left_rect.width / 2.0) as u32, 50);
+    assert_eq!(left_px, [255, 0, 0, 255], "left frame background");
+    let right_px = pixel(
+        &frame,
+        (right_rect.x + right_rect.width / 2.0) as u32,
+        (right_rect.height - 20.0) as u32,
+    );
+    assert_eq!(right_px, [0, 0, 255, 255], "right frame background");
+
+    // Click the left link targeting the right frame.
+    let go = left.dom.get_element_by_id("go").unwrap();
+    let (x, y) = child_center(&engine, left_id, go);
+    let history_before = engine.snapshot().history_stack.len();
+    let click = click_at(&mut engine, x, y, MouseButton::Left, Modifiers::NONE);
+    assert!(
+        click
+            .iter()
+            .any(|e| matches!(e, EngineToUi::FrameReady { .. })),
+        "child navigation emits composed frame"
+    );
+    assert_eq_history_unchanged(&engine, history_before);
+    let right = engine.frame_document(right_id).unwrap();
+    assert!(
+        right.url.as_str().ends_with("/top2.htm"),
+        "right url {}",
+        right.url
+    );
+    assert!(right.dom.get_element_by_id("changed").is_some());
+    let left = engine.frame_document(left_id).unwrap();
+    assert!(left.url.as_str().ends_with("/menu.htm"), "left unchanged");
+    let frame = last_frame(&click).unwrap();
+    let left_px = pixel(&frame, (left_rect.x + left_rect.width / 2.0) as u32, 50);
+    assert_eq!(left_px, [255, 0, 0, 255]);
+    let right_px = pixel(
+        &frame,
+        (right_rect.x + right_rect.width / 2.0) as u32,
+        (right_rect.height - 20.0) as u32,
+    );
+    assert_eq!(right_px, [0, 255, 0, 255], "right frame updated");
+
+    let stats = engine.memory_stats();
+    assert_eq!(stats.frame_count, 2);
+    assert!(stats.frame_overhead_bytes > 0);
+}
+
+fn assert_eq_accept_html(accept: Option<&str>) {
+    assert!(
+        accept.is_some_and(|value| value.contains("text/html")),
+        "frame Accept header should be HTML: {accept:?}"
+    );
+}
+
+fn assert_eq_history_unchanged(engine: &PageEngine, len: usize) {
+    assert_eq!(engine.snapshot().history_stack.len(), len);
+}
+
+#[test]
+fn iframe_default_size_srcdoc_about_blank_and_nested_frameset() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}</style>\
+             <iframe id=\"plain\" src=\"/child\"></iframe>\
+             <iframe id=\"sd\" srcdoc=\"<p id='inside'>hello srcdoc</p>\"></iframe>\
+             <iframe id=\"blank\"></iframe>\
+             <iframe id=\"nested\" src=\"/nested\"></iframe>",
+        ),
+        "/child" => TestResponse::html("<!doctype html><title>Child</title><p>child</p>"),
+        "/nested" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}</style>\
+             <frameset rows=\"50%,50%\"><frame src=\"/a\" name=\"top\"><frame src=\"/b\" name=\"bottom\"></frameset>",
+        ),
+        "/a" => TestResponse::html("<!doctype html><p>a</p>"),
+        "/b" => TestResponse::html("<!doctype html><p>b</p>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let events = engine.navigate(server.url("/page"), None);
+    assert!(last_frame(&events).is_some());
+    assert_eq!(engine.frame_count(), 6);
+
+    let doc_for = |id: &str| {
+        let root_node = engine.dom().get_element_by_id(id).unwrap();
+        let frame_id = engine
+            .frames()
+            .root_children_by_node()
+            .get(&root_node)
+            .copied()
+            .unwrap();
+        engine.frame_document(frame_id).unwrap().id
+    };
+    let plain_id = doc_for("plain");
+    let plain = engine.frame_document(plain_id).unwrap();
+    assert!(plain.is_loaded());
+    assert_eq!(plain.kind, browser_engine::FrameKind::Iframe);
+    assert_eq!(plain.viewport, Size::new(300.0, 150.0));
+    assert_eq!(plain.title, "Child");
+    let plain_owner = engine.dom().get_element_by_id("plain").unwrap();
+    let plain_rect = engine.layout().frame_content_rect(plain_owner).unwrap();
+    assert!(
+        (plain_rect.width - 300.0).abs() < 0.5,
+        "iframe content width {}",
+        plain_rect.width
+    );
+    assert!(
+        (plain_rect.height - 150.0).abs() < 0.5,
+        "iframe content height {}",
+        plain_rect.height
+    );
+
+    let sd_id = doc_for("sd");
+    let sd = engine.frame_document(sd_id).unwrap();
+    assert!(sd.is_loaded(), "srcdoc state {:?}", sd.load);
+    assert_eq!(sd.kind, browser_engine::FrameKind::Srcdoc);
+    assert_eq!(sd.url.as_str(), "about:srcdoc");
+    assert_eq!(sd.base_url, server.url("/page"));
+    assert_eq!(
+        sd.origin,
+        browser_engine::FrameOrigin::from_url(&server.url("/page"))
+    );
+    assert!(sd.dom.get_element_by_id("inside").is_some());
+
+    let blank_id = doc_for("blank");
+    let blank = engine.frame_document(blank_id).unwrap();
+    assert!(blank.is_loaded());
+    assert_eq!(blank.kind, browser_engine::FrameKind::AboutBlank);
+    assert_eq!(
+        blank.origin,
+        browser_engine::FrameOrigin::from_url(&server.url("/page"))
+    );
+
+    let nested_id = doc_for("nested");
+    let nested = engine.frame_document(nested_id).unwrap();
+    assert!(nested.is_loaded());
+    assert_eq!(nested.child_order.len(), 2);
+    assert_eq!(engine.frames().depth(nested_id), 1);
+    for child in &nested.child_order {
+        let doc = engine.frame_document(*child).unwrap();
+        assert!(doc.is_loaded(), "nested child {:?}", doc.load);
+        assert_eq!(engine.frames().depth(*child), 2);
+        assert_eq!(doc.parent, Some(nested_id));
+    }
+    let child_names: Vec<String> = nested
+        .child_order
+        .iter()
+        .map(|id| engine.frame_document(*id).unwrap().name.clone())
+        .collect();
+    assert_eq_strings(&child_names, &["top", "bottom"]);
+}
+
+fn assert_eq_strings(actual: &[String], expected: &[&str]) {
+    let actual: Vec<&str> = actual.iter().map(String::as_str).collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn lazy_iframe_fetch_gating_and_scroll_load() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}</style>\
+             <div style=\"height:2000px\">spacer</div>\
+             <iframe loading=\"lazy\" src=\"/lazy\" style=\"width:120px;height:80px\"></iframe>",
+        ),
+        "/lazy" => TestResponse::html("<!doctype html><p>lazy loaded</p>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let events = engine.navigate(server.url("/page"), None);
+    assert!(last_frame(&events).is_some());
+    assert!(
+        server.requests_for("/lazy").is_empty(),
+        "lazy frame must not fetch initially"
+    );
+    let frame_id = engine.frames().root_children()[0];
+    assert_eq!(
+        engine.frame_document(frame_id).unwrap().load,
+        browser_engine::FrameLoadState::LazyDeferred
+    );
+    let scrolled = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1500.0,
+    });
+    assert_eq!(
+        server.requests_for("/lazy").len(),
+        1,
+        "scrolling near lazy frame loads it"
+    );
+    let doc = engine.frame_document(frame_id).unwrap();
+    assert!(doc.is_loaded(), "lazy frame state {:?}", doc.load);
+    assert!(
+        doc.dom
+            .descendants(NodeId::ROOT)
+            .into_iter()
+            .any(|n| doc.dom.text_content(n).contains("lazy loaded"))
+    );
+    let frame = last_frame(&scrolled).unwrap();
+    assert!(frame.is_valid());
+}
+
+#[test]
+fn csp_frame_src_child_src_and_frame_ancestors_xfo() {
+    let server = TestServer::start(|request| match request.path() {
+        "/frame-src-block" => {
+            TestResponse::html("<!doctype html><iframe src=\"/blocked-frame\"></iframe>")
+                .with_header("Content-Security-Policy", "frame-src 'none'")
+        }
+        "/child-src-block" => {
+            TestResponse::html("<!doctype html><iframe src=\"/blocked-child\"></iframe>")
+                .with_header("Content-Security-Policy", "child-src 'none'")
+        }
+        "/default-src-block" => {
+            TestResponse::html("<!doctype html><iframe src=\"/blocked-default\"></iframe>")
+                .with_header("Content-Security-Policy", "default-src 'none'")
+        }
+        "/frame-src-allow" => {
+            TestResponse::html("<!doctype html><iframe src=\"/allowed-frame\"></iframe>")
+                .with_header(
+                    "Content-Security-Policy",
+                    "frame-src 'self'; child-src 'none'; default-src 'none'",
+                )
+        }
+        "/allowed-frame" => TestResponse::html("<!doctype html><p>allowed</p>"),
+        "/embed-deny" => TestResponse::html("<!doctype html><iframe src=\"/xfo-deny\"></iframe>"),
+        "/xfo-deny" => TestResponse::html("<!doctype html><p>denied</p>")
+            .with_header("X-Frame-Options", "DENY"),
+        "/embed-same" => TestResponse::html("<!doctype html><iframe src=\"/xfo-same\"></iframe>"),
+        "/xfo-same" => TestResponse::html("<!doctype html><p>same origin</p>")
+            .with_header("X-Frame-Options", "SAMEORIGIN"),
+        "/embed-ancestors-none" => {
+            TestResponse::html("<!doctype html><iframe src=\"/ancestors-none\"></iframe>")
+        }
+        "/ancestors-none" => TestResponse::html("<!doctype html><p>none</p>")
+            .with_header("Content-Security-Policy", "frame-ancestors 'none'"),
+        "/embed-ancestors-self" => {
+            TestResponse::html("<!doctype html><iframe src=\"/ancestors-self\"></iframe>")
+        }
+        "/ancestors-self" => TestResponse::html("<!doctype html><p>self</p>")
+            .with_header("Content-Security-Policy", "frame-ancestors 'self'"),
+        "/embed-attachment" => {
+            TestResponse::html("<!doctype html><iframe src=\"/attachment\"></iframe>")
+        }
+        "/attachment" => TestResponse::html("<!doctype html><p>attachment</p>")
+            .with_header("Content-Disposition", "attachment; filename=\"x.html\""),
+        "/blocked-frame" | "/blocked-child" | "/blocked-default" => {
+            TestResponse::html("<!doctype html><p>should not load</p>")
+        }
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let failures = |engine: &mut PageEngine, path: &str| {
+        let _ = engine.navigate(server.url(path), None);
+        let id = engine.frames().root_children()[0];
+        engine.frame_document(id).unwrap().failure()
+    };
+    assert_eq!(
+        failures(&mut engine, "/frame-src-block"),
+        Some(browser_engine::FrameFailure::Csp)
+    );
+    assert_eq!(
+        failures(&mut engine, "/child-src-block"),
+        Some(browser_engine::FrameFailure::Csp)
+    );
+    assert_eq!(
+        failures(&mut engine, "/default-src-block"),
+        Some(browser_engine::FrameFailure::Csp)
+    );
+    assert!(server.requests_for("/blocked-frame").is_empty());
+    assert!(server.requests_for("/blocked-child").is_empty());
+    assert!(server.requests_for("/blocked-default").is_empty());
+    let _ = engine.navigate(server.url("/frame-src-allow"), None);
+    let id = engine.frames().root_children()[0];
+    assert!(engine.frame_document(id).unwrap().is_loaded());
+
+    assert_eq!(
+        failures(&mut engine, "/embed-deny"),
+        Some(browser_engine::FrameFailure::XFrameOptions)
+    );
+    assert!(failures(&mut engine, "/embed-same").is_none());
+    assert_eq!(
+        failures(&mut engine, "/embed-ancestors-none"),
+        Some(browser_engine::FrameFailure::Csp)
+    );
+    assert!(failures(&mut engine, "/embed-ancestors-self").is_none());
+    assert_eq!(
+        failures(&mut engine, "/embed-attachment"),
+        Some(browser_engine::FrameFailure::Unsupported)
+    );
+
+    // Cross-origin XFO SAMEORIGIN / frame-ancestors 'self' must fail, including
+    // through a same-origin direct parent when the root ancestor differs.
+    let cross = TestServer::start(|request| match request.path() {
+        "/xfo-same" => TestResponse::html("<!doctype html><p>cross same</p>")
+            .with_header("X-Frame-Options", "SAMEORIGIN"),
+        "/ancestors-self" => TestResponse::html("<!doctype html><p>cross self</p>")
+            .with_header("Content-Security-Policy", "frame-ancestors 'self'"),
+        "/parent" => TestResponse::html("<!doctype html><iframe src=\"/grandchild-xfo\"></iframe>"),
+        "/grandchild-xfo" => TestResponse::html("<!doctype html><p>grandchild</p>")
+            .with_header("X-Frame-Options", "SAMEORIGIN"),
+        _ => TestResponse::not_found(),
+    });
+    let embed_cross = format!(
+        "<!doctype html><iframe src=\"{}\"></iframe>",
+        cross.url("/xfo-same")
+    );
+    let embed_cross_anc = format!(
+        "<!doctype html><iframe src=\"{}\"></iframe>",
+        cross.url("/ancestors-self")
+    );
+    let embed_nested = format!(
+        "<!doctype html><iframe src=\"{}\"></iframe>",
+        cross.url("/parent")
+    );
+    let root_server = TestServer::start(move |request| match request.path() {
+        "/xfo" => TestResponse::html(embed_cross.clone()),
+        "/anc" => TestResponse::html(embed_cross_anc.clone()),
+        "/nested" => TestResponse::html(embed_nested.clone()),
+        _ => TestResponse::not_found(),
+    });
+    let _ = engine.navigate(root_server.url("/xfo"), None);
+    let id = engine.frames().root_children()[0];
+    assert_eq!(
+        engine.frame_document(id).unwrap().failure(),
+        Some(browser_engine::FrameFailure::XFrameOptions)
+    );
+    let _ = engine.navigate(root_server.url("/anc"), None);
+    let id = engine.frames().root_children()[0];
+    assert_eq!(
+        engine.frame_document(id).unwrap().failure(),
+        Some(browser_engine::FrameFailure::Csp)
+    );
+    let _ = engine.navigate(root_server.url("/nested"), None);
+    let parent_id = engine.frames().root_children()[0];
+    let grandchild_id = engine.frame_document(parent_id).unwrap().child_order[0];
+    assert_eq!(
+        engine.frame_document(grandchild_id).unwrap().failure(),
+        Some(browser_engine::FrameFailure::XFrameOptions),
+        "all ancestors must satisfy XFO SAMEORIGIN"
+    );
+}
+
+#[test]
+fn sandbox_blocks_forms_and_top_navigation_until_allowed() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page-blocked" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}</style><iframe sandbox src=\"/sandbox-form\"></iframe>",
+        ),
+        "/page-allowed" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}</style>\
+             <iframe sandbox=\"allow-forms allow-top-navigation-by-user-activation allow-same-origin\" src=\"/sandbox-form\"></iframe>",
+        ),
+        "/page-top" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}</style>\
+             <iframe sandbox=\"allow-top-navigation-by-user-activation\" src=\"/sandbox-top\"></iframe>",
+        ),
+        "/sandbox-top" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\"><a id=\"top\" href=\"/top\" target=\"_top\" style=\"display:block;width:100px;height:30px\">top</a></body>",
+        ),
+        "/sandbox-form" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\">\
+             <form action=\"/submitted\" method=\"get\"><input name=\"q\" value=\"1\">\
+             <button id=\"btn\" type=\"submit\" style=\"display:block;width:100px;height:30px\">go</button></form>\
+             <a id=\"top\" href=\"/top\" target=\"_top\" style=\"display:block;width:100px;height:30px\">top</a></body>",
+        ),
+        "/submitted" => TestResponse::html("<!doctype html><p>submitted</p>"),
+        "/top" => TestResponse::html("<!doctype html><title>Top</title><p>top</p>"),
+        _ => TestResponse::not_found(),
+    });
+
+    let mut blocked = make_engine(Config::default());
+    let _ = blocked.navigate(server.url("/page-blocked"), None);
+    let frame_id = blocked.frames().root_children()[0];
+    assert_eq!(
+        blocked.frame_document(frame_id).unwrap().origin,
+        browser_engine::FrameOrigin::Opaque
+    );
+    let btn = blocked
+        .frame_document(frame_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("btn")
+        .unwrap();
+    let (x, y) = child_center(&blocked, frame_id, btn);
+    let events = click_at(&mut blocked, x, y, MouseButton::Left, Modifiers::NONE);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, EngineToUi::LoadStarted { .. }))
+    );
+    assert!(
+        server.requests_for("/submitted").is_empty(),
+        "sandboxed form must be rejected"
+    );
+    assert_eq!(
+        blocked.frame_document(frame_id).unwrap().url,
+        server.url("/sandbox-form")
+    );
+    let top = blocked
+        .frame_document(frame_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("top")
+        .unwrap();
+    let (x, y) = child_center(&blocked, frame_id, top);
+    let _ = click_at(&mut blocked, x, y, MouseButton::Left, Modifiers::NONE);
+    assert_eq!(
+        blocked.url(),
+        &server.url("/page-blocked"),
+        "sandboxed _top must be blocked"
+    );
+    assert_eq!(
+        blocked.frame_document(frame_id).unwrap().url,
+        server.url("/sandbox-form")
+    );
+
+    let mut allowed = make_engine(Config::default());
+    let _ = allowed.navigate(server.url("/page-allowed"), None);
+    let frame_id = allowed.frames().root_children()[0];
+    assert_eq!(
+        allowed.frame_document(frame_id).unwrap().origin,
+        browser_engine::FrameOrigin::from_url(&server.url("/page-allowed"))
+    );
+    let btn = allowed
+        .frame_document(frame_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("btn")
+        .unwrap();
+    let (x, y) = child_center(&allowed, frame_id, btn);
+    let events = click_at(&mut allowed, x, y, MouseButton::Left, Modifiers::NONE);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, EngineToUi::FrameReady { .. })),
+        "allowed form submits in child"
+    );
+    assert_eq!(server.requests_for("/submitted").len(), 1);
+    assert!(
+        allowed
+            .frame_document(frame_id)
+            .unwrap()
+            .url
+            .as_str()
+            .contains("/submitted?q=1")
+    );
+    assert_eq!(allowed.url(), &server.url("/page-allowed"));
+
+    let mut top_allowed = make_engine(Config::default());
+    let _ = top_allowed.navigate(server.url("/page-top"), None);
+    let frame_id = top_allowed.frames().root_children()[0];
+    let top = top_allowed
+        .frame_document(frame_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("top")
+        .unwrap();
+    let (x, y) = child_center(&top_allowed, frame_id, top);
+    let events = click_at(&mut top_allowed, x, y, MouseButton::Left, Modifiers::NONE);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, EngineToUi::LoadStarted { .. }))
+    );
+    assert_eq!(top_allowed.url(), &server.url("/top"));
+}
+
+#[test]
+fn frame_limits_render_placeholders() {
+    let server = TestServer::start(|request| match request.path() {
+        "/count" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}iframe{display:block;width:100px;height:50px}</style>\
+             <iframe src=\"/c1\"></iframe><iframe src=\"/c2\"></iframe><iframe src=\"/c3\"></iframe>",
+        ),
+        "/c1" | "/c2" | "/c3" => TestResponse::html("<!doctype html><p>child</p>"),
+        "/depth0" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}iframe{display:block;width:200px;height:100px}</style><iframe src=\"/d1\"></iframe>",
+        ),
+        "/d1" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}iframe{width:150px;height:80px}</style><iframe src=\"/d2\"></iframe>",
+        ),
+        "/d2" => TestResponse::html("<!doctype html><iframe src=\"/d3\"></iframe>"),
+        "/d3" => TestResponse::html("<!doctype html><p>too deep</p>"),
+        "/big" => TestResponse::html(format!("<!doctype html><p>{}</p>", "x".repeat(400))),
+        "/nodes" => TestResponse::html(format!(
+            "<!doctype html><body>{}</body>",
+            "<span>x</span>".repeat(30)
+        )),
+        "/boxes" => TestResponse::html(format!(
+            "<!doctype html><body>{}</body>",
+            "<div>x</div>".repeat(12)
+        )),
+        "/items" => TestResponse::html(
+            "<!doctype html><body style=\"background:#eee\">\
+             <div style=\"width:20px;height:20px;background:#f00\">a</div>\
+             <div style=\"width:20px;height:20px;background:#0f0\">b</div></body>",
+        ),
+        "/srcdoc" => TestResponse::html(
+            "<!doctype html><iframe srcdoc=\"<p>1234567890123456789012345678901234567890</p>\"></iframe>",
+        ),
+        "/placeholder" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}</style><iframe src=\"/denied\" style=\"display:block;width:200px;height:100px\"></iframe>",
+        ),
+        "/denied" => {
+            TestResponse::html("<!doctype html><p>no</p>").with_header("X-Frame-Options", "DENY")
+        }
+        "/aggregate" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}iframe{display:block;width:100px;height:50px}</style>\
+             <iframe src=\"/agg1\"></iframe><iframe src=\"/agg2\"></iframe>",
+        ),
+        "/agg1" => TestResponse::html(format!("<!doctype html><p>{}</p>", "a".repeat(50))),
+        "/agg2" => TestResponse::html(format!("<!doctype html><p>{}</p>", "b".repeat(50))),
+        _ => TestResponse::not_found(),
+    });
+    let config = Config::default();
+
+    let mut count_engine = make_engine_with_config(
+        config.clone(),
+        EngineConfig::from_config(config.clone()).with_max_frame_count(2),
+    );
+    let _ = count_engine.navigate(server.url("/count"), None);
+    assert_eq!(count_engine.frame_count(), 3);
+    let ids = count_engine.frames().root_children().to_vec();
+    assert!(count_engine.frame_document(ids[0]).unwrap().is_loaded());
+    assert!(count_engine.frame_document(ids[1]).unwrap().is_loaded());
+    assert_eq!(
+        count_engine.frame_document(ids[2]).unwrap().failure(),
+        Some(browser_engine::FrameFailure::CountCap)
+    );
+    assert!(server.requests_for("/c3").is_empty());
+
+    let mut depth_engine = make_engine_with_config(
+        config.clone(),
+        EngineConfig::from_config(config.clone()).with_max_frame_depth(2),
+    );
+    let _ = depth_engine.navigate(server.url("/depth0"), None);
+    let d1 = depth_engine.frames().root_children()[0];
+    let d2 = depth_engine.frame_document(d1).unwrap().child_order[0];
+    let d3 = depth_engine.frame_document(d2).unwrap().child_order[0];
+    assert!(depth_engine.frame_document(d1).unwrap().is_loaded());
+    assert!(depth_engine.frame_document(d2).unwrap().is_loaded());
+    assert_eq!(
+        depth_engine.frame_document(d3).unwrap().failure(),
+        Some(browser_engine::FrameFailure::DepthCap)
+    );
+    assert!(server.requests_for("/d3").is_empty());
+
+    let mut html_engine = make_engine_with_config(
+        config.clone(),
+        EngineConfig::from_config(config.clone()).with_max_frame_html_bytes(64),
+    );
+    let _ = html_engine.navigate(server.url("/placeholder"), None);
+    let id = html_engine.frames().root_children()[0];
+    assert_eq!(
+        html_engine.frame_document(id).unwrap().failure(),
+        Some(browser_engine::FrameFailure::XFrameOptions)
+    );
+    // Placeholder pixel inside failed frame content area.
+    let events = html_engine.handle_command(UiToEngine::Resize {
+        tab_id: tab(),
+        width: 1024,
+        height: 728,
+        scale_factor: 1.0,
+    });
+    let _ = events;
+    let frame = last_frame(&events);
+    if let Some(frame) = frame {
+        let owner = html_engine.dom().get_element_by_id("no_such_id");
+        assert!(owner.is_none());
+        let doc_owner = html_engine.frame_document(id).unwrap().owner_node.unwrap();
+        let rect = html_engine.layout().frame_content_rect(doc_owner).unwrap();
+        let px = pixel(
+            &frame,
+            (rect.right() - 4.0) as u32,
+            (rect.bottom() - 4.0) as u32,
+        );
+        assert_eq!(px, [240, 240, 240, 255], "placeholder fill");
+    }
+    let _ = html_engine.navigate(server.url("/big"), None);
+    // /big has no iframe; test big child via a wrapper page.
+    let big_page = TestServer::start(|request| match request.path() {
+        "/wrap" => TestResponse::html("<!doctype html><iframe src=\"/big\"></iframe>"),
+        "/big" => TestResponse::html(format!("<!doctype html><p>{}</p>", "x".repeat(400))),
+        _ => TestResponse::not_found(),
+    });
+    let _ = html_engine.navigate(big_page.url("/wrap"), None);
+    let id = html_engine.frames().root_children()[0];
+    assert_eq!(
+        html_engine.frame_document(id).unwrap().failure(),
+        Some(browser_engine::FrameFailure::TooLarge)
+    );
+
+    let mut srcdoc_engine = make_engine_with_config(
+        config.clone(),
+        EngineConfig::from_config(config.clone()).with_max_frame_srcdoc_bytes(16),
+    );
+    let _ = srcdoc_engine.navigate(server.url("/srcdoc"), None);
+    let id = srcdoc_engine.frames().root_children()[0];
+    assert_eq!(
+        srcdoc_engine.frame_document(id).unwrap().failure(),
+        Some(browser_engine::FrameFailure::TooLarge)
+    );
+
+    let mut node_engine = make_engine_with_config(
+        config.clone(),
+        EngineConfig::from_config(config.clone()).with_max_frame_dom_nodes(12),
+    );
+    let wrap_nodes = TestServer::start(|request| match request.path() {
+        "/wrap" => TestResponse::html("<!doctype html><iframe src=\"/nodes\"></iframe>"),
+        "/nodes" => TestResponse::html(format!(
+            "<!doctype html><body>{}</body>",
+            "<span>x</span>".repeat(30)
+        )),
+        _ => TestResponse::not_found(),
+    });
+    let _ = node_engine.navigate(wrap_nodes.url("/wrap"), None);
+    let id = node_engine.frames().root_children()[0];
+    assert_eq!(
+        node_engine.frame_document(id).unwrap().failure(),
+        Some(browser_engine::FrameFailure::NodeCap)
+    );
+
+    let mut box_engine = make_engine_with_config(
+        config.clone(),
+        EngineConfig::from_config(config.clone()).with_max_frame_layout_boxes(6),
+    );
+    let wrap_boxes = TestServer::start(|request| match request.path() {
+        "/wrap" => TestResponse::html("<!doctype html><iframe src=\"/boxes\"></iframe>"),
+        "/boxes" => TestResponse::html(format!(
+            "<!doctype html><body>{}</body>",
+            "<div>x</div>".repeat(12)
+        )),
+        _ => TestResponse::not_found(),
+    });
+    let _ = box_engine.navigate(wrap_boxes.url("/wrap"), None);
+    let id = box_engine.frames().root_children()[0];
+    assert_eq!(
+        box_engine.frame_document(id).unwrap().failure(),
+        Some(browser_engine::FrameFailure::BoxCap)
+    );
+
+    let mut item_engine = make_engine_with_config(
+        config.clone(),
+        EngineConfig::from_config(config.clone()).with_max_frame_display_items(3),
+    );
+    let wrap_items = TestServer::start(|request| match request.path() {
+        "/wrap" => TestResponse::html("<!doctype html><iframe src=\"/items\"></iframe>"),
+        "/items" => TestResponse::html(
+            "<!doctype html><body style=\"background:#eee\">\
+             <div style=\"width:20px;height:20px;background:#f00\">a</div>\
+             <div style=\"width:20px;height:20px;background:#0f0\">b</div></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let _ = item_engine.navigate(wrap_items.url("/wrap"), None);
+    let id = item_engine.frames().root_children()[0];
+    assert_eq!(
+        item_engine.frame_document(id).unwrap().failure(),
+        Some(browser_engine::FrameFailure::TooLarge)
+    );
+
+    let mut agg_engine = make_engine_with_config(
+        config.clone(),
+        EngineConfig::from_config(config.clone())
+            .with_max_frame_html_bytes(200)
+            .with_max_frame_total_html_bytes(80),
+    );
+    let _ = agg_engine.navigate(server.url("/aggregate"), None);
+    let ids = agg_engine.frames().root_children().to_vec();
+    assert!(agg_engine.frame_document(ids[0]).unwrap().is_loaded());
+    assert_eq!(
+        agg_engine.frame_document(ids[1]).unwrap().failure(),
+        Some(browser_engine::FrameFailure::TooLarge)
+    );
+}
+
+#[test]
+fn frame_trim_visibility_suspend_restore_and_memory_stats() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}iframe{display:block;width:300px;height:150px}</style>\
+             <iframe name=\"tall\" src=\"/tall\"></iframe><iframe name=\"short\" src=\"/short\"></iframe>",
+        ),
+        "/tall" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\"><div style=\"height:1000px;background:#00ff00\">tall</div></body>",
+        ),
+        "/short" => TestResponse::html("<!doctype html><p>short</p>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let events = engine.navigate(server.url("/page"), None);
+    assert!(last_frame(&events).is_some());
+    let tall_id = frame_id_by_name(&engine, "tall");
+    let short_id = frame_id_by_name(&engine, "short");
+    let stats = engine.memory_stats();
+    assert_eq!(stats.frame_count, 2);
+    assert!(stats.frame_overhead_bytes > 0);
+    assert!(stats.dom_bytes > engine.dom().estimated_bytes());
+    assert!(stats.layout_bytes > engine.layout().estimated_bytes());
+    assert!(stats.display_list_bytes > engine.display_list().estimated_bytes());
+    assert!(engine.frame_document(tall_id).unwrap().display_list_valid);
+    assert!(
+        !engine
+            .frame_document(short_id)
+            .unwrap()
+            .display_list
+            .is_empty()
+    );
+
+    // Warm trim drops child display lists only.
+    let warm = engine.handle_command(UiToEngine::TrimMemory {
+        tab_id: tab(),
+        level: MemoryTrimLevel::Warm,
+    });
+    assert!(
+        warm.iter()
+            .any(|e| matches!(e, EngineToUi::MemoryReport { .. }))
+    );
+    let doc = engine.frame_document(tall_id).unwrap();
+    assert!(doc.display_list.is_empty());
+    assert!(!doc.display_list_valid);
+    assert!(doc.is_loaded());
+    assert!(!doc.dom.is_empty());
+    assert!(doc.layout.box_count() > 0);
+
+    // Cold trim additionally drops child sheets/style indexes and root list.
+    let cold = engine.handle_command(UiToEngine::TrimMemory {
+        tab_id: tab(),
+        level: MemoryTrimLevel::Cold,
+    });
+    assert!(
+        cold.iter()
+            .any(|e| matches!(e, EngineToUi::MemoryReport { .. }))
+    );
+    let doc = engine.frame_document(tall_id).unwrap();
+    assert!(doc.sheets.is_none());
+    assert!(doc.style_index.is_none());
+    assert!(doc.container_sizes.is_empty());
+    assert!(doc.display_list.is_empty());
+    assert!(!doc.dom.is_empty());
+    assert!(doc.layout.box_count() > 0);
+    assert!(engine.display_list().is_empty());
+
+    // Showing rebuilds child styles/display lists and paints.
+    let _ = engine.handle_command(UiToEngine::SetVisibility {
+        tab_id: tab(),
+        visible: false,
+    });
+    let show = engine.handle_command(UiToEngine::SetVisibility {
+        tab_id: tab(),
+        visible: true,
+    });
+    assert!(last_frame(&show).is_some());
+    let doc = engine.frame_document(tall_id).unwrap();
+    assert!(doc.display_list_valid);
+    assert!(doc.sheets.is_some());
+    assert!(!doc.display_list.is_empty());
+    assert!(last_frame(&show).unwrap().pixels.iter().any(|b| *b != 255));
+
+    // Hide drops child display lists immediately.
+    let _ = engine.handle_command(UiToEngine::SetVisibility {
+        tab_id: tab(),
+        visible: false,
+    });
+    assert!(
+        engine
+            .frame_document(tall_id)
+            .unwrap()
+            .display_list
+            .is_empty()
+    );
+    let _ = engine.handle_command(UiToEngine::SetVisibility {
+        tab_id: tab(),
+        visible: true,
+    });
+
+    // Scroll the tall child, then suspend/restore: frame URL + scroll restore.
+    let (x, y) = {
+        let owner = engine.frame_document(tall_id).unwrap().owner_node.unwrap();
+        let rect = engine.layout().frame_content_rect(owner).unwrap();
+        (rect.x + 100.0, rect.y + 80.0)
+    };
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x,
+        y,
+    });
+    let _ = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 120.0,
+    });
+    assert!((engine.frame_document(tall_id).unwrap().scroll.y - 120.0).abs() < 0.01);
+
+    let suspended = engine.handle_command(UiToEngine::SuspendTab { tab_id: tab() });
+    let snapshot = has_event(&suspended, |event| match event {
+        EngineToUi::TabSuspended { snapshot, .. } => Some(snapshot.clone()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq_strings(
+        &snapshot
+            .frames
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect::<Vec<_>>(),
+        &["tall", "short"],
+    );
+    let tall_entry = snapshot.frames.iter().find(|e| e.name == "tall").unwrap();
+    assert!(tall_entry.url.as_str().ends_with("/tall"));
+    assert!((tall_entry.scroll_y - 120.0).abs() < 0.01);
+    assert!(snapshot.estimated_bytes() < 200 * 1024);
+    assert_eq!(engine.frame_count(), 0);
+
+    let restored = engine.handle_command(UiToEngine::RestoreTab {
+        tab_id: tab(),
+        snapshot,
+    });
+    assert!(last_frame(&restored).is_some());
+    assert_eq!(engine.frame_count(), 2);
+    let tall_id = frame_id_by_name(&engine, "tall");
+    let doc = engine.frame_document(tall_id).unwrap();
+    assert!(doc.is_loaded(), "restored tall frame {:?}", doc.load);
+    assert!(doc.url.as_str().ends_with("/tall"));
+    assert!(
+        (doc.scroll.y - 120.0).abs() < 0.01,
+        "restored scroll {}",
+        doc.scroll.y
+    );
+    assert_eq!(engine.memory_stats().frame_count, 2);
+}
+
+#[test]
+fn frame_interaction_hit_hover_wheel_find_selection_copy() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}iframe{display:block;width:300px;height:150px}</style>\
+             <iframe name=\"child\" src=\"/child\"></iframe>\
+             <p id=\"roottext\">shared root</p><div style=\"height:1500px\">tail</div>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}</style>\
+             <a id=\"link\" href=\"/next\" style=\"display:block;width:120px;height:30px\">link text</a>\
+             <p id=\"ctext\">shared childneedle</p>\
+             <div style=\"height:1000px\"></div>",
+        ),
+        "/next" => TestResponse::html("<!doctype html><p>next</p>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = frame_id_by_name(&engine, "child");
+    let child_owner = engine.frame_document(child_id).unwrap().owner_node.unwrap();
+    let child_rect = engine.layout().frame_content_rect(child_owner).unwrap();
+
+    // Hit testing maps into child frame coordinates.
+    let hit = engine
+        .hit_target(child_rect.x + 20.0, child_rect.y + 15.0)
+        .unwrap();
+    assert_eq!(hit.frame_id(), child_id);
+    assert_eq!(
+        hit.node_id(),
+        engine
+            .frame_document(child_id)
+            .unwrap()
+            .dom
+            .get_element_by_id("link")
+            .unwrap()
+    );
+
+    // Hover over child link reports URL and pointer cursor.
+    let link = engine
+        .frame_document(child_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("link")
+        .unwrap();
+    let (lx, ly) = child_center(&engine, child_id, link);
+    let moved = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: lx,
+        y: ly,
+    });
+    let hover_url = has_event(&moved, |event| match event {
+        EngineToUi::HoverUrlChanged { url, .. } => Some(url.clone()),
+        _ => None,
+    });
+    assert_eq!(hover_url, Some(Some(server.url("/next"))));
+    let cursor = has_event(&moved, |event| match event {
+        EngineToUi::CursorChanged { cursor, .. } => Some(*cursor),
+        _ => None,
+    });
+    assert_eq!(cursor, Some(browser_common::CursorIcon::Pointer));
+
+    // Hover over child text uses text cursor.
+    let ctext = engine
+        .frame_document(child_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("ctext")
+        .unwrap();
+    let (tx, ty) = child_center(&engine, child_id, ctext);
+    let moved_text = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: tx,
+        y: ty,
+    });
+    let cursor = has_event(&moved_text, |event| match event {
+        EngineToUi::CursorChanged { cursor, .. } => Some(*cursor),
+        _ => None,
+    });
+    assert_eq!(cursor, Some(browser_common::CursorIcon::Text));
+
+    // Wheel chains child first, then remainder to root.
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: child_rect.x + 50.0,
+        y: child_rect.y + 100.0,
+    });
+    let scroll1 = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 200.0,
+    });
+    assert!(last_frame(&scroll1).is_some());
+    assert!((engine.frame_document(child_id).unwrap().scroll.y - 200.0).abs() < 0.1);
+    assert_eq!(engine.scroll().y, 0.0);
+    let scroll2 = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 2000.0,
+    });
+    assert!(last_frame(&scroll2).is_some());
+    let child_scroll = engine.frame_document(child_id).unwrap().scroll.y;
+    assert!(child_scroll > 200.0);
+    assert!(engine.scroll().y > 0.0, "remainder chains to root");
+
+    // Find across root and child frames.
+    let find = engine.handle_command(UiToEngine::FindInPage {
+        tab_id: tab(),
+        query: "shared".to_string(),
+        case_sensitive: false,
+    });
+    assert_eq!(find_results(&find), Some((1, 2)));
+    let next = engine.handle_command(UiToEngine::FindNext { forward: true });
+    assert_eq!(find_results(&next), Some((2, 2)));
+    // Current match is in the child; scrolling into view resets child scroll.
+    assert!(engine.frame_document(child_id).unwrap().scroll.y < 100.0);
+    let wrap = engine.handle_command(UiToEngine::FindNext { forward: true });
+    assert_eq!(find_results(&wrap), Some((1, 2)));
+    let child_find = engine.handle_command(UiToEngine::FindInPage {
+        tab_id: tab(),
+        query: "childneedle".to_string(),
+        case_sensitive: false,
+    });
+    assert_eq!(find_results(&child_find), Some((1, 1)));
+    let clear = engine.handle_command(UiToEngine::ClearFind { tab_id: tab() });
+    assert_eq!(find_results(&clear), Some((0, 0)));
+
+    // Clicking child text focuses the child frame; Ctrl+A/C act on child.
+    let (tx, ty) = child_center(&engine, child_id, ctext);
+    let _ = click_at(&mut engine, tx, ty, MouseButton::Left, Modifiers::NONE);
+    assert_eq!(engine.focused_frame(), child_id);
+    let ctrl = Modifiers::new(false, true, false, false);
+    let select_all = engine.handle_command(UiToEngine::KeyInput {
+        tab_id: tab(),
+        key: KeyEvent::new("a", "a", None, ctrl),
+    });
+    assert!(last_frame(&select_all).is_some());
+    assert!(engine.frame_document(child_id).unwrap().selection.is_some());
+    let copy = engine.handle_command(UiToEngine::KeyInput {
+        tab_id: tab(),
+        key: KeyEvent::new("c", "c", None, ctrl),
+    });
+    let copied = has_event(&copy, |event| match event {
+        EngineToUi::CopyText(text) => Some(text.clone()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(copied.contains("childneedle"), "copied: {copied:?}");
+    assert!(engine.selected_text().is_some());
+
+    // Clicking root clears the child selection and focuses root.
+    let root_text = engine.dom().get_element_by_id("roottext").unwrap();
+    let root_rect = engine.layout().node_rect(root_text).unwrap();
+    let _ = click_at(
+        &mut engine,
+        root_rect.x + 10.0,
+        root_rect.y + 8.0,
+        MouseButton::Left,
+        Modifiers::NONE,
+    );
+    assert_eq!(engine.focused_frame(), FrameId::ROOT);
+    assert!(engine.frame_document(child_id).unwrap().selection.is_none());
+    assert!(engine.selected_text().is_none());
+}
+
+fn find_results(events: &[EngineToUi]) -> Option<(usize, usize)> {
+    has_event(events, |event| match event {
+        EngineToUi::FindResults { current, total, .. } => Some((*current, *total)),
+        _ => None,
+    })
+}
+
+#[test]
+fn target_resolution_self_named_blank_unknown_parent_top() {
+    let server = TestServer::start(|request| match request.path() {
+        "/t" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}iframe{display:block;width:300px;height:120px}</style>\
+             <iframe name=\"main\" src=\"/m\"></iframe><iframe name=\"other\" src=\"/o\"></iframe>",
+        ),
+        "/m" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\">\
+             <a id=\"self\" href=\"/m2\" style=\"display:block;width:120px;height:20px\">self</a>\
+             <a id=\"named\" href=\"/o2\" target=\"other\" style=\"display:block;width:120px;height:20px\">named</a>\
+             <a id=\"blank\" href=\"/b\" target=\"_blank\" style=\"display:block;width:120px;height:20px\">blank</a>\
+             <a id=\"unknown\" href=\"/u\" target=\"missing\" style=\"display:block;width:120px;height:20px\">unknown</a>\
+             </body>",
+        ),
+        "/m2" => TestResponse::html("<!doctype html><p>m2</p>"),
+        "/o" => TestResponse::html("<!doctype html><p>o</p>"),
+        "/o2" => TestResponse::html("<!doctype html><p>o2</p>"),
+        "/b" | "/u" => TestResponse::html("<!doctype html><p>new tab</p>"),
+        "/p" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}</style><iframe name=\"child\" src=\"/c\"></iframe>",
+        ),
+        "/c" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\">\
+             <a id=\"parent\" href=\"/parent-target\" target=\"_parent\" style=\"display:block;width:120px;height:30px\">parent</a>\
+             <a id=\"top\" href=\"/top-target\" target=\"_top\" style=\"display:block;width:120px;height:30px\">top</a></body>",
+        ),
+        "/parent-target" => {
+            TestResponse::html("<!doctype html><title>Parent Target</title><p>parent target</p>")
+        }
+        "/top-target" => {
+            TestResponse::html("<!doctype html><title>Top Target</title><p>top target</p>")
+        }
+        _ => TestResponse::not_found(),
+    });
+
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(server.url("/t"), None);
+    let main_id = frame_id_by_name(&engine, "main");
+    let other_id = frame_id_by_name(&engine, "other");
+    let history_len = engine.snapshot().history_stack.len();
+
+    let click_child = |engine: &mut PageEngine, frame_id: FrameId, id: &str| {
+        let node = engine
+            .frame_document(frame_id)
+            .unwrap()
+            .dom
+            .get_element_by_id(id)
+            .unwrap();
+        let (x, y) = child_center(engine, frame_id, node);
+        click_at(engine, x, y, MouseButton::Left, Modifiers::NONE)
+    };
+
+    let _ = click_child(&mut engine, main_id, "named");
+    assert!(
+        engine
+            .frame_document(other_id)
+            .unwrap()
+            .url
+            .as_str()
+            .ends_with("/o2")
+    );
+    assert!(
+        engine
+            .frame_document(main_id)
+            .unwrap()
+            .url
+            .as_str()
+            .ends_with("/m")
+    );
+    assert_eq!(engine.snapshot().history_stack.len(), history_len);
+
+    let blank = click_child(&mut engine, main_id, "blank");
+    let opened = has_event(&blank, |event| match event {
+        EngineToUi::OpenNewTab { url, background } => Some((url.clone(), *background)),
+        _ => None,
+    });
+    assert_eq!(opened, Some((server.url("/b"), false)));
+    let unknown = click_child(&mut engine, main_id, "unknown");
+    let opened = has_event(&unknown, |event| match event {
+        EngineToUi::OpenNewTab { url, background } => Some((url.clone(), *background)),
+        _ => None,
+    });
+    assert_eq!(opened, Some((server.url("/u"), false)));
+    assert_eq!(engine.snapshot().history_stack.len(), history_len);
+
+    let _ = click_child(&mut engine, main_id, "self");
+    assert!(
+        engine
+            .frame_document(main_id)
+            .unwrap()
+            .url
+            .as_str()
+            .ends_with("/m2")
+    );
+    assert!(
+        engine
+            .frame_document(other_id)
+            .unwrap()
+            .url
+            .as_str()
+            .ends_with("/o2")
+    );
+    assert_eq!(engine.snapshot().history_stack.len(), history_len);
+
+    let mut parent_engine = make_engine(Config::default());
+    let _ = parent_engine.navigate(server.url("/p"), None);
+    let child_id = frame_id_by_name(&parent_engine, "child");
+    let events = click_child(&mut parent_engine, child_id, "parent");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, EngineToUi::LoadStarted { .. }))
+    );
+    assert_eq!(parent_engine.url(), &server.url("/parent-target"));
+    assert_eq!(parent_engine.frame_count(), 0);
+    assert_eq!(parent_engine.snapshot().history_stack.len(), 2);
+
+    let mut top_engine = make_engine(Config::default());
+    let _ = top_engine.navigate(server.url("/p"), None);
+    let child_id = frame_id_by_name(&top_engine, "child");
+    let events = click_child(&mut top_engine, child_id, "top");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, EngineToUi::LoadStarted { .. }))
+    );
+    assert_eq!(top_engine.url(), &server.url("/top-target"));
+    assert_eq!(top_engine.frame_count(), 0);
+}
+
+#[test]
+fn history_back_forward_restores_frame_map_and_scroll() {
+    let server = TestServer::start(|request| match request.path() {
+        "/h1" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}</style><iframe name=\"main\" src=\"/f1\" style=\"width:300px;height:150px\"></iframe>",
+        ),
+        "/f1" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\"><a id=\"go\" href=\"/f2\" style=\"display:block;width:150px;height:30px\">go</a></body>",
+        ),
+        "/f2" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\"><div style=\"height:1000px;background:#00ff00\">f2</div></body>",
+        ),
+        "/other" => TestResponse::html("<!doctype html><title>Other</title><p>other</p>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(server.url("/h1"), None);
+    let main_id = frame_id_by_name(&engine, "main");
+    let go = engine
+        .frame_document(main_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("go")
+        .unwrap();
+    let (x, y) = child_center(&engine, main_id, go);
+    let _ = click_at(&mut engine, x, y, MouseButton::Left, Modifiers::NONE);
+    assert!(
+        engine
+            .frame_document(main_id)
+            .unwrap()
+            .url
+            .as_str()
+            .ends_with("/f2")
+    );
+    assert_eq!(engine.snapshot().history_stack.len(), 1);
+    let entry = engine.snapshot();
+    let frame_entry = entry.frames.iter().find(|e| e.name == "main").unwrap();
+    assert!(frame_entry.url.as_str().ends_with("/f2"));
+
+    // Scroll child, then navigate root elsewhere and go back.
+    let owner = engine.frame_document(main_id).unwrap().owner_node.unwrap();
+    let rect = engine.layout().frame_content_rect(owner).unwrap();
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: rect.x + 50.0,
+        y: rect.y + 50.0,
+    });
+    let _ = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 90.0,
+    });
+    assert!((engine.frame_document(main_id).unwrap().scroll.y - 90.0).abs() < 0.01);
+
+    let _ = engine.navigate(server.url("/other"), None);
+    assert_eq!(engine.frame_count(), 0);
+    assert_eq!(engine.snapshot().history_stack.len(), 2);
+    let back = engine.handle_command(UiToEngine::GoBack { tab_id: tab() });
+    assert!(last_frame(&back).is_some());
+    assert_eq!(engine.url(), &server.url("/h1"));
+    assert_eq!(engine.frame_count(), 1);
+    let main_id = frame_id_by_name(&engine, "main");
+    let doc = engine.frame_document(main_id).unwrap();
+    assert!(doc.is_loaded(), "restored frame {:?}", doc.load);
+    assert!(
+        doc.url.as_str().ends_with("/f2"),
+        "restored frame url {}",
+        doc.url
+    );
+    assert!(
+        (doc.scroll.y - 90.0).abs() < 0.01,
+        "restored frame scroll {}",
+        doc.scroll.y
+    );
+
+    let forward = engine.handle_command(UiToEngine::GoForward { tab_id: tab() });
+    assert!(last_frame(&forward).is_some());
+    assert_eq!(engine.url(), &server.url("/other"));
+    assert_eq!(engine.frame_count(), 0);
+    let back_again = engine.handle_command(UiToEngine::GoBack { tab_id: tab() });
+    assert!(last_frame(&back_again).is_some());
+    let main_id = frame_id_by_name(&engine, "main");
+    assert!(
+        engine
+            .frame_document(main_id)
+            .unwrap()
+            .url
+            .as_str()
+            .ends_with("/f2")
+    );
+}
+
+#[test]
+fn child_hover_style_coalesces_into_tick() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}iframe{display:block;width:300px;height:150px}</style>\
+             <iframe name=\"child\" src=\"/child\"></iframe>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}#link{display:block;width:120px;height:40px;background:#00ff00}#link:hover{background:#ff0000}</style>\
+             <a id=\"link\" href=\"/next\">hover</a>",
+        ),
+        "/next" => TestResponse::html("<!doctype html><p>next</p>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = frame_id_by_name(&engine, "child");
+    let link = engine
+        .frame_document(child_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("link")
+        .unwrap();
+    let (x, y) = child_center(&engine, child_id, link);
+    let moved = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x,
+        y,
+    });
+    assert!(
+        !moved
+            .iter()
+            .any(|e| matches!(e, EngineToUi::FrameReady { .. })),
+        "hover coalesces into tick"
+    );
+    let tick = engine.tick(1_000);
+    let frame = last_frame(&tick).expect("hover tick repaints composed frame");
+    let owner = engine.frame_document(child_id).unwrap().owner_node.unwrap();
+    let rect = engine.layout().frame_content_rect(owner).unwrap();
+    let px = pixel(&frame, (rect.x + 10.0) as u32, (rect.y + 10.0) as u32);
+    assert_eq!(px, [255, 0, 0, 255], "hovered child style painted");
+}
+
+#[test]
+fn lazy_iframe_near_viewport_loads_on_initial_load() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}</style>\
+             <iframe loading=\"lazy\" src=\"/near\" style=\"width:120px;height:80px\"></iframe>",
+        ),
+        "/near" => TestResponse::html("<!doctype html><p>near</p>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(server.url("/page"), None);
+    assert_eq!(server.requests_for("/near").len(), 1);
+    let id = engine.frames().root_children()[0];
+    assert!(engine.frame_document(id).unwrap().is_loaded());
+}
+
+#[test]
+fn resize_and_zoom_propagate_child_viewport() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}iframe{display:block;width:50%;height:100px}</style>\
+             <iframe name=\"child\" src=\"/child\"></iframe>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\"><div style=\"width:100%;height:50px;background:#00ff00\"></div></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = frame_id_by_name(&engine, "child");
+    let initial = engine.frame_document(child_id).unwrap().viewport;
+    assert!(
+        initial.width > 400.0,
+        "initial child viewport {}",
+        initial.width
+    );
+
+    let resized = engine.handle_command(UiToEngine::Resize {
+        tab_id: tab(),
+        width: 600,
+        height: 500,
+        scale_factor: 1.0,
+    });
+    assert!(last_frame(&resized).is_some());
+    let after_resize = engine.frame_document(child_id).unwrap().viewport;
+    assert!(
+        after_resize.width < initial.width,
+        "{} -> {}",
+        initial.width,
+        after_resize.width
+    );
+    let doc = engine.frame_document(child_id).unwrap();
+    assert!(doc.is_loaded());
+    assert!((doc.layout.viewport().width - after_resize.width).abs() < 0.5);
+
+    let zoomed = engine.handle_command(UiToEngine::SetZoom {
+        tab_id: tab(),
+        zoom: 0.5,
+    });
+    assert!(last_frame(&zoomed).is_some());
+    let after_zoom = engine.frame_document(child_id).unwrap().viewport;
+    assert!(
+        after_zoom.width > after_resize.width * 1.5,
+        "zoom child viewport {}",
+        after_zoom.width
+    );
+    let doc = engine.frame_document(child_id).unwrap();
+    assert!(doc.display_list_valid);
+    assert!(!doc.display_list.is_empty());
+}
+
+#[test]
+fn root_dump_and_layout_include_frames() {
+    let server = TestServer::start(|request| match request.path() {
+        "/index" => TestResponse::html(
+            "<!doctype html><title>Frames</title><frameset cols=\"50%,50%\"><frame src=\"/a\" name=\"left\"><frame src=\"/b\" name=\"right\"></frameset>",
+        ),
+        "/a" | "/b" => TestResponse::html("<!doctype html><p>frame</p>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(server.url("/index"), None);
+    let dom = engine.dump_dom();
+    assert!(dom.contains("<frameset"), "{dom}");
+    assert!(dom.contains("<frame"), "{dom}");
+    let layout: serde_json::Value = serde_json::from_str(&engine.dump_layout()).unwrap();
+    let text = layout.to_string();
+    assert!(text.contains("\"frameset\""), "{text}");
+    assert!(text.contains("\"frame\""), "{text}");
+    let png = engine.render_png().unwrap();
+    assert!(!png.is_empty());
+}
+
+#[test]
+fn child_form_input_checkbox_and_submit_work() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}iframe{display:block;width:320px;height:200px}</style>\
+             <iframe name=\"child\" src=\"/form\"></iframe>",
+        ),
+        "/form" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\">\
+             <form action=\"/posted\" method=\"post\">\
+             <input id=\"name\" name=\"name\" style=\"display:block;width:120px;height:24px\">\
+             <input id=\"agree\" type=\"checkbox\" style=\"display:block;width:20px;height:20px\">\
+             <button id=\"send\" type=\"submit\" style=\"display:block;width:80px;height:24px\">send</button>\
+             </form></body>",
+        ),
+        "/posted" => TestResponse::html("<!doctype html><p id=\"posted\">posted</p>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = frame_id_by_name(&engine, "child");
+    let name = engine
+        .frame_document(child_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("name")
+        .unwrap();
+    let (x, y) = child_center(&engine, child_id, name);
+    let _ = click_at(&mut engine, x, y, MouseButton::Left, Modifiers::NONE);
+    assert_eq!(engine.focused_frame(), child_id);
+    let _ = engine.handle_command(UiToEngine::TextInput {
+        tab_id: tab(),
+        text: "alice".to_string(),
+    });
+    assert!(matches!(
+        engine.frame_document(child_id).unwrap().dom.form_state(name),
+        Some(browser_dom::FormControlState::Text { value, .. }) if value == "alice"
+    ));
+
+    let agree = engine
+        .frame_document(child_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("agree")
+        .unwrap();
+    let (ax, ay) = child_center(&engine, child_id, agree);
+    let _ = click_at(&mut engine, ax, ay, MouseButton::Left, Modifiers::NONE);
+    assert!(matches!(
+        engine
+            .frame_document(child_id)
+            .unwrap()
+            .dom
+            .form_state(agree),
+        Some(browser_dom::FormControlState::Checkbox { checked: true })
+    ));
+
+    let send = engine
+        .frame_document(child_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("send")
+        .unwrap();
+    let (sx, sy) = child_center(&engine, child_id, send);
+    let events = click_at(&mut engine, sx, sy, MouseButton::Left, Modifiers::NONE);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, EngineToUi::FrameReady { .. }))
+    );
+    let posted = server.requests_for("/posted");
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0].method, "POST");
+    assert!(posted[0].body_string().contains("name=alice"));
+    let doc = engine.frame_document(child_id).unwrap();
+    assert!(doc.is_loaded());
+    assert!(doc.dom.get_element_by_id("posted").is_some());
+    assert_eq!(engine.url(), &server.url("/page"));
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn dynamic_iframe_dom_mutation_syncs_on_tick() {
+    use browser_storage::JsMode;
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\"><script>\
+             setTimeout(function(){var f=document.createElement('iframe');f.id='dyn';f.src='/dyn';f.style.width='200px';f.style.height='100px';document.body.appendChild(f);},0);\
+             </script></body>",
+        ),
+        "/dyn" => TestResponse::html("<!doctype html><p id=\"dyn-content\">dynamic frame</p>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/page"), None);
+    assert_eq!(engine.frame_count(), 0);
+    let tick = engine.tick(100);
+    assert!(last_frame(&tick).is_some());
+    assert_eq!(engine.frame_count(), 1);
+    assert_eq!(server.requests_for("/dyn").len(), 1);
+    let id = engine.frames().root_children()[0];
+    let doc = engine.frame_document(id).unwrap();
+    assert!(doc.is_loaded());
+    assert!(doc.dom.get_element_by_id("dyn-content").is_some());
+}
+
+#[test]
+fn self_referential_iframe_stops_at_depth_cap() {
+    let server = TestServer::start(|request| match request.path() {
+        "/self" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}iframe{width:150px;height:80px}</style>\
+             <iframe src=\"/self\"></iframe>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let config = Config::default();
+    let mut engine = make_engine_with_config(
+        config.clone(),
+        EngineConfig::from_config(config).with_max_frame_depth(3),
+    );
+    let events = engine.navigate(server.url("/self"), None);
+    assert!(last_frame(&events).is_some());
+    assert_eq!(engine.frame_count(), 4);
+    let order = engine.frames().document_order();
+    for id in &order[..3] {
+        assert!(
+            engine.frame_document(*id).unwrap().is_loaded(),
+            "depth chain loaded"
+        );
+    }
+    assert_eq!(
+        engine.frame_document(order[3]).unwrap().failure(),
+        Some(browser_engine::FrameFailure::DepthCap)
+    );
+}
+
+#[test]
+fn invalid_shift_jis_child_and_oversized_srcdoc_do_not_panic() {
+    let mut bad = b"<!doctype html><meta charset=\"shift_jis\"><p>".to_vec();
+    bad.extend_from_slice(&[0x82, 0xff, 0x00, 0x83]);
+    bad.extend_from_slice(b"</p>");
+    let huge_srcdoc = "x".repeat(1024 * 1024 + 1);
+    let page = format!(
+        "<!doctype html><iframe src=\"/bad\"></iframe><iframe srcdoc=\"{huge_srcdoc}\"></iframe>"
+    );
+    let server = TestServer::start(move |request| match request.path() {
+        "/page" => TestResponse::html(page.clone()),
+        "/bad" => TestResponse::bytes(bad.clone(), "text/html"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let events = engine.navigate(server.url("/page"), None);
+    assert!(last_frame(&events).is_some());
+    assert_eq!(engine.frame_count(), 2);
+    let ids = engine.frames().root_children().to_vec();
+    assert!(engine.frame_document(ids[0]).unwrap().is_loaded());
+    assert_eq!(
+        engine.frame_document(ids[1]).unwrap().failure(),
+        Some(browser_engine::FrameFailure::TooLarge)
+    );
+}
+
+#[test]
+fn child_form_post_and_allow_forms_flag() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}</style>\
+             <iframe name=\"child\" src=\"/form\" style=\"width:320px;height:160px\"></iframe>",
+        ),
+        "/form" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\">\
+             <form action=\"/submit\" method=\"post\"><input id=\"q\" name=\"q\" value=\"hello\">\
+             <button id=\"send\" type=\"submit\" style=\"display:block;width:80px;height:24px\">go</button></form></body>",
+        ),
+        "/submit" => TestResponse::html("<!doctype html><p id=\"done\">done</p>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = frame_id_by_name(&engine, "child");
+    let send = engine
+        .frame_document(child_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("send")
+        .unwrap();
+    let (x, y) = child_center(&engine, child_id, send);
+    let events = click_at(&mut engine, x, y, MouseButton::Left, Modifiers::NONE);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, EngineToUi::FrameReady { .. }))
+    );
+    let posted = server.requests_for("/submit");
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0].method, "POST");
+    assert!(posted[0].body_string().contains("q=hello"));
+    assert!(
+        engine
+            .frame_document(child_id)
+            .unwrap()
+            .dom
+            .get_element_by_id("done")
+            .is_some()
+    );
+}
+
+#[test]
+fn child_body_background_attribute_loads_and_paints() {
+    let png = std::fs::read(support::fixture_path("red.png")).unwrap();
+    let server = TestServer::start(move |request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}</style>\
+             <iframe name=\"child\" src=\"/child\" style=\"display:block;width:200px;height:120px\"></iframe>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><body background=\"/bg.png\" style=\"margin:0;background-repeat:no-repeat;background-size:100% 100%\"><p>bg</p></body>",
+        ),
+        "/bg.png" => TestResponse::bytes(png.clone(), "image/png"),
+        _ => TestResponse::not_found(),
+    });
+    let mut mut_engine = make_engine(Config::default());
+    let events = mut_engine.navigate(server.url("/page"), None);
+    let child_id = frame_id_by_name(&mut_engine, "child");
+    let doc = mut_engine.frame_document(child_id).unwrap();
+    assert!(doc.is_loaded());
+    assert!(doc.url_images.contains_key(server.url("/bg.png").as_str()));
+    let frame = last_frame(&events).unwrap();
+    let owner = doc.owner_node.unwrap();
+    let rect = mut_engine.layout().frame_content_rect(owner).unwrap();
+    let px = pixel(
+        &frame,
+        (rect.right() - 8.0) as u32,
+        (rect.bottom() - 8.0) as u32,
+    );
+    assert_eq!(
+        px,
+        [255, 0, 0, 255],
+        "child body background attribute painted"
+    );
+}
+
+#[test]
+fn child_frame_referrer_policy_subset() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}</style>\
+             <iframe src=\"/default\"></iframe>\
+             <iframe src=\"/none\" referrerpolicy=\"no-referrer\"></iframe>\
+             <iframe src=\"/origin\" referrerpolicy=\"origin\"></iframe>",
+        ),
+        "/default" | "/none" | "/origin" => TestResponse::html("<!doctype html><p>ok</p>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(server.url("/page"), None);
+    let default_req = &server.requests_for("/default")[0];
+    assert_eq!(
+        default_req.header("referer"),
+        Some(server.url("/page").as_str())
+    );
+    let none_req = &server.requests_for("/none")[0];
+    assert!(
+        none_req.header("referer").is_none(),
+        "no-referrer must omit Referer"
+    );
+    let origin_req = &server.requests_for("/origin")[0];
+    let expected_origin = format!("http://{}/", server.url("/").host_str().unwrap());
+    // Include the port when present in the server URL.
+    let url_text = server.url("/page");
+    let authority = url_text
+        .as_str()
+        .strip_prefix("http://")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap();
+    let expected = format!("http://{authority}/");
+    let _ = expected_origin;
+    assert_eq!(origin_req.header("referer"), Some(expected.as_str()));
+}
+
+#[test]
+fn offscreen_child_display_list_trims_after_ten_seconds_and_rebuilds() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}iframe{display:block;width:200px;height:100px}</style>\
+             <div style=\"height:2000px\"></div><iframe name=\"far\" src=\"/child\"></iframe>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\"><div style=\"width:80px;height:40px;background:#00ff00\">far</div></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let config = Config::default();
+    let mut engine = make_engine_with_config(
+        config.clone(),
+        EngineConfig::from_config(config).with_offscreen_frame_trim_ms(0),
+    );
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = frame_id_by_name(&engine, "far");
+    assert!(engine.frame_document(child_id).unwrap().display_list_valid);
+    let tick = engine.tick(1_000);
+    assert!(tick.is_empty() || last_frame(&tick).is_some());
+    assert!(
+        engine
+            .frame_document(child_id)
+            .unwrap()
+            .display_list
+            .is_empty()
+    );
+    assert!(!engine.frame_document(child_id).unwrap().display_list_valid);
+    let scrolled = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1500.0,
+    });
+    assert!(last_frame(&scrolled).is_some());
+    let doc = engine.frame_document(child_id).unwrap();
+    assert!(doc.display_list_valid);
+    assert!(!doc.display_list.is_empty());
+}
+
+#[test]
+fn tab_focus_moves_between_root_and_child_in_document_order() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}iframe{display:block;width:200px;height:80px}</style>\
+             <input id=\"a\"><iframe name=\"child\" src=\"/child\"></iframe><input id=\"c\">",
+        ),
+        "/child" => {
+            TestResponse::html("<!doctype html><body style=\"margin:0\"><input id=\"b\"></body>")
+        }
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = frame_id_by_name(&engine, "child");
+    let a = engine.dom().get_element_by_id("a").unwrap();
+    let c = engine.dom().get_element_by_id("c").unwrap();
+    let b = engine
+        .frame_document(child_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("b")
+        .unwrap();
+    let tab = |engine: &mut PageEngine, shift: bool| {
+        engine.handle_command(UiToEngine::KeyInput {
+            tab_id: tab(),
+            key: KeyEvent::new(
+                "Tab",
+                "Tab",
+                None,
+                Modifiers::new(shift, false, false, false),
+            ),
+        })
+    };
+    let _ = tab(&mut engine, false);
+    assert_eq!(engine.focused_frame(), FrameId::ROOT);
+    assert!(engine.dom().flags(a).unwrap().focused());
+    let _ = tab(&mut engine, false);
+    assert_eq!(engine.focused_frame(), child_id);
+    assert!(
+        engine
+            .frame_document(child_id)
+            .unwrap()
+            .dom
+            .flags(b)
+            .unwrap()
+            .focused()
+    );
+    let _ = tab(&mut engine, false);
+    assert_eq!(engine.focused_frame(), FrameId::ROOT);
+    assert!(engine.dom().flags(c).unwrap().focused());
+    let _ = tab(&mut engine, true);
+    assert_eq!(engine.focused_frame(), child_id);
+    assert!(
+        engine
+            .frame_document(child_id)
+            .unwrap()
+            .dom
+            .flags(b)
+            .unwrap()
+            .focused()
+    );
+    let _ = tab(&mut engine, true);
+    assert_eq!(engine.focused_frame(), FrameId::ROOT);
+    assert!(engine.dom().flags(a).unwrap().focused());
+}
+
+#[test]
+fn pointer_events_none_frame_does_not_route_to_child() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>body{margin:0}</style>\
+             <iframe id=\"f\" src=\"/child\" style=\"display:block;width:200px;height:100px;pointer-events:none\"></iframe>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><body style=\"margin:0\"><a href=\"/next\" style=\"display:block;width:200px;height:100px\">link</a></body>",
+        ),
+        "/next" => TestResponse::html("<!doctype html><p>next</p>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = engine.frames().root_children()[0];
+    let owner = engine.frame_document(child_id).unwrap().owner_node.unwrap();
+    let rect = engine.layout().frame_content_rect(owner).unwrap();
+    let hit = engine.hit_target(rect.x + 50.0, rect.y + 50.0);
+    assert!(hit.is_none_or(|target| target.frame_id() != child_id));
+    let events = click_at(
+        &mut engine,
+        rect.x + 50.0,
+        rect.y + 50.0,
+        MouseButton::Left,
+        Modifiers::NONE,
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, EngineToUi::LoadStarted { .. }))
+    );
+    assert!(
+        engine
+            .frame_document(child_id)
+            .unwrap()
+            .url
+            .as_str()
+            .ends_with("/child")
+    );
+    assert!(server.requests_for("/next").is_empty());
+}

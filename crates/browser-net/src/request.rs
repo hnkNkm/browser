@@ -183,6 +183,16 @@ impl FetchRequest {
         Self::get(url).with_resource_type(ResourceType::Document)
     }
 
+    /// A nested browsing context (`<frame>` / `<iframe>`) document request.
+    ///
+    /// The caller should attach the parent document URL with
+    /// [`Self::with_source_url`] / [`Self::with_referrer`] and leave `cors`
+    /// unset; cookies, blocker rules, cache and the HTML `Accept` header are
+    /// handled through the normal document path.
+    pub fn frame(url: Url) -> Self {
+        Self::get(url).with_resource_type(ResourceType::Frame)
+    }
+
     /// A POST request with a body and content type.
     pub fn post(url: Url, body: Vec<u8>, content_type: &str) -> Self {
         let mut request = Self::new_with_method(url, HttpMethod::Post);
@@ -369,6 +379,12 @@ mod tests {
         assert_eq!(post.method, HttpMethod::Post);
         assert_eq!(post.body.as_deref(), Some(&b"a=1"[..]));
         assert_eq!(post.headers[0].0, "content-type");
+
+        let frame = FetchRequest::frame(url("https://example.com/child"));
+        assert_eq!(frame.method, HttpMethod::Get);
+        assert_eq!(frame.resource_type, ResourceType::Frame);
+        assert!(frame.use_credentials);
+        assert!(frame.cors.is_none());
 
         let req = FetchRequest::document(url("https://example.com/"))
             .with_resource_type(ResourceType::Image)

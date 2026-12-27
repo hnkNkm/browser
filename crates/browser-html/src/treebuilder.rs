@@ -20,6 +20,9 @@ enum InsertionMode {
     InHeadNoscript,
     AfterHead,
     InBody,
+    InFrameset,
+    AfterFrameset,
+    AfterAfterFrameset,
     Text,
     InTable,
     InTableText,
@@ -322,6 +325,7 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
             scripting_enabled: opts.scripting_enabled,
             max_nodes: opts.max_nodes.min(MAX_NODES),
             max_depth: opts.max_depth.min(MAX_DEPTH),
+            frames_enabled: opts.frames_enabled,
         };
         let start_len = if root == NodeId::ROOT { 0 } else { dom.len() };
         Self {
@@ -386,6 +390,9 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
             InsertionMode::InHeadNoscript => self.mode_in_head_noscript(token),
             InsertionMode::AfterHead => self.mode_after_head(token),
             InsertionMode::InBody => self.mode_in_body(token),
+            InsertionMode::InFrameset => self.mode_in_frameset(token),
+            InsertionMode::AfterFrameset => self.mode_after_frameset(token),
+            InsertionMode::AfterAfterFrameset => self.mode_after_after_frameset(token),
             InsertionMode::Text => self.mode_text(token),
             InsertionMode::InTable => self.mode_in_table(token),
             InsertionMode::InTableText => self.mode_in_table_text(token),
@@ -716,7 +723,8 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
 
     fn implied_body(&mut self) -> NodeId {
         if let Some(id) = self.insert_html_element("body", &[]) {
-            self.frameset_ok = false;
+            // An implicitly created body leaves `frameset_ok` true so a later
+            // `<frameset>` can replace it, per the HTML tree construction rules.
             id
         } else {
             self.current_node().unwrap_or(self.root)
@@ -1203,8 +1211,23 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
     }
 
     fn discover_iframe(&mut self, attrs: &[(String, String)]) {
+        // `srcdoc` documents are generated locally; an empty `src` is not
+        // fetched. Otherwise the iframe loads a nested browsing context doc.
+        if attr_get(attrs, "srcdoc").is_some() {
+            return;
+        }
         if let Some(src) = attr_get(attrs, "src") {
-            self.discover(src, ResourceType::Other, None, None);
+            if !src.is_empty() {
+                self.discover(src, ResourceType::Frame, None, None);
+            }
+        }
+    }
+
+    fn discover_frame(&mut self, attrs: &[(String, String)]) {
+        if let Some(src) = attr_get(attrs, "src") {
+            if !src.is_empty() {
+                self.discover(src, ResourceType::Frame, None, None);
+            }
         }
     }
 
@@ -1396,7 +1419,17 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
                     }
                     false
                 }
+                "noframes" if !self.opts.frames_enabled => {
+                    if self.current_is("head") {
+                        self.open.pop();
+                    }
+                    self.mode = InsertionMode::AfterHead;
+                    true
+                }
                 "noframes" | "style" => {
+                    if name == "noframes" {
+                        self.frameset_ok = false;
+                    }
                     let orig = self.mode;
                     let id = self.insert_html_element(name, attrs);
                     self.text_node = id;
@@ -1490,7 +1523,11 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
                     self.in_body_rules(token);
                     false
                 }
-                "basefont" | "bgsound" | "link" | "meta" | "noframes" | "style" => {
+                "basefont" | "bgsound" | "link" | "meta" | "style" => {
+                    self.mode_in_head(token);
+                    false
+                }
+                "noframes" if self.opts.frames_enabled => {
                     self.mode_in_head(token);
                     false
                 }
@@ -1555,10 +1592,17 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
                     false
                 }
                 "frameset" => {
-                    self.insert_html_element("frameset", attrs);
-                    self.frameset_ok = false;
-                    self.mode = InsertionMode::InBody;
+                    if self.opts.frames_enabled {
+                        self.insert_html_element("frameset", attrs);
+                        self.frameset_ok = false;
+                        self.mode = InsertionMode::InFrameset;
+                    }
                     false
+                }
+                "noframes" if !self.opts.frames_enabled => {
+                    self.implied_body();
+                    self.mode = InsertionMode::InBody;
+                    true
                 }
                 "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script"
                 | "style" | "template" | "title" => {
@@ -1725,14 +1769,29 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
                 }
                 false
             }
-            "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script" | "style"
-            | "template" | "title" => {
+            "base" | "basefont" | "bgsound" | "link" | "meta" | "script" | "style" | "template"
+            | "title" => {
                 let tok = Token::StartTag {
                     name: name.to_string(),
                     attrs: attrs.to_vec(),
                     self_closing,
                 };
                 self.mode_in_head(&tok);
+                false
+            }
+            "noframes" => {
+                if self.opts.frames_enabled {
+                    let tok = Token::StartTag {
+                        name: name.to_string(),
+                        attrs: attrs.to_vec(),
+                        self_closing,
+                    };
+                    self.mode_in_head(&tok);
+                } else {
+                    self.reconstruct_formatting();
+                    self.insert_html_element("noframes", attrs);
+                    self.frameset_ok = false;
+                }
                 false
             }
             "body" => {
@@ -1749,7 +1808,25 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
                 }
                 false
             }
-            "frameset" | "head" => false,
+            "frameset" => {
+                if self.opts.frames_enabled
+                    && self.frameset_ok
+                    && self.template_modes.is_empty()
+                    && self.open.len() >= 2
+                    && self.node_tag_is(self.open[1], "body")
+                {
+                    let body = self.open[1];
+                    if let Some(parent) = self.dom.parent(body) {
+                        self.dom.remove_child(parent, body);
+                    }
+                    self.open.truncate(1);
+                    self.insert_html_element("frameset", attrs);
+                    self.mode = InsertionMode::InFrameset;
+                }
+                false
+            }
+            "frame" => false,
+            "head" => false,
             "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog"
             | "dir" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "header"
             | "hgroup" | "main" | "menu" | "nav" | "ol" | "p" | "section" | "summary" | "ul" => {
@@ -2813,8 +2890,12 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
     fn mode_in_template(&mut self, token: &Token) -> bool {
         match token {
             Token::StartTag { name, .. } => match name.as_str() {
-                "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script"
-                | "style" | "template" | "title" => {
+                "base" | "basefont" | "bgsound" | "link" | "meta" | "script" | "style"
+                | "template" | "title" => {
+                    self.mode_in_head(token);
+                    false
+                }
+                "noframes" if self.opts.frames_enabled => {
                     self.mode_in_head(token);
                     false
                 }
@@ -2911,6 +2992,121 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
         }
     }
 
+    fn mode_in_frameset(&mut self, token: &Token) -> bool {
+        match token {
+            Token::Characters(text) => {
+                let (ws, _) = split_leading_ws(text);
+                if !ws.is_empty() {
+                    self.insert_text(ws);
+                }
+                false
+            }
+            Token::Comment(text) => {
+                let target = self.current_node();
+                self.append_comment(target, text);
+                false
+            }
+            Token::Doctype { .. } => false,
+            Token::StartTag { name, attrs, .. } => match name.as_str() {
+                "html" => {
+                    self.in_body_rules(token);
+                    false
+                }
+                "frameset" => {
+                    self.insert_html_element("frameset", attrs);
+                    false
+                }
+                "frame" => {
+                    self.discover_frame(attrs);
+                    self.insert_void_element("frame", attrs);
+                    false
+                }
+                "noframes" | "template" => {
+                    self.mode_in_head(token);
+                    false
+                }
+                _ => false,
+            },
+            Token::EndTag { name } => match name.as_str() {
+                "frameset" => {
+                    if !self.current_is("html") {
+                        self.open.pop();
+                        if !self.fragment && !self.current_is("frameset") {
+                            self.mode = InsertionMode::AfterFrameset;
+                        }
+                    }
+                    false
+                }
+                "template" => {
+                    self.mode_in_head(token);
+                    false
+                }
+                _ => false,
+            },
+        }
+    }
+
+    fn mode_after_frameset(&mut self, token: &Token) -> bool {
+        match token {
+            Token::Characters(text) => {
+                let (ws, _) = split_leading_ws(text);
+                if !ws.is_empty() {
+                    self.insert_text(ws);
+                }
+                false
+            }
+            Token::Comment(text) => {
+                let target = self.current_node();
+                self.append_comment(target, text);
+                false
+            }
+            Token::Doctype { .. } => false,
+            Token::StartTag { name, .. } if name == "html" => {
+                self.in_body_rules(token);
+                false
+            }
+            Token::StartTag { name, .. } if name == "noframes" => {
+                self.mode_in_head(token);
+                false
+            }
+            Token::EndTag { name } if name == "noframes" => {
+                self.mode_in_head(token);
+                false
+            }
+            Token::EndTag { name } if name == "html" => {
+                self.mode = InsertionMode::AfterAfterFrameset;
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn mode_after_after_frameset(&mut self, token: &Token) -> bool {
+        match token {
+            Token::Comment(text) => {
+                self.append_comment(Some(self.root), text);
+                false
+            }
+            Token::Doctype { .. } => false,
+            Token::Characters(text) if text.chars().all(|c| c.is_ascii_whitespace()) => {
+                self.mode_in_body(token)
+            }
+            Token::StartTag { name, .. } if name == "html" => {
+                self.in_body_rules(token);
+                false
+            }
+            Token::StartTag { name, .. } if name == "noframes" => {
+                self.mode_in_head(token);
+                false
+            }
+            Token::EndTag { name } if name == "noframes" => {
+                self.mode_in_head(token);
+                false
+            }
+            _ => false,
+        }
+    }
+
     fn reset_insertion_mode(&mut self) {
         for &node in self.open.iter().rev() {
             let Some(tag) = self.dom.tag_name(node) else {
@@ -2959,7 +3155,7 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
                     return;
                 }
                 "frameset" => {
-                    self.mode = InsertionMode::AfterBody;
+                    self.mode = InsertionMode::InFrameset;
                     return;
                 }
                 "html" => {
@@ -3060,7 +3256,13 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
                 self.original_mode = InsertionMode::InBody;
                 self.mode = InsertionMode::Text;
             }
-            "style" | "xmp" | "iframe" | "noembed" | "noframes" => {
+            "style" | "xmp" | "iframe" | "noembed" => {
+                self.tok.set_raw_text(context, RawKind::RawText);
+                self.text_node = None;
+                self.original_mode = InsertionMode::InBody;
+                self.mode = InsertionMode::Text;
+            }
+            "noframes" if self.opts.frames_enabled => {
                 self.tok.set_raw_text(context, RawKind::RawText);
                 self.text_node = None;
                 self.original_mode = InsertionMode::InBody;

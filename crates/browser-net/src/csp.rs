@@ -2,7 +2,7 @@
 //!
 //! Only the first policy in a header value is parsed. Supported directives:
 //! `default-src`, `script-src`, `style-src`, `img-src`, `connect-src`,
-//! `font-src` and `frame-ancestors`.
+//! `font-src`, `frame-src`, `child-src` and `frame-ancestors`.
 
 use browser_common::url::origin_of;
 use browser_common::{ResourceType, Url};
@@ -60,6 +60,10 @@ pub struct CspPolicy {
     pub connect_src: Option<Vec<CspSource>>,
     /// `font-src`.
     pub font_src: Option<Vec<CspSource>>,
+    /// `frame-src` (nested browsing context documents).
+    pub frame_src: Option<Vec<CspSource>>,
+    /// `child-src` (fallback for `frame-src` and workers).
+    pub child_src: Option<Vec<CspSource>>,
     /// `frame-ancestors`.
     pub frame_ancestors: Option<Vec<CspSource>>,
 }
@@ -88,6 +92,8 @@ impl CspPolicy {
                 "img-src" => &mut policy.img_src,
                 "connect-src" => &mut policy.connect_src,
                 "font-src" => &mut policy.font_src,
+                "frame-src" => &mut policy.frame_src,
+                "child-src" => &mut policy.child_src,
                 "frame-ancestors" => &mut policy.frame_ancestors,
                 _ => continue,
             };
@@ -109,6 +115,10 @@ impl CspPolicy {
             ResourceType::Image => self.img_src.as_ref_or(self.default_src.as_ref()),
             ResourceType::Font => self.font_src.as_ref_or(self.default_src.as_ref()),
             ResourceType::Xhr => self.connect_src.as_ref_or(self.default_src.as_ref()),
+            // frame-src -> child-src -> default-src.
+            ResourceType::Frame => self
+                .frame_src
+                .as_ref_or(self.child_src.as_ref_or(self.default_src.as_ref())),
             ResourceType::Document | ResourceType::Other => self.default_src.as_ref(),
         };
         let Some(sources) = sources else {
@@ -547,6 +557,45 @@ mod tests {
             &url("http://example.com:8443/x"),
             &page
         ));
+    }
+
+    #[test]
+    fn frame_src_child_src_fallback_order() {
+        let page = url(PAGE);
+
+        // frame-src takes precedence over child-src and default-src.
+        let policy = CspPolicy::parse_header(
+            "default-src 'self'; child-src https://child.example; frame-src https://frames.example",
+        )
+        .unwrap();
+        assert!(policy.frame_src.is_some());
+        assert!(policy.child_src.is_some());
+        assert!(policy.allows(ResourceType::Frame, &url("https://frames.example/a"), &page));
+        assert!(!policy.allows(ResourceType::Frame, &url("https://child.example/a"), &page));
+        assert!(!policy.allows(ResourceType::Frame, &url("https://example.com/a"), &page));
+        // Non-frame types are unaffected by frame-src/child-src.
+        assert!(policy.allows(ResourceType::Document, &url("https://example.com/a"), &page));
+
+        // child-src is used when frame-src is absent.
+        let policy =
+            CspPolicy::parse_header("default-src 'self'; child-src https://child.example").unwrap();
+        assert!(policy.frame_src.is_none());
+        assert!(policy.allows(ResourceType::Frame, &url("https://child.example/a"), &page));
+        assert!(!policy.allows(ResourceType::Frame, &url("https://example.com/a"), &page));
+
+        // default-src is the final fallback.
+        let policy = CspPolicy::parse_header("default-src 'self'").unwrap();
+        assert!(policy.allows(ResourceType::Frame, &url("https://example.com/a"), &page));
+        assert!(!policy.allows(ResourceType::Frame, &url("https://other.com/a"), &page));
+
+        // An empty frame-src denies all frames without falling back.
+        let policy = CspPolicy::parse_header("default-src *; frame-src").unwrap();
+        assert!(!policy.allows(ResourceType::Frame, &url("https://example.com/a"), &page));
+        assert!(policy.allows(ResourceType::Image, &url("https://example.com/a"), &page));
+
+        // No frame directive at all allows frames.
+        let policy = CspPolicy::parse_header("script-src 'self'").unwrap();
+        assert!(policy.allows(ResourceType::Frame, &url("https://any.example/a"), &page));
     }
 
     #[test]

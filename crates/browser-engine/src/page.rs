@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use browser_common::{
-    Color, CursorIcon, ImageId, MemoryUsage, NodeId, Point, RenderedFrame, SecurityState, Size,
-    TabId, TabMemoryStats, Url,
+    Color, CursorIcon, FrameId, ImageId, MemoryUsage, NodeId, Point, RenderedFrame, SecurityState,
+    Size, TabId, TabMemoryStats, Url,
 };
 use browser_css::{ComputedStyle, FontFace, MediaContext, Origin, StyleSheet, StyleTree};
 use browser_dom::{DomTree, NodeFlags};
@@ -29,6 +29,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::config::EngineConfig;
 use crate::forms;
+use crate::frames::{FrameBudget, FrameDocument, FrameLimits, FrameTree, HitTarget};
 use crate::js_host::{ImportMap, NavRequest, ScrollRequest};
 use crate::util::{about_blank_url, unix_now_ms};
 
@@ -494,6 +495,8 @@ pub struct PageEngine {
     pub(crate) zoom: f32,
     pub(crate) scroll: Point,
     pub(crate) visible: bool,
+    /// Child frame documents owned by this tab.
+    pub(crate) frames: FrameTree,
     pub(crate) last_frame: Option<RenderedFrame>,
     /// Whether non-scroll paints retain a duplicate frame in `last_frame`.
     /// The GUI tab worker disables this because the UI owns the live frame.
@@ -521,6 +524,16 @@ pub struct PageEngine {
     pub(crate) hover_url: Option<Url>,
     pub(crate) cursor: CursorIcon,
     pub(crate) focused: Option<NodeId>,
+    pub(crate) focused_frame: FrameId,
+    /// Frame whose hover chain is currently active (root or child).
+    pub(crate) hover_frame: FrameId,
+    /// Frame that owns the current page selection drag.
+    pub(crate) selection_frame: FrameId,
+    /// Last pointer hit target (used for wheel scroll chaining; `Scroll` has
+    /// no coordinates).
+    pub(crate) pointer_target: Option<HitTarget>,
+    /// Pointer-down target (used to route pointer-up clicks).
+    pub(crate) pressed_target: Option<HitTarget>,
     pub(crate) pressed: Option<NodeId>,
     pub(crate) swallow_pointer_up: bool,
     /// Current page text selection (mouse drag or JS Selection API).
@@ -529,11 +542,16 @@ pub struct PageEngine {
     pub(crate) selection_drag: bool,
     /// File input awaiting a picker result from the UI.
     pub(crate) pending_file_input: Option<NodeId>,
+    pub(crate) pending_file_input_frame: FrameId,
+    /// Transient user activation (click/key) for sandbox top navigation.
+    pub(crate) user_activated: bool,
 
     // Find in page
     pub(crate) find_query: String,
     pub(crate) find_case_sensitive: bool,
     pub(crate) find_matches: Vec<FindMatch>,
+    /// Frame owning each aggregate find match (parallel to `find_matches`).
+    pub(crate) find_match_frames: Vec<FrameId>,
     pub(crate) find_current: Option<usize>,
 
     // JavaScript
@@ -608,6 +626,7 @@ impl PageEngine {
             rasterizer.text_engine_mut(),
             &browser_layout::NoImages,
         );
+        let frame_budget = FrameBudget::from_limits(&FrameLimits::from_config(&cfg));
         let mut engine = Self {
             tab_id,
             cfg,
@@ -656,6 +675,7 @@ impl PageEngine {
             last_frame: None,
             retain_last_frame: true,
             pending_hover_generation: None,
+            frames: FrameTree::new(frame_budget),
             loading: false,
             cancellation: None,
             cancel_handle: None,
@@ -667,14 +687,22 @@ impl PageEngine {
             hover_url: None,
             cursor: CursorIcon::Default,
             focused: None,
+            focused_frame: FrameId::ROOT,
+            hover_frame: FrameId::ROOT,
+            selection_frame: FrameId::ROOT,
+            pointer_target: None,
+            pressed_target: None,
             pressed: None,
             swallow_pointer_up: false,
             selection: None,
             selection_drag: false,
             pending_file_input: None,
+            pending_file_input_frame: FrameId::ROOT,
+            user_activated: false,
             find_query: String::new(),
             find_case_sensitive: false,
             find_matches: Vec::new(),
+            find_match_frames: Vec::new(),
             find_current: None,
             js: None,
             js_enabled: false,
@@ -758,6 +786,36 @@ impl PageEngine {
     /// Current layout tree.
     pub fn layout(&self) -> &LayoutTree {
         &self.layout
+    }
+
+    /// Child frame tree for this tab.
+    pub fn frames(&self) -> &FrameTree {
+        &self.frames
+    }
+
+    /// Aggregate child frame budget for this tab.
+    pub fn frame_budget(&self) -> &FrameBudget {
+        self.frames.budget()
+    }
+
+    /// Number of child frame documents currently held.
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Look up a child frame document by id.
+    pub fn frame_document(&self, id: FrameId) -> Option<&FrameDocument> {
+        self.frames.get(id)
+    }
+
+    /// Active frame for keyboard/selection routing (`FrameId::ROOT` = root).
+    pub fn focused_frame(&self) -> FrameId {
+        self.focused_frame
+    }
+
+    /// Currently selected text in the active frame, if any.
+    pub fn selected_text(&self) -> Option<String> {
+        self.selection_text_in_frame(self.focused_frame)
     }
 
     /// Current DOM tree.
@@ -926,19 +984,35 @@ impl PageEngine {
 
     /// Per-tab memory breakdown.
     pub fn memory_stats(&self) -> TabMemoryStats {
-        let dom_bytes = self.dom.estimated_bytes();
-        let style_bytes = self.styles.estimated_bytes();
-        let layout_bytes = MemoryUsage::estimated_bytes(&self.layout);
-        let display_list_bytes = self.display_list.estimated_bytes().saturating_add(
+        let mut dom_bytes = self.dom.estimated_bytes();
+        let mut style_bytes = self.styles.estimated_bytes();
+        let mut layout_bytes = MemoryUsage::estimated_bytes(&self.layout);
+        let mut display_list_bytes = self.display_list.estimated_bytes().saturating_add(
             self.overlay_display_list
                 .as_ref()
                 .map_or(0, browser_gfx::DisplayList::estimated_bytes),
         );
         let image_bytes = self.rasterizer.stats().image_cache_bytes;
-        let js_bytes = self
+        let mut js_bytes = self
             .js
             .as_ref()
             .map_or(0, |engine| engine.memory_usage_bytes());
+        let mut frame_count = 0u32;
+        let mut frame_overhead_bytes = 0usize;
+        for doc in self.frames.iter() {
+            frame_count = frame_count.saturating_add(1);
+            dom_bytes = dom_bytes.saturating_add(doc.dom.estimated_bytes());
+            style_bytes = style_bytes.saturating_add(doc.styles.estimated_bytes());
+            layout_bytes = layout_bytes.saturating_add(doc.layout.estimated_bytes());
+            display_list_bytes =
+                display_list_bytes.saturating_add(doc.display_list.estimated_bytes());
+            js_bytes = js_bytes.saturating_add(
+                doc.js
+                    .as_ref()
+                    .map_or(0, |engine| engine.memory_usage_bytes()),
+            );
+            frame_overhead_bytes = frame_overhead_bytes.saturating_add(doc.overhead_bytes());
+        }
         let frame_bytes = self
             .last_frame
             .as_ref()
@@ -981,6 +1055,8 @@ impl PageEngine {
             image_bytes,
             js_bytes,
             other_bytes,
+            frame_count,
+            frame_overhead_bytes,
         }
     }
 
@@ -1347,6 +1423,7 @@ impl PageEngine {
         self.last_built_generation = self.dom.generation();
         self.scroll_tiles.reset();
         self.pending_hover_generation = None;
+        self.sync_frames_after_layout();
     }
 
     fn layout_pass(&mut self) -> LayoutTree {
@@ -1410,12 +1487,31 @@ impl PageEngine {
     pub(crate) fn refresh_find_matches(&mut self) {
         if self.find_query.is_empty() {
             self.find_matches.clear();
+            self.find_match_frames.clear();
             self.find_current = None;
             return;
         }
-        self.find_matches = self
+        let mut matches = self
             .layout
             .find_matches(&self.find_query, self.find_case_sensitive);
+        let mut frames = vec![FrameId::ROOT; matches.len()];
+        for id in self.frames.document_order() {
+            let Some(doc) = self.frames.get(id) else {
+                continue;
+            };
+            if doc.load != crate::frames::FrameLoadState::Loaded {
+                continue;
+            }
+            let child_matches = doc
+                .layout
+                .find_matches(&self.find_query, self.find_case_sensitive);
+            for matched in child_matches {
+                matches.push(matched);
+                frames.push(id);
+            }
+        }
+        self.find_matches = matches;
+        self.find_match_frames = frames;
         if self.find_matches.is_empty() {
             self.find_current = None;
         } else {
@@ -1457,13 +1553,36 @@ impl PageEngine {
     }
 
     pub(crate) fn find_highlight(&self) -> Option<FindHighlight> {
+        self.find_highlight_for_frame(FrameId::ROOT)
+    }
+
+    /// Find highlight for one frame (root or child), translating the global
+    /// current match index into a frame-local index.
+    pub(crate) fn find_highlight_for_frame(&self, frame: FrameId) -> Option<FindHighlight> {
         if self.find_matches.is_empty() {
             return None;
         }
-        Some(FindHighlight {
-            matches: self.find_matches.clone(),
-            current: self.find_current,
-        })
+        let mut matches = Vec::new();
+        let mut current = None;
+        for (index, matched) in self.find_matches.iter().enumerate() {
+            let owner = self
+                .find_match_frames
+                .get(index)
+                .copied()
+                .unwrap_or(FrameId::ROOT);
+            if owner != frame {
+                continue;
+            }
+            if self.find_current == Some(index) {
+                current = Some(matches.len());
+            }
+            matches.push(matched.clone());
+        }
+        if matches.is_empty() {
+            None
+        } else {
+            Some(FindHighlight { matches, current })
+        }
     }
 
     /// `FindResults` event for an active find query, if any.
@@ -1613,6 +1732,7 @@ impl PageEngine {
     }
 
     pub(crate) fn rebuild_display_list(&mut self) {
+        self.ensure_child_display_lists();
         let highlight = self.find_highlight();
         let selection = self.selection_highlight();
         let mut list = self.layout.build_display_list_with_selection(
@@ -1622,8 +1742,10 @@ impl PageEngine {
             selection.as_ref(),
         );
         self.append_select_overlay(&mut list);
-        self.overlay_display_list = build_overlay_display_list(&list);
-        self.display_list = list;
+        let budget = FrameLimits::from_config(&self.cfg).max_total_display_items;
+        let expanded = crate::frames::expand_root_frames(&self.frames, &list, budget);
+        self.overlay_display_list = build_overlay_display_list(&expanded);
+        self.display_list = expanded;
         self.display_list_valid = true;
         self.display_list_generation = self.display_list_generation.wrapping_add(1);
         self.scroll_tiles.reset();
@@ -2281,7 +2403,9 @@ fn build_overlay_display_list(list: &DisplayList) -> Option<DisplayList> {
             | DisplayItem::PushClip { .. }
             | DisplayItem::PopClip
             | DisplayItem::PushOpacity { .. }
-            | DisplayItem::PopOpacity => out.push(item.clone()),
+            | DisplayItem::PopOpacity
+            | DisplayItem::PushViewport { .. }
+            | DisplayItem::PopViewport => out.push(item.clone()),
             _ if overlay_depth > 0 => out.push(item.clone()),
             _ => {}
         }
@@ -2404,7 +2528,7 @@ fn computed_style_equal(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         && (Arc::ptr_eq(&a.grid, &b.grid) || a.grid == b.grid)
 }
 
-fn style_trees_equal(a: &StyleTree, b: &StyleTree) -> bool {
+pub(crate) fn style_trees_equal(a: &StyleTree, b: &StyleTree) -> bool {
     if a.len() != b.len() || a.pseudo_len() != b.pseudo_len() {
         return false;
     }

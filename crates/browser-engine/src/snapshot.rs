@@ -17,6 +17,11 @@ impl PageEngine {
         } else {
             self.history_index.min(self.history.len() - 1)
         };
+        let current_frames = self.frames.history_entries();
+        let mut history_stack = self.history.clone();
+        if let Some(entry) = history_stack.get_mut(history_index) {
+            entry.frames = current_frames.clone();
+        }
         TabSnapshot {
             tab_id: self.tab_id,
             url: self.url.clone(),
@@ -25,8 +30,9 @@ impl PageEngine {
             scroll_x: self.scroll.x,
             scroll_y: self.scroll.y,
             zoom: self.zoom,
-            history_stack: self.history.clone(),
+            history_stack,
             history_index,
+            frames: current_frames,
             form_drafts: forms::collect_form_drafts(&self.dom),
             suspended_at: unix_now_ms(),
         }
@@ -55,12 +61,10 @@ impl PageEngine {
 
         self.history = snapshot.history_stack.clone();
         if self.history.is_empty() {
-            self.history.push(SessionHistoryEntry::new(
-                self.url.clone(),
-                self.title.clone(),
-                0.0,
-                0.0,
-            ));
+            self.history.push(
+                SessionHistoryEntry::new(self.url.clone(), self.title.clone(), 0.0, 0.0)
+                    .with_frames(self.frames.history_entries()),
+            );
         }
         self.history_index = snapshot
             .history_index
@@ -83,6 +87,8 @@ impl PageEngine {
         forms::ensure_form_states(&mut self.dom);
         self.rebuild_styles();
         self.rebuild_layout();
+        self.restore_frame_history(&snapshot.frames);
+        self.sync_current_history_frames();
         self.rebuild_display_list();
         let frame = self.paint_frame();
         self.last_built_generation = self.dom.generation();
@@ -114,6 +120,14 @@ impl PageEngine {
         self.loading_history_state = None;
         self.loading = false;
         self.suspended = true;
+        self.frames.clear();
+        self.focused_frame = browser_common::FrameId::ROOT;
+        self.hover_frame = browser_common::FrameId::ROOT;
+        self.selection_frame = browser_common::FrameId::ROOT;
+        self.pointer_target = None;
+        self.pressed_target = None;
+        self.pending_file_input_frame = browser_common::FrameId::ROOT;
+        self.user_activated = false;
         self.dom = DomTree::new();
         self.external_css.clear();
         self.adopted_stylesheets.clear();
@@ -136,6 +150,7 @@ impl PageEngine {
         self.find_query.clear();
         self.find_case_sensitive = false;
         self.find_matches.clear();
+        self.find_match_frames.clear();
         self.find_current = None;
         self.scroll = Point::ZERO;
 

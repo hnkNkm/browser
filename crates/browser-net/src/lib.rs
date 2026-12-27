@@ -17,6 +17,7 @@ pub mod file_loader;
 mod request;
 mod transport;
 mod util;
+mod xfo;
 
 #[cfg(test)]
 mod tests;
@@ -38,3 +39,4 @@ pub use download::{
 };
 pub use error::NetError;
 pub use request::{CancellationToken, FetchRequest, HttpMethod, ResourceResponse};
+pub use xfo::{XFrameOptions, x_frame_options_allows};

@@ -18,7 +18,8 @@ pub(crate) const TYPE_ALL: u8 =
 /// Map a browser resource type to its filter option bit.
 pub(crate) fn resource_type_bit(resource_type: ResourceType) -> u8 {
     match resource_type {
-        ResourceType::Document => TYPE_DOCUMENT,
+        // Frame documents follow the same `$document` / `$subdocument` rules.
+        ResourceType::Document | ResourceType::Frame => TYPE_DOCUMENT,
         ResourceType::Stylesheet => TYPE_STYLESHEET,
         ResourceType::Script => TYPE_SCRIPT,
         ResourceType::Image => TYPE_IMAGE,

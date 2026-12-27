@@ -3817,6 +3817,15 @@ pub(crate) fn presentational_hints(dom: &DomTree, node: NodeId) -> Vec<Declarati
         }
     }
 
+    if tag == "body" {
+        if let Some(background) = dom.get_attribute(node, "background") {
+            let url = background.trim();
+            if !url.is_empty() {
+                push("background-image", vec![Token::Url(url.to_string())]);
+            }
+        }
+    }
+
     if let Some(align) = dom.get_attribute(node, "align") {
         let lower = align.to_ascii_lowercase();
         if tag == "img" || tag == "object" {

@@ -2,7 +2,9 @@
 //! encoding (history stack + index, non-password form drafts).
 
 use browser_common::url::normalize_user_input;
-use browser_common::{FormDraftEntry, SessionHistoryEntry, TabId, TabSnapshot, Url};
+use browser_common::{
+    FormDraftEntry, FrameHistoryEntry, SessionHistoryEntry, TabId, TabSnapshot, Url,
+};
 use browser_storage::SessionTabRecord;
 
 /// Current Unix epoch time in seconds.
@@ -26,29 +28,34 @@ pub fn about_blank_url() -> Url {
     Url::parse("about:blank").unwrap_or_else(|_| normalize_user_input("", ""))
 }
 
-/// Serialize a history stack and its current index.
+/// Serialize a history stack, its current index, and recorded child frames.
 ///
-/// Stored as `{"stack":[...],"index":n}` so the index survives restart for
-/// suspended tabs (the `session_tabs.history_json` column is free-form text).
-pub fn history_to_json(stack: &[SessionHistoryEntry], index: usize) -> String {
-    let doc = serde_json::json!({ "stack": stack, "index": index });
+/// Stored as `{"stack":[...],"index":n,"frames":[...]}` so the index and
+/// frame history survive restart for suspended tabs (the
+/// `session_tabs.history_json` column is free-form text).
+pub fn history_to_json(
+    stack: &[SessionHistoryEntry],
+    index: usize,
+    frames: &[FrameHistoryEntry],
+) -> String {
+    let doc = serde_json::json!({ "stack": stack, "index": index, "frames": frames });
     serde_json::to_string(&doc).unwrap_or_else(|_| "[]".to_string())
 }
 
 /// Parse a `history_json` column.
 ///
 /// Supports both the object form written by [`history_to_json`] and legacy
-/// plain arrays (`index = last entry`, or `0` when empty). Invalid input yields
-/// an empty stack.
-pub fn history_from_json(raw: &str) -> (Vec<SessionHistoryEntry>, usize) {
+/// plain arrays (`index = last entry`, or `0` when empty). Missing `frames`
+/// yields an empty frame list. Invalid input yields empty values.
+pub fn history_from_json(raw: &str) -> (Vec<SessionHistoryEntry>, usize, Vec<FrameHistoryEntry>) {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, Vec::new());
     };
     match value {
         serde_json::Value::Array(_) => {
             let stack: Vec<SessionHistoryEntry> = serde_json::from_value(value).unwrap_or_default();
             let index = stack.len().saturating_sub(1);
-            (stack, index)
+            (stack, index, Vec::new())
         }
         serde_json::Value::Object(mut map) => {
             let raw_index = map
@@ -60,14 +67,18 @@ pub fn history_from_json(raw: &str) -> (Vec<SessionHistoryEntry>, usize) {
                 .remove("stack")
                 .and_then(|value| serde_json::from_value::<Vec<SessionHistoryEntry>>(value).ok())
                 .unwrap_or_default();
+            let frames = map
+                .remove("frames")
+                .and_then(|value| serde_json::from_value::<Vec<FrameHistoryEntry>>(value).ok())
+                .unwrap_or_default();
             let index = if stack.is_empty() {
                 0
             } else {
                 raw_index.min(stack.len() - 1)
             };
-            (stack, index)
+            (stack, index, frames)
         }
-        _ => (Vec::new(), 0),
+        _ => (Vec::new(), 0, Vec::new()),
     }
 }
 
@@ -103,7 +114,7 @@ pub fn snapshot_from_record(
     } else {
         0.0
     };
-    let (history_stack, history_index) = history_from_json(&row.history_json);
+    let (history_stack, history_index, frames) = history_from_json(&row.history_json);
     let form_drafts = form_drafts_from_json(&row.form_drafts_json);
     TabSnapshot {
         tab_id,
@@ -115,6 +126,7 @@ pub fn snapshot_from_record(
         zoom,
         history_stack,
         history_index,
+        frames,
         form_drafts,
         suspended_at,
     }
@@ -137,7 +149,11 @@ pub fn record_from_snapshot(
         scroll_x: f64::from(snapshot.scroll_x),
         scroll_y: f64::from(snapshot.scroll_y),
         zoom_level: f64::from(snapshot.zoom),
-        history_json: history_to_json(&snapshot.history_stack, snapshot.history_index),
+        history_json: history_to_json(
+            &snapshot.history_stack,
+            snapshot.history_index,
+            &snapshot.frames,
+        ),
         form_drafts_json: form_drafts_to_json(&snapshot.form_drafts),
         updated_at,
     }
@@ -168,6 +184,7 @@ pub fn minimal_snapshot(
         zoom,
         history_stack: stack,
         history_index: 0,
+        frames: Vec::new(),
         form_drafts: Vec::new(),
         suspended_at,
     }
@@ -196,9 +213,23 @@ mod tests {
                     "Article",
                     0.0,
                     640.25,
-                ),
+                )
+                .with_frames(vec![FrameHistoryEntry::new(
+                    "menu",
+                    vec![0],
+                    Url::parse("https://example.com/menu.htm").unwrap(),
+                    0.0,
+                    12.5,
+                )]),
             ],
             history_index: 1,
+            frames: vec![FrameHistoryEntry::new(
+                "left",
+                vec![1, 0],
+                Url::parse("https://example.com/sidebar.htm").unwrap(),
+                2.0,
+                30.0,
+            )],
             form_drafts: vec![
                 FormDraftEntry::new("form[0]/input[0]", Some("q".into()), "rust"),
                 FormDraftEntry::new("form[0]/textarea[1]", None, "line1\nline2"),
@@ -208,39 +239,51 @@ mod tests {
     }
 
     #[test]
-    fn history_json_roundtrip_preserves_index() {
+    fn history_json_roundtrip_preserves_index_and_frames() {
         let snapshot = sample_snapshot();
-        let json = history_to_json(&snapshot.history_stack, 0);
+        let json = history_to_json(&snapshot.history_stack, 0, &snapshot.frames);
         assert!(json.contains("\"index\":0"));
-        let (stack, index) = history_from_json(&json);
+        let (stack, index, frames) = history_from_json(&json);
         assert_eq!(stack, snapshot.history_stack);
         assert_eq!(index, 0);
+        assert_eq!(frames, snapshot.frames);
 
-        let json = history_to_json(&snapshot.history_stack, 99);
-        let (stack, index) = history_from_json(&json);
+        let json = history_to_json(&snapshot.history_stack, 99, &snapshot.frames);
+        let (stack, index, frames) = history_from_json(&json);
         assert_eq!(stack.len(), 2);
         assert_eq!(index, 1, "out-of-range index is clamped");
+        assert_eq!(frames, snapshot.frames);
     }
 
     #[test]
     fn history_from_json_accepts_legacy_array_and_rejects_garbage() {
         let snapshot = sample_snapshot();
         let array_json = serde_json::to_string(&snapshot.history_stack).unwrap();
-        let (stack, index) = history_from_json(&array_json);
+        let (stack, index, frames) = history_from_json(&array_json);
         assert_eq!(stack, snapshot.history_stack);
         assert_eq!(index, 1);
+        assert!(frames.is_empty());
 
-        let (empty, index) = history_from_json("[]");
+        let (empty, index, frames) = history_from_json("[]");
         assert!(empty.is_empty());
         assert_eq!(index, 0);
+        assert!(frames.is_empty());
 
-        let (empty, index) = history_from_json("not json");
+        let (empty, index, frames) = history_from_json("not json");
         assert!(empty.is_empty());
         assert_eq!(index, 0);
+        assert!(frames.is_empty());
 
-        let (empty, index) = history_from_json("{\"stack\": \"bad\", \"index\": 4}");
+        let (empty, index, frames) = history_from_json("{\"stack\": \"bad\", \"index\": 4}");
         assert!(empty.is_empty());
         assert_eq!(index, 0);
+        assert!(frames.is_empty());
+
+        let legacy = serde_json::json!({ "stack": snapshot.history_stack, "index": 1 });
+        let (stack, index, frames) = history_from_json(&legacy.to_string());
+        assert_eq!(stack, snapshot.history_stack);
+        assert_eq!(index, 1);
+        assert!(frames.is_empty(), "missing frames defaults to empty");
     }
 
     #[test]
@@ -276,6 +319,7 @@ mod tests {
         assert_eq!(decoded.zoom, snapshot.zoom);
         assert_eq!(decoded.history_stack, snapshot.history_stack);
         assert_eq!(decoded.history_index, snapshot.history_index);
+        assert_eq!(decoded.frames, snapshot.frames);
         assert_eq!(decoded.form_drafts, snapshot.form_drafts);
         assert_eq!(decoded.suspended_at, 4321);
     }
@@ -302,6 +346,7 @@ mod tests {
         assert_eq!(snapshot.zoom, 1.0);
         assert!(snapshot.history_stack.is_empty());
         assert_eq!(snapshot.history_index, 0);
+        assert!(snapshot.frames.is_empty());
     }
 
     #[test]
@@ -313,6 +358,7 @@ mod tests {
         assert_eq!(snap.zoom, 1.5);
         assert_eq!(snap.history_stack.len(), 1);
         assert_eq!(snap.history_index, 0);
+        assert!(snap.frames.is_empty());
         assert_eq!(snap.suspended_at, 77);
     }
 }

@@ -5,6 +5,59 @@ use crate::memory::MemoryUsage;
 use crate::url::Url;
 use serde::{Deserialize, Serialize};
 
+/// One child frame position recorded in a history entry or tab snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrameHistoryEntry {
+    /// `name` attribute of the owning `<frame>` / `<iframe>`, if any.
+    pub name: String,
+    /// Child-frame index path from the root document (each element is the
+    /// document-order index among the parent's frame owners).
+    pub index_path: Vec<u16>,
+    /// Frame document URL at the time of navigation.
+    pub url: Url,
+    /// Horizontal scroll offset in logical pixels.
+    pub scroll_x: f32,
+    /// Vertical scroll offset in logical pixels.
+    pub scroll_y: f32,
+}
+
+impl FrameHistoryEntry {
+    /// Construct a frame history entry.
+    pub fn new(
+        name: impl Into<String>,
+        index_path: Vec<u16>,
+        url: Url,
+        scroll_x: f32,
+        scroll_y: f32,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            index_path,
+            url,
+            scroll_x,
+            scroll_y,
+        }
+    }
+}
+
+fn frame_entries_bytes(entries: &Vec<FrameHistoryEntry>) -> usize {
+    let mut total = entries
+        .capacity()
+        .saturating_mul(std::mem::size_of::<FrameHistoryEntry>());
+    for entry in entries {
+        total = total
+            .saturating_add(entry.name.capacity())
+            .saturating_add(entry.url.as_str().len())
+            .saturating_add(
+                entry
+                    .index_path
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u16>()),
+            );
+    }
+    total
+}
+
 /// One entry in a tab's session history stack.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionHistoryEntry {
@@ -23,6 +76,9 @@ pub struct SessionHistoryEntry {
     /// restored from older snapshots without document identity.
     #[serde(default)]
     pub document_id: u64,
+    /// Recorded child frame positions for this top-level history entry.
+    #[serde(default)]
+    pub frames: Vec<FrameHistoryEntry>,
 }
 
 fn default_history_state() -> String {
@@ -39,7 +95,14 @@ impl SessionHistoryEntry {
             scroll_y,
             state: default_history_state(),
             document_id: 0,
+            frames: Vec::new(),
         }
+    }
+
+    /// Set the recorded child frame positions.
+    pub fn with_frames(mut self, frames: Vec<FrameHistoryEntry>) -> Self {
+        self.frames = frames;
+        self
     }
 
     /// Set the serialized `history.state` JSON value.
@@ -99,6 +162,9 @@ pub struct TabSnapshot {
     pub zoom: f32,
     pub history_stack: Vec<SessionHistoryEntry>,
     pub history_index: usize,
+    /// Recorded child frame positions for the current top-level entry.
+    #[serde(default)]
+    pub frames: Vec<FrameHistoryEntry>,
     /// Non-password form input drafts, restored after the first layout.
     pub form_drafts: Vec<FormDraftEntry>,
     /// Wall-clock suspension time as **Unix epoch milliseconds (UTC)**.
@@ -127,8 +193,10 @@ impl MemoryUsage for TabSnapshot {
             total = total
                 .saturating_add(entry.url.as_str().len())
                 .saturating_add(entry.title.capacity())
-                .saturating_add(entry.state.capacity());
+                .saturating_add(entry.state.capacity())
+                .saturating_add(frame_entries_bytes(&entry.frames));
         }
+        total = total.saturating_add(frame_entries_bytes(&self.frames));
         total = total.saturating_add(
             self.form_drafts
                 .capacity()
@@ -154,6 +222,13 @@ pub struct TabMemoryStats {
     pub image_bytes: usize,
     pub js_bytes: usize,
     pub other_bytes: usize,
+    /// Number of child frames currently held by the tab.
+    #[serde(default)]
+    pub frame_count: u32,
+    /// Frame metadata overhead (frame structures, URLs, stylesheet caches)
+    /// that is not already counted in the DOM/style/layout/display categories.
+    #[serde(default)]
+    pub frame_overhead_bytes: usize,
 }
 
 impl TabMemoryStats {
@@ -166,6 +241,7 @@ impl TabMemoryStats {
             .saturating_add(self.image_bytes)
             .saturating_add(self.js_bytes)
             .saturating_add(self.other_bytes)
+            .saturating_add(self.frame_overhead_bytes)
     }
 }
 
@@ -202,6 +278,13 @@ mod tests {
             zoom: 1.25,
             history_stack: history,
             history_index: 1,
+            frames: vec![FrameHistoryEntry::new(
+                "left",
+                vec![0],
+                Url::from_str("https://example.com/menu.htm").unwrap(),
+                0.0,
+                12.5,
+            )],
             form_drafts: vec![
                 FormDraftEntry::new("form[0]/input[0]", Some("q".to_string()), "rust browser"),
                 FormDraftEntry::new("form[0]/textarea[1]", None, "line1\nline2"),
@@ -221,7 +304,77 @@ mod tests {
         assert_eq!(decoded.history_stack[1].scroll_y, 640.5);
         assert_eq!(decoded.history_index, 1);
         assert_eq!(decoded.form_drafts.len(), 2);
+        assert_eq!(decoded.frames.len(), 1);
+        assert_eq!(decoded.frames[0].name, "left");
+        assert_eq!(decoded.frames[0].index_path, vec![0]);
+        assert_eq!(
+            decoded.frames[0].url.as_str(),
+            "https://example.com/menu.htm"
+        );
         assert!(decoded.estimated_bytes() > 0);
+    }
+
+    #[test]
+    fn frame_history_entry_roundtrip_and_estimated_bytes() {
+        let frame = FrameHistoryEntry::new(
+            "right",
+            vec![1, 0],
+            Url::parse("https://example.com/top.htm").unwrap(),
+            3.5,
+            42.0,
+        );
+        let json = serde_json::to_string(&frame).unwrap();
+        let decoded: FrameHistoryEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, frame);
+        assert_eq!(decoded.name, "right");
+        assert_eq!(decoded.index_path, vec![1, 0]);
+        assert_eq!(decoded.scroll_x, 3.5);
+        assert_eq!(decoded.scroll_y, 42.0);
+
+        // Frame history data counts toward the snapshot size estimate.
+        let mut base = sample_snapshot();
+        base.frames.clear();
+        for entry in &mut base.history_stack {
+            entry.frames.clear();
+        }
+        let base_bytes = base.estimated_bytes();
+        let with_frames = sample_snapshot();
+        assert!(with_frames.estimated_bytes() > base_bytes);
+
+        let entry_with_frames = SessionHistoryEntry::new(
+            Url::parse("https://example.com/").unwrap(),
+            "Home",
+            0.0,
+            0.0,
+        )
+        .with_frames(vec![frame.clone()]);
+        assert_eq!(entry_with_frames.frames, vec![frame]);
+    }
+
+    #[test]
+    fn legacy_snapshots_default_missing_frame_fields() {
+        let snapshot = sample_snapshot();
+        let mut value = serde_json::to_value(&snapshot).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("frames");
+        if let Some(history) = object
+            .get_mut("history_stack")
+            .and_then(|v| v.as_array_mut())
+        {
+            for entry in history {
+                if let Some(entry) = entry.as_object_mut() {
+                    entry.remove("frames");
+                }
+            }
+        }
+        let decoded: TabSnapshot = serde_json::from_value(value).unwrap();
+        assert!(decoded.frames.is_empty());
+        assert!(
+            decoded
+                .history_stack
+                .iter()
+                .all(|entry| entry.frames.is_empty())
+        );
     }
 
     #[test]
@@ -234,8 +387,21 @@ mod tests {
             image_bytes: 50,
             js_bytes: 6,
             other_bytes: 1,
+            frame_count: 2,
+            frame_overhead_bytes: 7,
         };
-        assert_eq!(stats.total_bytes(), 211);
-        assert_eq!(stats.estimated_bytes(), 211);
+        assert_eq!(stats.frame_count, 2);
+        assert_eq!(stats.frame_overhead_bytes, 7);
+        assert_eq!(stats.total_bytes(), 218);
+        assert_eq!(stats.estimated_bytes(), 218);
+
+        let mut legacy = serde_json::to_value(stats).unwrap();
+        let object = legacy.as_object_mut().unwrap();
+        object.remove("frame_count");
+        object.remove("frame_overhead_bytes");
+        let decoded: TabMemoryStats = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.frame_count, 0);
+        assert_eq!(decoded.frame_overhead_bytes, 0);
+        assert_eq!(decoded.dom_bytes, 100);
     }
 }

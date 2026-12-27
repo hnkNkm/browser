@@ -431,6 +431,7 @@ fn resource_type_options_and_negations() {
     let blocked_types = |path: &str| -> Vec<ResourceType> {
         [
             ResourceType::Document,
+            ResourceType::Frame,
             ResourceType::Stylesheet,
             ResourceType::Script,
             ResourceType::Image,
@@ -453,6 +454,7 @@ fn resource_type_options_and_negations() {
         blocked_types("/notscript"),
         vec![
             ResourceType::Document,
+            ResourceType::Frame,
             ResourceType::Stylesheet,
             ResourceType::Image,
             ResourceType::Font,
@@ -461,8 +463,15 @@ fn resource_type_options_and_negations() {
         ]
     );
     assert_eq!(blocked_types("/xhr"), vec![ResourceType::Xhr]);
-    assert_eq!(blocked_types("/doc"), vec![ResourceType::Document]);
-    assert_eq!(blocked_types("/subdoc"), vec![ResourceType::Document]);
+    // Frame documents share the `$document` / `$subdocument` type bits.
+    assert_eq!(
+        blocked_types("/doc"),
+        vec![ResourceType::Document, ResourceType::Frame]
+    );
+    assert_eq!(
+        blocked_types("/subdoc"),
+        vec![ResourceType::Document, ResourceType::Frame]
+    );
     assert_eq!(blocked_types("/font"), vec![ResourceType::Font]);
     assert_eq!(blocked_types("/media"), vec![ResourceType::Other]);
     assert_eq!(blocked_types("/other"), vec![ResourceType::Other]);
@@ -472,6 +481,12 @@ fn resource_type_options_and_negations() {
         "https://combo.test/x",
         "https://combo.test/",
         ResourceType::Document
+    ));
+    assert!(is_blocked(
+        &engine,
+        "https://combo.test/x",
+        "https://combo.test/",
+        ResourceType::Frame
     ));
     assert!(!is_blocked(
         &engine,

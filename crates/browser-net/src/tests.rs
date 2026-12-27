@@ -640,6 +640,48 @@ fn blocker_blocks_before_any_socket_and_allowlist_works() {
     assert!(matches!(error, NetError::Blocked { .. }));
 }
 
+#[test]
+fn frame_requests_use_html_accept_referer_and_document_blocker_rules() {
+    let server = TestServer::start(handler_sync(|_| {
+        reply(
+            200,
+            &[("Content-Type", "text/html; charset=Shift_JIS")],
+            "<frameset></frameset>",
+        )
+    }));
+    let rules = "/subdoc$subdocument\n/denied$document\n";
+    let engine = BlockerEngine::from_rules_text(rules).unwrap();
+    let client = NetClient::with_blocker(client_config(None), engine, None).unwrap();
+    let parent = server.url("/parent");
+    let response = client
+        .fetch_blocking(
+            FetchRequest::frame(server.url("/child"))
+                .with_source_url(parent.clone())
+                .with_referrer(parent.clone()),
+        )
+        .unwrap();
+    assert_eq!(response.body, b"<frameset></frameset>");
+    assert_eq!(response.content_type.as_deref(), Some("text/html"));
+    assert_eq!(response.charset.as_deref(), Some("Shift_JIS"));
+
+    let recorded = server.recorded();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].header("accept"),
+        Some("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+    );
+    assert_eq!(recorded[0].header("referer"), Some(parent.as_str()));
+
+    // `$subdocument` and `$document` rules both block frame documents before I/O.
+    for path in ["/subdoc", "/denied"] {
+        let error = client
+            .fetch_blocking(FetchRequest::frame(server.url(path)).with_source_url(parent.clone()))
+            .unwrap_err();
+        assert!(matches!(error, NetError::Blocked { .. }), "path {path}");
+    }
+    assert_eq!(server.request_count(), 1);
+}
+
 // ---------------------------------------------------------------------------
 // Cookies
 // ---------------------------------------------------------------------------

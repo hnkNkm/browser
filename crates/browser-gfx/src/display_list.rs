@@ -4,7 +4,7 @@
 //! pixels; the rasterizer applies the scroll offset and device scale factor.
 
 use browser_common::{
-    Affine2D, BorderRadii, Color, EdgeSizes, ImageId, MemoryUsage, Point, Rect, Size,
+    Affine2D, BorderRadii, Color, EdgeSizes, ImageId, MemoryUsage, NodeId, Point, Rect, Size,
 };
 use serde::{Deserialize, Serialize};
 
@@ -254,6 +254,33 @@ pub enum DisplayItem {
     PushFixed,
     /// Restore the transform saved by the matching `PushFixed`.
     PopFixed,
+    /// Establish a nested child viewport local coordinate system.
+    ///
+    /// Subsequent items until the matching [`DisplayItem::PopViewport`] are
+    /// translated by `-scroll` (in unzoomed CSS pixels) relative to the
+    /// enclosing coordinate system. A nested [`DisplayItem::PushFixed`]
+    /// cancels only this viewport's scroll, and a nested
+    /// [`DisplayItem::PushSticky`] computes its offset against `viewport` and
+    /// `scroll`.
+    PushViewport {
+        /// Child viewport size in unzoomed CSS pixels.
+        viewport: Size,
+        /// Child viewport scroll offset in unzoomed CSS pixels.
+        scroll: Point,
+    },
+    /// Restore the coordinate system saved by the matching
+    /// [`DisplayItem::PushViewport`].
+    PopViewport,
+    /// Placeholder for an embedded `<frame>`/`<iframe>` browsing context.
+    ///
+    /// The engine expands this item into the child display list before
+    /// rasterization; the rasterizer treats it as a no-op.
+    DrawFrame {
+        /// DOM node of the frame element in the parent document.
+        node: NodeId,
+        /// Frame content box in parent content coordinates (unzoomed CSS px).
+        content_rect: Rect,
+    },
     /// Fill a (possibly rounded) rectangle.
     FillRect {
         /// Rectangle in current local coordinates.
@@ -530,6 +557,15 @@ mod tests {
             text: "hello".into(),
             style,
         });
+        list.push(DisplayItem::DrawFrame {
+            node: NodeId(7),
+            content_rect: Rect::new(1.0, 2.0, 3.0, 4.0),
+        });
+        list.push(DisplayItem::PushViewport {
+            viewport: Size::new(100.0, 50.0),
+            scroll: Point::new(5.0, 6.0),
+        });
+        list.push(DisplayItem::PopViewport);
         let json = serde_json::to_string(&list).unwrap();
         let back: DisplayList = serde_json::from_str(&json).unwrap();
         assert_eq!(list, back);
