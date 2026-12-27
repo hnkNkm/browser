@@ -1231,6 +1231,21 @@ fn register_native<'js>(
     })?;
     native.set("setChecked", f)?;
 
+    let f = Function::new(ctx.clone(), |form: u32, submitter: i32| -> bool {
+        host_or(false, |h| {
+            h.form_submit(
+                node_id(form),
+                (submitter >= 0).then(|| node_id(submitter as u32)),
+            )
+        })
+    })?;
+    native.set("formSubmit", f)?;
+
+    let f = Function::new(ctx.clone(), |form: u32| -> bool {
+        host_or(false, |h| h.form_reset(node_id(form)))
+    })?;
+    native.set("formReset", f)?;
+
     // Window / Web APIs.
     let f = Function::new(ctx.clone(), || -> String {
         host_or(String::new(), |h| h.current_url())
@@ -1247,10 +1262,25 @@ fn register_native<'js>(
     })?;
     native.set("currentScript", f)?;
 
+    let f = Function::new(ctx.clone(), || -> String {
+        host_or(String::new(), |h| h.selection_text())
+    })?;
+    native.set("selectionText", f)?;
+
+    let f = Function::new(ctx.clone(), || -> bool {
+        host_or(false, |h| h.clear_selection())
+    })?;
+    native.set("clearSelection", f)?;
+
     let f = Function::new(ctx.clone(), |url: String| -> bool {
         host_or(false, |h| h.navigate(&url))
     })?;
     native.set("navigate", f)?;
+
+    let f = Function::new(ctx.clone(), || -> String {
+        host_or("null".to_string(), |h| h.history_state())
+    })?;
+    native.set("historyState", f)?;
 
     let f = Function::new(
         ctx.clone(),

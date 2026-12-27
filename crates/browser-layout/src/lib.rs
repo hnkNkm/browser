@@ -180,6 +180,46 @@ pub struct FindHighlight {
     pub current: Option<usize>,
 }
 
+/// A caret boundary in laid-out page text.
+///
+/// `fragment` indexes [`LayoutTree::text_fragments`] and `offset` is a
+/// Unicode scalar-value offset within that fragment's rendered text (not a
+/// byte offset).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TextPosition {
+    /// Index into [`LayoutTree::text_fragments`].
+    pub fragment: usize,
+    /// Unicode scalar offset within the fragment text, clamped to its length.
+    pub offset: usize,
+}
+
+/// A page text selection between two caret boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TextSelection {
+    /// Fixed end of the selection (where the drag started).
+    pub anchor: TextPosition,
+    /// Moving end of the selection (current drag position).
+    pub focus: TextPosition,
+}
+
+/// Selected character range within one text fragment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectionFragmentRange {
+    /// Index into [`LayoutTree::text_fragments`].
+    pub fragment: usize,
+    /// Start Unicode scalar offset (inclusive).
+    pub start: usize,
+    /// End Unicode scalar offset (exclusive).
+    pub end: usize,
+}
+
+/// Per-fragment selection overlay description consumed by layout painting.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelectionHighlight {
+    /// Selected ranges in fragment order.
+    pub ranges: Vec<SelectionFragmentRange>,
+}
+
 /// Resolved sticky-positioning metadata for one laid-out box.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StickyBox {
@@ -520,7 +560,68 @@ impl LayoutTree {
         styles: &StyleTree,
         highlight: Option<&FindHighlight>,
     ) -> DisplayList {
-        paint::build_display_list(self, dom, styles, highlight)
+        paint::build_display_list(self, dom, styles, highlight, None)
+    }
+
+    /// Build a display list with both find-in-page and text-selection overlays.
+    pub fn build_display_list_with_selection(
+        &self,
+        dom: &DomTree,
+        styles: &StyleTree,
+        highlight: Option<&FindHighlight>,
+        selection: Option<&SelectionHighlight>,
+    ) -> DisplayList {
+        paint::build_display_list(self, dom, styles, highlight, selection)
+    }
+
+    /// Hit test a viewport point against laid-out text and return the nearest
+    /// caret boundary.
+    ///
+    /// `viewport_point` is in logical (post-zoom) pixels relative to the
+    /// viewport; `scroll` is the unzoomed content scroll offset.
+    pub fn text_position_at(&self, viewport_point: Point, scroll: Point) -> Option<TextPosition> {
+        inspect::text_position_at(self, viewport_point, scroll)
+    }
+
+    /// Hit test an unzoomed content-space point against laid-out text.
+    pub fn text_position_at_content(&self, content_point: Point) -> Option<TextPosition> {
+        inspect::text_position_at_content(self, content_point)
+    }
+
+    /// Selected character ranges for `anchor..focus`, in document order.
+    pub fn selection_fragments(
+        &self,
+        anchor: TextPosition,
+        focus: TextPosition,
+    ) -> Vec<SelectionFragmentRange> {
+        inspect::selection_fragments(self, anchor, focus)
+    }
+
+    /// One rectangle per selected fragment segment in unzoomed content CSS px.
+    pub fn selection_rects(&self, anchor: TextPosition, focus: TextPosition) -> Vec<Rect> {
+        inspect::selection_rects(self, anchor, focus)
+    }
+
+    /// Selected rendered text between `anchor` and `focus`.
+    ///
+    /// Line and block boundaries are separated by `\n`.
+    pub fn selection_text(&self, anchor: TextPosition, focus: TextPosition) -> String {
+        inspect::selection_text(self, anchor, focus)
+    }
+
+    /// Build a selection highlight description for painting.
+    pub fn selection_highlight(&self, selection: TextSelection) -> Option<SelectionHighlight> {
+        let ranges = self.selection_fragments(selection.anchor, selection.focus);
+        if ranges.is_empty() {
+            None
+        } else {
+            Some(SelectionHighlight { ranges })
+        }
+    }
+
+    /// Selection covering all visible laid-out text, if any.
+    pub fn select_all_text(&self) -> Option<TextSelection> {
+        inspect::select_all_text(self)
     }
 
     /// Hit test a viewport point against laid-out boxes.

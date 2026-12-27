@@ -471,7 +471,7 @@ fn key_is_space(event: &KeyEvent) -> bool {
 
 fn event_tab_id(event: &EngineToUi) -> Option<TabId> {
     match event {
-        EngineToUi::OpenNewTab { .. } => None,
+        EngineToUi::OpenNewTab { .. } | EngineToUi::CopyText(_) => None,
         EngineToUi::StartDownload { tab_id, .. } | EngineToUi::OpenFileDialog { tab_id } => {
             Some(*tab_id)
         }
@@ -1456,6 +1456,12 @@ impl App {
                 }
                 return;
             }
+            EngineToUi::CopyText(text) => {
+                if let Err(error) = browser_platform::clipboard::set_text(&text) {
+                    warn!(%error, "failed to copy page text to clipboard");
+                }
+                return;
+            }
             _ => {}
         }
 
@@ -1681,7 +1687,8 @@ impl App {
             }
             EngineToUi::OpenNewTab { .. }
             | EngineToUi::StartDownload { .. }
-            | EngineToUi::OpenFileDialog { .. } => {}
+            | EngineToUi::OpenFileDialog { .. }
+            | EngineToUi::CopyText(_) => {}
         }
     }
 

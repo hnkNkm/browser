@@ -107,11 +107,35 @@
             proto = HTML_TAG_PROTOTYPES[lower] || HTMLElement.prototype;
           }
         }
-      } else if (kind === 3 || kind === 8) {
+      } else if (kind === 3) {
         proto = Text.prototype;
+      } else if (kind === 4) {
+        proto = CDATASection.prototype;
+      } else if (kind === 7) {
+        proto = ProcessingInstruction.prototype;
+      } else if (kind === 8) {
+        proto = Comment.prototype;
       }
       node = Object.create(proto);
       defineHidden(node, '__nodeId', key, false);
+      if (kind === 1 && proto === HTMLFormElement.prototype) {
+        const raw = node;
+        node = new Proxy(raw, {
+          get(target, prop, receiver) {
+            if (typeof prop === 'string' && !(prop in target)) {
+              const named = formNamedControl(receiver, prop);
+              if (named) return named;
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+          has(target, prop) {
+            if (typeof prop === 'string' && !(prop in target)) {
+              if (formNamedControl(raw, prop)) return true;
+            }
+            return Reflect.has(target, prop);
+          },
+        });
+      }
       nodeCache.set(key, node);
       if (kind === 1 && customCandidateMap) addCustomCandidate(key);
     }
@@ -1528,6 +1552,16 @@
         metaKey: !!k.metaKey,
       });
     }
+    if (String(type) === 'popstate') {
+      historyStateCache = undefined;
+      const event = new Event('popstate', { bubbles: !!bubbles, cancelable: false });
+      try {
+        event.state = parseNativeHistoryState();
+      } catch (_e) {
+        event.state = null;
+      }
+      return event;
+    }
     return new Event(type, { bubbles: !!bubbles, cancelable: !!cancelable });
   }
 
@@ -2067,7 +2101,7 @@
     const oldValue = init && init.oldValue !== undefined ? init.oldValue : null;
     for (let i = 0; i < mutationObservers.length; i++) {
       const observer = mutationObservers[i];
-      let matched = false;
+      let matchedOpts = null;
       for (let j = 0; j < observer._targets.length; j++) {
         const entry = observer._targets[j];
         const isTarget = entry.target === target;
@@ -2080,10 +2114,13 @@
           if (opts.attributeFilter && opts.attributeFilter.indexOf(String(attributeName || '').toLowerCase()) < 0) continue;
         }
         if (type === 'characterData' && !opts.characterData) continue;
-        matched = true;
+        matchedOpts = opts;
         break;
       }
-      if (!matched) continue;
+      if (!matchedOpts) continue;
+      const includeOldValue = type === 'attributes'
+        ? matchedOpts.attributeOldValue
+        : (type === 'characterData' ? matchedOpts.characterDataOldValue : false);
       observer._queue.push({
         type: type,
         target: target,
@@ -2093,7 +2130,7 @@
         nextSibling: nextSibling,
         attributeName: attributeName,
         attributeNamespace: null,
-        oldValue: oldValue,
+        oldValue: includeOldValue ? oldValue : null,
       });
       queuedAny = true;
     }
@@ -2209,14 +2246,58 @@
   Object.defineProperty(ResizeObserver.prototype, 'constructor', {
     value: ResizeObserver, writable: true, enumerable: false, configurable: true,
   });
-  ResizeObserver.prototype.observe = function (target) {
-    if (!target || typeof target !== 'object' || typeof target.__nodeId !== 'number') {
+  function makeObserverBoxSize(inlineSize, blockSize) {
+    const sizes = [{ inlineSize: inlineSize, blockSize: blockSize }];
+    Object.defineProperty(sizes, 'item', {
+      configurable: true, enumerable: false,
+      value: function (index) {
+        const i = Number(index) | 0;
+        return i >= 0 && i < this.length ? this[i] : null;
+      },
+    });
+    return sizes;
+  }
+
+  function ResizeObserverEntry(target, contentRect, borderW, borderH, contentW, contentH, deviceW, deviceH) {
+    defineHidden(this, '_target', target, true);
+    defineHidden(this, '_contentRect', contentRect, true);
+    defineHidden(this, '_borderBoxSize', makeObserverBoxSize(borderW, borderH), true);
+    defineHidden(this, '_contentBoxSize', makeObserverBoxSize(contentW, contentH), true);
+    defineHidden(this, '_devicePixelContentBoxSize', makeObserverBoxSize(deviceW, deviceH), true);
+  }
+  Object.defineProperties(ResizeObserverEntry.prototype, {
+    target: { configurable: true, enumerable: true, get: function () { return this._target; } },
+    contentRect: { configurable: true, enumerable: true, get: function () { return this._contentRect; } },
+    borderBoxSize: { configurable: true, enumerable: true, get: function () { return this._borderBoxSize; } },
+    contentBoxSize: { configurable: true, enumerable: true, get: function () { return this._contentBoxSize; } },
+    devicePixelContentBoxSize: { configurable: true, enumerable: true, get: function () { return this._devicePixelContentBoxSize; } },
+  });
+  ResizeObserver.prototype.observe = function (target, options) {
+    if (!target || typeof target !== 'object' || typeof target.__nodeId !== 'number' || target.nodeType !== 1) {
       throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
     }
-    for (let i = 0; i < this._targets.length; i++) {
-      if (this._targets[i].target === target) return;
+    let box = 'content-box';
+    if (options !== undefined && options !== null) {
+      if (typeof options !== 'object') {
+        throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 2 is not of type 'ResizeObserverOptions'.");
+      }
+      if (options.box !== undefined) {
+        box = String(options.box);
+        if (box !== 'content-box' && box !== 'border-box' && box !== 'device-pixel-content-box') {
+          throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': The provided value '" + box + "' is not a valid enum value of type ResizeObserverBoxOptions.");
+        }
+      }
     }
-    this._targets.push({ target: target, has: false, width: 0, height: 0 });
+    for (let i = 0; i < this._targets.length; i++) {
+      if (this._targets[i].target === target) {
+        if (this._targets[i].box === box) return;
+        this._targets[i].box = box;
+        this._targets[i].has = false;
+        scheduleObserverCheck();
+        return;
+      }
+    }
+    this._targets.push({ target: target, box: box, has: false, width: 0, height: 0, dpr: 0 });
     scheduleObserverCheck();
   };
   ResizeObserver.prototype.unobserve = function (target) {
@@ -2275,7 +2356,11 @@
     }
     if (out.length === 0) out.push(0);
     out.sort(function (a, b) { return a - b; });
-    return out;
+    const unique = [];
+    for (let i = 0; i < out.length; i++) {
+      if (unique.length === 0 || unique[unique.length - 1] !== out[i]) unique.push(out[i]);
+    }
+    return unique;
   }
 
   function IntersectionObserver(callback, options) {
@@ -2336,12 +2421,44 @@
     return records;
   };
 
+  function rootElementScrollportRect(root) {
+    let borderRect = root.getBoundingClientRect();
+    try {
+      const style = getComputedStyleFn(root);
+      const left = parseFloat(style.borderLeftWidth) || 0;
+      const right = parseFloat(style.borderRightWidth) || 0;
+      const top = parseFloat(style.borderTopWidth) || 0;
+      const bottom = parseFloat(style.borderBottomWidth) || 0;
+      if (left + right < borderRect.width && top + bottom < borderRect.height) {
+        return new DOMRect(
+          borderRect.x + left,
+          borderRect.y + top,
+          Math.max(0, borderRect.width - left - right),
+          Math.max(0, borderRect.height - top - bottom)
+        );
+      }
+    } catch (_e) {
+      // Fall back to the border rect when computed style is unavailable.
+    }
+    return borderRect;
+  }
+
+  function IntersectionObserverEntry(init) {
+    defineHidden(this, 'time', init.time, true);
+    defineHidden(this, 'rootBounds', init.rootBounds, true);
+    defineHidden(this, 'boundingClientRect', init.boundingClientRect, true);
+    defineHidden(this, 'intersectionRect', init.intersectionRect, true);
+    defineHidden(this, 'isIntersecting', init.isIntersecting, true);
+    defineHidden(this, 'intersectionRatio', init.intersectionRatio, true);
+    defineHidden(this, 'target', init.target, true);
+  }
+
   function computeIntersection(observer, target) {
     const margin = observer._rootMargin;
     let rootRect;
     if (observer._root && observer._root.nodeType === 1 &&
         typeof observer._root.getBoundingClientRect === 'function') {
-      rootRect = observer._root.getBoundingClientRect();
+      rootRect = rootElementScrollportRect(observer._root);
     } else {
       rootRect = new DOMRect(0, 0, windowObj.innerWidth || 0, windowObj.innerHeight || 0);
     }
@@ -2382,11 +2499,11 @@
     if (connected && touching) {
       if (targetArea > 0) {
         ratio = Math.max(0, Math.min(1, (iw * ih) / targetArea));
-      } else if (rootArea === 0) {
+      } else {
         ratio = 1;
       }
     }
-    return {
+    return new IntersectionObserverEntry({
       target: target,
       boundingClientRect: targetRect,
       intersectionRect: intersectionRect,
@@ -2394,7 +2511,7 @@
       isIntersecting: touching,
       intersectionRatio: ratio,
       time: performanceObj.now(),
-    };
+    });
   }
 
   function runObserverChecks() {
@@ -2412,19 +2529,31 @@
         const rect = nodeContentRectViewport(entry.target);
         const width = Math.max(0, rect.width);
         const height = Math.max(0, rect.height);
-        if (!entry.has || width !== entry.width || height !== entry.height) {
+        const border = nodeBorderRectViewport(entry.target);
+        const borderW = Math.max(0, border.width);
+        const borderH = Math.max(0, border.height);
+        const dpr = Number(windowObj.devicePixelRatio) || 1;
+        const deviceW = width * dpr;
+        const deviceH = height * dpr;
+        const box = entry.box || 'content-box';
+        let observedW = width;
+        let observedH = height;
+        if (box === 'border-box') {
+          observedW = borderW;
+          observedH = borderH;
+        } else if (box === 'device-pixel-content-box') {
+          observedW = deviceW;
+          observedH = deviceH;
+        }
+        if (!entry.has || observedW !== entry.width || observedH !== entry.height ||
+            (box === 'device-pixel-content-box' && entry.dpr !== dpr)) {
           entry.has = true;
-          entry.width = width;
-          entry.height = height;
-          const border = nodeBorderRectViewport(entry.target);
-          const dpr = Number(windowObj.devicePixelRatio) || 1;
-          observer._pending.push({
-            target: entry.target,
-            contentRect: rect,
-            borderBoxSize: [{ inlineSize: Math.max(0, border.width), blockSize: Math.max(0, border.height) }],
-            contentBoxSize: [{ inlineSize: width, blockSize: height }],
-            devicePixelContentBoxSize: [{ inlineSize: width * dpr, blockSize: height * dpr }],
-          });
+          entry.width = observedW;
+          entry.height = observedH;
+          entry.dpr = dpr;
+          observer._pending.push(new ResizeObserverEntry(
+            entry.target, rect, borderW, borderH, width, height, deviceW, deviceH
+          ));
           queued = true;
         }
       }
@@ -2516,6 +2645,91 @@
     return value;
   }
 
+  function NodeList() {
+    throw new TypeError('Illegal constructor');
+  }
+  NodeList.prototype = Object.create(Array.prototype);
+  Object.defineProperty(NodeList.prototype, 'constructor', {
+    value: NodeList, writable: true, enumerable: false, configurable: true,
+  });
+  Object.defineProperties(NodeList.prototype, {
+    item: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (index) {
+        const i = Number(index);
+        return i >= 0 && i < this.length ? this[i] : null;
+      },
+    },
+  });
+  if (typeof Symbol !== 'undefined' && Symbol.species) {
+    Object.defineProperty(NodeList, Symbol.species, {
+      configurable: true, enumerable: false, get: function () { return Array; },
+    });
+  }
+
+  function HTMLCollection() {
+    throw new TypeError('Illegal constructor');
+  }
+  HTMLCollection.prototype = Object.create(Array.prototype);
+  Object.defineProperty(HTMLCollection.prototype, 'constructor', {
+    value: HTMLCollection, writable: true, enumerable: false, configurable: true,
+  });
+  Object.defineProperties(HTMLCollection.prototype, {
+    item: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (index) {
+        const i = Number(index);
+        return i >= 0 && i < this.length ? this[i] : null;
+      },
+    },
+    namedItem: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (name) {
+        const want = String(name);
+        for (let i = 0; i < this.length; i++) {
+          const el = this[i];
+          if (el && el.nodeType === 1 && el.id === want) return el;
+        }
+        for (let i = 0; i < this.length; i++) {
+          const el = this[i];
+          if (!el || el.nodeType !== 1 || typeof el.getAttribute !== 'function') continue;
+          if (el.getAttribute('name') === want) return el;
+        }
+        return null;
+      },
+    },
+  });
+  if (typeof Symbol !== 'undefined' && Symbol.species) {
+    Object.defineProperty(HTMLCollection, Symbol.species, {
+      configurable: true, enumerable: false, get: function () { return Array; },
+    });
+  }
+
+  function makeNodeList(items) {
+    const out = items && typeof items.slice === 'function'
+      ? items.slice()
+      : Array.prototype.slice.call(items || []);
+    Object.setPrototypeOf(out, NodeList.prototype);
+    return out;
+  }
+
+  function makeHTMLCollection(items) {
+    const out = items && typeof items.slice === 'function'
+      ? items.slice()
+      : Array.prototype.slice.call(items || []);
+    Object.setPrototypeOf(out, HTMLCollection.prototype);
+    return out;
+  }
+
+  function setCharacterDataValue(wrapper, value) {
+    const id = nodeIdOf(wrapper);
+    const old = attrOrNull(__native.textContent(id)) || '';
+    const next = asString(value);
+    if (old === next) return;
+    __native.setTextContent(id, next);
+    queueMutationRecord(wrapper, 'characterData', { oldValue: old });
+  }
+
   const NODE_PROTO = {
     get nodeType() {
       const id = nodeIdOf(this);
@@ -2572,8 +2786,8 @@
     set nodeValue(value) {
       const id = nodeIdOf(this);
       const kind = nodeKindOf(id);
-      if (kind === 3 || kind === 8) {
-        __native.setTextContent(id, asString(value));
+      if (kind === 3 || kind === 4 || kind === 7 || kind === 8) {
+        setCharacterDataValue(this, value);
       }
     },
     get id() {
@@ -2665,10 +2879,8 @@
           upgradeSubtree(targetId);
         }
         scheduleSlotRefresh();
-      } else if (kind === 3 || kind === 8) {
-        const old = attrOrNull(__native.textContent(id)) || '';
-        __native.setTextContent(id, text);
-        if (old !== text) queueMutationRecord(this, 'characterData', { oldValue: old });
+      } else if (kind === 3 || kind === 4 || kind === 7 || kind === 8) {
+        setCharacterDataValue(this, text);
       }
     },
     get innerHTML() {
@@ -2737,13 +2949,13 @@
     },
     get childNodes() {
       const id = nodeIdOf(this);
-      return __native.childNodes(id).map(wrapNode);
+      return makeNodeList(__native.childNodes(id).map(wrapNode));
     },
     get children() {
       const id = nodeIdOf(this);
-      return __native.childNodes(id)
+      return makeHTMLCollection(__native.childNodes(id)
         .filter(function (k) { return __native.isElement(k); })
-        .map(wrapNode);
+        .map(wrapNode));
     },
     get childElementCount() {
       return this.children.length;
@@ -3093,12 +3305,12 @@
       return all.length > 0 ? all[0] : null;
     },
     querySelectorAll(selector) {
-      if (selector === undefined || selector === null) return [];
+      if (selector === undefined || selector === null) return makeNodeList([]);
       const id = nodeIdOf(this);
       if (typeof __native.querySelectorAllIn === 'function') {
-        return __native.querySelectorAllIn(id, String(selector)).map(wrapNode);
+        return makeNodeList(__native.querySelectorAllIn(id, String(selector)).map(wrapNode));
       }
-      return querySelectorAllFromIds(__native.childNodes(id), String(selector));
+      return makeNodeList(querySelectorAllFromIds(__native.childNodes(id), String(selector)));
     },
     getElementsByTagNameFallback(tag) {
       const id = nodeIdOf(this), want = String(tag).trim().toLowerCase();
@@ -3110,22 +3322,22 @@
           p = __native.parentNode(p);
         }
       }
-      return out;
+      return makeHTMLCollection(out);
     },
     getElementsByTagName(tag) {
       const id = nodeIdOf(this);
       if (typeof __native.getElementsByTagNameIn === 'function') {
-        return __native.getElementsByTagNameIn(id, String(tag)).map(wrapNode);
+        return makeHTMLCollection(__native.getElementsByTagNameIn(id, String(tag)).map(wrapNode));
       }
       return this.getElementsByTagNameFallback(tag);
     },
     getElementsByClassName(cls) {
       const id = nodeIdOf(this);
       if (typeof __native.getElementsByClassNameIn === 'function') {
-        return __native.getElementsByClassNameIn(id, String(cls)).map(wrapNode);
+        return makeHTMLCollection(__native.getElementsByClassNameIn(id, String(cls)).map(wrapNode));
       }
       const want = String(cls).trim().split(/\s+/).filter(Boolean);
-      if (want.length === 0) return [];
+      if (want.length === 0) return makeHTMLCollection([]);
       const out = [];
       const stack = __native.childNodes(id).slice().reverse();
       let guard = 0;
@@ -3143,7 +3355,7 @@
           for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
         }
       }
-      return out;
+      return makeHTMLCollection(out);
     },
     getAttribute(name) {
       const id = nodeIdOf(this);
@@ -3687,12 +3899,19 @@
     show: {
       configurable: true, writable: true, enumerable: true,
       value: function () {
+        if (this.hasAttribute('open') && this.__modal === true) {
+          throw new DOMException("Failed to execute 'show' on 'HTMLDialogElement': The dialog is already open as a modal dialog.", 'InvalidStateError');
+        }
+        defineHidden(this, '__modal', false, true);
         this.setAttribute('open', '');
       },
     },
     showModal: {
       configurable: true, writable: true, enumerable: true,
       value: function () {
+        if (this.hasAttribute('open')) {
+          throw new DOMException("Failed to execute 'showModal' on 'HTMLDialogElement': The dialog is already open.", 'InvalidStateError');
+        }
         this.setAttribute('open', '');
         defineHidden(this, '__modal', true, true);
       },
@@ -3707,6 +3926,446 @@
         dispatchEventObject(this, new Event('close', { bubbles: false, cancelable: false }), false);
       },
     },
+  });
+
+  // ---- Forms, controls and validation ----
+
+  function formControlTag(el) {
+    return el && typeof el === 'object' ? String(el.tagName || '').toLowerCase() : '';
+  }
+
+  function formControlInputType(el) {
+    const tag = formControlTag(el);
+    if (tag !== 'input') return tag;
+    const raw = el.getAttribute('type');
+    if (raw === null || raw === undefined || String(raw).trim() === '') return 'text';
+    return String(raw).trim().toLowerCase();
+  }
+
+  function isFormListedElement(el) {
+    const tag = formControlTag(el);
+    return tag === 'input' || tag === 'select' || tag === 'textarea' ||
+      tag === 'button' || tag === 'fieldset' || tag === 'object' || tag === 'output';
+  }
+
+  function owningFormOfControl(el) {
+    if (!el || typeof el !== 'object' || typeof el.__nodeId !== 'number') return null;
+    const attr = el.getAttribute('form');
+    if (attr !== null && attr !== '') {
+      const root = typeof el.getRootNode === 'function' ? el.getRootNode() : documentObj;
+      const target = root && typeof root.getElementById === 'function' ? root.getElementById(attr) : null;
+      if (target && formControlTag(target) === 'form') return target;
+      return null;
+    }
+    let cur = el.parentElement;
+    let guard = 0;
+    while (cur && guard++ < 100000) {
+      if (formControlTag(cur) === 'form') return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function formControlElements(form) {
+    if (!form || typeof form !== 'object' || typeof form.__nodeId !== 'number') return [];
+    const out = [];
+    const seen = new Set();
+    const formId = form.__nodeId;
+    const add = function (el) {
+      if (!isFormListedElement(el)) return;
+      const owner = owningFormOfControl(el);
+      if (!owner || owner.__nodeId !== formId) return;
+      const key = el.__nodeId;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push(el);
+    };
+    if (typeof form.querySelectorAll === 'function') {
+      const descendants = form.querySelectorAll('input, select, textarea, button, fieldset, object, output');
+      for (let i = 0; i < descendants.length; i++) add(descendants[i]);
+    }
+    const id = form.getAttribute('id');
+    if (id) {
+      const root = typeof form.getRootNode === 'function' ? form.getRootNode() : documentObj;
+      if (root && typeof root.querySelectorAll === 'function') {
+        const externals = root.querySelectorAll('[form]');
+        for (let i = 0; i < externals.length; i++) {
+          if (externals[i].getAttribute('form') === id) add(externals[i]);
+        }
+      }
+    }
+    return out;
+  }
+
+  function namedControlInList(controls, name) {
+    const want = String(name);
+    let radio = null;
+    for (let i = 0; i < controls.length; i++) {
+      const el = controls[i];
+      if (el.getAttribute('name') === want) {
+        const tag = formControlTag(el);
+        const type = tag === 'input' ? formControlInputType(el) : '';
+        if (tag === 'input' && type === 'radio') {
+          if (!radio) radio = el;
+        } else {
+          return el;
+        }
+      }
+    }
+    if (radio) return radio;
+    for (let i = 0; i < controls.length; i++) {
+      if (controls[i].id === want) return controls[i];
+    }
+    return null;
+  }
+
+  function formNamedControl(form, name) {
+    if (!form || typeof name !== 'string' || name === '' ||
+        name === 'length' || name === 'elements' || name === 'item' || name === 'namedItem') {
+      return null;
+    }
+    return namedControlInList(formControlElements(form), name);
+  }
+
+  function makeFormElementsCollection(form) {
+    const controls = formControlElements(form);
+    const base = controls.slice();
+    Object.defineProperty(base, 'item', {
+      configurable: true, enumerable: false,
+      value: function (index) {
+        const i = Number(index) | 0;
+        return i >= 0 && i < this.length ? this[i] : null;
+      },
+    });
+    Object.defineProperty(base, 'namedItem', {
+      configurable: true, enumerable: false,
+      value: function (name) {
+        return namedControlInList(controls, name);
+      },
+    });
+    return new Proxy(base, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && !(prop in target) && !/^\d+$/.test(prop)) {
+          const found = namedControlInList(controls, prop);
+          if (found) return found;
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+      has(target, prop) {
+        if (typeof prop === 'string' && !(prop in target) && namedControlInList(controls, prop)) {
+          return true;
+        }
+        return Reflect.has(target, prop);
+      },
+    });
+  }
+
+  function formControlIsBarred(el) {
+    const tag = formControlTag(el);
+    const type = formControlInputType(el);
+    if (tag === 'button' || tag === 'fieldset' || tag === 'object' || tag === 'output') return true;
+    if (tag === 'input' && (type === 'hidden' || type === 'submit' || type === 'reset' ||
+        type === 'button' || type === 'image' || type === 'file')) {
+      return true;
+    }
+    if (el.hasAttribute('disabled')) return true;
+    if (typeof el.matches === 'function') {
+      try {
+        if (el.matches(':disabled')) return true;
+      } catch (_e) {
+        // ignore selector engine limitations
+      }
+    }
+    return false;
+  }
+
+  function radioGroupChecked(el) {
+    if (el.checked) return true;
+    const name = el.getAttribute('name');
+    if (!name) return false;
+    const form = owningFormOfControl(el);
+    let candidates = [];
+    if (form) {
+      candidates = formControlElements(form);
+    } else {
+      const root = typeof el.getRootNode === 'function' ? el.getRootNode() : documentObj;
+      if (root && typeof root.querySelectorAll === 'function') {
+        candidates = root.querySelectorAll('input[type="radio"]');
+      }
+    }
+    for (let i = 0; i < candidates.length; i++) {
+      const other = candidates[i];
+      if (other === el || formControlInputType(other) !== 'radio') continue;
+      if (other.getAttribute('name') !== name) continue;
+      if (owningFormOfControl(other) !== form) continue;
+      if (other.checked) return true;
+    }
+    return false;
+  }
+
+  function computeControlValidity(el) {
+    const out = {
+      valueMissing: false,
+      typeMismatch: false,
+      patternMismatch: false,
+      rangeUnderflow: false,
+      rangeOverflow: false,
+      stepMismatch: false,
+      badInput: false,
+      tooLong: false,
+      tooShort: false,
+      customError: false,
+      valid: true,
+    };
+    if (!el || typeof el !== 'object' || typeof el.__nodeId !== 'number') return out;
+    if (formControlIsBarred(el)) return out;
+    const tag = formControlTag(el);
+    if (tag !== 'input' && tag !== 'select' && tag !== 'textarea') return out;
+    const type = formControlInputType(el);
+    let value = '';
+    if (tag === 'input') {
+      if (type === 'checkbox' || type === 'radio') {
+        value = '';
+      } else {
+        value = String(el.value === undefined || el.value === null ? '' : el.value);
+      }
+    } else {
+      value = String(el.value === undefined || el.value === null ? '' : el.value);
+    }
+    if (el.hasAttribute('required')) {
+      if (tag === 'input' && type === 'checkbox') {
+        if (!el.checked) out.valueMissing = true;
+      } else if (tag === 'input' && type === 'radio') {
+        if (!radioGroupChecked(el)) out.valueMissing = true;
+      } else if (value === '') {
+        out.valueMissing = true;
+      }
+    }
+    if (tag === 'input' && type === 'email' && value !== '') {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) out.typeMismatch = true;
+    }
+    if (tag === 'input' && type === 'url' && value !== '') {
+      if (!/^[A-Za-z][A-Za-z0-9+.-]*:/.test(value)) out.typeMismatch = true;
+    }
+    const pattern = el.getAttribute('pattern');
+    if (pattern !== null && pattern !== undefined && pattern !== '' && value !== '') {
+      try {
+        const re = new RegExp('^(?:' + pattern + ')$');
+        if (!re.test(value)) out.patternMismatch = true;
+      } catch (_e) {
+        // Invalid patterns do not constrain the value.
+      }
+    }
+    if (tag === 'input' && (type === 'number' || type === 'range') && value !== '') {
+      const number = Number(value);
+      if (isFinite(number)) {
+        const min = el.getAttribute('min');
+        const max = el.getAttribute('max');
+        const minValue = min === null || min === undefined || min === '' ? NaN : parseFloat(min);
+        const maxValue = max === null || max === undefined || max === '' ? NaN : parseFloat(max);
+        if (isFinite(minValue) && number < minValue) out.rangeUnderflow = true;
+        if (isFinite(maxValue) && number > maxValue) out.rangeOverflow = true;
+      }
+    }
+    if (el.__customValidity) out.customError = true;
+    out.valid = !(out.valueMissing || out.typeMismatch || out.patternMismatch ||
+      out.rangeUnderflow || out.rangeOverflow || out.stepMismatch || out.badInput ||
+      out.tooLong || out.tooShort || out.customError);
+    return out;
+  }
+
+  function dispatchInvalidEvent(el) {
+    const event = new Event('invalid', { bubbles: false, cancelable: true });
+    event.isTrusted = true;
+    dispatchEventObject(el, event, true);
+  }
+
+  function checkFormControlValidity(el) {
+    const validity = computeControlValidity(el);
+    if (!validity.valid) dispatchInvalidEvent(el);
+    return validity.valid;
+  }
+
+  function formAggregateValidity(form) {
+    const controls = formControlElements(form);
+    const out = {
+      valueMissing: false,
+      typeMismatch: false,
+      patternMismatch: false,
+      rangeUnderflow: false,
+      rangeOverflow: false,
+      stepMismatch: false,
+      badInput: false,
+      tooLong: false,
+      tooShort: false,
+      customError: false,
+      valid: true,
+    };
+    for (let i = 0; i < controls.length; i++) {
+      const v = computeControlValidity(controls[i]);
+      if (v.valid) continue;
+      out.valid = false;
+      out.valueMissing = out.valueMissing || v.valueMissing;
+      out.typeMismatch = out.typeMismatch || v.typeMismatch;
+      out.patternMismatch = out.patternMismatch || v.patternMismatch;
+      out.rangeUnderflow = out.rangeUnderflow || v.rangeUnderflow;
+      out.rangeOverflow = out.rangeOverflow || v.rangeOverflow;
+      out.stepMismatch = out.stepMismatch || v.stepMismatch;
+      out.badInput = out.badInput || v.badInput;
+      out.tooLong = out.tooLong || v.tooLong;
+      out.tooShort = out.tooShort || v.tooShort;
+      out.customError = out.customError || v.customError;
+    }
+    return out;
+  }
+
+  function formCheckValidity(form) {
+    const controls = formControlElements(form);
+    let valid = true;
+    for (let i = 0; i < controls.length; i++) {
+      if (!checkFormControlValidity(controls[i])) valid = false;
+    }
+    return valid;
+  }
+
+  function formReportValidity(form) {
+    const controls = formControlElements(form);
+    let valid = true;
+    let firstInvalid = null;
+    for (let i = 0; i < controls.length; i++) {
+      if (!checkFormControlValidity(controls[i])) {
+        valid = false;
+        if (!firstInvalid) firstInvalid = controls[i];
+      }
+    }
+    if (firstInvalid && typeof firstInvalid.focus === 'function') {
+      try { firstInvalid.focus(); } catch (_e) { /* ignore */ }
+    }
+    return valid;
+  }
+
+  Object.defineProperties(HTMLFormElement.prototype, {
+    elements: {
+      configurable: true, enumerable: true,
+      get: function () { return makeFormElementsCollection(this); },
+    },
+    length: {
+      configurable: true, enumerable: true,
+      get: function () { return formControlElements(this).length; },
+    },
+    submit: {
+      configurable: true, writable: true, enumerable: true,
+      value: function () {
+        if (typeof __native.formSubmit === 'function') {
+          __native.formSubmit(nodeIdOf(this), -1);
+        }
+      },
+    },
+    requestSubmit: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (submitter) {
+        let submitterId = -1;
+        if (submitter !== undefined && submitter !== null) {
+          if (!submitter || submitter.nodeType !== 1) {
+            throw new TypeError("Failed to execute 'requestSubmit' on 'HTMLFormElement': parameter 1 is not of type 'HTMLElement'.");
+          }
+          const tag = formControlTag(submitter);
+          const type = formControlInputType(submitter);
+          const isSubmit = (tag === 'button' && (submitter.getAttribute('type') || 'submit').toLowerCase() === 'submit') ||
+            (tag === 'input' && (type === 'submit' || type === 'image'));
+          if (!isSubmit || owningFormOfControl(submitter) !== this) {
+            throw new DOMException("Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not a submit button for the form.", 'NotFoundError');
+          }
+          submitterId = nodeIdOf(submitter);
+        }
+        if (!this.noValidate && !formReportValidity(this)) return;
+        const event = new Event('submit', { bubbles: true, cancelable: true });
+        event.isTrusted = true;
+        if (dispatchEventObject(this, event, true)) return;
+        if (typeof __native.formSubmit === 'function') {
+          __native.formSubmit(nodeIdOf(this), submitterId);
+        }
+      },
+    },
+    reset: {
+      configurable: true, writable: true, enumerable: true,
+      value: function () {
+        const event = new Event('reset', { bubbles: true, cancelable: true });
+        event.isTrusted = true;
+        if (dispatchEventObject(this, event, true)) return;
+        if (typeof __native.formReset === 'function') {
+          __native.formReset(nodeIdOf(this));
+        }
+      },
+    },
+    checkValidity: {
+      configurable: true, writable: true, enumerable: true,
+      value: function () { return formCheckValidity(this); },
+    },
+    reportValidity: {
+      configurable: true, writable: true, enumerable: true,
+      value: function () { return formReportValidity(this); },
+    },
+    validity: {
+      configurable: true, enumerable: true,
+      get: function () { return formAggregateValidity(this); },
+    },
+  });
+
+  Object.defineProperties(HTMLElement.prototype, {
+    form: {
+      configurable: true, enumerable: true,
+      get: function () { return owningFormOfControl(this); },
+    },
+    validity: {
+      configurable: true, enumerable: true,
+      get: function () { return computeControlValidity(this); },
+    },
+    validationMessage: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const validity = computeControlValidity(this);
+        if (validity.valid) return '';
+        if (this.__customValidity) return String(this.__customValidity);
+        if (validity.valueMissing) return 'Please fill out this field.';
+        if (validity.typeMismatch) return 'Please enter a valid value.';
+        if (validity.patternMismatch) return 'Please match the requested format.';
+        if (validity.rangeUnderflow) return 'Value is below the minimum.';
+        if (validity.rangeOverflow) return 'Value is above the maximum.';
+        return 'Invalid value.';
+      },
+    },
+    willValidate: {
+      configurable: true, enumerable: true,
+      get: function () { return !formControlIsBarred(this); },
+    },
+    checkValidity: {
+      configurable: true, writable: true, enumerable: true,
+      value: function () { return checkFormControlValidity(this); },
+    },
+    reportValidity: {
+      configurable: true, writable: true, enumerable: true,
+      value: function () {
+        const valid = checkFormControlValidity(this);
+        if (!valid && typeof this.focus === 'function') {
+          try { this.focus(); } catch (_e) { /* ignore */ }
+        }
+        return valid;
+      },
+    },
+    setCustomValidity: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (message) { defineHidden(this, '__customValidity', String(message), true); },
+    },
+  });
+  Object.defineProperty(HTMLInputElement.prototype, 'type', {
+    configurable: true, enumerable: true,
+    get: function () {
+      const raw = this.getAttribute('type');
+      if (raw === null || raw === undefined || String(raw).trim() === '') return 'text';
+      return String(raw).trim().toLowerCase();
+    },
+    set: function (value) { this.setAttribute('type', String(value)); },
   });
   Object.defineProperties(HTMLSlotElement.prototype, {
     assignedNodes: {
@@ -4107,10 +4766,97 @@
     },
   });
 
-  function Text() {
+  function charDataOffset(value, length, method) {
+    const n = Number(value);
+    if (!isFinite(n) || n < 0 || n > length) {
+      throw new DOMException(
+        "Failed to execute '" + method + "' on 'CharacterData': The offset is out of range.",
+        'IndexSizeError'
+      );
+    }
+    return Math.floor(n);
+  }
+
+  function charDataCount(value, max) {
+    const n = Number(value);
+    if (!isFinite(n)) return max;
+    if (n <= 0) return 0;
+    return Math.min(max, Math.floor(n));
+  }
+
+  function CharacterData() {
     throw new TypeError('Illegal constructor');
   }
-  Text.prototype = Object.create(NODE_PROTO);
+  CharacterData.prototype = Object.create(NODE_PROTO);
+  Object.defineProperty(CharacterData.prototype, 'constructor', {
+    value: CharacterData, writable: true, enumerable: false, configurable: true,
+  });
+  Object.defineProperties(CharacterData.prototype, {
+    data: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const id = nodeIdOf(this);
+        return attrOrNull(__native.textContent(id)) || '';
+      },
+      set: function (value) { setCharacterDataValue(this, value); },
+    },
+    length: {
+      configurable: true, enumerable: true,
+      get: function () { return this.data.length; },
+    },
+    substringData: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (offset, count) {
+        const text = this.data;
+        const off = charDataOffset(offset, text.length, 'substringData');
+        const c = charDataCount(count, text.length - off);
+        return text.slice(off, off + c);
+      },
+    },
+    appendData: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (data) {
+        this.data = this.data + asString(data);
+      },
+    },
+    insertData: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (offset, data) {
+        const text = this.data;
+        const off = charDataOffset(offset, text.length, 'insertData');
+        this.data = text.slice(0, off) + asString(data) + text.slice(off);
+      },
+    },
+    deleteData: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (offset, count) {
+        const text = this.data;
+        const off = charDataOffset(offset, text.length, 'deleteData');
+        const c = charDataCount(count, text.length - off);
+        this.data = text.slice(0, off) + text.slice(off + c);
+      },
+    },
+    replaceData: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (offset, count, data) {
+        const text = this.data;
+        const off = charDataOffset(offset, text.length, 'replaceData');
+        const c = charDataCount(count, text.length - off);
+        this.data = text.slice(0, off) + asString(data) + text.slice(off + c);
+      },
+    },
+  });
+
+  function Text(data) {
+    if (!(this instanceof Text)) {
+      throw new TypeError("Failed to construct 'Text': Please use the 'new' operator.");
+    }
+    return documentObj.createTextNode(data === undefined || data === null ? '' : String(data));
+  }
+  Text.prototype = Object.create(CharacterData.prototype);
+  Object.defineProperty(Text.prototype, 'constructor', {
+    value: Text, writable: true, enumerable: false, configurable: true,
+  });
   Object.defineProperty(Text.prototype, 'assignedSlot', {
     configurable: true, enumerable: true,
     get: function () {
@@ -4119,8 +4865,67 @@
       return slot >= 0 ? wrapNode(slot) : null;
     },
   });
-  Object.defineProperty(Text.prototype, 'constructor', {
-    value: Text, writable: true, enumerable: false, configurable: true,
+  Object.defineProperties(Text.prototype, {
+    wholeText: {
+      configurable: true, enumerable: true,
+      get: function () {
+        let text = this.data;
+        let prev = this.previousSibling;
+        let guard = 0;
+        while (prev && (prev.nodeType === 3 || prev.nodeType === 4) && guard++ < 200000) {
+          text = prev.data + text;
+          prev = prev.previousSibling;
+        }
+        let next = this.nextSibling;
+        guard = 0;
+        while (next && (next.nodeType === 3 || next.nodeType === 4) && guard++ < 200000) {
+          text += next.data;
+          next = next.nextSibling;
+        }
+        return text;
+      },
+    },
+    splitText: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (offset) {
+        const text = this.data;
+        const off = charDataOffset(offset, text.length, 'splitText');
+        const tail = text.slice(off);
+        this.data = text.slice(0, off);
+        const doc = this.ownerDocument || documentObj;
+        const newNode = doc.createTextNode(tail);
+        const parent = this.parentNode;
+        if (parent) parent.insertBefore(newNode, this.nextSibling);
+        return newNode;
+      },
+    },
+  });
+
+  function Comment(data) {
+    if (!(this instanceof Comment)) {
+      throw new TypeError("Failed to construct 'Comment': Please use the 'new' operator.");
+    }
+    return documentObj.createComment(data === undefined || data === null ? '' : String(data));
+  }
+  Comment.prototype = Object.create(CharacterData.prototype);
+  Object.defineProperty(Comment.prototype, 'constructor', {
+    value: Comment, writable: true, enumerable: false, configurable: true,
+  });
+
+  function CDATASection() {
+    throw new TypeError('Illegal constructor');
+  }
+  CDATASection.prototype = Object.create(Text.prototype);
+  Object.defineProperty(CDATASection.prototype, 'constructor', {
+    value: CDATASection, writable: true, enumerable: false, configurable: true,
+  });
+
+  function ProcessingInstruction() {
+    throw new TypeError('Illegal constructor');
+  }
+  ProcessingInstruction.prototype = Object.create(CharacterData.prototype);
+  Object.defineProperty(ProcessingInstruction.prototype, 'constructor', {
+    value: ProcessingInstruction, writable: true, enumerable: false, configurable: true,
   });
 
   function Document() {
@@ -6407,14 +7212,57 @@
     if (!selectionSingleton) selectionSingleton = createSelectionInternal();
     return selectionSingleton;
   }
+  function nativePageSelectionText() {
+    if (typeof __native.selectionText !== 'function') return '';
+    try {
+      return String(__native.selectionText() || '');
+    } catch (_e) {
+      return '';
+    }
+  }
+  function clearNativePageSelection() {
+    const hadPageText = nativePageSelectionText() !== '';
+    if (typeof __native.clearSelection !== 'function') return hadPageText;
+    try {
+      const changed = __native.clearSelection();
+      return !!changed || hadPageText;
+    } catch (_e) {
+      return hadPageText;
+    }
+  }
+  let lastSelectionText = '';
+  function notifySelectionChanged(force) {
+    const current = selectionSingleton ? selectionSingleton.toString() : '';
+    if (!force && current === lastSelectionText) return;
+    lastSelectionText = current;
+    try {
+      const event = new Event('selectionchange', { bubbles: true, cancelable: false });
+      event.isTrusted = true;
+      dispatchEventObject(DOCUMENT_TARGET, event, true);
+    } catch (_e) {
+      // ignore listener failures
+    }
+  }
   Object.defineProperties(Selection.prototype, {
     rangeCount: { configurable: true, enumerable: true, get: function () { return this._ranges.length; } },
-    isCollapsed: { configurable: true, enumerable: true, get: function () { return this._ranges.length === 0 || this._ranges[0].collapsed; } },
+    isCollapsed: {
+      configurable: true, enumerable: true,
+      get: function () {
+        if (nativePageSelectionText()) return false;
+        return this._ranges.length === 0 || this._ranges[0].collapsed;
+      },
+    },
     anchorNode: { configurable: true, enumerable: true, get: function () { return this._ranges.length ? this._ranges[0].startContainer : null; } },
     anchorOffset: { configurable: true, enumerable: true, get: function () { return this._ranges.length ? this._ranges[0].startOffset : 0; } },
     focusNode: { configurable: true, enumerable: true, get: function () { return this._ranges.length ? this._ranges[0].endContainer : null; } },
     focusOffset: { configurable: true, enumerable: true, get: function () { return this._ranges.length ? this._ranges[0].endOffset : 0; } },
-    type: { configurable: true, enumerable: true, get: function () { return this._ranges.length ? 'Range' : 'None'; } },
+    type: {
+      configurable: true, enumerable: true,
+      get: function () {
+        if (nativePageSelectionText()) return 'Range';
+        return this._ranges.length ? 'Range' : 'None';
+      },
+    },
   });
   Selection.prototype.getRangeAt = function (index) {
     const i = Number(index) | 0;
@@ -6423,49 +7271,71 @@
   };
   Selection.prototype.addRange = function (range) {
     if (!range || !(range instanceof Range)) throw new TypeError('Selection.addRange requires a Range');
+    const hadPage = clearNativePageSelection();
     if (this._ranges.length === 0) this._ranges.push(range);
+    notifySelectionChanged(hadPage);
   };
   Selection.prototype.removeRange = function (range) {
+    const hadPage = clearNativePageSelection();
     const i = this._ranges.indexOf(range);
     if (i >= 0) this._ranges.splice(i, 1);
+    notifySelectionChanged(hadPage);
   };
   Selection.prototype.removeAllRanges = function () {
+    const hadPage = clearNativePageSelection();
     this._ranges.length = 0;
+    notifySelectionChanged(hadPage);
   };
   Selection.prototype.empty = function () {
+    const hadPage = clearNativePageSelection();
     this._ranges.length = 0;
+    notifySelectionChanged(hadPage);
   };
   Selection.prototype.collapse = function (node, offset) {
+    const hadPage = clearNativePageSelection();
     const range = createRangeInternal();
     range.setStart(node, offset);
     range.collapse(true);
     this._ranges.length = 0;
     this._ranges.push(range);
+    notifySelectionChanged(hadPage);
   };
   Selection.prototype.collapseToStart = function () {
+    const hadPage = clearNativePageSelection();
     if (this._ranges.length) this._ranges[0].collapse(true);
+    notifySelectionChanged(hadPage);
   };
   Selection.prototype.collapseToEnd = function () {
+    const hadPage = clearNativePageSelection();
     if (this._ranges.length) this._ranges[0].collapse(false);
+    notifySelectionChanged(hadPage);
   };
   Selection.prototype.selectAllChildren = function (node) {
+    const hadPage = clearNativePageSelection();
     const range = createRangeInternal();
     range.selectNodeContents(node);
     this._ranges.length = 0;
     this._ranges.push(range);
+    notifySelectionChanged(hadPage);
   };
   Selection.prototype.setBaseAndExtent = function (anchorNode, anchorOffset, focusNode, focusOffset) {
+    const hadPage = clearNativePageSelection();
     const range = createRangeInternal();
     range.setStart(anchorNode, anchorOffset);
     range.setEnd(focusNode, focusOffset);
     this._ranges.length = 0;
     this._ranges.push(range);
+    notifySelectionChanged(hadPage);
   };
   Selection.prototype.extend = function (node, offset) {
+    const hadPage = clearNativePageSelection();
     if (!this._ranges.length) this.collapse(node, offset);
     else this._ranges[0].setEnd(node, offset);
+    notifySelectionChanged(hadPage);
   };
   Selection.prototype.toString = function () {
+    const pageText = nativePageSelectionText();
+    if (pageText) return pageText;
     return this._ranges.length ? this._ranges[0].toString() : '';
   };
 
@@ -6902,33 +7772,37 @@
       return found >= 0 ? wrapNode(found) : null;
     },
     querySelectorAll(selector) {
-      if (selector === undefined || selector === null) return [];
-      return documentQuerySelectorAllIn(nodeIdOf(this), String(selector)).map(wrapNode);
+      if (selector === undefined || selector === null) return makeNodeList([]);
+      return makeNodeList(documentQuerySelectorAllIn(nodeIdOf(this), String(selector)).map(wrapNode));
     },
     getElementsByClassName(cls) {
-      if (cls === undefined || cls === null) return [];
+      if (cls === undefined || cls === null) return makeHTMLCollection([]);
       const rootId = nodeIdOf(this);
       if (typeof __native.getElementsByClassNameIn === 'function') {
-        return __native.getElementsByClassNameIn(rootId, String(cls)).map(wrapNode);
+        return makeHTMLCollection(__native.getElementsByClassNameIn(rootId, String(cls)).map(wrapNode));
       }
-      if (rootId === DOCUMENT_TARGET) return __native.getElementsByClassName(String(cls)).map(wrapNode);
-      return [];
+      if (rootId === DOCUMENT_TARGET) {
+        return makeHTMLCollection(__native.getElementsByClassName(String(cls)).map(wrapNode));
+      }
+      return makeHTMLCollection([]);
     },
     getElementsByTagName(tag) {
-      if (tag === undefined || tag === null) return [];
+      if (tag === undefined || tag === null) return makeHTMLCollection([]);
       const rootId = nodeIdOf(this);
       if (typeof __native.getElementsByTagNameIn === 'function') {
-        return __native.getElementsByTagNameIn(rootId, String(tag)).map(wrapNode);
+        return makeHTMLCollection(__native.getElementsByTagNameIn(rootId, String(tag)).map(wrapNode));
       }
-      if (rootId === DOCUMENT_TARGET) return __native.getElementsByTagName(String(tag)).map(wrapNode);
-      return [];
+      if (rootId === DOCUMENT_TARGET) {
+        return makeHTMLCollection(__native.getElementsByTagName(String(tag)).map(wrapNode));
+      }
+      return makeHTMLCollection([]);
     },
     getElementsByName(name) {
-      if (name === undefined || name === null) return [];
+      if (name === undefined || name === null) return makeNodeList([]);
       const want = String(name);
-      const out = this.querySelectorAll('[name]').filter(function (el) {
+      const out = makeNodeList(this.querySelectorAll('[name]').filter(function (el) {
         return el.getAttribute('name') === want;
-      });
+      }));
       Object.defineProperty(out, 'namedItem', {
         configurable: true, enumerable: false,
         value: function (value) { return this.find(function (el) { return el.getAttribute('name') === String(value); }) || null; },
@@ -7322,8 +8196,21 @@
   };
 
   let historyState = null;
+  let historyStateCache;
   let historyPendingPushes = 0;
   let historyLastNativeLength = -1;
+
+  function parseNativeHistoryState() {
+    if (typeof __native.historyState === 'function') {
+      try {
+        const raw = String(__native.historyState());
+        return raw ? JSON.parse(raw) : null;
+      } catch (_e) {
+        return null;
+      }
+    }
+    return historyState;
+  }
 
   function nativeHistoryLength() {
     if (typeof __native.historyLength !== 'function') return 1;
@@ -7343,7 +8230,8 @@
 
   const historyObj = {
     get state() {
-      return historyState;
+      if (historyStateCache !== undefined) return historyStateCache;
+      return parseNativeHistoryState();
     },
     get length() {
       const nativeLen = nativeHistoryLength();
@@ -7362,6 +8250,7 @@
       );
       if (ok) {
         historyState = state === undefined ? null : state;
+        historyStateCache = historyState;
         historyPendingPushes += 1;
       }
     },
@@ -7370,19 +8259,25 @@
         historyArgs(state),
         url === undefined || url === null ? undefined : String(url)
       );
-      if (ok) historyState = state === undefined ? null : state;
+      if (ok) {
+        historyState = state === undefined ? null : state;
+        historyStateCache = historyState;
+      }
     },
     back() {
       historyPendingPushes = 0;
+      historyStateCache = undefined;
       __native.historyBack();
     },
     forward() {
       historyPendingPushes = 0;
+      historyStateCache = undefined;
       __native.historyForward();
     },
     go(delta) {
       const d = Number(delta) || 0;
       historyPendingPushes = 0;
+      historyStateCache = undefined;
       if (d === 0) {
         if (typeof __native.reloadPage === 'function') __native.reloadPage();
         else __native.navigate(__native.currentUrl());
@@ -9905,6 +10800,23 @@
   defineHidden(windowObj, '__browser_rejection_tracker', browserRejectionTracker, false);
   windowObj.addEventListener = windowAddEventListener;
   windowObj.removeEventListener = windowRemoveEventListener;
+  windowObj.addEventListener('keydown', function (event) {
+    const key = String(event.key || '');
+    const code = String(event.code || '');
+    if (key !== 'Escape' && code !== 'Escape') return;
+    const dialogs = documentObj.querySelectorAll('dialog[open]');
+    let top = null;
+    for (let i = 0; i < dialogs.length; i++) {
+      if (dialogs[i].__modal === true) top = dialogs[i];
+    }
+    if (!top) return;
+    const cancel = new Event('cancel', { bubbles: false, cancelable: true });
+    cancel.isTrusted = true;
+    if (!dispatchEventObject(top, cancel, true)) {
+      top.close('');
+    }
+    if (event.cancelable) event.preventDefault();
+  });
   windowObj.dispatchEvent = function (event) {
     return !dispatchEventObject(windowObj, event);
   };
@@ -9944,16 +10856,24 @@
   windowObj.NodeIterator = NodeIterator;
   windowObj.MutationObserver = MutationObserver;
   windowObj.ResizeObserver = ResizeObserver;
+  windowObj.ResizeObserverEntry = ResizeObserverEntry;
   windowObj.IntersectionObserver = IntersectionObserver;
+  windowObj.IntersectionObserverEntry = IntersectionObserverEntry;
   windowObj.DOMRect = DOMRect;
   windowObj.DOMRectReadOnly = DOMRectReadOnly;
   windowObj.CanvasRenderingContext2D = CanvasRenderingContext2D;
   windowObj.CanvasGradient = CanvasGradient;
   windowObj.ImageData = ImageData;
   windowObj.Node = Node;
+  windowObj.NodeList = NodeList;
+  windowObj.HTMLCollection = HTMLCollection;
   windowObj.Element = Element;
   windowObj.HTMLElement = HTMLElement;
+  windowObj.CharacterData = CharacterData;
   windowObj.Text = Text;
+  windowObj.Comment = Comment;
+  windowObj.CDATASection = CDATASection;
+  windowObj.ProcessingInstruction = ProcessingInstruction;
   windowObj.Document = Document;
   windowObj.Attr = Attr;
   windowObj.DocumentFragment = DocumentFragment;

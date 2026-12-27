@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 
 use crate::boxtree::{BoxId, BoxKind, LayoutBox};
 use crate::state::LayoutState;
-use crate::{FindMatch, LayoutTree};
+use crate::{
+    FindMatch, LayoutTree, SelectionFragmentRange, TextFragment, TextPosition, TextSelection,
+};
 
 #[derive(Clone)]
 struct HitEntry {
@@ -471,6 +473,333 @@ pub(crate) fn find_matches(tree: &LayoutTree, query: &str, case_sensitive: bool)
         }
     }
     matches
+}
+
+// ---- Text selection ----
+
+struct SelectionModel {
+    text: Vec<char>,
+    segments: Vec<SelectionSegment>,
+}
+
+struct SelectionSegment {
+    fragment: usize,
+    model_start: usize,
+    char_count: usize,
+}
+
+struct SelectionBuilder {
+    model: SelectionModel,
+    last_y: Option<f32>,
+    after_block: bool,
+}
+
+impl SelectionBuilder {
+    fn new() -> Self {
+        Self {
+            model: SelectionModel {
+                text: Vec::new(),
+                segments: Vec::new(),
+            },
+            last_y: None,
+            after_block: false,
+        }
+    }
+
+    fn start_block(&mut self) {
+        self.after_block = true;
+    }
+
+    fn append_fragment(&mut self, index: usize, fragment: &TextFragment) {
+        if !fragment.visible || fragment.text.is_empty() {
+            return;
+        }
+        let chars: Vec<char> = fragment.text.chars().collect();
+        if chars.is_empty() {
+            return;
+        }
+        let new_line = self.after_block
+            || self
+                .last_y
+                .is_some_and(|y| (y - fragment.rect.y).abs() >= 0.5);
+        if new_line && !self.model.text.is_empty() && self.model.text.last() != Some(&'\n') {
+            self.model.text.push('\n');
+        }
+        self.after_block = false;
+        let model_start = self.model.text.len();
+        self.model.text.extend(chars.iter().copied());
+        self.model.segments.push(SelectionSegment {
+            fragment: index,
+            model_start,
+            char_count: chars.len(),
+        });
+        self.last_y = Some(fragment.rect.y);
+    }
+}
+
+fn collect_selection_fragments(
+    tree: &LayoutTree,
+    id: BoxId,
+    builder: &mut SelectionBuilder,
+    depth: u32,
+) {
+    if depth > 1024 {
+        return;
+    }
+    let Some(b) = tree.boxes.get(id as usize) else {
+        return;
+    };
+    if b.kind == BoxKind::Text {
+        for &fi in &b.frag_indices {
+            if let Some(fragment) = tree.fragments.get(fi) {
+                builder.append_fragment(fi, fragment);
+            }
+        }
+        return;
+    }
+    for &child in &b.children {
+        let Some(cb) = tree.boxes.get(child as usize) else {
+            continue;
+        };
+        if !cb.laid_out {
+            continue;
+        }
+        let starts_block = cb.kind != BoxKind::Text
+            && !cb.is_anonymous()
+            && !matches!(cb.display, Display::Inline | Display::Contents);
+        if starts_block {
+            builder.start_block();
+        }
+        collect_selection_fragments(tree, child, builder, depth + 1);
+        if starts_block {
+            builder.start_block();
+        }
+    }
+}
+
+fn selection_model(tree: &LayoutTree) -> SelectionModel {
+    let mut builder = SelectionBuilder::new();
+    collect_selection_fragments(tree, tree.root, &mut builder, 0);
+    builder.model
+}
+
+impl SelectionModel {
+    fn model_position(&self, position: TextPosition) -> Option<usize> {
+        let segment = self
+            .segments
+            .iter()
+            .find(|segment| segment.fragment == position.fragment)?;
+        Some(segment.model_start + position.offset.min(segment.char_count))
+    }
+
+    fn ranges(&self, anchor: TextPosition, focus: TextPosition) -> Vec<SelectionFragmentRange> {
+        let (Some(a), Some(b)) = (self.model_position(anchor), self.model_position(focus)) else {
+            return Vec::new();
+        };
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        if start >= end {
+            return Vec::new();
+        }
+        let mut ranges = Vec::new();
+        for segment in &self.segments {
+            let seg_start = segment.model_start;
+            let seg_end = seg_start + segment.char_count;
+            let lo = start.max(seg_start);
+            let hi = end.min(seg_end);
+            if hi > lo {
+                ranges.push(SelectionFragmentRange {
+                    fragment: segment.fragment,
+                    start: lo - seg_start,
+                    end: hi - seg_start,
+                });
+            }
+        }
+        ranges
+    }
+}
+
+pub(crate) fn fragment_range_rect(
+    fragment: &TextFragment,
+    start: usize,
+    end: usize,
+) -> Option<Rect> {
+    if !fragment.visible || fragment.text.is_empty() {
+        return None;
+    }
+    let rect = fragment.rect;
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return None;
+    }
+    let count = fragment.text.chars().count();
+    if count == 0 {
+        return None;
+    }
+    let start = start.min(count);
+    let end = end.min(count);
+    if end <= start {
+        return None;
+    }
+    let x0 = rect.x + rect.width * (start as f32 / count as f32);
+    let x1 = rect.x + rect.width * (end as f32 / count as f32);
+    if !x0.is_finite() || !x1.is_finite() {
+        return None;
+    }
+    Some(Rect::new(x0, rect.y, (x1 - x0).max(0.0), rect.height))
+}
+
+pub(crate) fn text_position_at(
+    tree: &LayoutTree,
+    viewport_point: Point,
+    scroll: Point,
+) -> Option<TextPosition> {
+    if !viewport_point.x.is_finite() || !viewport_point.y.is_finite() {
+        return None;
+    }
+    let zoom = if tree.zoom.is_finite() && tree.zoom > 0.0 {
+        tree.zoom
+    } else {
+        1.0
+    };
+    let scroll_x = if scroll.x.is_finite() { scroll.x } else { 0.0 };
+    let scroll_y = if scroll.y.is_finite() { scroll.y } else { 0.0 };
+    let content = Point::new(
+        viewport_point.x / zoom + scroll_x,
+        viewport_point.y / zoom + scroll_y,
+    );
+    text_position_at_content(tree, content)
+}
+
+pub(crate) fn text_position_at_content(
+    tree: &LayoutTree,
+    content_point: Point,
+) -> Option<TextPosition> {
+    if !content_point.x.is_finite() || !content_point.y.is_finite() {
+        return None;
+    }
+    let mut best: Option<(usize, f32)> = None;
+    for (index, fragment) in tree.fragments.iter().enumerate() {
+        if !fragment.visible || fragment.text.is_empty() {
+            continue;
+        }
+        let rect = fragment.rect;
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
+            || !rect.height.is_finite()
+            || rect.width <= 0.0
+            || rect.height <= 0.0
+        {
+            continue;
+        }
+        let dx = if content_point.x < rect.x {
+            rect.x - content_point.x
+        } else if content_point.x > rect.right() {
+            content_point.x - rect.right()
+        } else {
+            0.0
+        };
+        let dy = if content_point.y < rect.y {
+            rect.y - content_point.y
+        } else if content_point.y > rect.bottom() {
+            content_point.y - rect.bottom()
+        } else {
+            0.0
+        };
+        let distance = dx * dx + dy * dy;
+        if best.is_none_or(|(_, best_distance)| distance < best_distance) {
+            best = Some((index, distance));
+        }
+    }
+    let (index, _) = best?;
+    let fragment = tree.fragments.get(index)?;
+    let count = fragment.text.chars().count();
+    if count == 0 {
+        return None;
+    }
+    let rect = fragment.rect;
+    let offset = if content_point.x <= rect.x {
+        0
+    } else if content_point.x >= rect.right() {
+        count
+    } else {
+        let fraction = (content_point.x - rect.x) / rect.width;
+        ((fraction * count as f32).round() as usize).min(count)
+    };
+    Some(TextPosition {
+        fragment: index,
+        offset,
+    })
+}
+
+pub(crate) fn selection_fragments(
+    tree: &LayoutTree,
+    anchor: TextPosition,
+    focus: TextPosition,
+) -> Vec<SelectionFragmentRange> {
+    selection_model(tree).ranges(anchor, focus)
+}
+
+pub(crate) fn selection_rects(
+    tree: &LayoutTree,
+    anchor: TextPosition,
+    focus: TextPosition,
+) -> Vec<Rect> {
+    let ranges = selection_fragments(tree, anchor, focus);
+    let mut rects: Vec<Rect> = Vec::new();
+    for range in ranges {
+        let Some(fragment) = tree.fragments.get(range.fragment) else {
+            continue;
+        };
+        let Some(rect) = fragment_range_rect(fragment, range.start, range.end) else {
+            continue;
+        };
+        if let Some(last) = rects.last_mut() {
+            if (last.y - rect.y).abs() < 0.5 && rect.x <= last.right() + 0.5 {
+                last.width = (rect.right() - last.x).max(last.width);
+                continue;
+            }
+        }
+        rects.push(rect);
+    }
+    rects
+}
+
+pub(crate) fn selection_text(
+    tree: &LayoutTree,
+    anchor: TextPosition,
+    focus: TextPosition,
+) -> String {
+    let model = selection_model(tree);
+    let (Some(a), Some(b)) = (model.model_position(anchor), model.model_position(focus)) else {
+        return String::new();
+    };
+    let (start, end) = if a <= b { (a, b) } else { (b, a) };
+    if start >= end || end > model.text.len() {
+        return String::new();
+    }
+    model.text[start..end].iter().collect()
+}
+
+pub(crate) fn select_all_text(tree: &LayoutTree) -> Option<TextSelection> {
+    let model = selection_model(tree);
+    let first = model.segments.first()?;
+    let last = model.segments.last()?;
+    Some(TextSelection {
+        anchor: TextPosition {
+            fragment: first.fragment,
+            offset: 0,
+        },
+        focus: TextPosition {
+            fragment: last.fragment,
+            offset: last.char_count,
+        },
+    })
 }
 
 // ---- Dumps ----

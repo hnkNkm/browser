@@ -164,6 +164,60 @@ impl PageEngine {
         self.update_history_scroll();
         let index = target as usize;
         let entry = self.history[index].clone();
+        let current_doc = self
+            .history
+            .get(self.history_index)
+            .map(|entry| entry.document_id)
+            .unwrap_or(0);
+        if entry.document_id != 0 && entry.document_id == current_doc {
+            self.history_index = index;
+            self.url = entry.url.clone();
+            if !self.has_base_element {
+                self.base_url = entry.url.clone();
+            }
+            let max = self.max_scroll();
+            self.scroll = Point::new(
+                entry.scroll_x.clamp(0.0, max.x),
+                entry.scroll_y.clamp(0.0, max.y),
+            );
+            let mut events = Vec::new();
+            self.clear_selection_without_repaint(&mut events);
+            let mut pop = DomEvent::new("popstate");
+            pop.cancelable = false;
+            pop.target = NodeId::ROOT;
+            let (_, mut side) = self.dispatch_js_event(NodeId::ROOT, &pop);
+            events.append(&mut side);
+            if events
+                .iter()
+                .any(|event| matches!(event, EngineToUi::LoadStarted { .. }))
+            {
+                return events;
+            }
+            if self.dom.generation() != self.last_built_generation {
+                forms::ensure_form_states(&mut self.dom);
+                self.rebuild_styles();
+                self.rebuild_layout();
+            }
+            self.rebuild_display_list();
+            let frame = self.paint_frame();
+            self.last_built_generation = self.dom.generation();
+            events.push(self.history_event());
+            if let Some(find) = self.find_results_event() {
+                events.push(find);
+            }
+            events.push(EngineToUi::LoadFinished {
+                tab_id: self.tab_id,
+                final_url: self.url.clone(),
+                security: self.security,
+                same_document: true,
+            });
+            events.push(EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            });
+            events.push(self.memory_event());
+            return events;
+        }
         self.navigate_internal(
             entry.url.clone(),
             None,
@@ -199,8 +253,8 @@ impl PageEngine {
                 NavRequest::Reload => self.reload(false),
                 NavRequest::Back => self.go_back(),
                 NavRequest::Forward => self.go_forward(),
-                NavRequest::PushState(url) => self.apply_state_url(url, true),
-                NavRequest::ReplaceState(url) => self.apply_state_url(url, false),
+                NavRequest::PushState(url, state) => self.apply_state_url(url, state, true),
+                NavRequest::ReplaceState(url, state) => self.apply_state_url(url, state, false),
                 NavRequest::OpenTab(url) => {
                     events.push(EngineToUi::OpenNewTab {
                         url,
@@ -208,13 +262,14 @@ impl PageEngine {
                     });
                     Vec::new()
                 }
+                NavRequest::FormSubmit { form, submitter } => self.form_submit(form, submitter),
             };
             events.append(&mut produced);
         }
         events
     }
 
-    fn apply_state_url(&mut self, url: Url, push: bool) -> Vec<EngineToUi> {
+    fn apply_state_url(&mut self, url: Url, state: String, push: bool) -> Vec<EngineToUi> {
         if !same_origin(&self.url, &url) {
             return Vec::new();
         }
@@ -222,38 +277,42 @@ impl PageEngine {
         if !self.has_base_element {
             self.base_url = url.clone();
         }
+        let existing_doc = self
+            .history
+            .get(self.history_index)
+            .map(|entry| entry.document_id)
+            .unwrap_or(0);
+        let document_id = if existing_doc == 0 {
+            self.allocate_document_id()
+        } else {
+            existing_doc
+        };
         if push {
+            let entry =
+                SessionHistoryEntry::new(url, self.title.clone(), self.scroll.x, self.scroll.y)
+                    .with_state(state)
+                    .with_document_id(document_id);
             if self.history.is_empty() {
-                self.history.push(SessionHistoryEntry::new(
-                    url,
-                    self.title.clone(),
-                    self.scroll.x,
-                    self.scroll.y,
-                ));
+                self.history.push(entry);
                 self.history_index = 0;
             } else {
                 let keep = (self.history_index + 1).min(self.history.len());
                 self.history.truncate(keep);
-                self.history.push(SessionHistoryEntry::new(
-                    url,
-                    self.title.clone(),
-                    self.scroll.x,
-                    self.scroll.y,
-                ));
+                self.history.push(entry);
                 self.history_index = self.history.len().saturating_sub(1);
             }
         } else if !self.history.is_empty() {
             if let Some(entry) = self.history.get_mut(self.history_index) {
                 entry.url = url;
                 entry.title = self.title.clone();
+                entry.state = state;
             }
         } else {
-            self.history.push(SessionHistoryEntry::new(
-                url,
-                self.title.clone(),
-                self.scroll.x,
-                self.scroll.y,
-            ));
+            let entry =
+                SessionHistoryEntry::new(url, self.title.clone(), self.scroll.x, self.scroll.y)
+                    .with_state(state)
+                    .with_document_id(document_id);
+            self.history.push(entry);
             self.history_index = 0;
         }
         vec![self.history_event()]
@@ -478,6 +537,22 @@ impl PageEngine {
         self.cursor = browser_common::CursorIcon::Default;
         self.focused = None;
         self.pressed = None;
+        self.selection = None;
+        self.selection_drag = false;
+        self.loading_history_state = Some(match &mode {
+            LoadMode::Normal | LoadMode::Replace => "null".to_string(),
+            LoadMode::Reload => self
+                .history
+                .get(self.history_index)
+                .map(|entry| entry.state.clone())
+                .unwrap_or_else(|| "null".to_string()),
+            LoadMode::History { index, .. } => self
+                .history
+                .get(*index)
+                .map(|entry| entry.state.clone())
+                .unwrap_or_else(|| "null".to_string()),
+            LoadMode::Restore => "null".to_string(),
+        });
         self.pending_file_input = None;
         self.find_query.clear();
         self.find_case_sensitive = false;
@@ -664,63 +739,95 @@ impl PageEngine {
 
         // Session history and scroll restoration.
         let fragment_scroll = self.fragment_scroll(&final_url);
+        let is_reload = matches!(&mode, LoadMode::Reload);
+        let is_history = matches!(&mode, LoadMode::History { .. });
         let target_scroll = match &mode {
             LoadMode::Normal => {
+                let document_id = self.allocate_document_id();
+                let entry =
+                    SessionHistoryEntry::new(final_url.clone(), self.title.clone(), 0.0, 0.0)
+                        .with_document_id(document_id);
                 if self.history.is_empty() {
-                    self.history.push(SessionHistoryEntry::new(
-                        final_url.clone(),
-                        self.title.clone(),
-                        0.0,
-                        0.0,
-                    ));
+                    self.history.push(entry);
                     self.history_index = 0;
                 } else {
                     let keep = (self.history_index + 1).min(self.history.len());
                     self.history.truncate(keep);
-                    self.history.push(SessionHistoryEntry::new(
-                        final_url.clone(),
-                        self.title.clone(),
-                        0.0,
-                        0.0,
-                    ));
+                    self.history.push(entry);
                     self.history_index = self.history.len().saturating_sub(1);
                 }
                 fragment_scroll.unwrap_or(Point::ZERO)
             }
             LoadMode::Reload | LoadMode::Replace => {
+                let document_id = self.allocate_document_id();
                 if self.history.is_empty() {
-                    self.history.push(SessionHistoryEntry::new(
-                        final_url.clone(),
-                        self.title.clone(),
-                        0.0,
-                        0.0,
-                    ));
+                    let entry =
+                        SessionHistoryEntry::new(final_url.clone(), self.title.clone(), 0.0, 0.0)
+                            .with_document_id(document_id);
+                    self.history.push(entry);
                     self.history_index = 0;
                 } else if let Some(entry) = self.history.get_mut(self.history_index) {
                     entry.url = final_url.clone();
                     entry.title = self.title.clone();
                     entry.scroll_x = 0.0;
                     entry.scroll_y = 0.0;
+                    entry.document_id = document_id;
+                    if !is_reload {
+                        entry.state = "null".to_string();
+                    }
                 }
                 fragment_scroll.unwrap_or(Point::ZERO)
             }
             LoadMode::History { index, scroll } => {
                 let bounded = (*index).min(self.history.len().saturating_sub(1));
+                let needs_document_id = self
+                    .history
+                    .get(bounded)
+                    .is_some_and(|entry| entry.document_id == 0);
+                let fallback_document_id = if needs_document_id {
+                    self.allocate_document_id()
+                } else {
+                    0
+                };
                 self.history_index = bounded;
                 if let Some(entry) = self.history.get_mut(bounded) {
                     entry.url = final_url.clone();
                     entry.title = self.title.clone();
+                    if entry.document_id == 0 {
+                        entry.document_id = fallback_document_id;
+                    }
                 }
                 *scroll
             }
             LoadMode::Restore => Point::ZERO,
         };
+        self.loading_history_state = None;
         if !self.js_scrolled_during_load {
             self.scroll = target_scroll;
         }
         self.clamp_scroll();
         if self.apply_pending_js_scroll() {
             self.clamp_scroll();
+        }
+        let mut pop_events = Vec::new();
+        if is_history {
+            let mut pop = DomEvent::new("popstate");
+            pop.cancelable = false;
+            pop.target = NodeId::ROOT;
+            let (_, mut side) = self.dispatch_js_event(NodeId::ROOT, &pop);
+            pop_events.append(&mut side);
+            if pop_events
+                .iter()
+                .any(|event| matches!(event, EngineToUi::LoadStarted { .. }))
+            {
+                events.extend(pop_events);
+                return events;
+            }
+            if self.dom.generation() != self.last_built_generation {
+                forms::ensure_form_states(&mut self.dom);
+                self.rebuild_styles();
+                self.rebuild_layout();
+            }
         }
         self.rebuild_display_list();
 
@@ -762,6 +869,7 @@ impl PageEngine {
             frame,
         });
         events.extend(js_events);
+        events.extend(pop_events);
 
         if !script_navs.is_empty() {
             let mut extra = self.process_nav_requests(script_navs);
@@ -1728,6 +1836,9 @@ impl PageEngine {
         }
         self.loading = false;
         self.pending_file_input = None;
+        self.loading_history_state = None;
+        let mut events = Vec::new();
+        self.clear_selection_without_repaint(&mut events);
         self.url = url.clone();
         if !self.has_base_element {
             self.base_url = url.clone();
@@ -1737,12 +1848,23 @@ impl PageEngine {
             let max = self.max_scroll();
             self.scroll = Point::new(target.x.clamp(0.0, max.x), target.y.clamp(0.0, max.y));
         }
+        let document_id = self
+            .history
+            .get(self.history_index)
+            .map(|entry| entry.document_id)
+            .unwrap_or(0);
+        let document_id = if document_id == 0 {
+            self.allocate_document_id()
+        } else {
+            document_id
+        };
         let entry = SessionHistoryEntry::new(
             url.clone(),
             self.title.clone(),
             self.scroll.x,
             self.scroll.y,
-        );
+        )
+        .with_document_id(document_id);
         if self.history.is_empty() {
             self.history.push(entry);
             self.history_index = 0;
@@ -1755,7 +1877,7 @@ impl PageEngine {
         self.rebuild_display_list();
         let frame = self.paint_frame();
         self.last_built_generation = self.dom.generation();
-        let mut events = vec![self.history_event()];
+        events.push(self.history_event());
         if let Some(find) = self.find_results_event() {
             events.push(find);
         }
@@ -1849,6 +1971,9 @@ impl PageEngine {
         self.cursor = browser_common::CursorIcon::Default;
         self.focused = None;
         self.pressed = None;
+        self.selection = None;
+        self.selection_drag = false;
+        self.loading_history_state = None;
         let had_find = !self.find_query.is_empty();
         self.find_query.clear();
         self.find_case_sensitive = false;
@@ -1857,7 +1982,9 @@ impl PageEngine {
 
         match mode {
             LoadMode::Normal => {
-                let entry = SessionHistoryEntry::new(url.clone(), self.title.clone(), 0.0, 0.0);
+                let document_id = self.allocate_document_id();
+                let entry = SessionHistoryEntry::new(url.clone(), self.title.clone(), 0.0, 0.0)
+                    .with_document_id(document_id);
                 if self.history.is_empty() {
                     self.history.push(entry);
                     self.history_index = 0;
@@ -1869,38 +1996,51 @@ impl PageEngine {
                 }
             }
             LoadMode::Reload | LoadMode::Replace => {
+                let document_id = self.allocate_document_id();
+                let is_reload = matches!(mode, LoadMode::Reload);
                 if self.history.is_empty() {
-                    self.history.push(SessionHistoryEntry::new(
-                        url.clone(),
-                        self.title.clone(),
-                        0.0,
-                        0.0,
-                    ));
+                    let entry = SessionHistoryEntry::new(url.clone(), self.title.clone(), 0.0, 0.0)
+                        .with_document_id(document_id);
+                    self.history.push(entry);
                     self.history_index = 0;
                 } else if let Some(entry) = self.history.get_mut(self.history_index) {
                     entry.url = url.clone();
                     entry.title = self.title.clone();
                     entry.scroll_x = 0.0;
                     entry.scroll_y = 0.0;
+                    entry.document_id = document_id;
+                    if !is_reload {
+                        entry.state = "null".to_string();
+                    }
                 }
             }
             LoadMode::History { index, .. } => {
                 if self.history.is_empty() {
-                    self.history.push(SessionHistoryEntry::new(
-                        url.clone(),
-                        self.title.clone(),
-                        0.0,
-                        0.0,
-                    ));
+                    let document_id = self.allocate_document_id();
+                    let entry = SessionHistoryEntry::new(url.clone(), self.title.clone(), 0.0, 0.0)
+                        .with_document_id(document_id);
+                    self.history.push(entry);
                     self.history_index = 0;
                 } else {
                     let bounded = (*index).min(self.history.len() - 1);
+                    let needs_id = self
+                        .history
+                        .get(bounded)
+                        .is_some_and(|entry| entry.document_id == 0);
+                    let fallback = if needs_id {
+                        self.allocate_document_id()
+                    } else {
+                        0
+                    };
                     self.history_index = bounded;
                     if let Some(entry) = self.history.get_mut(bounded) {
                         entry.url = url.clone();
                         entry.title = self.title.clone();
                         entry.scroll_x = 0.0;
                         entry.scroll_y = 0.0;
+                        if entry.document_id == 0 {
+                            entry.document_id = fallback;
+                        }
                     }
                 }
             }
@@ -1966,6 +2106,7 @@ impl PageEngine {
         f: impl FnOnce(&mut dyn JsEngine, &mut JsHost<'_>) -> R,
     ) -> Option<R> {
         let key = local_storage_key(&self.url);
+        let history_state = self.history_state_json();
         let js = self.js.as_mut()?;
         let storage_map = self.local_storage.entry(key).or_default();
         let mut host = JsHost {
@@ -1991,9 +2132,11 @@ impl PageEngine {
             dynamic_images: Vec::new(),
             canvas_commits: Vec::new(),
             history_length: self.history.len(),
+            history_state,
             adopted_stylesheets: &mut self.adopted_stylesheets,
             base_url: self.base_url.to_string(),
             current_script: self.current_script,
+            selection: &mut self.selection,
         };
         let result = f(js.as_mut(), &mut host);
         let active = host.active;
@@ -2685,15 +2828,18 @@ mod tests {
         let mut engine = http_page_engine();
         let before = engine.url.clone();
         let events = engine.process_nav_requests(vec![
-            NavRequest::PushState(Url::parse("file:///tmp/evil.html").unwrap()),
-            NavRequest::ReplaceState(Url::parse("about:blank").unwrap()),
+            NavRequest::PushState(Url::parse("file:///tmp/evil.html").unwrap(), "null".into()),
+            NavRequest::ReplaceState(Url::parse("about:blank").unwrap(), "null".into()),
         ]);
         assert!(events.is_empty(), "{events:?}");
         assert_eq!(engine.url(), &before);
         assert!(engine.snapshot().history_stack.is_empty());
 
         let same = Url::parse("http://example.com/other?x=1#frag").unwrap();
-        let events = engine.process_nav_requests(vec![NavRequest::PushState(same.clone())]);
+        let events = engine.process_nav_requests(vec![NavRequest::PushState(
+            same.clone(),
+            "{\"n\":1}".into(),
+        )]);
         assert!(
             events
                 .iter()
@@ -2701,7 +2847,10 @@ mod tests {
         );
         assert_eq!(engine.url(), &same);
         let replaced = Url::parse("http://example.com/replaced").unwrap();
-        let events = engine.process_nav_requests(vec![NavRequest::ReplaceState(replaced.clone())]);
+        let events = engine.process_nav_requests(vec![NavRequest::ReplaceState(
+            replaced.clone(),
+            "{\"n\":2}".into(),
+        )]);
         assert!(
             events
                 .iter()

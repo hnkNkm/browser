@@ -1392,6 +1392,124 @@ fn box_cap_respected() {
 }
 
 #[test]
+fn text_selection_hit_test_rects_text_and_unicode() {
+    let f = html_doc(
+        r#"<div id="a">Hello world</div><div id="b">Second line</div>"#,
+        "",
+        400.0,
+        300.0,
+    );
+    let fragments = f.layout.text_fragments();
+    let a_idx = fragments
+        .iter()
+        .position(|fragment| fragment.text.contains("Hello"))
+        .unwrap();
+    let b_idx = fragments
+        .iter()
+        .position(|fragment| fragment.text.contains("Second"))
+        .unwrap();
+    let a = &fragments[a_idx];
+    let b = &fragments[b_idx];
+    let pa = f
+        .layout
+        .text_position_at(
+            Point::new(a.rect.x + 0.1, a.rect.y + a.rect.height / 2.0),
+            Point::ZERO,
+        )
+        .unwrap();
+    assert_eq!(pa.fragment, a_idx);
+    assert_eq!(pa.offset, 0);
+    let pe = f
+        .layout
+        .text_position_at(
+            Point::new(a.rect.right() - 0.1, a.rect.y + a.rect.height / 2.0),
+            Point::ZERO,
+        )
+        .unwrap();
+    assert_eq!(pe.offset, a.text.chars().count());
+
+    let start = browser_layout::TextPosition {
+        fragment: a_idx,
+        offset: 6,
+    };
+    let end = browser_layout::TextPosition {
+        fragment: b_idx,
+        offset: 6,
+    };
+    assert_eq!(f.layout.selection_text(start, end), "world\nSecond");
+    assert_eq!(f.layout.selection_text(end, start), "world\nSecond");
+    let rects = f.layout.selection_rects(start, end);
+    assert_eq!(rects.len(), 2);
+    assert!(rects[0].x > a.rect.x);
+    assert!((rects[0].right() - a.rect.right()).abs() < 0.6);
+    assert!((rects[1].x - b.rect.x).abs() < 0.6);
+
+    let highlight = f
+        .layout
+        .selection_highlight(browser_layout::TextSelection {
+            anchor: start,
+            focus: end,
+        })
+        .unwrap();
+    let dl = f
+        .layout
+        .build_display_list_with_selection(&f.dom, &f.styles, None, Some(&highlight));
+    assert!(dl.items().iter().any(|item| matches!(
+        item,
+        DisplayItem::FillRect { color, .. } if color.r == 51 && color.g == 132 && color.b == 255
+    )));
+
+    let all = f.layout.select_all_text().unwrap();
+    assert_eq!(
+        f.layout.selection_text(all.anchor, all.focus),
+        "Hello world\nSecond line"
+    );
+
+    let cjk = html_doc(r#"<div>日本語テスト</div>"#, "", 300.0, 100.0);
+    let cjk_fragment = &cjk.layout.text_fragments()[0];
+    let cs = browser_layout::TextPosition {
+        fragment: 0,
+        offset: 1,
+    };
+    let ce = browser_layout::TextPosition {
+        fragment: 0,
+        offset: 4,
+    };
+    assert_eq!(cjk.layout.selection_text(cs, ce), "本語テ");
+    let cjk_rects = cjk.layout.selection_rects(cs, ce);
+    assert_eq!(cjk_rects.len(), 1);
+    assert!(cjk_rects[0].width > 0.0);
+    assert!(cjk_rects[0].width < cjk_fragment.rect.width);
+}
+
+#[test]
+fn text_selection_hit_test_applies_zoom_and_scroll() {
+    let f = make_full(
+        "<!doctype html><body style=\"margin:0\"><div id=\"p\">Select me</div></body>",
+        "",
+        400.0,
+        300.0,
+        2.0,
+        &NoImages,
+    );
+    let fragments = f.layout.text_fragments();
+    let index = fragments
+        .iter()
+        .position(|fragment| fragment.text.contains("Select"))
+        .unwrap();
+    let fragment = &fragments[index];
+    let scroll = Point::new(10.0, 5.0);
+    let content = Point::new(
+        fragment.rect.x + 0.5,
+        fragment.rect.y + fragment.rect.height / 2.0,
+    );
+    let viewport = Point::new((content.x - scroll.x) * 2.0, (content.y - scroll.y) * 2.0);
+    let position = f.layout.text_position_at(viewport, scroll).unwrap();
+    assert_eq!(position.fragment, index);
+    assert_eq!(position.offset, 0);
+}
+
+#[test]
 fn find_highlight_paint_overlay() {
     let f = html_doc(r#"<div id="p">hello world</div>"#, "", 200.0, 200.0);
     let matches = f.layout.find_matches("world", false);

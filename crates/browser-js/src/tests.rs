@@ -2051,15 +2051,10 @@ globalThis.p = Promise.reject(new Error('rej'));
             .unwrap();
         let messages = host.messages();
         assert!(
-            messages
-                .iter()
-                .any(|m| *m == "unhandled true rej true true"),
+            messages.contains(&"unhandled true rej true true"),
             "{messages:?}"
         );
-        assert!(
-            messages.iter().any(|m| *m == "handled true rej true"),
-            "{messages:?}"
-        );
+        assert!(messages.contains(&"handled true rej true"), "{messages:?}");
     }
 
     #[test]

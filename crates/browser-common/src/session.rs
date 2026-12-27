@@ -16,6 +16,17 @@ pub struct SessionHistoryEntry {
     pub scroll_x: f32,
     /// Vertical scroll offset in logical pixels.
     pub scroll_y: f32,
+    /// Serialized `history.state` JSON value (`"null"` when unset).
+    #[serde(default = "default_history_state")]
+    pub state: String,
+    /// Identifier shared by same-document history entries. Zero marks entries
+    /// restored from older snapshots without document identity.
+    #[serde(default)]
+    pub document_id: u64,
+}
+
+fn default_history_state() -> String {
+    "null".to_string()
 }
 
 impl SessionHistoryEntry {
@@ -26,7 +37,21 @@ impl SessionHistoryEntry {
             title: title.into(),
             scroll_x,
             scroll_y,
+            state: default_history_state(),
+            document_id: 0,
         }
+    }
+
+    /// Set the serialized `history.state` JSON value.
+    pub fn with_state(mut self, state: impl Into<String>) -> Self {
+        self.state = state.into();
+        self
+    }
+
+    /// Set the same-document identity.
+    pub fn with_document_id(mut self, document_id: u64) -> Self {
+        self.document_id = document_id;
+        self
     }
 }
 
@@ -101,7 +126,8 @@ impl MemoryUsage for TabSnapshot {
         for entry in &self.history_stack {
             total = total
                 .saturating_add(entry.url.as_str().len())
-                .saturating_add(entry.title.capacity());
+                .saturating_add(entry.title.capacity())
+                .saturating_add(entry.state.capacity());
         }
         total = total.saturating_add(
             self.form_drafts

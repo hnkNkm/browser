@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use browser_common::{NodeId, ResourceType};
 use browser_dom::{
     DomTree, FormControlState, MAX_DEPTH, MAX_NODES, Namespace, NodeData, QuirksMode, SelectOption,
+    ShadowRootMode,
 };
 
 use crate::tokenizer::{RawKind, Token, Tokenizer};
@@ -3267,6 +3268,7 @@ pub(crate) fn parse_document_into(
         finalize_form_states(b.dom, start_len, None);
     }
     extract_template_contents(dom, start_len);
+    attach_declarative_shadow_roots(dom, start_len);
 }
 
 pub(crate) fn parse_fragment_into(
@@ -3333,6 +3335,48 @@ pub(crate) fn extract_template_contents(dom: &mut DomTree, from_len: usize) {
         for child in dom.child_ids(id) {
             dom.append_child(fragment, child);
         }
+    }
+}
+
+/// Attaches declarative shadow roots declared by
+/// `<template shadowrootmode="open|closed">` and removes the template element
+/// from the light DOM. Templates are processed in reverse allocation order so
+/// nested declarative shadow trees are finalized inside-out.
+fn attach_declarative_shadow_roots(dom: &mut DomTree, from_len: usize) {
+    let len = dom.len();
+    for idx in (from_len..len).rev() {
+        let id = NodeId(idx as u32);
+        let is_template = dom.element_data(id).is_some_and(|el| {
+            el.namespace == Namespace::Html && dom.resolve(el.tag).eq_ignore_ascii_case("template")
+        });
+        if !is_template {
+            continue;
+        }
+        let mode = match dom
+            .get_attribute(id, "shadowrootmode")
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("open") => ShadowRootMode::Open,
+            Some("closed") => ShadowRootMode::Closed,
+            _ => continue,
+        };
+        let Some(parent) = dom.parent(id) else {
+            continue;
+        };
+        if !dom.is_element(parent) {
+            continue;
+        }
+        let Some(shadow) = dom.attach_shadow(parent, mode) else {
+            continue;
+        };
+        if let Some(content) = dom.template_content(id) {
+            for child in dom.child_ids(content) {
+                dom.append_child(shadow, child);
+            }
+        }
+        dom.remove_child(parent, id);
+        dom.destroy_subtree(id);
     }
 }
 

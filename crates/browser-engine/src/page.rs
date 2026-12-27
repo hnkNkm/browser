@@ -20,7 +20,9 @@ use browser_gfx::{
     MAX_FRAME_PIXELS, Rasterizer, TextStyle,
 };
 use browser_js::JsEngine;
-use browser_layout::{FindHighlight, FindMatch, LayoutContext, LayoutTree};
+use browser_layout::{
+    FindHighlight, FindMatch, LayoutContext, LayoutTree, SelectionHighlight, TextSelection,
+};
 use browser_net::{CancellationToken, CspPolicy, NetClient};
 use browser_storage::Storage;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -509,6 +511,10 @@ pub struct PageEngine {
     pub(crate) cancel_handle: Option<Arc<Mutex<Option<CancellationToken>>>>,
     pub(crate) history: Vec<browser_common::SessionHistoryEntry>,
     pub(crate) history_index: usize,
+    /// Monotonic same-document identity allocator for history entries.
+    pub(crate) next_document_id: u64,
+    /// History state exposed to scripts while a document is still loading.
+    pub(crate) loading_history_state: Option<String>,
 
     // Interaction
     pub(crate) hover_chain: Vec<NodeId>,
@@ -517,6 +523,10 @@ pub struct PageEngine {
     pub(crate) focused: Option<NodeId>,
     pub(crate) pressed: Option<NodeId>,
     pub(crate) swallow_pointer_up: bool,
+    /// Current page text selection (mouse drag or JS Selection API).
+    pub(crate) selection: Option<TextSelection>,
+    /// True while a left-button drag is extending the page selection.
+    pub(crate) selection_drag: bool,
     /// File input awaiting a picker result from the UI.
     pub(crate) pending_file_input: Option<NodeId>,
 
@@ -651,12 +661,16 @@ impl PageEngine {
             cancel_handle: None,
             history: Vec::new(),
             history_index: 0,
+            next_document_id: 1,
+            loading_history_state: None,
             hover_chain: Vec::new(),
             hover_url: None,
             cursor: CursorIcon::Default,
             focused: None,
             pressed: None,
             swallow_pointer_up: false,
+            selection: None,
+            selection_drag: false,
             pending_file_input: None,
             find_query: String::new(),
             find_case_sensitive: false,
@@ -1413,6 +1427,35 @@ impl PageEngine {
         }
     }
 
+    pub(crate) fn selection_text(&self) -> Option<String> {
+        let selection = self.selection?;
+        let text = self
+            .layout
+            .selection_text(selection.anchor, selection.focus);
+        if text.is_empty() { None } else { Some(text) }
+    }
+
+    pub(crate) fn selection_highlight(&self) -> Option<SelectionHighlight> {
+        self.selection
+            .and_then(|selection| self.layout.selection_highlight(selection))
+    }
+
+    pub(crate) fn allocate_document_id(&mut self) -> u64 {
+        let id = self.next_document_id.max(1);
+        self.next_document_id = id.saturating_add(1);
+        id
+    }
+
+    pub(crate) fn history_state_json(&self) -> String {
+        if let Some(state) = &self.loading_history_state {
+            return state.clone();
+        }
+        self.history
+            .get(self.history_index)
+            .map(|entry| entry.state.clone())
+            .unwrap_or_else(|| "null".to_string())
+    }
+
     pub(crate) fn find_highlight(&self) -> Option<FindHighlight> {
         if self.find_matches.is_empty() {
             return None;
@@ -1571,9 +1614,13 @@ impl PageEngine {
 
     pub(crate) fn rebuild_display_list(&mut self) {
         let highlight = self.find_highlight();
-        let mut list = self
-            .layout
-            .build_display_list(&self.dom, &self.styles, highlight.as_ref());
+        let selection = self.selection_highlight();
+        let mut list = self.layout.build_display_list_with_selection(
+            &self.dom,
+            &self.styles,
+            highlight.as_ref(),
+            selection.as_ref(),
+        );
         self.append_select_overlay(&mut list);
         self.overlay_display_list = build_overlay_display_list(&list);
         self.display_list = list;

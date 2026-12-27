@@ -14,18 +14,20 @@ use browser_gfx::{
 };
 
 use crate::boxtree::{BoxId, BoxKind, FormWidget, LayoutBox};
-use crate::{FindHighlight, LayoutTree};
+use crate::{FindHighlight, LayoutTree, SelectionHighlight};
 
 pub(crate) fn build_display_list(
     tree: &LayoutTree,
     _dom: &DomTree,
     _styles: &browser_css::StyleTree,
     highlight: Option<&FindHighlight>,
+    selection: Option<&SelectionHighlight>,
 ) -> DisplayList {
     let mut painter = Painter {
         tree,
         list: DisplayList::with_capacity(tree.boxes.len().saturating_mul(2)),
         clips: Vec::new(),
+        selection,
     };
     if tree.zoom != 1.0 {
         painter.list.push(DisplayItem::PushTransform {
@@ -69,6 +71,7 @@ struct Painter<'a> {
     list: DisplayList,
     /// Overflow clip frames currently emitted into `list`.
     clips: Vec<ClipFrame>,
+    selection: Option<&'a SelectionHighlight>,
 }
 
 impl<'a> Painter<'a> {
@@ -250,6 +253,22 @@ impl<'a> Painter<'a> {
                     };
                     if !f.visible {
                         continue;
+                    }
+                    if let Some(selection) = self.selection {
+                        for range in &selection.ranges {
+                            if range.fragment != fi {
+                                continue;
+                            }
+                            if let Some(rect) =
+                                crate::inspect::fragment_range_rect(f, range.start, range.end)
+                            {
+                                self.list.push(DisplayItem::FillRect {
+                                    rect,
+                                    color: Color::rgba(51, 132, 255, 110),
+                                    border_radius: BorderRadii::ZERO,
+                                });
+                            }
+                        }
                     }
                     self.list.push(DisplayItem::DrawText {
                         origin: Point::new(f.rect.x, f.baseline),

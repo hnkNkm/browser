@@ -65,6 +65,17 @@ impl PageEngine {
         self.history_index = snapshot
             .history_index
             .min(self.history.len().saturating_sub(1));
+        let max_document_id = self
+            .history
+            .iter()
+            .map(|entry| entry.document_id)
+            .max()
+            .unwrap_or(0);
+        self.next_document_id = max_document_id.saturating_add(1).max(1);
+        let restored_document_id = self.allocate_document_id();
+        if let Some(entry) = self.history.get_mut(self.history_index) {
+            entry.document_id = restored_document_id;
+        }
 
         self.zoom = sanitize_zoom(snapshot.zoom);
         self.scroll = Point::new(snapshot.scroll_x, snapshot.scroll_y);
@@ -98,6 +109,9 @@ impl PageEngine {
         self.js = None;
         self.js_enabled = false;
         self.current_script = None;
+        self.selection = None;
+        self.selection_drag = false;
+        self.loading_history_state = None;
         self.loading = false;
         self.suspended = true;
         self.dom = DomTree::new();

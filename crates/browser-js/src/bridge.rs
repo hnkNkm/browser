@@ -479,6 +479,21 @@ pub trait DomHostBridge {
         None
     }
 
+    /// Returns the current page text selection.
+    fn selection_text(&mut self) -> String {
+        String::new()
+    }
+
+    /// Clears the engine page text selection, returning whether it changed.
+    fn clear_selection(&mut self) -> bool {
+        false
+    }
+
+    /// Returns the serialized `history.state` JSON for the active entry.
+    fn history_state(&mut self) -> String {
+        "null".to_string()
+    }
+
     /// Pushes a history entry. `state_json` is a JSON string; `url` is the
     /// optional new URL. Returns `true` on success.
     fn push_state(&mut self, state_json: &str, url: Option<&str>) -> bool;
@@ -571,6 +586,16 @@ pub trait DomHostBridge {
         } else {
             self.remove_attribute(node, "checked")
         }
+    }
+
+    /// Requests form submission (validation/events are handled by the caller).
+    fn form_submit(&mut self, _form: NodeId, _submitter: Option<NodeId>) -> bool {
+        false
+    }
+
+    /// Resets the form controls of `form` to their initial HTML state.
+    fn form_reset(&mut self, _form: NodeId) -> bool {
+        false
     }
 
     // ---------------------------------------------------------------------

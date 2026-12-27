@@ -1,5 +1,5 @@
 use browser_common::{NodeId, ResourceType};
-use browser_dom::{DomTree, FormControlState, Namespace, NodeData, QuirksMode};
+use browser_dom::{DomTree, FormControlState, Namespace, NodeData, QuirksMode, ShadowRootMode};
 
 use crate::entities;
 use crate::{
@@ -926,6 +926,32 @@ fn svg_and_mathml_namespaces() {
     let cdata = parse_document("<svg><![CDATA[a < b & c]]></svg>");
     let svg2 = find_tag(&cdata, NodeId::ROOT, "svg").unwrap_or(NodeId::ROOT);
     assert_eq!(cdata.text_content(svg2), "a < b & c");
+}
+
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+fn declarative_shadow_roots_attach_and_remove_templates() {
+    let dom = parse_document(
+        "<body><div id=\"host\"><template id=\"t\" shadowrootmode=\"open\"><span>Hi</span></template><b>Light</b></div><x-card><template shadowrootmode=\"closed\"><em>Closed</em></template></x-card><div id=\"bad\"><template shadowrootmode=\"bogus\"><i>Bad</i></template></div></body>",
+    );
+    let host = dom.get_element_by_id("host").unwrap();
+    let root = dom.shadow_root(host).expect("open shadow root");
+    assert_eq!(dom.shadow_root_mode(root), Some(ShadowRootMode::Open));
+    assert_eq!(child_tags(&dom, root), vec!["span"]);
+    assert_eq!(dom.text_content(root), "Hi");
+    assert!(dom.get_element_by_id("t").is_none(), "template removed");
+    assert_eq!(child_tags(&dom, host), vec!["b"]);
+    assert_eq!(dom.text_content(host), "Light");
+
+    let card = find_tag(&dom, NodeId::ROOT, "x-card").unwrap();
+    let closed = dom.shadow_root(card).expect("closed shadow root");
+    assert_eq!(dom.shadow_root_mode(closed), Some(ShadowRootMode::Closed));
+    assert_eq!(dom.text_content(closed), "Closed");
+    assert!(find_tag(&dom, closed, "template").is_none());
+
+    let bad = dom.get_element_by_id("bad").unwrap();
+    assert!(dom.shadow_root(bad).is_none());
+    assert!(find_tag(&dom, bad, "template").is_some());
 }
 
 #[test]

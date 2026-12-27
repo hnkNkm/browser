@@ -8,6 +8,7 @@ use browser_common::{
 use browser_css::Cursor as CssCursor;
 use browser_dom::FormControlState;
 use browser_js::{DomEvent, MouseEventData};
+use browser_layout::{TextPosition, TextSelection};
 
 use crate::forms;
 use crate::load::{same_document_url, web_to_local_blocked};
@@ -481,6 +482,110 @@ impl PageEngine {
         forms::nearest_ancestor(&self.dom, hit, |dom, id| dom.is_element(id))
     }
 
+    fn is_selection_blocked_target(&self, node: NodeId) -> bool {
+        let mut current = Some(node);
+        let mut guard = 0usize;
+        while let Some(id) = current {
+            guard += 1;
+            if guard > 4096 {
+                break;
+            }
+            if let Some(tag) = self.dom.tag_name(id) {
+                let tag = tag.to_ascii_lowercase();
+                if tag == "a" {
+                    if self.dom.get_attribute(id, "href").is_some() {
+                        return true;
+                    }
+                } else if matches!(
+                    tag.as_str(),
+                    "input" | "textarea" | "select" | "button" | "option" | "label" | "summary"
+                ) {
+                    return true;
+                }
+                if let Some(value) = self.dom.get_attribute(id, "contenteditable") {
+                    if !value.eq_ignore_ascii_case("false") {
+                        return true;
+                    }
+                }
+            }
+            current = self.dom.parent(id);
+        }
+        false
+    }
+
+    fn selection_start_position(&self, x: f32, y: f32) -> Option<TextPosition> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let position = self
+            .layout
+            .text_position_at(Point::new(x, y), self.scroll)?;
+        let fragment = self.layout.text_fragments().get(position.fragment)?;
+        let content = Point::new(x / self.zoom + self.scroll.x, y / self.zoom + self.scroll.y);
+        if !content.x.is_finite() || !content.y.is_finite() {
+            return None;
+        }
+        let pad_y = (fragment.rect.height * 0.5).max(2.0);
+        let pad_x = 4.0;
+        let near_x =
+            content.x >= fragment.rect.x - pad_x && content.x <= fragment.rect.right() + pad_x;
+        let near_y =
+            content.y >= fragment.rect.y - pad_y && content.y <= fragment.rect.bottom() + pad_y;
+        (near_x && near_y).then_some(position)
+    }
+
+    fn notify_selection_changed(&mut self, events: &mut Vec<EngineToUi>) {
+        if self.js.is_some() && self.js_enabled && !self.js_disabled_for_load {
+            let mut event = DomEvent::new("selectionchange");
+            event.cancelable = false;
+            let (_, mut side) = self.dispatch_js_event(NodeId::ROOT, &event);
+            events.append(&mut side);
+        }
+    }
+
+    fn repaint_selection(&mut self, events: &mut Vec<EngineToUi>) {
+        if !self.visible || has_navigation(events) {
+            return;
+        }
+        let frame = if self.dom.generation() != self.last_built_generation {
+            self.relayout_and_paint()
+        } else {
+            self.rebuild_display_list();
+            self.paint_frame_with_seed(false)
+        };
+        events.push(EngineToUi::FrameReady {
+            tab_id: self.tab_id,
+            frame,
+        });
+    }
+
+    fn set_selection(
+        &mut self,
+        next: Option<TextSelection>,
+        events: &mut Vec<EngineToUi>,
+        repaint: bool,
+    ) -> bool {
+        if self.selection == next {
+            return false;
+        }
+        self.selection = next;
+        self.notify_selection_changed(events);
+        if repaint {
+            self.repaint_selection(events);
+        }
+        true
+    }
+
+    pub(crate) fn clear_selection(&mut self, events: &mut Vec<EngineToUi>) {
+        self.selection_drag = false;
+        self.set_selection(None, events, true);
+    }
+
+    pub(crate) fn clear_selection_without_repaint(&mut self, events: &mut Vec<EngineToUi>) {
+        self.selection_drag = false;
+        self.set_selection(None, events, false);
+    }
+
     fn hover_chain_for(&self, node: NodeId) -> Vec<NodeId> {
         let mut chain = Vec::new();
         let mut current = Some(node);
@@ -584,6 +689,26 @@ impl PageEngine {
 
     pub(crate) fn pointer_move(&mut self, x: f32, y: f32) -> Vec<EngineToUi> {
         let mut events = Vec::new();
+        if self.selection_drag {
+            if self.selection.is_none() {
+                self.selection_drag = false;
+                return events;
+            }
+            let mut changed = false;
+            if let Some(position) = self.layout.text_position_at(Point::new(x, y), self.scroll) {
+                if let Some(selection) = self.selection.as_mut() {
+                    if selection.focus != position {
+                        selection.focus = position;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.notify_selection_changed(&mut events);
+                self.repaint_selection(&mut events);
+            }
+            return events;
+        }
         let hit = self.hit_element(x, y);
         let chain = hit
             .map(|node| self.hover_chain_for(node))
@@ -663,6 +788,7 @@ impl PageEngine {
             });
             self.set_focused_node(target);
         }
+        let mut mousedown_prevented = false;
         if let Some(target) = hit {
             let mut event = DomEvent::new("mousedown");
             event.target = target;
@@ -672,11 +798,36 @@ impl PageEngine {
                 button,
                 modifiers,
             });
-            let (_, mut side) = self.dispatch_js_event(target, &event);
+            let (prevented, mut side) = self.dispatch_js_event(target, &event);
+            mousedown_prevented = prevented;
             events.append(&mut side);
         }
         if has_navigation(&events) {
             self.pressed = None;
+            self.selection_drag = false;
+            return events;
+        }
+        if button == MouseButton::Left {
+            self.selection_drag = false;
+            if !mousedown_prevented {
+                let selectable = hit
+                    .filter(|node| !self.is_selection_blocked_target(*node))
+                    .and_then(|_| self.selection_start_position(x, y));
+                if let Some(position) = selectable {
+                    self.selection_drag = true;
+                    let next = TextSelection {
+                        anchor: position,
+                        focus: position,
+                    };
+                    self.set_selection(Some(next), &mut events, false);
+                } else if self.selection.is_some() {
+                    self.set_selection(None, &mut events, true);
+                }
+            }
+        }
+        if has_navigation(&events) {
+            self.pressed = None;
+            self.selection_drag = false;
             return events;
         }
         if self.dom.generation() != self.last_built_generation {
@@ -703,6 +854,35 @@ impl PageEngine {
         }
         let mut events = Vec::new();
         let pressed = self.pressed.take();
+        if self.selection_drag {
+            self.selection_drag = false;
+            let previous = self.selection;
+            if let Some(position) = self.layout.text_position_at(Point::new(x, y), self.scroll) {
+                if let Some(selection) = self.selection.as_mut() {
+                    selection.focus = position;
+                }
+            }
+            if self.selection != previous {
+                self.notify_selection_changed(&mut events);
+            }
+            let collapsed = match self.selection {
+                None => true,
+                Some(selection) => {
+                    selection.anchor == selection.focus
+                        || self
+                            .layout
+                            .selection_text(selection.anchor, selection.focus)
+                            .is_empty()
+                }
+            };
+            if !collapsed {
+                self.repaint_selection(&mut events);
+                return events;
+            }
+            if self.selection.is_some() {
+                self.set_selection(None, &mut events, true);
+            }
+        }
         let target = match self.hit_element(x, y).or(pressed) {
             Some(target) => target,
             None => return events,
@@ -893,18 +1073,14 @@ impl PageEngine {
                     }
                     "submit" | "image" => {
                         if let Some(form) = forms::owning_form(&self.dom, target) {
-                            let mut produced = self.form_submit(form, Some(target));
+                            let mut produced = self.interactive_form_submit(form, Some(target));
                             events.append(&mut produced);
                         }
                     }
                     "reset" => {
                         if let Some(form) = forms::owning_form(&self.dom, target) {
-                            forms::reset_form(&mut self.dom, form);
-                            let frame = self.relayout_and_paint();
-                            events.push(EngineToUi::FrameReady {
-                                tab_id: self.tab_id,
-                                frame,
-                            });
+                            let mut produced = self.interactive_form_reset(form);
+                            events.append(&mut produced);
                         }
                     }
                     "file" => {
@@ -964,18 +1140,14 @@ impl PageEngine {
                 match kind.as_str() {
                     "submit" => {
                         if let Some(form) = forms::owning_form(&self.dom, target) {
-                            let mut produced = self.form_submit(form, Some(target));
+                            let mut produced = self.interactive_form_submit(form, Some(target));
                             events.append(&mut produced);
                         }
                     }
                     "reset" => {
                         if let Some(form) = forms::owning_form(&self.dom, target) {
-                            forms::reset_form(&mut self.dom, form);
-                            let frame = self.relayout_and_paint();
-                            events.push(EngineToUi::FrameReady {
-                                tab_id: self.tab_id,
-                                frame,
-                            });
+                            let mut produced = self.interactive_form_reset(form);
+                            events.append(&mut produced);
                         }
                     }
                     _ => {}
@@ -1134,6 +1306,38 @@ impl PageEngine {
         events
     }
 
+    fn interactive_form_submit(
+        &mut self,
+        form: NodeId,
+        submitter: Option<NodeId>,
+    ) -> Vec<EngineToUi> {
+        let mut event = DomEvent::new("submit");
+        event.target = form;
+        let (prevented, mut events) = self.dispatch_js_event(form, &event);
+        if prevented || has_navigation(&events) {
+            return events;
+        }
+        let mut produced = self.form_submit(form, submitter);
+        events.append(&mut produced);
+        events
+    }
+
+    fn interactive_form_reset(&mut self, form: NodeId) -> Vec<EngineToUi> {
+        let mut event = DomEvent::new("reset");
+        event.target = form;
+        let (prevented, mut events) = self.dispatch_js_event(form, &event);
+        if prevented || has_navigation(&events) {
+            return events;
+        }
+        forms::reset_form(&mut self.dom, form);
+        let frame = self.relayout_and_paint();
+        events.push(EngineToUi::FrameReady {
+            tab_id: self.tab_id,
+            frame,
+        });
+        events
+    }
+
     pub(crate) fn form_submit(
         &mut self,
         form: NodeId,
@@ -1275,6 +1479,10 @@ impl PageEngine {
         // for those is dispatched by `text_input` after the value updates.
         let keyup_key = if key.text.is_none() { Some(&key) } else { None };
         if !prevented {
+            if key_name.eq_ignore_ascii_case("Escape") && self.selection.is_some() {
+                self.clear_selection(&mut events);
+                return self.finish_key_input(events, keyup_key);
+            }
             if key_name.eq_ignore_ascii_case("Tab") {
                 if let Some(next) = self.next_focusable(self.focused, key.modifiers.shift) {
                     self.set_focused_node(Some(next));
@@ -1284,13 +1492,31 @@ impl PageEngine {
             let editing_focus = self
                 .focused
                 .is_some_and(|node| self.is_text_edit_control(node));
+            let primary = key.modifiers.ctrl || key.modifiers.meta;
+            let is_shortcut_key = |name: &str, code: &str| {
+                key_name.eq_ignore_ascii_case(name) || key.code.eq_ignore_ascii_case(code)
+            };
+            if primary && !key.modifiers.alt {
+                if is_shortcut_key("a", "KeyA") && !editing_focus {
+                    if let Some(selection) = self.layout.select_all_text() {
+                        self.set_selection(Some(selection), &mut events, true);
+                        return self.finish_key_input(events, keyup_key);
+                    }
+                }
+                if is_shortcut_key("c", "KeyC") {
+                    if let Some(text) = self.selection_text() {
+                        events.push(EngineToUi::CopyText(text));
+                        return self.finish_key_input(events, keyup_key);
+                    }
+                }
+            }
             if let Some(focus) = self.focused {
                 if editing_focus {
                     if let Some(state) = self.dom.form_state(focus).cloned() {
                         if let Some(outcome) = apply_edit_key(state, key_name, key.modifiers) {
                             if outcome.submit {
                                 if let Some(form) = forms::owning_form(&self.dom, focus) {
-                                    let mut produced = self.form_submit(form, None);
+                                    let mut produced = self.interactive_form_submit(form, None);
                                     events.append(&mut produced);
                                 }
                                 return self.finish_key_input(events, keyup_key);

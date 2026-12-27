@@ -12,6 +12,8 @@ article, aside, footer, header, hgroup, main, nav, section, search, address, fig
 figure { margin: 1em 40px; }
 summary { display: list-item; }
 dialog { position: absolute; left: 0; right: 0; margin: auto; padding: 1em; border: 1px solid #767676; background: white; }
+dialog:not([open]) { display: none; }
+dialog[open] { z-index: 1000; }
 
 /* Headings */
 h1 { display: block; font-size: 2em; font-weight: bold; margin: 0.67em 0; }

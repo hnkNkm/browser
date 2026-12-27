@@ -1640,6 +1640,99 @@ setTimeout(function () { publish(); }, 2000);
 }
 
 #[test]
+fn js_observer_box_options_entries_and_root_scrollport() {
+    let html = r#"<!doctype html><title>Observer Options</title><style>
+html,body{margin:0}
+#box{width:100px;height:40px;padding:10px;border:5px solid #000}
+#root{position:absolute;left:0;top:100px;width:200px;height:100px;border:10px solid #000;overflow:hidden}
+#target{position:absolute;left:0;top:90px;width:50px;height:20px}
+</style>
+<div id="box"></div><div id="root"><div id="target"></div></div><p id="out">none</p>
+<script type="module">
+let cCount = 0, bCount = 0, dCount = 0;
+let cEntry = '', bEntry = '', dEntry = '', ioEntry = '';
+function publish() {
+  document.getElementById('out').textContent =
+    [cCount, bCount, dCount, cEntry, bEntry, dEntry, ioEntry].join('|');
+}
+const roC = new ResizeObserver(function (entries) {
+  cCount++;
+  const e = entries[0];
+  cEntry = [
+    e instanceof ResizeObserverEntry,
+    Math.round(e.contentRect.width), Math.round(e.contentRect.height),
+    e.contentBoxSize[0].inlineSize, e.contentBoxSize[0].blockSize,
+    e.borderBoxSize[0].inlineSize, e.borderBoxSize[0].blockSize,
+    e.devicePixelContentBoxSize[0].inlineSize, e.devicePixelContentBoxSize[0].blockSize,
+  ].join('/');
+  publish();
+});
+const roB = new ResizeObserver(function (entries) {
+  bCount++;
+  const e = entries[0];
+  bEntry = [e instanceof ResizeObserverEntry, e.borderBoxSize[0].inlineSize, e.borderBoxSize[0].blockSize].join('/');
+  publish();
+});
+const roD = new ResizeObserver(function (entries) {
+  dCount++;
+  const e = entries[0];
+  dEntry = [e instanceof ResizeObserverEntry,
+    e.devicePixelContentBoxSize[0].inlineSize, e.devicePixelContentBoxSize[0].blockSize].join('/');
+  publish();
+});
+const box = document.getElementById('box');
+roC.observe(box);
+roB.observe(box, {box: 'border-box'});
+roD.observe(box, {box: 'device-pixel-content-box'});
+let invalidBoxThrew = false;
+try { roC.observe(box, {box: 'bogus'}); } catch (_e) { invalidBoxThrew = true; }
+const io = new IntersectionObserver(function (entries) {
+  const e = entries[0];
+  ioEntry = [
+    e instanceof IntersectionObserverEntry,
+    Math.round(e.rootBounds.top), Math.round(e.rootBounds.height),
+    Math.round(e.intersectionRect.height), e.intersectionRatio.toFixed(2),
+  ].join('/');
+  publish();
+}, {root: document.getElementById('root'), rootMargin: '0px', threshold: [0.5, 0.5, 0]});
+io.observe(document.getElementById('target'));
+const dedup = io.thresholds.join(',');
+setTimeout(function () {
+  cEntry += '/bad:' + invalidBoxThrew + '/' + dedup;
+  publish();
+}, 0);
+</script></body>"#;
+    let server = TestServer::start(move |request| match request.path() {
+        "/obs" => TestResponse::html(html.to_string()),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/obs"), None);
+    let _ = engine.tick(now_ms().saturating_add(100));
+    let text = layout_text(&engine);
+    assert!(
+        text.contains(
+            "1|1|1|true/100/40/100/40/130/70/100/40/bad:true/0,0.5|true/130/70|true/100/40|true/110/100/10/0.50"
+        ),
+        "initial observer text: {text}"
+    );
+    let _ = engine.handle_command(UiToEngine::Resize {
+        tab_id: tab(),
+        width: 1600,
+        height: 400,
+        scale_factor: 2.0,
+    });
+    let _ = engine.tick(now_ms().saturating_add(200));
+    let text = layout_text(&engine);
+    assert!(
+        text.contains(
+            "1|1|2|true/100/40/100/40/130/70/100/40/bad:true/0,0.5|true/130/70|true/200/80|true/110/100/10/0.50"
+        ),
+        "resized observer text: {text}"
+    );
+}
+
+#[test]
 fn js_cross_origin_module_cors_allows_acao_and_rejects_missing() {
     let asset_base = Arc::new(Mutex::new(String::new()));
     let page_origin = Arc::new(Mutex::new(String::new()));
@@ -2230,6 +2323,661 @@ setTimeout(function () {
     let _ = engine.tick(now_ms().saturating_add(200));
     let out = engine.dom().get_element_by_id("out").unwrap();
     assert_eq!(engine.dom().text_content(out), "API:1111111111111");
+}
+
+#[test]
+fn js_character_data_text_comment_and_collections() {
+    let html = r#"<!doctype html><title>CharacterData</title><body>
+<div id="box">hello<!--note--></div><p id="out">pending</p>
+<script>
+const box = document.getElementById('box');
+const text = box.firstChild;
+const comment = box.childNodes[1];
+const checks = [];
+checks.push(
+  text instanceof Text, text instanceof CharacterData, text instanceof Node, text instanceof Comment,
+  comment instanceof Comment, comment instanceof CharacterData, comment instanceof Node, comment instanceof Text,
+  text.nodeType, text.nodeName, comment.nodeType, comment.nodeName,
+  text.data, text.length, comment.data, comment.length
+);
+text.appendData('!');
+checks.push(text.data);
+text.insertData(0, '>');
+checks.push(text.data);
+text.deleteData(1, 1);
+checks.push(text.data);
+text.replaceData(0, 2, 'HI');
+checks.push(text.data, text.substringData(1, 3));
+let threw = false;
+try { text.insertData(999, 'x'); } catch (e) { threw = e.name === 'IndexSizeError'; }
+checks.push(threw);
+const created = document.createTextNode('abc');
+checks.push(created instanceof Text, created instanceof CharacterData);
+const constructedText = new Text('new');
+checks.push(constructedText instanceof Text, constructedText.data);
+const constructedComment = new Comment('c');
+checks.push(constructedComment instanceof Comment, constructedComment.data);
+const p = document.createElement('p');
+box.appendChild(p);
+const t1 = document.createTextNode('hello world');
+p.appendChild(t1);
+const t2 = t1.splitText(5);
+checks.push(t1.data, t2.data, t2 instanceof Text, t2.previousSibling === t1, p.childNodes.length);
+const t3 = t1.splitText(2);
+checks.push(t1.data, t3.data, p.childNodes.length, t3.wholeText, t2.wholeText);
+const t4 = document.createTextNode(' tail');
+p.appendChild(t4);
+checks.push(t2.wholeText);
+comment.data = 'changed';
+checks.push(comment.data, comment.length);
+comment.appendData('!');
+checks.push(comment.data);
+
+const qsa = box.querySelectorAll('p');
+checks.push(
+  qsa instanceof NodeList, qsa.length, qsa.item(0) === p, qsa.item(5) === null,
+  typeof qsa.forEach === 'function', typeof qsa[Symbol.iterator] === 'function'
+);
+let iterated = 0;
+for (const el of qsa) iterated++;
+checks.push(iterated);
+const kids = box.childNodes;
+checks.push(kids instanceof NodeList, kids.item(0) === text);
+const children = box.children;
+checks.push(children instanceof HTMLCollection, children.length, children.item(0) === p);
+checks.push(document.getElementsByClassName('none') instanceof HTMLCollection);
+const byTag = box.getElementsByTagName('p');
+checks.push(byTag instanceof HTMLCollection, byTag[0] === p);
+const named = document.createElement('div');
+named.id = 'target';
+box.appendChild(named);
+const divs = box.getElementsByTagName('div');
+checks.push(divs.namedItem('target') === named, divs.namedItem('missing') === null);
+checks.push(document.scripts instanceof HTMLCollection);
+const sliced = qsa.slice();
+checks.push(Array.isArray(sliced), sliced.length, sliced[0] === p);
+checks.push(qsa.map(function (el) { return el.tagName; }).join(','));
+checks.push(kids.filter(function (n) { return n.nodeType === 8; }).length === 1);
+
+const moText = document.createTextNode('A');
+box.appendChild(moText);
+const records = [];
+const obs = new MutationObserver(function (list) {
+  for (let i = 0; i < list.length; i++) {
+    records.push(list[i].type + ':' + list[i].oldValue + ':' + list[i].target.data);
+  }
+});
+obs.observe(moText, {characterData: true, characterDataOldValue: true});
+moText.data = 'B';
+moText.nodeValue = 'C';
+moText.appendData('D');
+
+const moComment = document.createComment('X');
+box.appendChild(moComment);
+const records2 = [];
+const obs2 = new MutationObserver(function (list) {
+  for (let i = 0; i < list.length; i++) {
+    records2.push(list[i].type + ':' + String(list[i].oldValue));
+  }
+});
+obs2.observe(moComment, {characterData: true});
+moComment.data = 'Y';
+moComment.data = 'Z';
+
+setTimeout(function () {
+  document.getElementById('out').textContent =
+    checks.join(',') + '|' + records.join(',') + '|' + records2.join(',');
+}, 0);
+</script></body>"#;
+    let server = TestServer::start(move |request| match request.path() {
+        "/char" => TestResponse::html(html.to_string()),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/char"), None);
+    let _ = engine.tick(now_ms().saturating_add(100));
+    let out = engine
+        .dom()
+        .text_content(engine.dom().get_element_by_id("out").unwrap());
+    let expected = concat!(
+        "true,true,true,false,true,true,true,false,3,#text,8,#comment,hello,5,note,4,",
+        "hello!,>hello!,>ello!,HIllo!,Ill,true,true,true,true,new,true,c,",
+        "hello, world,true,true,2,he,llo,3,hello world,hello world,hello world tail,",
+        "changed,7,changed!,",
+        "true,1,true,true,true,true,1,true,true,true,1,true,true,true,true,true,true,true,",
+        "true,1,true,P,true|characterData:A:CD,characterData:B:CD,characterData:C:CD|",
+        "characterData:null,characterData:null"
+    );
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn js_declarative_shadow_root_exposed_and_laid_out() {
+    let html = r#"<!doctype html><title>DSD</title><body>
+<div id="host"><template shadowrootmode="open"><style>span{color:rgb(1, 2, 3)}</style><span>DSD text</span><slot></slot></template><b>Light text</b></div>
+<div id="closed"><template shadowrootmode="closed"><i>Closed text</i></template></div>
+<p id="out">pending</p>
+<script>
+const host = document.getElementById('host');
+const closed = document.getElementById('closed');
+const root = host.shadowRoot;
+document.getElementById('out').textContent = [
+  !!root,
+  root ? root.querySelector('span').textContent : '',
+  host.children.length,
+  host.children[0] ? host.children[0].tagName : '',
+  closed.shadowRoot === null,
+].join('|');
+</script></body>"#;
+    let server = TestServer::start(move |request| match request.path() {
+        "/dsd" => TestResponse::html(html.to_string()),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/dsd"), None);
+    let out = engine
+        .dom()
+        .text_content(engine.dom().get_element_by_id("out").unwrap());
+    assert_eq!(out, "true|DSD text|1|B|true");
+    let text = layout_text(&engine);
+    assert!(text.contains("DSD text"), "layout: {text}");
+    assert!(text.contains("Light text"), "layout: {text}");
+    assert!(text.contains("Closed text"), "layout: {text}");
+}
+
+#[test]
+fn js_history_state_persists_across_back_forward_and_reload() {
+    let html = r#"<!doctype html><title>History State</title><style>html,body{margin:0}</style><body>
+<p id="out">pending</p><p id="pop">none</p>
+<script>
+window.addEventListener('popstate', function (e) {
+  document.getElementById('pop').textContent =
+    'pop:' + JSON.stringify(e.state) + ':' + location.search;
+});
+if (localStorage.getItem('hist-reloaded') === '1') {
+  document.getElementById('out').textContent =
+    'reload:' + JSON.stringify(history.state) + ':' + location.search + ':' + history.length;
+} else {
+  localStorage.setItem('hist-reloaded', '1');
+  history.replaceState({page: 'start'}, '', '/start?r=1');
+  history.pushState({page: 'two'}, '', '/start?p=2');
+  document.getElementById('out').textContent =
+    'init:' + JSON.stringify(history.state) + ':' + location.search + ':' + history.length;
+}
+</script></body>"#;
+    let server = TestServer::start(move |request| match request.path() {
+        "/start" => TestResponse::html(html.to_string()),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/start"), None);
+    let out = engine
+        .dom()
+        .text_content(engine.dom().get_element_by_id("out").unwrap());
+    assert_eq!(out, "init:{\"page\":\"two\"}:?p=2:2");
+    assert_eq!(engine.url().query(), Some("p=2"));
+    assert_eq!(server.requests_for("/start").len(), 1);
+
+    // Same-document back/forward: no reload, state and popstate restored.
+    let _ = engine.handle_command(UiToEngine::GoBack { tab_id: tab() });
+    assert_eq!(server.requests_for("/start").len(), 1);
+    assert_eq!(engine.url().query(), Some("r=1"));
+    let pop = engine
+        .dom()
+        .text_content(engine.dom().get_element_by_id("pop").unwrap());
+    assert_eq!(pop, "pop:{\"page\":\"start\"}:?r=1");
+    let _ = engine.handle_command(UiToEngine::GoForward { tab_id: tab() });
+    assert_eq!(server.requests_for("/start").len(), 1);
+    assert_eq!(engine.url().query(), Some("p=2"));
+    let pop = engine
+        .dom()
+        .text_content(engine.dom().get_element_by_id("pop").unwrap());
+    assert_eq!(pop, "pop:{\"page\":\"two\"}:?p=2");
+
+    // Reload preserves the current history entry state and length.
+    let _ = engine.reload(false);
+    assert_eq!(server.requests_for("/start").len(), 2);
+    let out = engine
+        .dom()
+        .text_content(engine.dom().get_element_by_id("out").unwrap());
+    assert_eq!(out, "reload:{\"page\":\"two\"}:?p=2:2");
+
+    // Cross-document traversal restores each entry's state and fires popstate.
+    let _ = engine.handle_command(UiToEngine::GoBack { tab_id: tab() });
+    assert_eq!(server.requests_for("/start").len(), 3);
+    assert_eq!(engine.url().query(), Some("r=1"));
+    let out = engine
+        .dom()
+        .text_content(engine.dom().get_element_by_id("out").unwrap());
+    assert_eq!(out, "reload:{\"page\":\"start\"}:?r=1:2");
+    let pop = engine
+        .dom()
+        .text_content(engine.dom().get_element_by_id("pop").unwrap());
+    assert_eq!(pop, "pop:{\"page\":\"start\"}:?r=1");
+    let _ = engine.handle_command(UiToEngine::GoForward { tab_id: tab() });
+    assert_eq!(server.requests_for("/start").len(), 4);
+    assert_eq!(engine.url().query(), Some("p=2"));
+    let pop = engine
+        .dom()
+        .text_content(engine.dom().get_element_by_id("pop").unwrap());
+    assert_eq!(pop, "pop:{\"page\":\"two\"}:?p=2");
+}
+
+#[test]
+fn js_form_collection_validation_submit_reset_and_dialog_escape() {
+    let html = r#"<!doctype html><title>Forms</title><style>html,body{margin:0}</style><body>
+<form id="f" action="/submitted" method="get">
+  <input id="email" name="email" type="email" required value="bad">
+  <input id="num" name="num" type="number" min="1" max="5" value="9">
+  <input id="pat" name="pat" pattern="[A-Z]+" value="abc">
+  <input id="chk" name="chk" type="checkbox" required>
+  <input id="r1" name="r" type="radio" value="a"><input id="r2" name="r" type="radio" value="b">
+  <select id="sel" name="sel"><option value="one">One</option><option value="two">Two</option></select>
+  <textarea id="ta" name="ta">text</textarea>
+  <button id="go" type="submit">Go</button><button id="rst" type="reset">Reset</button>
+</form>
+<form id="f2" action="/submitted" method="get"><input name="x" value="bad"></form>
+<dialog id="dlg">Dialog text</dialog>
+<dialog id="dlg2">Escape dialog</dialog>
+<p id="out">pending</p><p id="esc">none</p>
+<script>
+const f = document.getElementById('f');
+const f2 = document.getElementById('f2');
+const email = document.getElementById('email');
+const num = document.getElementById('num');
+const pat = document.getElementById('pat');
+const chk = document.getElementById('chk');
+const r2 = document.getElementById('r2');
+const sel = document.getElementById('sel');
+const ta = document.getElementById('ta');
+const counts = { invalid: 0, submit: 0, reset: 0, close: 0 };
+email.addEventListener('invalid', function () { counts.invalid++; });
+f.addEventListener('submit', function (e) { counts.submit++; e.preventDefault(); });
+f.addEventListener('reset', function () { counts.reset++; });
+const initial = [
+  f.elements.length === f.length,
+  f.elements.email === email,
+  f['email'] === email,
+  f.elements[0] === email,
+  f.elements.namedItem('num') === num,
+  email.form === f,
+].join(',');
+const badValidity = [
+  email.validity.typeMismatch,
+  num.validity.rangeOverflow,
+  pat.validity.patternMismatch,
+  chk.validity.valueMissing,
+  f.validity.valid,
+].join(',');
+const checkBad = f.checkValidity();
+const reportBad = f.reportValidity();
+f.requestSubmit();
+const afterBad = [checkBad, reportBad, counts.submit, counts.invalid > 0].join(',');
+email.value = 'a@b.com';
+num.value = '3';
+pat.value = 'ABC';
+chk.checked = true;
+r2.checked = true;
+sel.value = 'two';
+ta.value = 'changed';
+const valid = f.checkValidity();
+f.requestSubmit();
+const afterGood = [valid, counts.submit, email.validity.valid, f.validity.valid].join(',');
+f.reset();
+const afterReset = [
+  counts.reset, email.value, num.value, pat.value, chk.checked, sel.value, ta.value,
+].join(',');
+const dlg = document.getElementById('dlg');
+dlg.addEventListener('close', function () { counts.close++; });
+dlg.showModal();
+const modalOpen = dlg.hasAttribute('open');
+dlg.close('ok');
+const closeValue = dlg.returnValue;
+dlg.show();
+const showOpen = dlg.hasAttribute('open');
+dlg.close('');
+const dlg2 = document.getElementById('dlg2');
+dlg2.addEventListener('close', function () {
+  document.getElementById('esc').textContent = 'escaped:' + dlg2.returnValue + ':' + dlg2.hasAttribute('open');
+});
+dlg2.showModal();
+setTimeout(function () {
+  document.getElementById('out').textContent = [
+    initial, badValidity, afterBad, afterGood, afterReset,
+    modalOpen, closeValue, showOpen, counts.close,
+  ].join('|');
+}, 0);
+setTimeout(function () { f2.submit(); }, 100);
+</script></body>"#;
+    let server = TestServer::start(move |request| match request.path() {
+        "/form" => TestResponse::html(html.to_string()),
+        "/submitted" => {
+            TestResponse::html("<!doctype html><title>Submitted</title><p id='done'>submitted</p>")
+        }
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let base = now_ms();
+    let _ = engine.navigate(server.url("/form"), None);
+    let _ = engine.tick(base.saturating_add(50));
+    let out = engine
+        .dom()
+        .text_content(engine.dom().get_element_by_id("out").unwrap());
+    assert_eq!(
+        out,
+        "true,true,true,true,true,true|true,true,true,true,false|false,false,0,true|true,1,true,true|1,bad,9,abc,false,one,text|true|ok|true|2"
+    );
+
+    // Escape closes the open modal dialog and fires its close event.
+    let dialog2 = engine.dom().get_element_by_id("dlg2").unwrap();
+    assert!(engine.dom().has_attribute(dialog2, "open"));
+    let escape = engine.handle_command(UiToEngine::KeyInput {
+        tab_id: tab(),
+        key: KeyEvent::new("Escape", "Escape", None, Modifiers::NONE),
+    });
+    assert!(
+        escape
+            .iter()
+            .any(|event| matches!(event, EngineToUi::FrameReady { .. }))
+            || !engine.dom().has_attribute(dialog2, "open")
+    );
+    assert!(!engine.dom().has_attribute(dialog2, "open"));
+    let esc = engine
+        .dom()
+        .text_content(engine.dom().get_element_by_id("esc").unwrap());
+    assert_eq!(esc, "escaped::false");
+
+    // form.submit() bypasses validation and submits even though x is non-empty/required-free.
+    let _ = engine.tick(base.saturating_add(200));
+    assert_eq!(engine.url().path(), "/submitted");
+    let query = engine.url().query().unwrap_or("");
+    assert!(query.contains("x=bad"), "query: {query}");
+    assert!(
+        server
+            .requests_for("/submitted")
+            .iter()
+            .any(|request| request.query().contains("x=bad"))
+    );
+    assert!(engine.dump_dom().contains("submitted"));
+}
+
+#[test]
+fn js_mouse_selection_copy_clear_and_shadow_selection() {
+    let html = r#"<!doctype html><title>Selection</title><style>
+html, body { margin: 0; padding: 0; }
+#a, #b, #shadow { font-size: 24px; line-height: 32px; padding: 4px 8px; }
+</style><body>
+<div id="a">Hello world</div><div id="b">Second line</div>
+<x-sel><span>Light text</span></x-sel>
+<p id="sel">pending</p><p id="out">pending</p>
+<script>
+window.__selEvents = [];
+function onSelection() {
+  window.__selEvents.push(getSelection().toString());
+  document.getElementById('sel').textContent =
+    window.__selEvents.length + ':' + getSelection().toString();
+}
+document.addEventListener('selectionchange', onSelection);
+document.addEventListener('keydown', function (e) {
+  if (e.key === 'x') {
+    getSelection().removeAllRanges();
+    document.getElementById('out').textContent = 'cleared:' + getSelection().toString();
+  }
+});
+class XSel extends HTMLElement {
+  constructor() {
+    super();
+    const root = this.attachShadow({mode: 'open'});
+    root.innerHTML = '<div id="shadow">Shadow text</div><slot></slot>';
+  }
+}
+customElements.define('x-sel', XSel);
+</script></body>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let load_events = engine.navigate(server.url("/js"), None);
+    let before_frame = last_frame(&load_events).unwrap();
+
+    let fragment_metrics = |engine: &PageEngine, needle: &str| -> (f32, f32, f32, f32, usize) {
+        let fragment = engine
+            .layout()
+            .text_fragments()
+            .iter()
+            .find(|fragment| fragment.text.contains(needle))
+            .unwrap();
+        (
+            fragment.rect.x,
+            fragment.rect.y,
+            fragment.rect.width,
+            fragment.rect.height,
+            fragment.text.chars().count(),
+        )
+    };
+    let (ax, ay, aw, ah, acount) = fragment_metrics(&engine, "Hello");
+    let (bx, by, bw, bh, bcount) = fragment_metrics(&engine, "Second");
+    let start_x = ax + aw * (6.2 / acount as f32);
+    let start_y = ay + ah * 0.5;
+    let end_x = bx + bw * (6.2 / bcount as f32);
+    let end_y = by + bh * 0.5;
+    let mut drag_events = engine.handle_command(UiToEngine::PointerDown {
+        tab_id: tab(),
+        x: start_x,
+        y: start_y,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    drag_events.extend(engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: end_x,
+        y: end_y,
+    }));
+    drag_events.extend(engine.handle_command(UiToEngine::PointerUp {
+        tab_id: tab(),
+        x: end_x,
+        y: end_y,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    }));
+    assert!(
+        drag_events
+            .iter()
+            .any(|event| matches!(event, EngineToUi::FrameReady { .. })),
+        "selection drag should repaint"
+    );
+    let sel_text = engine
+        .dom()
+        .text_content(engine.dom().get_element_by_id("sel").unwrap());
+    assert!(
+        sel_text.ends_with("world\nSecond"),
+        "selectionchange text: {sel_text:?}"
+    );
+    let after_frame = last_frame(&drag_events).unwrap();
+    let px = (ax + aw * 0.8) as u32;
+    let py = (ay + 1.0) as u32;
+    let before_pixel = support::pixel(&before_frame, px, py);
+    let after_pixel = support::pixel(&after_frame, px, py);
+    assert_ne!(
+        before_pixel, after_pixel,
+        "selection highlight changed pixel"
+    );
+    assert!(
+        after_pixel[2] > after_pixel[0] + 10,
+        "selection pixel should be tinted blue: {after_pixel:?}"
+    );
+
+    let copy_events = engine.handle_command(UiToEngine::KeyInput {
+        tab_id: tab(),
+        key: KeyEvent::new("KeyC", "c", None, Modifiers::new(false, true, false, false)),
+    });
+    let copied = copy_events.iter().find_map(|event| match event {
+        EngineToUi::CopyText(text) => Some(text.clone()),
+        _ => None,
+    });
+    assert_eq!(copied.as_deref(), Some("world\nSecond"));
+
+    let escape_events = engine.handle_command(UiToEngine::KeyInput {
+        tab_id: tab(),
+        key: KeyEvent::new("Escape", "Escape", None, Modifiers::NONE),
+    });
+    assert!(
+        escape_events
+            .iter()
+            .any(|event| matches!(event, EngineToUi::FrameReady { .. }))
+    );
+    let sel_text = engine
+        .dom()
+        .text_content(engine.dom().get_element_by_id("sel").unwrap());
+    assert!(
+        sel_text.ends_with(':'),
+        "escape clears selection: {sel_text:?}"
+    );
+    let copy_after_escape = engine.handle_command(UiToEngine::KeyInput {
+        tab_id: tab(),
+        key: KeyEvent::new("KeyC", "c", None, Modifiers::new(false, true, false, false)),
+    });
+    assert!(
+        !copy_after_escape
+            .iter()
+            .any(|event| matches!(event, EngineToUi::CopyText(_)))
+    );
+
+    // Select again, then clear from JavaScript via getSelection().removeAllRanges().
+    let mut drag_again = engine.handle_command(UiToEngine::PointerDown {
+        tab_id: tab(),
+        x: start_x,
+        y: start_y,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    drag_again.extend(engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: end_x,
+        y: end_y,
+    }));
+    drag_again.extend(engine.handle_command(UiToEngine::PointerUp {
+        tab_id: tab(),
+        x: end_x,
+        y: end_y,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    }));
+    let clear_events = engine.handle_command(UiToEngine::KeyInput {
+        tab_id: tab(),
+        key: KeyEvent::new("KeyX", "x", None, Modifiers::NONE),
+    });
+    assert!(
+        !clear_events
+            .iter()
+            .any(|event| matches!(event, EngineToUi::CopyText(_)))
+    );
+    let out_text = engine
+        .dom()
+        .text_content(engine.dom().get_element_by_id("out").unwrap());
+    assert_eq!(out_text, "cleared:");
+    let copy_after_js_clear = engine.handle_command(UiToEngine::KeyInput {
+        tab_id: tab(),
+        key: KeyEvent::new("KeyC", "c", None, Modifiers::new(false, true, false, false)),
+    });
+    assert!(
+        !copy_after_js_clear
+            .iter()
+            .any(|event| matches!(event, EngineToUi::CopyText(_)))
+    );
+
+    // Select shadow-root text and verify Selection.toString() reflects it.
+    let (sx, sy, sw, sh, scount) = fragment_metrics(&engine, "Shadow text");
+    let shadow_events = engine.handle_command(UiToEngine::PointerDown {
+        tab_id: tab(),
+        x: sx + 1.0,
+        y: sy + sh * 0.5,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    let mut shadow_events = shadow_events;
+    shadow_events.extend(engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: sx + sw - 1.0,
+        y: sy + sh * 0.5,
+    }));
+    shadow_events.extend(engine.handle_command(UiToEngine::PointerUp {
+        tab_id: tab(),
+        x: sx + sw - 1.0,
+        y: sy + sh * 0.5,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    }));
+    let _ = shadow_events;
+    let sel_text = engine
+        .dom()
+        .text_content(engine.dom().get_element_by_id("sel").unwrap());
+    assert!(
+        sel_text.ends_with("Shadow text"),
+        "shadow selection text: {sel_text:?}"
+    );
+    let _ = scount;
+
+    // Click clears selection; reload/navigation also clears it.
+    let _ = engine.handle_command(UiToEngine::PointerDown {
+        tab_id: tab(),
+        x: 5.0,
+        y: 700.0,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = engine.handle_command(UiToEngine::PointerUp {
+        tab_id: tab(),
+        x: 5.0,
+        y: 700.0,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    let sel_text = engine
+        .dom()
+        .text_content(engine.dom().get_element_by_id("sel").unwrap());
+    assert!(
+        sel_text.ends_with(':'),
+        "click clears selection: {sel_text:?}"
+    );
+    let copy_after_click = engine.handle_command(UiToEngine::KeyInput {
+        tab_id: tab(),
+        key: KeyEvent::new("KeyC", "c", None, Modifiers::new(false, true, false, false)),
+    });
+    assert!(
+        !copy_after_click
+            .iter()
+            .any(|event| matches!(event, EngineToUi::CopyText(_)))
+    );
+
+    // Select once more, then reload; the stale selection must not be copyable.
+    let _ = engine.handle_command(UiToEngine::PointerDown {
+        tab_id: tab(),
+        x: start_x,
+        y: start_y,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: end_x,
+        y: end_y,
+    });
+    let _ = engine.handle_command(UiToEngine::PointerUp {
+        tab_id: tab(),
+        x: end_x,
+        y: end_y,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = engine.reload(false);
+    let copy_after_reload = engine.handle_command(UiToEngine::KeyInput {
+        tab_id: tab(),
+        key: KeyEvent::new("KeyC", "c", None, Modifiers::new(false, true, false, false)),
+    });
+    assert!(
+        !copy_after_reload
+            .iter()
+            .any(|event| matches!(event, EngineToUi::CopyText(_)))
+    );
 }
 
 #[test]

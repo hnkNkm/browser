@@ -14,7 +14,7 @@ use browser_css::{
 };
 use browser_dom::{DomTree, FormControlState, Namespace, NodeData, QuirksMode};
 use browser_js::{DomHostBridge, FetchBridgeRequest, FetchBridgeResponse};
-use browser_layout::LayoutTree;
+use browser_layout::{LayoutTree, TextSelection};
 use browser_net::{
     CorsMode, CorsRequest, CredentialsMode, CspPolicy, FetchRequest, HttpMethod, NetClient,
     NetError,
@@ -29,11 +29,15 @@ pub(crate) enum NavRequest {
     Navigate(Url),
     Replace(Url),
     Reload,
-    PushState(Url),
-    ReplaceState(Url),
+    PushState(Url, String),
+    ReplaceState(Url, String),
     Back,
     Forward,
     OpenTab(Url),
+    FormSubmit {
+        form: NodeId,
+        submitter: Option<NodeId>,
+    },
 }
 
 /// Page scroll request queued by `window.scrollTo` / `window.scrollBy`.
@@ -227,12 +231,16 @@ pub(crate) struct JsHost<'a> {
     pub canvas_commits: Vec<(NodeId, u32, u32, Vec<u8>)>,
     /// Current session history length at host creation time.
     pub history_length: usize,
+    /// Serialized `history.state` JSON for the active entry.
+    pub history_state: String,
     /// Constructable stylesheets adopted by document/shadow scopes.
     pub adopted_stylesheets: &'a mut FxHashMap<NodeId, Vec<String>>,
     /// Document base URL (after `<base href>` resolution).
     pub base_url: String,
     /// Classic script currently executing, if any.
     pub current_script: Option<NodeId>,
+    /// Current page text selection shared with the engine.
+    pub selection: &'a mut Option<TextSelection>,
 }
 
 fn namespace_from_str(namespace: &str) -> Namespace {
@@ -2482,20 +2490,30 @@ impl DomHostBridge for JsHost<'_> {
         self.current_script
     }
 
-    fn push_state(&mut self, _state_json: &str, url: Option<&str>) -> bool {
-        let target = match url {
-            Some(raw) => match resolve_against(&self.current_url, raw) {
-                Some(target) if same_origin(&self.current_url, &target) => target,
-                _ => return false,
-            },
-            None => self.current_url.clone(),
-        };
-        self.current_url = target.clone();
-        self.nav_requests.push(NavRequest::PushState(target));
+    fn history_state(&mut self) -> String {
+        self.history_state.clone()
+    }
+
+    fn selection_text(&mut self) -> String {
+        self.selection
+            .as_ref()
+            .map(|selection| {
+                self.layout
+                    .selection_text(selection.anchor, selection.focus)
+            })
+            .unwrap_or_default()
+    }
+
+    fn clear_selection(&mut self) -> bool {
+        if self.selection.is_none() {
+            return false;
+        }
+        *self.selection = None;
+        self.dom.bump_generation();
         true
     }
 
-    fn replace_state(&mut self, _state_json: &str, url: Option<&str>) -> bool {
+    fn push_state(&mut self, state_json: &str, url: Option<&str>) -> bool {
         let target = match url {
             Some(raw) => match resolve_against(&self.current_url, raw) {
                 Some(target) if same_origin(&self.current_url, &target) => target,
@@ -2504,7 +2522,22 @@ impl DomHostBridge for JsHost<'_> {
             None => self.current_url.clone(),
         };
         self.current_url = target.clone();
-        self.nav_requests.push(NavRequest::ReplaceState(target));
+        self.nav_requests
+            .push(NavRequest::PushState(target, state_json.to_string()));
+        true
+    }
+
+    fn replace_state(&mut self, state_json: &str, url: Option<&str>) -> bool {
+        let target = match url {
+            Some(raw) => match resolve_against(&self.current_url, raw) {
+                Some(target) if same_origin(&self.current_url, &target) => target,
+                _ => return false,
+            },
+            None => self.current_url.clone(),
+        };
+        self.current_url = target.clone();
+        self.nav_requests
+            .push(NavRequest::ReplaceState(target, state_json.to_string()));
         true
     }
 
@@ -2695,6 +2728,37 @@ impl DomHostBridge for JsHost<'_> {
             return true;
         }
         false
+    }
+
+    fn form_submit(&mut self, form: NodeId, submitter: Option<NodeId>) -> bool {
+        if !self
+            .dom
+            .tag_name(form)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("form"))
+        {
+            return false;
+        }
+        if let Some(submitter) = submitter {
+            if !self.dom.is_element(submitter) {
+                return false;
+            }
+        }
+        self.nav_requests
+            .push(NavRequest::FormSubmit { form, submitter });
+        true
+    }
+
+    fn form_reset(&mut self, form: NodeId) -> bool {
+        if !self
+            .dom
+            .tag_name(form)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("form"))
+        {
+            return false;
+        }
+        crate::forms::reset_form(self.dom, form);
+        self.dom.bump_generation();
+        true
     }
 
     fn get_checked(&mut self, node: NodeId) -> bool {

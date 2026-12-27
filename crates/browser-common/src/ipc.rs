@@ -200,6 +200,8 @@ pub enum EngineToUi {
         current: usize,
         total: usize,
     },
+    /// Copy page text to the system clipboard.
+    CopyText(String),
 
     // Rendered frame (straight RGBA8, physical pixels)
     FrameReady {
