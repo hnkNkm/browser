@@ -17,3 +17,17 @@
 .DS_Store
 *.swp
 *~
+# Local secrets and runtime artifacts
+.env
+.env.*
+!.env.example
+*.log
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.pem
+*.key
+*.p12
+*.pfx
