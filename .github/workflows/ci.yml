@@ -4,45 +4,83 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    name: Check (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+  fmt:
+    name: Format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        continue-on-error: true
+          components: rustfmt
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Run clippy
+  check:
+    name: Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential pkg-config
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Run clippy (all features)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-      - name: Run tests
+      - name: Run clippy (no default features)
+        if: runner.os == 'Linux'
+        run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+
+      - name: Run tests (all features)
         run: cargo test --workspace --all-features
 
-      - name: Build release binary (default features)
-        run: cargo build --release -p browser-app
+      - name: Run tests (no default features)
+        run: cargo test --workspace --no-default-features
 
-      - name: Build release binary (no default features)
-        run: cargo build --release -p browser-app --no-default-features
+      - name: Build release binary
+        run: cargo build --release --locked -p browser-app
+
+      - name: Build release binary without JS
+        if: runner.os == 'Linux'
+        run: cargo build --release --locked -p browser-app --no-default-features
+
+      - name: Smoke test release binary
+        run: ./target/release/browser --version
 
       - name: Report release binary size
         if: runner.os == 'Linux'

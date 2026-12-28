@@ -1,5 +1,6 @@
 # Build artifacts
 /target/
+/dist/
 *.rs.bk~
 *.pdb
 
@@ -31,3 +32,18 @@
 *.key
 *.p12
 *.pfx
+*.kdbx
+.ssh/
+.gnupg/
+.aws/
+.kube/
+.docker/
+.netrc
+.npmrc
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+known_hosts
+authorized_keys
+.cargo/credentials
