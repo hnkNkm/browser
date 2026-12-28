@@ -218,23 +218,23 @@ impl<'a> LayoutState<'a> {
         }
         let is_img = self.dom.tag_name(node).is_some_and(is_image_tag);
         if is_img {
-            if self.boxes[id as usize].image.is_none() {
-                if let Some((image_id, size)) = self.images.image(node) {
-                    let w = if size.width.is_finite() && size.width > 0.0 {
-                        size.width
-                    } else {
-                        0.0
-                    };
-                    let h = if size.height.is_finite() && size.height > 0.0 {
-                        size.height
-                    } else {
-                        0.0
-                    };
-                    self.boxes[id as usize].image = Some(ImageInfo {
-                        id: image_id,
-                        size: Size::new(w, h),
-                    });
-                }
+            if self.boxes[id as usize].image.is_none()
+                && let Some((image_id, size)) = self.images.image(node)
+            {
+                let w = if size.width.is_finite() && size.width > 0.0 {
+                    size.width
+                } else {
+                    0.0
+                };
+                let h = if size.height.is_finite() && size.height > 0.0 {
+                    size.height
+                } else {
+                    0.0
+                };
+                self.boxes[id as usize].image = Some(ImageInfo {
+                    id: image_id,
+                    size: Size::new(w, h),
+                });
             }
             let img = self.boxes[id as usize].image;
             return Some(match img {
@@ -309,29 +309,25 @@ impl<'a> LayoutState<'a> {
             .aspect_ratio
             .filter(|r| r.is_finite() && *r > 0.0);
         let height_spec = self.specified_content_height(style, cb_height);
-        if let Some(r) = ratio {
-            if !style.width().is_definite() {
-                if let Some(h) = height_spec {
-                    if h > 0.0 {
-                        return Some(((h * r).max(0.0), h));
-                    }
-                }
-            }
+        if let Some(r) = ratio
+            && !style.width().is_definite()
+            && let Some(h) = height_spec
+            && h > 0.0
+        {
+            return Some(((h * r).max(0.0), h));
         }
         if iw <= 0.0 || ih <= 0.0 || style.width().is_definite() {
             return Some((iw, ih));
         }
         let node = self.boxes[id as usize].node;
         let is_img = self.dom.tag_name(node).is_some_and(is_image_tag);
-        if is_img {
-            if let Some(h) = height_spec {
-                let w = if let Some(r) = ratio {
-                    h * r
-                } else {
-                    h * iw / ih
-                };
-                return Some((w.max(0.0), h));
-            }
+        if is_img && let Some(h) = height_spec {
+            let w = if let Some(r) = ratio {
+                h * r
+            } else {
+                h * iw / ih
+            };
+            return Some((w.max(0.0), h));
         }
         Some((iw, ih))
     }

@@ -506,11 +506,11 @@ fn iframe_default_size_leaf_fallback_excluded_and_draw_frame_emitted() {
     let dl = layout.build_display_list(&dom, &styles, None);
     let mut found = false;
     for item in dl.items() {
-        if let DisplayItem::DrawFrame { node, content_rect } = item {
-            if *node == frame {
-                found = true;
-                rect_approx(*content_rect, 0.0, 0.0, 300.0, 150.0);
-            }
+        if let DisplayItem::DrawFrame { node, content_rect } = item
+            && *node == frame
+        {
+            found = true;
+            rect_approx(*content_rect, 0.0, 0.0, 300.0, 150.0);
         }
     }
     assert!(found, "iframe must emit DisplayItem::DrawFrame");

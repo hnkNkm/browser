@@ -106,10 +106,10 @@ fn with_host<R>(f: impl FnOnce(&mut dyn DomHostBridge) -> R) -> Option<R> {
 fn pause_watchdog_for_host_call(elapsed: Duration) {
     if !elapsed.is_zero() {
         ACTIVE_DEADLINE.with(|slot| {
-            if let Some(deadline) = slot.borrow().as_ref() {
-                if let Some(end) = deadline.get() {
-                    deadline.set(Some(end + elapsed));
-                }
+            if let Some(deadline) = slot.borrow().as_ref()
+                && let Some(end) = deadline.get()
+            {
+                deadline.set(Some(end + elapsed));
             }
         });
     }
@@ -208,11 +208,11 @@ impl QuickJsEngine {
             let handler_interrupted = interrupted.clone();
             runtime.set_interrupt_handler(Some(Box::new(move || {
                 account_watchdog_gap(&handler_deadline);
-                if let Some(end) = handler_deadline.get() {
-                    if Instant::now() >= end {
-                        handler_interrupted.set(true);
-                        return true;
-                    }
+                if let Some(end) = handler_deadline.get()
+                    && Instant::now() >= end
+                {
+                    handler_interrupted.set(true);
+                    return true;
                 }
                 false
             })));
@@ -299,14 +299,13 @@ impl QuickJsEngine {
     /// exception when the heap limit is reached during compilation. Report it
     /// as `OutOfMemory` when the runtime is near its configured heap limit.
     fn reclassify_oom(&self, result: Result<(), JsError>) -> Result<(), JsError> {
-        if let Err(JsError::Runtime(message)) = &result {
-            if (message == "null" || message == "undefined")
-                && self.limits.max_heap_bytes > 0
-                && self.memory_usage_bytes().saturating_mul(100)
-                    >= self.limits.max_heap_bytes.saturating_mul(80)
-            {
-                return Err(JsError::OutOfMemory);
-            }
+        if let Err(JsError::Runtime(message)) = &result
+            && (message == "null" || message == "undefined")
+            && self.limits.max_heap_bytes > 0
+            && self.memory_usage_bytes().saturating_mul(100)
+                >= self.limits.max_heap_bytes.saturating_mul(80)
+        {
+            return Err(JsError::OutOfMemory);
         }
         result
     }

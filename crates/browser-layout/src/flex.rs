@@ -834,86 +834,82 @@ impl<'a> LayoutState<'a> {
         }
 
         let align_lines = style.flex.align_content;
-        if let Some(h_def) = ch_def {
-            if lines.len() == 1 {
-                let line_items = &lines[0].items;
-                let line_cross = h_def.max(0.0);
-                for &i in line_items {
-                    let it = &items[i];
-                    let cs = self.style(it.box_id);
-                    let h_spec = resolve_axis_len(cs.height(), Some(h_def));
-                    let mut height_override = None;
-                    if it.is_stretch()
-                        && !it.auto_cross_start
-                        && !it.auto_cross_end
-                        && h_spec.is_none()
-                    {
-                        let pad_v = it.pad.vertical();
-                        let border_v = it.border.vertical();
-                        let margin_v = it.margin.vertical();
-                        let min_outer = outer_constraint(
-                            &cs.box_model.min_height,
-                            Some(h_def),
-                            cs.box_sizing(),
-                            pad_v + border_v,
-                            margin_v,
-                        );
-                        let max_outer = outer_constraint(
-                            &cs.box_model.max_height,
-                            Some(h_def),
-                            cs.box_sizing(),
-                            pad_v + border_v,
-                            margin_v,
-                        );
-                        let target_outer = clamp_outer(line_cross - margin_v, min_outer, max_outer);
-                        let content_h = (target_outer - margin_v - pad_v - border_v).max(0.0);
-                        height_override = Some(content_h);
-                    }
-                    let border_x = cx + it.main_pos + it.margin.left;
-                    let border_y = cy + it.margin.top;
-                    let item_cb = BlockCb {
-                        x: cx,
-                        y: border_y,
-                        width: cw,
-                        height: Some(h_def),
-                        x_override: Some(border_x),
-                        width_override: Some(it.content_w),
-                        height_override,
-                        shrink_to_fit: false,
-                        collapse_top: false,
-                        collapse_bottom: false,
-                    };
-                    let mut local = FloatCtx::default();
-                    self.layout_box(it.box_id, item_cb, &mut local);
-                    let rect_h = self.boxes[it.box_id as usize].rect.height;
-                    items[i].actual_outer_cross = rect_h + it.margin.vertical();
+        if let Some(h_def) = ch_def
+            && lines.len() == 1
+        {
+            let line_items = &lines[0].items;
+            let line_cross = h_def.max(0.0);
+            for &i in line_items {
+                let it = &items[i];
+                let cs = self.style(it.box_id);
+                let h_spec = resolve_axis_len(cs.height(), Some(h_def));
+                let mut height_override = None;
+                if it.is_stretch() && !it.auto_cross_start && !it.auto_cross_end && h_spec.is_none()
+                {
+                    let pad_v = it.pad.vertical();
+                    let border_v = it.border.vertical();
+                    let margin_v = it.margin.vertical();
+                    let min_outer = outer_constraint(
+                        &cs.box_model.min_height,
+                        Some(h_def),
+                        cs.box_sizing(),
+                        pad_v + border_v,
+                        margin_v,
+                    );
+                    let max_outer = outer_constraint(
+                        &cs.box_model.max_height,
+                        Some(h_def),
+                        cs.box_sizing(),
+                        pad_v + border_v,
+                        margin_v,
+                    );
+                    let target_outer = clamp_outer(line_cross - margin_v, min_outer, max_outer);
+                    let content_h = (target_outer - margin_v - pad_v - border_v).max(0.0);
+                    height_override = Some(content_h);
                 }
-                for &i in line_items {
-                    let it = &items[i];
-                    let free = (line_cross - it.actual_outer_cross).max(0.0);
-                    let auto_count =
-                        usize::from(it.auto_cross_start) + usize::from(it.auto_cross_end);
-                    let mut dy = 0.0f32;
-                    if auto_count > 0 && free > 0.0 {
-                        let share = free / auto_count as f32;
-                        if it.auto_cross_start {
-                            dy += share;
-                        }
-                    } else {
-                        dy += match it.effective_align() {
-                            AlignSelf::FlexEnd | AlignSelf::End => free,
-                            AlignSelf::Center => free / 2.0,
-                            _ => 0.0,
-                        };
-                    }
-                    if dy.abs() > 0.01 {
-                        self.translate_subtree(it.box_id, 0.0, dy);
-                    }
-                }
-                self.align_line_baseline(items, line_items);
-                self.pending_abs.append(pending_abs_local);
-                return h_def.max(0.0);
+                let border_x = cx + it.main_pos + it.margin.left;
+                let border_y = cy + it.margin.top;
+                let item_cb = BlockCb {
+                    x: cx,
+                    y: border_y,
+                    width: cw,
+                    height: Some(h_def),
+                    x_override: Some(border_x),
+                    width_override: Some(it.content_w),
+                    height_override,
+                    shrink_to_fit: false,
+                    collapse_top: false,
+                    collapse_bottom: false,
+                };
+                let mut local = FloatCtx::default();
+                self.layout_box(it.box_id, item_cb, &mut local);
+                let rect_h = self.boxes[it.box_id as usize].rect.height;
+                items[i].actual_outer_cross = rect_h + it.margin.vertical();
             }
+            for &i in line_items {
+                let it = &items[i];
+                let free = (line_cross - it.actual_outer_cross).max(0.0);
+                let auto_count = usize::from(it.auto_cross_start) + usize::from(it.auto_cross_end);
+                let mut dy = 0.0f32;
+                if auto_count > 0 && free > 0.0 {
+                    let share = free / auto_count as f32;
+                    if it.auto_cross_start {
+                        dy += share;
+                    }
+                } else {
+                    dy += match it.effective_align() {
+                        AlignSelf::FlexEnd | AlignSelf::End => free,
+                        AlignSelf::Center => free / 2.0,
+                        _ => 0.0,
+                    };
+                }
+                if dy.abs() > 0.01 {
+                    self.translate_subtree(it.box_id, 0.0, dy);
+                }
+            }
+            self.align_line_baseline(items, line_items);
+            self.pending_abs.append(pending_abs_local);
+            return h_def.max(0.0);
         }
 
         // Auto-height (or multi-line) row flex: lay items out naturally to
@@ -951,16 +947,17 @@ impl<'a> LayoutState<'a> {
 
         let mut lines_total: f32 = lines.iter().map(|l| l.cross).sum::<f32>()
             + cross_gap * lines.len().saturating_sub(1) as f32;
-        if lines.len() > 1 && matches!(align_lines, AlignContent::Stretch) {
-            if let Some(h) = ch_def {
-                let free = (h - lines_total).max(0.0);
-                if free > 0.0 {
-                    let add = free / lines.len() as f32;
-                    for l in &mut lines {
-                        l.cross += add;
-                    }
-                    lines_total = h;
+        if lines.len() > 1
+            && matches!(align_lines, AlignContent::Stretch)
+            && let Some(h) = ch_def
+        {
+            let free = (h - lines_total).max(0.0);
+            if free > 0.0 {
+                let add = free / lines.len() as f32;
+                for l in &mut lines {
+                    l.cross += add;
                 }
+                lines_total = h;
             }
         }
         let container_cross = ch_def.unwrap_or(lines_total);

@@ -117,21 +117,25 @@ pub fn compose_frame(
 
     let mut out = vec![0u8; byte_len];
     let bg = [base_bg.r, base_bg.g, base_bg.b, 255];
-    for pixel in out.chunks_exact_mut(4) {
+    for pixel in out.as_chunks_mut::<4>().0 {
         pixel.copy_from_slice(&bg);
     }
 
-    if let Some(frame) = page_frame {
-        if frame.width > 0 && frame.height > 0 && frame.is_valid() {
-            let ox = scaled_offset(page_rect.x, scale);
-            let oy = scaled_offset(page_rect.y, scale);
-            blit(&mut out, width, height, frame, ox, oy);
-        }
+    if let Some(frame) = page_frame
+        && frame.width > 0
+        && frame.height > 0
+        && frame.is_valid()
+    {
+        let ox = scaled_offset(page_rect.x, scale);
+        let oy = scaled_offset(page_rect.y, scale);
+        blit(&mut out, width, height, frame, ox, oy);
     }
-    if let Some(frame) = overlay {
-        if frame.width > 0 && frame.height > 0 && frame.is_valid() {
-            blit(&mut out, width, height, frame, 0, 0);
-        }
+    if let Some(frame) = overlay
+        && frame.width > 0
+        && frame.height > 0
+        && frame.is_valid()
+    {
+        blit(&mut out, width, height, frame, 0, 0);
     }
     out
 }
@@ -247,12 +251,20 @@ fn compose_into_u32_inner(
                 let dst_row = &mut out[dst_y * stride + blit.dst_x0..dst_y * stride + blit.dst_x1];
                 // Check opacity per row so the alpha scan stays cache-hot and
                 // opaque rows (all engine page frames) take a branch-free copy.
-                if page_is_opaque || src_span.chunks_exact(4).all(|pixel| pixel[3] == 255) {
-                    for (dst_px, src) in dst_row.iter_mut().zip(src_span.chunks_exact(4)) {
+                if page_is_opaque
+                    || src_span
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|pixel| pixel[3] == 255)
+                {
+                    for (dst_px, src) in dst_row.iter_mut().zip(src_span.as_chunks::<4>().0.iter())
+                    {
                         *dst_px = opaque_rgba_to_u32(src);
                     }
                 } else {
-                    for (dst_px, src) in dst_row.iter_mut().zip(src_span.chunks_exact(4)) {
+                    for (dst_px, src) in dst_row.iter_mut().zip(src_span.as_chunks::<4>().0.iter())
+                    {
                         match src[3] {
                             255 => *dst_px = rgba_to_u32(src[0], src[1], src[2]),
                             0 => {}
@@ -320,7 +332,7 @@ enum RegionOpacity {
 fn overlay_region_opacity(region: &OverlayRegion) -> RegionOpacity {
     let mut all_zero = true;
     let mut all_opaque = true;
-    for pixel in region.pixels.chunks_exact(4) {
+    for pixel in region.pixels.as_chunks::<4>().0 {
         match pixel[3] {
             0 => all_opaque = false,
             255 => all_zero = false,
@@ -363,11 +375,11 @@ fn blend_overlay_region(out: &mut [u32], width: u32, height: u32, region: &Overl
         let src_row = &region.pixels[src_start..src_start + copy_w * 4];
         let dst_row = &mut out[dst_start..dst_start + copy_w];
         if opacity == RegionOpacity::Opaque {
-            for (dst_px, src) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+            for (dst_px, src) in dst_row.iter_mut().zip(src_row.as_chunks::<4>().0.iter()) {
                 *dst_px = opaque_rgba_to_u32(src);
             }
         } else {
-            for (dst_px, src) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+            for (dst_px, src) in dst_row.iter_mut().zip(src_row.as_chunks::<4>().0.iter()) {
                 match src[3] {
                     0 => {}
                     255 => *dst_px = rgba_to_u32(src[0], src[1], src[2]),
@@ -518,7 +530,7 @@ mod tests {
             &[region],
             base,
         ));
-        for (index, px) in reference.chunks_exact(4).enumerate() {
+        for (index, px) in reference.as_chunks::<4>().0.iter().enumerate() {
             let expected = rgba_to_u32(px[0], px[1], px[2]);
             assert_eq!(out[index], expected, "pixel {index}");
         }
@@ -678,7 +690,7 @@ mod tests {
             Color::rgb(1, 2, 3),
         );
         assert_eq!(out.len(), 4 * 2 * 4);
-        assert!(out.chunks_exact(4).all(|p| p == [1, 2, 3, 255]));
+        assert!(out.as_chunks::<4>().0.iter().all(|p| p == &[1, 2, 3, 255]));
 
         // Invalid window geometry yields an empty buffer.
         assert!(compose_frame(Size::ZERO, 1.0, Rect::ZERO, None, None, Color::WHITE).is_empty());
@@ -789,7 +801,7 @@ mod tests {
             &[opaque_region],
             base,
         ));
-        for (index, px) in opaque_ref.chunks_exact(4).enumerate() {
+        for (index, px) in opaque_ref.as_chunks::<4>().0.iter().enumerate() {
             assert_eq!(
                 out[index],
                 rgba_to_u32(px[0], px[1], px[2]),
@@ -827,7 +839,7 @@ mod tests {
             std::slice::from_ref(&mixed_region),
             base,
         ));
-        for (index, px) in mixed_ref.chunks_exact(4).enumerate() {
+        for (index, px) in mixed_ref.as_chunks::<4>().0.iter().enumerate() {
             assert_eq!(
                 out[index],
                 rgba_to_u32(px[0], px[1], px[2]),
@@ -871,7 +883,7 @@ mod tests {
             &[],
             Color::WHITE,
         ));
-        for (index, px) in translucent_ref.chunks_exact(4).enumerate() {
+        for (index, px) in translucent_ref.as_chunks::<4>().0.iter().enumerate() {
             assert_eq!(
                 out[index],
                 rgba_to_u32(px[0], px[1], px[2]),

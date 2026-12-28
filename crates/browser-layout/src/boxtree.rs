@@ -621,17 +621,17 @@ impl<'a> BoxTreeBuilder<'a> {
                         let mut label = String::new();
                         let mut first = String::new();
                         for d in self.dom.flat_descendants(node) {
-                            if let Some(t) = self.dom.tag_name(d) {
-                                if t.eq_ignore_ascii_case("option") {
-                                    let text = self.dom.text_content(d);
-                                    let text = text.trim().to_string();
-                                    if first.is_empty() {
-                                        first = text.clone();
-                                    }
-                                    if self.dom.has_attribute(d, "selected") {
-                                        label = text;
-                                        break;
-                                    }
+                            if let Some(t) = self.dom.tag_name(d)
+                                && t.eq_ignore_ascii_case("option")
+                            {
+                                let text = self.dom.text_content(d);
+                                let text = text.trim().to_string();
+                                if first.is_empty() {
+                                    first = text.clone();
+                                }
+                                if self.dom.has_attribute(d, "selected") {
+                                    label = text;
+                                    break;
                                 }
                             }
                         }
@@ -830,10 +830,9 @@ impl<'a> BoxTreeBuilder<'a> {
                     .and_then(|b| b.text.as_deref())
                     .is_some_and(|t| !t.trim().is_empty())
             });
-            if has_content {
-                if let Some(anon) = this.alloc_anonymous(Arc::clone(&anon_style), nodes) {
-                    out.push(anon);
-                }
+            if has_content && let Some(anon) = this.alloc_anonymous(Arc::clone(&anon_style), nodes)
+            {
+                out.push(anon);
             }
         };
         for c in children {
@@ -866,12 +865,12 @@ impl<'a> BoxTreeBuilder<'a> {
                 ) {
                     let style = self.boxes.get(c as usize).map(|b| Arc::clone(&b.style));
                     let kids = self.boxes.get(c as usize).map(|b| b.children.clone());
-                    if let (Some(style), Some(kids)) = (style, kids) {
-                        if !kids.is_empty() {
-                            let wrapped = self.wrap_stray_table(kids, &style);
-                            let wrapped = self.wrap_mixed_inline(wrapped, &style);
-                            self.set_children(c, wrapped);
-                        }
+                    if let (Some(style), Some(kids)) = (style, kids)
+                        && !kids.is_empty()
+                    {
+                        let wrapped = self.wrap_stray_table(kids, &style);
+                        let wrapped = self.wrap_mixed_inline(wrapped, &style);
+                        self.set_children(c, wrapped);
                     }
                 }
                 out.push(c);
@@ -881,10 +880,10 @@ impl<'a> BoxTreeBuilder<'a> {
         // Flex and grid items establish independent formatting contexts, so
         // their children's margins do not collapse through the item.
         for &c in &out {
-            if let Some(b) = self.boxes.get_mut(c as usize) {
-                if !is_out_of_flow(&b.style) {
-                    b.bfc_root = true;
-                }
+            if let Some(b) = self.boxes.get_mut(c as usize)
+                && !is_out_of_flow(&b.style)
+            {
+                b.bfc_root = true;
             }
         }
         out

@@ -241,19 +241,20 @@ impl BrowserUi {
                     palette.accent,
                 );
             }
-            if let (Some(source_idx), Some(target_idx)) = (drag_source_idx, drag_target_idx) {
-                if target_idx != source_idx && target_idx == idx {
-                    let marker_x = if target_idx < source_idx {
-                        rect.x
-                    } else {
-                        rect.right() - 2.0
-                    };
-                    fill(
-                        list,
-                        Rect::new(marker_x, rect.y + 2.0, 2.0, (rect.height - 4.0).max(0.0)),
-                        palette.accent,
-                    );
-                }
+            if let (Some(source_idx), Some(target_idx)) = (drag_source_idx, drag_target_idx)
+                && target_idx != source_idx
+                && target_idx == idx
+            {
+                let marker_x = if target_idx < source_idx {
+                    rect.x
+                } else {
+                    rect.right() - 2.0
+                };
+                fill(
+                    list,
+                    Rect::new(marker_x, rect.y + 2.0, 2.0, (rect.height - 4.0).max(0.0)),
+                    palette.accent,
+                );
             }
 
             let content_opacity = if tab.suspended { 0.55 } else { 1.0 };
@@ -357,28 +358,28 @@ impl BrowserUi {
                 None
             };
             let close_hover = matches!(self.hover, Hover::TabClose(id) if id == tab.id);
-            if let Some(close) = close_rect {
-                if active || hovered_tab || close_hover {
-                    if close_hover {
-                        fill_rounded(
-                            list,
-                            close,
-                            palette.danger.with_alpha(40),
-                            BorderRadii::uniform(4.0),
-                        );
-                    }
-                    draw_x(
+            if let Some(close) = close_rect
+                && (active || hovered_tab || close_hover)
+            {
+                if close_hover {
+                    fill_rounded(
                         list,
-                        Point::new(close.x + close.width * 0.5, close.y + close.height * 0.5),
-                        8.0,
-                        1.6,
-                        if close_hover {
-                            palette.danger
-                        } else {
-                            palette.text_muted
-                        },
+                        close,
+                        palette.danger.with_alpha(40),
+                        BorderRadii::uniform(4.0),
                     );
                 }
+                draw_x(
+                    list,
+                    Point::new(close.x + close.width * 0.5, close.y + close.height * 0.5),
+                    8.0,
+                    1.6,
+                    if close_hover {
+                        palette.danger
+                    } else {
+                        palette.text_muted
+                    },
+                );
             }
             let title_right = close_rect
                 .map(|close| close.x - 4.0)
@@ -629,27 +630,27 @@ impl BrowserUi {
                 1.8,
                 palette.text,
             );
-            if let Some((active, total)) = state.downloads_progress {
-                if active > 0 {
-                    let track = Rect::new(
-                        downloads.x + 5.0,
-                        downloads.bottom() - 6.0,
-                        downloads.width - 10.0,
-                        2.0,
-                    );
-                    fill_rounded(list, track, palette.track, BorderRadii::uniform(1.0));
-                    let frac = if total > 0 {
-                        (active as f32 / total as f32).clamp(0.1, 1.0)
-                    } else {
-                        0.5
-                    };
-                    fill_rounded(
-                        list,
-                        Rect::new(track.x, track.y, track.width * frac, track.height),
-                        palette.accent,
-                        BorderRadii::uniform(1.0),
-                    );
-                }
+            if let Some((active, total)) = state.downloads_progress
+                && active > 0
+            {
+                let track = Rect::new(
+                    downloads.x + 5.0,
+                    downloads.bottom() - 6.0,
+                    downloads.width - 10.0,
+                    2.0,
+                );
+                fill_rounded(list, track, palette.track, BorderRadii::uniform(1.0));
+                let frac = if total > 0 {
+                    (active as f32 / total as f32).clamp(0.1, 1.0)
+                } else {
+                    0.5
+                };
+                fill_rounded(
+                    list,
+                    Rect::new(track.x, track.y, track.width * frac, track.height),
+                    palette.accent,
+                    BorderRadii::uniform(1.0),
+                );
             }
 
             // Menu button: three horizontal lines.
@@ -1880,27 +1881,23 @@ fn draw_input_contents(
     };
 
     push_clip(list, area);
-    if focused {
-        if let Some((a, b)) = selection {
-            let len = char_count;
-            let a = a.min(len);
-            let b = b.min(len);
-            if a < b {
-                let x1 =
-                    text_x + measure_text(engine, char_prefix(text, a), text_style).width - scroll;
-                let x2 =
-                    text_x + measure_text(engine, char_prefix(text, b), text_style).width - scroll;
-                fill(
-                    list,
-                    Rect::new(
-                        x1,
-                        area.y + 2.0,
-                        (x2 - x1).max(0.0),
-                        (area.height - 4.0).max(0.0),
-                    ),
-                    palette.selection,
-                );
-            }
+    if focused && let Some((a, b)) = selection {
+        let len = char_count;
+        let a = a.min(len);
+        let b = b.min(len);
+        if a < b {
+            let x1 = text_x + measure_text(engine, char_prefix(text, a), text_style).width - scroll;
+            let x2 = text_x + measure_text(engine, char_prefix(text, b), text_style).width - scroll;
+            fill(
+                list,
+                Rect::new(
+                    x1,
+                    area.y + 2.0,
+                    (x2 - x1).max(0.0),
+                    (area.height - 4.0).max(0.0),
+                ),
+                palette.selection,
+            );
         }
     }
     if !text.is_empty() {

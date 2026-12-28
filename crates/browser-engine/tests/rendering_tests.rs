@@ -69,7 +69,12 @@ fn rendered_page_frames_are_always_opaque() {
     let load = engine.navigate(server.url("/page"), None);
     let frame = last_frame(&load).expect("load frame");
     assert!(
-        frame.pixels.chunks_exact(4).all(|pixel| pixel[3] == 255),
+        frame
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel[3] == 255),
         "load frame must be opaque for the compose fast path"
     );
     let scroll = engine.handle_command(UiToEngine::Scroll {
@@ -79,7 +84,12 @@ fn rendered_page_frames_are_always_opaque() {
     });
     let frame = last_frame(&scroll).expect("scroll frame");
     assert!(
-        frame.pixels.chunks_exact(4).all(|pixel| pixel[3] == 255),
+        frame
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel[3] == 255),
         "scroll tile frame must be opaque"
     );
     let resize = engine.handle_command(UiToEngine::Resize {
@@ -90,7 +100,12 @@ fn rendered_page_frames_are_always_opaque() {
     });
     let frame = last_frame(&resize).expect("resize frame");
     assert!(
-        frame.pixels.chunks_exact(4).all(|pixel| pixel[3] == 255),
+        frame
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel[3] == 255),
         "resize frame must be opaque"
     );
 }

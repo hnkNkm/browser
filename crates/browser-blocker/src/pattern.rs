@@ -107,13 +107,13 @@ pub(crate) fn match_glob(pattern: &[u8], subject: &[u8], start: usize, end_ancho
     loop {
         if pi == pattern.len() {
             if end_anchored && si != subject.len() {
-                if let Some(sp) = star {
-                    if star_si < subject.len() {
-                        star_si += 1;
-                        si = star_si;
-                        pi = sp + 1;
-                        continue;
-                    }
+                if let Some(sp) = star
+                    && star_si < subject.len()
+                {
+                    star_si += 1;
+                    si = star_si;
+                    pi = sp + 1;
+                    continue;
                 }
                 return false;
             }

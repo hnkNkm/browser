@@ -265,10 +265,10 @@ fn collect_matching_cosmetic_ids(
     out.clear();
     out.extend_from_slice(generic_ids);
     for &id in cond_generic_ids {
-        if let Some(rule) = rules.get(id as usize) {
-            if !any_excluded(host, &rule.exclude) {
-                out.push(id);
-            }
+        if let Some(rule) = rules.get(id as usize)
+            && !any_excluded(host, &rule.exclude)
+        {
+            out.push(id);
         }
     }
     if by_domain.is_empty() || host.is_empty() {
@@ -278,10 +278,10 @@ fn collect_matching_cosmetic_ids(
     loop {
         if let Some(ids) = by_domain.get(suffix) {
             for &id in ids {
-                if let Some(rule) = rules.get(id as usize) {
-                    if !any_excluded(host, &rule.exclude) {
-                        out.push(id);
-                    }
+                if let Some(rule) = rules.get(id as usize)
+                    && !any_excluded(host, &rule.exclude)
+                {
+                    out.push(id);
                 }
             }
         }
@@ -398,10 +398,10 @@ impl BlockerEngine {
         if self.is_normalized_allowlisted(&target_host) {
             return BlockDecision::Allow;
         }
-        if let Some(source) = source_host.as_deref() {
-            if self.is_normalized_allowlisted(source) {
-                return BlockDecision::Allow;
-            }
+        if let Some(source) = source_host.as_deref()
+            && self.is_normalized_allowlisted(source)
+        {
+            return BlockDecision::Allow;
         }
 
         if self.block.rules.is_empty() && self.exceptions.rules.is_empty() {
@@ -431,10 +431,10 @@ impl BlockerEngine {
             self.exceptions
                 .collect_candidates(&target_host, &url_tokens, &mut candidates);
             for id in &candidates {
-                if let Some(rule) = self.exceptions.rules.get(id.0 as usize) {
-                    if rule_matches(rule, &eval) {
-                        return BlockDecision::Allow;
-                    }
+                if let Some(rule) = self.exceptions.rules.get(id.0 as usize)
+                    && rule_matches(rule, &eval)
+                {
+                    return BlockDecision::Allow;
                 }
             }
         }
@@ -443,10 +443,10 @@ impl BlockerEngine {
             self.block
                 .collect_candidates(&target_host, &url_tokens, &mut candidates);
             for id in &candidates {
-                if let Some(rule) = self.block.rules.get(id.0 as usize) {
-                    if rule_matches(rule, &eval) {
-                        return BlockDecision::Block { rule_id: *id };
-                    }
+                if let Some(rule) = self.block.rules.get(id.0 as usize)
+                    && rule_matches(rule, &eval)
+                {
+                    return BlockDecision::Block { rule_id: *id };
                 }
             }
         }
@@ -611,10 +611,10 @@ fn rule_matches(rule: &CompiledRule, eval: &EvalContext<'_>) -> bool {
     if rule.options.allowed_types() & eval.type_bit == 0 {
         return false;
     }
-    if let Some(require_third_party) = rule.options.third_party {
-        if eval.third_party != require_third_party {
-            return false;
-        }
+    if let Some(require_third_party) = rule.options.third_party
+        && eval.third_party != require_third_party
+    {
+        return false;
     }
     if let Some(domains) = &rule.options.domains {
         if !domains.include.is_empty() {
@@ -629,14 +629,13 @@ fn rule_matches(rule: &CompiledRule, eval: &EvalContext<'_>) -> bool {
                 return false;
             }
         }
-        if let Some(source_host) = eval.source_host {
-            if domains
+        if let Some(source_host) = eval.source_host
+            && domains
                 .exclude
                 .iter()
                 .any(|domain| host_matches_domain(source_host, domain))
-            {
-                return false;
-            }
+        {
+            return false;
         }
     }
 

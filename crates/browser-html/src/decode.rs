@@ -147,12 +147,10 @@ fn prescan_meta(bytes: &[u8]) -> Option<&'static Encoding> {
                         .find(|(k, _)| k.eq_ignore_ascii_case("content"))
                 })
                 .map(|(_, v)| v.clone())
+                && let Some(label) = extract_charset_param(content.as_bytes())
+                && let Some(enc) = meta_encoding(label)
             {
-                if let Some(label) = extract_charset_param(content.as_bytes()) {
-                    if let Some(enc) = meta_encoding(label) {
-                        return Some(enc);
-                    }
-                }
+                return Some(enc);
             }
             i = tag_end.saturating_add(1);
             continue;

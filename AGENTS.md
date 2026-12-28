@@ -23,7 +23,7 @@ Guidance for AI coding assistants working on this repository. The browser is a f
   - `browser-blocker` — content-blocking rules and engine.
   - `browser-storage` — SQLite and config.
 - `browser-net` → common, platform, blocker, storage.
-- `browser-gfx` → common, platform; `DisplayList`, rasterizer, text, image cache, `CanvasBackend`.
+- `browser-gfx` → common; `DisplayList`, rasterizer, text, image cache, `CanvasBackend`.
 - `browser-layout` → common, dom, css, gfx.
 - `browser-js` → common, dom; `JsEngine`, `NoopJsEngine`, optional QuickJS.
 - `browser-engine` → per-tab orchestrator: `PageEngine`, `TabWorker`.

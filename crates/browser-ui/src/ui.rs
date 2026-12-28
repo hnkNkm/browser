@@ -366,10 +366,8 @@ impl BrowserUi {
                     _ => false,
                 }
             };
-            if changed_query {
-                if let Some(find) = state.find.as_ref() {
-                    return vec![UiAction::FindQuery(find.query.clone())];
-                }
+            if changed_query && let Some(find) = state.find.as_ref() {
+                return vec![UiAction::FindQuery(find.query.clone())];
             }
             return Vec::new();
         }
@@ -457,11 +455,11 @@ impl BrowserUi {
             state.omnibox.selected_suggestion = None;
             return vec![UiAction::OmniboxTextChanged(state.omnibox.text.clone())];
         }
-        if let Some(find) = state.find.as_mut() {
-            if find.focused {
-                find.insert_str(text);
-                return vec![UiAction::FindQuery(find.query.clone())];
-            }
+        if let Some(find) = state.find.as_mut()
+            && find.focused
+        {
+            find.insert_str(text);
+            return vec![UiAction::FindQuery(find.query.clone())];
         }
         Vec::new()
     }
@@ -472,10 +470,10 @@ impl BrowserUi {
         let value = preedit.map(str::to_string).filter(|text| !text.is_empty());
         if state.omnibox.focused {
             state.omnibox.preedit = value;
-        } else if let Some(find) = state.find.as_mut() {
-            if find.focused {
-                find.preedit = value;
-            }
+        } else if let Some(find) = state.find.as_mut()
+            && find.focused
+        {
+            find.preedit = value;
         }
     }
 
@@ -539,21 +537,19 @@ impl BrowserUi {
         }
 
         // Suggestions dropdown sits above panels.
-        if let Some(dropdown) = &layout.suggestions {
-            if dropdown.rect.contains(point) {
-                if left {
-                    if let Some(row) = dropdown.rows.iter().find(|row| row.rect.contains(point)) {
-                        state.omnibox.set_text(row.url.clone());
-                        state.omnibox.focused = false;
-                        state.omnibox.selected_suggestion = None;
-                        state.omnibox.preedit = None;
-                        state.panel = Panel::None;
-                        self.hover = Hover::None;
-                        return vec![UiAction::NavigateUrl(row.url.clone())];
-                    }
-                }
-                return Vec::new();
+        if let Some(dropdown) = &layout.suggestions
+            && dropdown.rect.contains(point)
+        {
+            if left && let Some(row) = dropdown.rows.iter().find(|row| row.rect.contains(point)) {
+                state.omnibox.set_text(row.url.clone());
+                state.omnibox.focused = false;
+                state.omnibox.selected_suggestion = None;
+                state.omnibox.preedit = None;
+                state.panel = Panel::None;
+                self.hover = Hover::None;
+                return vec![UiAction::NavigateUrl(row.url.clone())];
             }
+            return Vec::new();
         }
 
         // Open list panel (menu/history/bookmarks/downloads).
@@ -566,15 +562,15 @@ impl BrowserUi {
                 let Some(row) = layout.panel_row_at(point) else {
                     return Vec::new();
                 };
-                if let (Some(rect), Some(action)) = (&row.delete_rect, &row.delete_action) {
-                    if rect.contains(point) {
-                        return vec![action.clone()];
-                    }
+                if let (Some(rect), Some(action)) = (&row.delete_rect, &row.delete_action)
+                    && rect.contains(point)
+                {
+                    return vec![action.clone()];
                 }
-                if let (Some(rect), Some(action)) = (&row.cancel_rect, &row.cancel_action) {
-                    if rect.contains(point) {
-                        return vec![action.clone()];
-                    }
+                if let (Some(rect), Some(action)) = (&row.cancel_rect, &row.cancel_action)
+                    && rect.contains(point)
+                {
+                    return vec![action.clone()];
                 }
                 let action = row.action.clone();
                 state.panel = Panel::None;
@@ -601,51 +597,50 @@ impl BrowserUi {
         }
 
         // Find bar.
-        if let Some(find_layout) = layout.find {
-            if find_layout.bar.contains(point) {
-                if left {
-                    if find_layout.close.contains(point) {
-                        state.find = None;
-                        self.hover = Hover::None;
-                        actions.push(UiAction::CloseFind);
-                        return actions;
-                    }
-                    if find_layout.prev.contains(point) {
-                        actions.push(UiAction::FindPrev);
-                        return actions;
-                    }
-                    if find_layout.next.contains(point) {
-                        actions.push(UiAction::FindNext);
-                        return actions;
-                    }
-                    if find_layout.case_toggle.contains(point) {
-                        if let Some(find) = state.find.as_mut() {
-                            find.case_sensitive = !find.case_sensitive;
-                        }
-                        actions.push(UiAction::FindToggleCase);
-                        return actions;
-                    }
-                    if find_layout.input.contains(point) {
-                        Self::blur_omnibox(state);
-                        if let Some(find) = state.find.as_mut() {
-                            find.focused = true;
-                            find.selection = None;
-                            find.preedit = None;
-                            let cw = find_layout.char_width.max(1.0);
-                            let idx =
-                                ((point.x - find_layout.text_x) / cw).round().max(0.0) as usize;
-                            find.cursor = idx.min(find.char_len());
-                        }
-                        return actions;
-                    }
+        if let Some(find_layout) = layout.find
+            && find_layout.bar.contains(point)
+        {
+            if left {
+                if find_layout.close.contains(point) {
+                    state.find = None;
+                    self.hover = Hover::None;
+                    actions.push(UiAction::CloseFind);
+                    return actions;
                 }
-                if let Some(find) = state.find.as_mut() {
-                    find.focused = false;
-                    find.selection = None;
-                    find.preedit = None;
+                if find_layout.prev.contains(point) {
+                    actions.push(UiAction::FindPrev);
+                    return actions;
                 }
-                return actions;
+                if find_layout.next.contains(point) {
+                    actions.push(UiAction::FindNext);
+                    return actions;
+                }
+                if find_layout.case_toggle.contains(point) {
+                    if let Some(find) = state.find.as_mut() {
+                        find.case_sensitive = !find.case_sensitive;
+                    }
+                    actions.push(UiAction::FindToggleCase);
+                    return actions;
+                }
+                if find_layout.input.contains(point) {
+                    Self::blur_omnibox(state);
+                    if let Some(find) = state.find.as_mut() {
+                        find.focused = true;
+                        find.selection = None;
+                        find.preedit = None;
+                        let cw = find_layout.char_width.max(1.0);
+                        let idx = ((point.x - find_layout.text_x) / cw).round().max(0.0) as usize;
+                        find.cursor = idx.min(find.char_len());
+                    }
+                    return actions;
+                }
             }
+            if let Some(find) = state.find.as_mut() {
+                find.focused = false;
+                find.selection = None;
+                find.preedit = None;
+            }
+            return actions;
         }
 
         // Clicking anywhere outside the omnibox field blurs it (unless handled
@@ -664,11 +659,11 @@ impl BrowserUi {
             if let Some(tab) = layout.tab_at(point) {
                 let id = tab.id;
                 if left {
-                    if let Some(close) = tab.close_rect {
-                        if close.contains(point) {
-                            actions.push(UiAction::CloseTab(id));
-                            return actions;
-                        }
+                    if let Some(close) = tab.close_rect
+                        && close.contains(point)
+                    {
+                        actions.push(UiAction::CloseTab(id));
+                        return actions;
                     }
                     // Selection still happens on press; moving past the drag
                     // threshold may additionally reorder the tab on release.
@@ -735,10 +730,10 @@ impl BrowserUi {
                 if layout.omnibox.contains(point) {
                     let was_focused = state.omnibox.focused;
                     Self::blur_find(state);
-                    if state.omnibox.text.is_empty() {
-                        if let Some(url) = state.active_omnibox_url().map(str::to_string) {
-                            state.omnibox.set_text(url);
-                        }
+                    if state.omnibox.text.is_empty()
+                        && let Some(url) = state.active_omnibox_url().map(str::to_string)
+                    {
+                        state.omnibox.set_text(url);
                     }
                     state.omnibox.focused = true;
                     state.omnibox.selection = None;
@@ -874,27 +869,27 @@ impl BrowserUi {
         if layout.viewport.width <= 0.0 || layout.viewport.height <= 0.0 {
             return Hover::None;
         }
-        if let Some(dropdown) = &layout.suggestions {
-            if dropdown.rect.contains(point) {
-                return dropdown
-                    .rows
-                    .iter()
-                    .find(|row| row.rect.contains(point))
-                    .map(|row| Hover::Suggestion(row.index))
-                    .unwrap_or(Hover::None);
-            }
+        if let Some(dropdown) = &layout.suggestions
+            && dropdown.rect.contains(point)
+        {
+            return dropdown
+                .rows
+                .iter()
+                .find(|row| row.rect.contains(point))
+                .map(|row| Hover::Suggestion(row.index))
+                .unwrap_or(Hover::None);
         }
         if let Some(panel) = &layout.panel {
             if let Some(row) = layout.panel_row_at(point) {
-                if let (Some(rect), Some(_)) = (&row.delete_rect, &row.delete_action) {
-                    if rect.contains(point) {
-                        return Hover::PanelDelete(row.index);
-                    }
+                if let (Some(rect), Some(_)) = (&row.delete_rect, &row.delete_action)
+                    && rect.contains(point)
+                {
+                    return Hover::PanelDelete(row.index);
                 }
-                if let (Some(rect), Some(_)) = (&row.cancel_rect, &row.cancel_action) {
-                    if rect.contains(point) {
-                        return Hover::DownloadCancel(row.index);
-                    }
+                if let (Some(rect), Some(_)) = (&row.cancel_rect, &row.cancel_action)
+                    && rect.contains(point)
+                {
+                    return Hover::DownloadCancel(row.index);
                 }
                 return Hover::PanelRow(row.index);
             }
@@ -902,25 +897,25 @@ impl BrowserUi {
                 return Hover::None;
             }
         }
-        if let Some(find) = layout.find {
-            if find.bar.contains(point) {
-                if find.close.contains(point) {
-                    return Hover::FindClose;
-                }
-                if find.prev.contains(point) {
-                    return Hover::FindPrev;
-                }
-                if find.next.contains(point) {
-                    return Hover::FindNext;
-                }
-                if find.case_toggle.contains(point) {
-                    return Hover::FindCase;
-                }
-                if find.input.contains(point) {
-                    return Hover::FindInput;
-                }
-                return Hover::None;
+        if let Some(find) = layout.find
+            && find.bar.contains(point)
+        {
+            if find.close.contains(point) {
+                return Hover::FindClose;
             }
+            if find.prev.contains(point) {
+                return Hover::FindPrev;
+            }
+            if find.next.contains(point) {
+                return Hover::FindNext;
+            }
+            if find.case_toggle.contains(point) {
+                return Hover::FindCase;
+            }
+            if find.input.contains(point) {
+                return Hover::FindInput;
+            }
+            return Hover::None;
         }
         if layout.tab_bar.contains(point) {
             if layout.new_tab.contains(point) {
@@ -995,20 +990,23 @@ fn tab_slot_at_x(layout: &ChromeLayout, x: f32) -> Option<usize> {
 /// logical `key` name for named keys (`Enter`, `ArrowLeft`, ...).
 fn key_ident(key: &KeyEvent) -> String {
     let code = key.code.as_str();
-    if let Some(rest) = code.strip_prefix("Key") {
-        if rest.len() == 1 && rest.bytes().all(|b| b.is_ascii_alphabetic()) {
-            return rest.to_ascii_lowercase();
-        }
+    if let Some(rest) = code.strip_prefix("Key")
+        && rest.len() == 1
+        && rest.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return rest.to_ascii_lowercase();
     }
-    if let Some(rest) = code.strip_prefix("Digit") {
-        if rest.len() == 1 && rest.bytes().all(|b| b.is_ascii_digit()) {
-            return rest.to_string();
-        }
+    if let Some(rest) = code.strip_prefix("Digit")
+        && rest.len() == 1
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return rest.to_string();
     }
-    if let Some(rest) = code.strip_prefix("Numpad") {
-        if rest.len() == 1 && rest.bytes().all(|b| b.is_ascii_digit()) {
-            return rest.to_ascii_lowercase();
-        }
+    if let Some(rest) = code.strip_prefix("Numpad")
+        && rest.len() == 1
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return rest.to_ascii_lowercase();
     }
     let mapped = match code {
         "Equal" => Some("="),

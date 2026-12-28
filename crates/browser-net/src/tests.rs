@@ -371,10 +371,10 @@ fn gzip_bytes(data: &[u8]) -> Vec<u8> {
 
 fn wait_for_terminal(manager: &DownloadManager, id: crate::DownloadId) -> DownloadStatusSnapshot {
     for _ in 0..1_000 {
-        if let Some(snapshot) = manager.status(id) {
-            if snapshot.state != DownloadState::InProgress {
-                return snapshot;
-            }
+        if let Some(snapshot) = manager.status(id)
+            && snapshot.state != DownloadState::InProgress
+        {
+            return snapshot;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -2054,11 +2054,12 @@ fn download_cancel_cleans_up_part_file() {
 
     let mut received_some = false;
     for _ in 0..500 {
-        if let Some(snapshot) = manager.status(id) {
-            if snapshot.received_bytes > 0 && !snapshot.file_path.as_os_str().is_empty() {
-                received_some = true;
-                break;
-            }
+        if let Some(snapshot) = manager.status(id)
+            && snapshot.received_bytes > 0
+            && !snapshot.file_path.as_os_str().is_empty()
+        {
+            received_some = true;
+            break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }

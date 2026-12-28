@@ -684,12 +684,11 @@ impl<'a> RuleListParser<'a> {
             }
             "property" => {
                 let (prelude, block) = self.consume_at_rule_prelude();
-                if let Some(block) = block {
-                    if let Some(registration) =
+                if let Some(block) = block
+                    && let Some(registration) =
                         parse_property_registration(&prelude, &block, current_media.as_ref())
-                    {
-                        sheet.properties.push(registration);
-                    }
+                {
+                    sheet.properties.push(registration);
                 }
             }
             "container" => {
@@ -1096,11 +1095,11 @@ impl<'a> SupportsParser<'a> {
 
     fn eat_ident(&mut self, name: &str) -> bool {
         self.skip_ws();
-        if let Some(Token::Ident(s)) = self.peek() {
-            if s.eq_ignore_ascii_case(name) {
-                self.pos += 1;
-                return true;
-            }
+        if let Some(Token::Ident(s)) = self.peek()
+            && s.eq_ignore_ascii_case(name)
+        {
+            self.pos += 1;
+            return true;
         }
         false
     }
@@ -1125,12 +1124,12 @@ impl<'a> SupportsParser<'a> {
 
     fn parse_not(&mut self) -> Option<bool> {
         self.skip_ws();
-        if let Some(Token::Ident(s)) = self.peek() {
-            if s.eq_ignore_ascii_case("not") {
-                self.pos += 1;
-                let v = self.parse_not()?;
-                return Some(!v);
-            }
+        if let Some(Token::Ident(s)) = self.peek()
+            && s.eq_ignore_ascii_case("not")
+        {
+            self.pos += 1;
+            let v = self.parse_not()?;
+            return Some(!v);
         }
         self.parse_primary()
     }
@@ -1577,10 +1576,10 @@ pub fn build_document_stylesheets_with_bases(
         // Check optional media attribute.
         if let Some(media_attr) = dom.get_attribute(node, "media") {
             let toks = tokenize(media_attr);
-            if let Some(mq) = parse_media_query_list(&toks) {
-                if !mq.matches(media) {
-                    continue;
-                }
+            if let Some(mq) = parse_media_query_list(&toks)
+                && !mq.matches(media)
+            {
+                continue;
             }
         }
         let css = dom.text_content(node);

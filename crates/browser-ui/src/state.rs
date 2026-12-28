@@ -994,20 +994,20 @@ impl UiState {
     /// Replace/insert the active tab's display title.
     pub fn set_active_title(&mut self, title: impl Into<String>) {
         let title = title.into();
-        if let Some(id) = self.active_tab {
-            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
-                tab.title = title;
-            }
+        if let Some(id) = self.active_tab
+            && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
+        {
+            tab.title = title;
         }
     }
 
     /// Replace/insert the active tab's URL.
     pub fn set_active_url(&mut self, url: impl Into<String>) {
         let url = url.into();
-        if let Some(id) = self.active_tab {
-            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
-                tab.url = url;
-            }
+        if let Some(id) = self.active_tab
+            && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
+        {
+            tab.url = url;
         }
     }
 }

@@ -38,21 +38,21 @@ pub(crate) fn build_display_list(
             matrix: Affine2D::scale(tree.zoom, tree.zoom),
         });
     }
-    if let Some(body_id) = canvas_bg_box {
-        if let Some(body) = tree.boxes.get(body_id as usize) {
-            let width = tree.viewport.width.max(tree.content_size.width).max(1.0);
-            let height = tree.viewport.height.max(tree.content_size.height).max(1.0);
-            let canvas_rect = Rect::new(0.0, 0.0, width, height);
-            let bg = body.style.background_color();
-            if bg.a > 0 {
-                painter.list.push(DisplayItem::FillRect {
-                    rect: canvas_rect,
-                    color: bg,
-                    border_radius: BorderRadii::ZERO,
-                });
-            }
-            paint_background_layers(&mut painter.list, body, canvas_rect, BorderRadii::ZERO);
+    if let Some(body_id) = canvas_bg_box
+        && let Some(body) = tree.boxes.get(body_id as usize)
+    {
+        let width = tree.viewport.width.max(tree.content_size.width).max(1.0);
+        let height = tree.viewport.height.max(tree.content_size.height).max(1.0);
+        let canvas_rect = Rect::new(0.0, 0.0, width, height);
+        let bg = body.style.background_color();
+        if bg.a > 0 {
+            painter.list.push(DisplayItem::FillRect {
+                rect: canvas_rect,
+                color: bg,
+                border_radius: BorderRadii::ZERO,
+            });
         }
+        paint_background_layers(&mut painter.list, body, canvas_rect, BorderRadii::ZERO);
     }
     if tree.boxes.get(tree.root as usize).is_some() {
         // Paint the root's children through the root's stacking order.

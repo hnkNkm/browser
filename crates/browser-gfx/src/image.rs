@@ -68,7 +68,13 @@ impl ImageData {
         }
         let mut pixmap = tiny_skia::Pixmap::new(self.width, self.height)?;
         let dst = pixmap.data_mut();
-        for (src, out) in self.pixels.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        for (src, out) in self
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+        {
             let a = src[3];
             out[0] = premultiply_u8(src[0], a);
             out[1] = premultiply_u8(src[1], a);
@@ -760,10 +766,9 @@ impl ImageCache {
                 .entries
                 .get(&id)
                 .is_some_and(|entry| entry.generation == generation)
+                && let Some(entry) = self.entries.remove(&id)
             {
-                if let Some(entry) = self.entries.remove(&id) {
-                    self.current_bytes = self.current_bytes.saturating_sub(entry.bytes);
-                }
+                self.current_bytes = self.current_bytes.saturating_sub(entry.bytes);
             }
         }
     }

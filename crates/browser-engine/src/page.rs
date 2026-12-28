@@ -312,10 +312,9 @@ impl ScrollTileCache {
                 .tiles
                 .get(&coord)
                 .is_some_and(|entry| entry.generation == generation)
+                && let Some(removed) = self.tiles.remove(&coord)
             {
-                if let Some(removed) = self.tiles.remove(&coord) {
-                    self.bytes = self.bytes.saturating_sub(removed.frame.byte_len());
-                }
+                self.bytes = self.bytes.saturating_sub(removed.frame.byte_len());
             }
         }
     }
@@ -1187,11 +1186,11 @@ impl PageEngine {
     }
 
     pub(crate) fn update_history_scroll(&mut self) {
-        if !self.history.is_empty() {
-            if let Some(entry) = self.history.get_mut(self.history_index) {
-                entry.scroll_x = self.scroll.x;
-                entry.scroll_y = self.scroll.y;
-            }
+        if !self.history.is_empty()
+            && let Some(entry) = self.history.get_mut(self.history_index)
+        {
+            entry.scroll_x = self.scroll.x;
+            entry.scroll_y = self.scroll.y;
         }
     }
 
@@ -2347,23 +2346,21 @@ impl PageEngine {
     pub(crate) fn set_hover_flags(&mut self, chain: &[NodeId]) -> bool {
         let mut changed = false;
         for id in &self.hover_chain {
-            if !chain.contains(id) {
-                if let Some(node) = self.dom.node_mut(*id) {
-                    if node.flags.contains(NodeFlags::IS_HOVERED) {
-                        node.flags.set_hovered(false);
-                        changed = true;
-                    }
-                }
+            if !chain.contains(id)
+                && let Some(node) = self.dom.node_mut(*id)
+                && node.flags.contains(NodeFlags::IS_HOVERED)
+            {
+                node.flags.set_hovered(false);
+                changed = true;
             }
         }
         for id in chain {
-            if !self.hover_chain.contains(id) {
-                if let Some(node) = self.dom.node_mut(*id) {
-                    if !node.flags.contains(NodeFlags::IS_HOVERED) {
-                        node.flags.set_hovered(true);
-                        changed = true;
-                    }
-                }
+            if !self.hover_chain.contains(id)
+                && let Some(node) = self.dom.node_mut(*id)
+                && !node.flags.contains(NodeFlags::IS_HOVERED)
+            {
+                node.flags.set_hovered(true);
+                changed = true;
             }
         }
         if changed {
@@ -2378,15 +2375,15 @@ impl PageEngine {
         if previous == target {
             return false;
         }
-        if let Some(old) = previous {
-            if let Some(node) = self.dom.node_mut(old) {
-                node.flags.set_focused(false);
-            }
+        if let Some(old) = previous
+            && let Some(node) = self.dom.node_mut(old)
+        {
+            node.flags.set_focused(false);
         }
-        if let Some(new) = target {
-            if let Some(node) = self.dom.node_mut(new) {
-                node.flags.set_focused(true);
-            }
+        if let Some(new) = target
+            && let Some(node) = self.dom.node_mut(new)
+        {
+            node.flags.set_focused(true);
         }
         self.focused = target;
         self.dom.bump_generation();

@@ -76,12 +76,13 @@ fn type_option_bit(name: &str) -> Option<u8> {
 /// Normalize a host: lowercase, strip trailing dot and a plain `:port` suffix.
 pub fn normalize_host(host: &str) -> String {
     let mut trimmed = host.trim().trim_end_matches('.');
-    if !trimmed.starts_with('[') && trimmed.matches(':').count() == 1 {
-        if let Some((before_port, port)) = trimmed.rsplit_once(':') {
-            if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
-                trimmed = before_port;
-            }
-        }
+    if !trimmed.starts_with('[')
+        && trimmed.matches(':').count() == 1
+        && let Some((before_port, port)) = trimmed.rsplit_once(':')
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+    {
+        trimmed = before_port;
     }
     trimmed.trim_end_matches('.').to_ascii_lowercase()
 }

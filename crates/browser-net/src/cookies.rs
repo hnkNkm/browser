@@ -157,22 +157,22 @@ impl CookieJar {
             };
             match key.to_ascii_lowercase().as_str() {
                 "expires" => {
-                    if let Some(value) = raw {
-                        if let Some(parsed) = parse_http_date(value.trim_matches('"')) {
-                            expires_attr = Some(parsed);
-                        }
+                    if let Some(value) = raw
+                        && let Some(parsed) = parse_http_date(value.trim_matches('"'))
+                    {
+                        expires_attr = Some(parsed);
                     }
                 }
                 "max-age" => {
-                    if let Some(value) = raw {
-                        if let Ok(seconds) = value.trim_matches('"').parse::<i64>() {
-                            has_max_age = true;
-                            max_age_expires = if seconds <= 0 {
-                                Some(0)
-                            } else {
-                                Some(now.saturating_add(seconds as u64))
-                            };
-                        }
+                    if let Some(value) = raw
+                        && let Ok(seconds) = value.trim_matches('"').parse::<i64>()
+                    {
+                        has_max_age = true;
+                        max_age_expires = if seconds <= 0 {
+                            Some(0)
+                        } else {
+                            Some(now.saturating_add(seconds as u64))
+                        };
                     }
                 }
                 "domain" => {

@@ -356,20 +356,20 @@ impl PageEngine {
             progress: 0.05,
         });
 
-        if let Some(referrer) = &referrer {
-            if web_to_local_blocked(referrer, &url) {
-                self.show_error_page(
-                    "Error",
-                    "Navigation from a web page to a local or internal page was blocked.",
-                    &url,
-                    LoadError::Security(
-                        "web content may not navigate to file: or about: URLs".to_string(),
-                    ),
-                    &mode,
-                    &mut events,
-                );
-                return events;
-            }
+        if let Some(referrer) = &referrer
+            && web_to_local_blocked(referrer, &url)
+        {
+            self.show_error_page(
+                "Error",
+                "Navigation from a web page to a local or internal page was blocked.",
+                &url,
+                LoadError::Security(
+                    "web content may not navigate to file: or about: URLs".to_string(),
+                ),
+                &mode,
+                &mut events,
+            );
+            return events;
         }
 
         // A new document drops the old JS runtime and per-load state.
@@ -673,11 +673,11 @@ impl PageEngine {
 
         // Initial layout and paint.
         self.rebuild_layout();
-        if let Some((index, scroll)) = preserved_history {
-            if let Some(entry) = self.history.get_mut(index) {
-                entry.scroll_x = scroll.x;
-                entry.scroll_y = scroll.y;
-            }
+        if let Some((index, scroll)) = preserved_history
+            && let Some(entry) = self.history.get_mut(index)
+        {
+            entry.scroll_x = scroll.x;
+            entry.scroll_y = scroll.y;
         }
         self.rebuild_display_list();
 
@@ -953,16 +953,15 @@ impl PageEngine {
                 .dom
                 .tag_name(node)
                 .is_some_and(|tag| tag.eq_ignore_ascii_case("base"))
+                && let Some(href) = self.dom.get_attribute(node, "href")
             {
-                if let Some(href) = self.dom.get_attribute(node, "href") {
-                    let href = href.trim();
-                    if !href.is_empty() {
-                        if let Ok(base) = self.base_url.join(href) {
-                            self.base_url = base;
-                            self.has_base_element = true;
-                            break;
-                        }
-                    }
+                let href = href.trim();
+                if !href.is_empty()
+                    && let Ok(base) = self.base_url.join(href)
+                {
+                    self.base_url = base;
+                    self.has_base_element = true;
+                    break;
                 }
             }
         }
@@ -1202,10 +1201,10 @@ impl PageEngine {
             let Some(abs) = resolve_url(&self.base_url, &href) else {
                 continue;
             };
-            if let Some(csp) = &self.csp {
-                if !csp.allows(ResourceType::Image, &abs, doc_url) {
-                    continue;
-                }
+            if let Some(csp) = &self.csp
+                && !csp.allows(ResourceType::Image, &abs, doc_url)
+            {
+                continue;
             }
             let request = FetchRequest::document(abs.clone())
                 .with_resource_type(ResourceType::Image)
@@ -1724,10 +1723,10 @@ impl PageEngine {
             .map(str::to_string);
         if let Some(src) = src {
             let abs = resolve_url(&self.base_url, &src).ok_or(())?;
-            if let Some(csp) = &self.csp {
-                if !csp.allows(ResourceType::Script, &abs, final_url) {
-                    return Err(());
-                }
+            if let Some(csp) = &self.csp
+                && !csp.allows(ResourceType::Script, &abs, final_url)
+            {
+                return Err(());
             }
             let mut request = FetchRequest::document(abs.clone())
                 .with_resource_type(ResourceType::Script)
@@ -1748,10 +1747,10 @@ impl PageEngine {
                 Err(_) => Err(()),
             }
         } else {
-            if let Some(csp) = &self.csp {
-                if !csp.allows_inline_script() {
-                    return Err(());
-                }
+            if let Some(csp) = &self.csp
+                && !csp.allows_inline_script()
+            {
+                return Err(());
             }
             let text = self.dom.text_content(node);
             Ok((text, format!("{final_url}#inline-{inline_index}")))
@@ -1949,18 +1948,18 @@ impl PageEngine {
     /// and history changes). Returns `true` when a navigation/history action
     /// ran (new page events were appended).
     pub(crate) fn process_js_side_effects(&mut self, events: &mut Vec<EngineToUi>) -> bool {
-        if let Some(title) = self.pending_js_title.take() {
-            if title != self.title {
-                self.title = title.clone();
-                events.push(EngineToUi::TitleChanged {
-                    tab_id: self.tab_id,
-                    title,
-                });
-                if !self.history.is_empty() {
-                    if let Some(entry) = self.history.get_mut(self.history_index) {
-                        entry.title = self.title.clone();
-                    }
-                }
+        if let Some(title) = self.pending_js_title.take()
+            && title != self.title
+        {
+            self.title = title.clone();
+            events.push(EngineToUi::TitleChanged {
+                tab_id: self.tab_id,
+                title,
+            });
+            if !self.history.is_empty()
+                && let Some(entry) = self.history.get_mut(self.history_index)
+            {
+                entry.title = self.title.clone();
             }
         }
         let navs = std::mem::take(&mut self.pending_js_nav);
@@ -2147,10 +2146,10 @@ pub(crate) fn load_document_stylesheets_into(input: StylesheetLoadInput<'_>) {
         {
             continue;
         }
-        if let Some(media_attr) = dom.get_attribute(node, "media") {
-            if !media_attr_matches(media_attr, media) {
-                continue;
-            }
+        if let Some(media_attr) = dom.get_attribute(node, "media")
+            && !media_attr_matches(media_attr, media)
+        {
+            continue;
         }
         let Some(href) = dom
             .get_attribute(node, "href")
@@ -2163,10 +2162,10 @@ pub(crate) fn load_document_stylesheets_into(input: StylesheetLoadInput<'_>) {
         let Some(abs) = resolve_url(base_url, &href) else {
             continue;
         };
-        if let Some(csp) = csp {
-            if !csp.allows(ResourceType::Stylesheet, &abs, doc_url) {
-                continue;
-            }
+        if let Some(csp) = csp
+            && !csp.allows(ResourceType::Stylesheet, &abs, doc_url)
+        {
+            continue;
         }
         if let Some(sheets) = load_stylesheet_recursive_into(
             net,
@@ -2202,10 +2201,10 @@ pub(crate) fn load_document_stylesheets_into(input: StylesheetLoadInput<'_>) {
         if token.is_cancelled() {
             break;
         }
-        if let Some(media_attr) = dom.get_attribute(node, "media") {
-            if !media_attr_matches(media_attr, media) {
-                continue;
-            }
+        if let Some(media_attr) = dom.get_attribute(node, "media")
+            && !media_attr_matches(media_attr, media)
+        {
+            continue;
         }
         let css = dom.text_content(node);
         if css.trim().is_empty() {
@@ -2237,10 +2236,10 @@ fn load_stylesheet_recursive_into(
     if !visited.insert(url.as_str().to_string()) {
         return None;
     }
-    if let Some(csp) = csp {
-        if !csp.allows(ResourceType::Stylesheet, &url, doc_url) {
-            return None;
-        }
+    if let Some(csp) = csp
+        && !csp.allows(ResourceType::Stylesheet, &url, doc_url)
+    {
+        return None;
     }
     let request = FetchRequest::document(url.clone())
         .with_resource_type(ResourceType::Stylesheet)
@@ -2361,13 +2360,13 @@ pub(crate) fn load_document_web_fonts_into(input: WebFontLoadInput<'_>) {
             match source {
                 FontFaceSource::Local(local_name) => {
                     let key = format!("local\0{family}\0{local_name}");
-                    if let Some(entry) = loaded_web_fonts.get(&key).cloned() {
-                        if let Some(actual) = entry.family.as_deref() {
-                            let _ = rasterizer
-                                .text_engine_mut()
-                                .register_font_family_alias(family, actual);
-                            break;
-                        }
+                    if let Some(entry) = loaded_web_fonts.get(&key).cloned()
+                        && let Some(actual) = entry.family.as_deref()
+                    {
+                        let _ = rasterizer
+                            .text_engine_mut()
+                            .register_font_family_alias(family, actual);
+                        break;
                     }
                     let Some(actual) = rasterizer
                         .text_engine_mut()
@@ -2400,10 +2399,10 @@ pub(crate) fn load_document_web_fonts_into(input: WebFontLoadInput<'_>) {
                         }
                         continue;
                     }
-                    if let Some(csp) = csp {
-                        if !csp.allows(ResourceType::Font, &url, doc_url) {
-                            continue;
-                        }
+                    if let Some(csp) = csp
+                        && !csp.allows(ResourceType::Font, &url, doc_url)
+                    {
+                        continue;
                     }
                     let remaining = budget_bytes.saturating_sub(*web_font_bytes);
                     if remaining == 0 {
@@ -2509,10 +2508,10 @@ impl DocumentImageLoader<'_> {
         let Some(abs) = resolve_url(self.base_url, &src) else {
             return Some(false);
         };
-        if let Some(csp) = self.csp {
-            if !csp.allows(ResourceType::Image, &abs, self.doc_url) {
-                return Some(false);
-            }
+        if let Some(csp) = self.csp
+            && !csp.allows(ResourceType::Image, &abs, self.doc_url)
+        {
+            return Some(false);
         }
         let mut request = FetchRequest::document(abs.clone())
             .with_resource_type(ResourceType::Image)
@@ -2834,11 +2833,11 @@ impl DocumentImageLoader<'_> {
             {
                 break;
             }
-            if let Some(csp) = self.csp {
-                if !csp.allows(ResourceType::Image, &abs, self.doc_url) {
-                    self.failed_background_urls.insert(key);
-                    continue;
-                }
+            if let Some(csp) = self.csp
+                && !csp.allows(ResourceType::Image, &abs, self.doc_url)
+            {
+                self.failed_background_urls.insert(key);
+                continue;
             }
             let mut request = FetchRequest::document(abs.clone())
                 .with_resource_type(ResourceType::Image)

@@ -738,12 +738,11 @@ fn truncate_history_url(url: &Url) -> Url {
     if cleaned.as_str().len() <= FRAME_HISTORY_URL_MAX_BYTES {
         return cleaned;
     }
-    if let Some(origin) = origin_of(url) {
-        if let Ok(root) = Url::parse(&format!("{origin}/")) {
-            if root.as_str().len() <= FRAME_HISTORY_URL_MAX_BYTES {
-                return root;
-            }
-        }
+    if let Some(origin) = origin_of(url)
+        && let Ok(root) = Url::parse(&format!("{origin}/"))
+        && root.as_str().len() <= FRAME_HISTORY_URL_MAX_BYTES
+    {
+        return root;
     }
     crate::util::about_blank_url()
 }
@@ -1133,12 +1132,11 @@ fn is_about_blank_url(url: &Url) -> bool {
 }
 
 fn effective_ancestor_url(kind: FrameKind, url: &Url, origin: &FrameOrigin) -> Url {
-    if matches!(kind, FrameKind::Srcdoc | FrameKind::AboutBlank) {
-        if let FrameOrigin::Tuple(tuple) = origin {
-            if let Ok(parsed) = Url::parse(&format!("{tuple}/")) {
-                return parsed;
-            }
-        }
+    if matches!(kind, FrameKind::Srcdoc | FrameKind::AboutBlank)
+        && let FrameOrigin::Tuple(tuple) = origin
+        && let Ok(parsed) = Url::parse(&format!("{tuple}/"))
+    {
+        return parsed;
     }
     url.clone()
 }
@@ -1621,21 +1619,21 @@ fn build_frame_document(
         html_bytes = local.len();
         html = local;
     } else if let Some(child_url) = network_url {
-        if let Some(parent_csp) = &parent.csp {
-            if !parent_csp.allows(ResourceType::Frame, &child_url, &parent.url) {
-                return failed_frame_doc(
-                    &meta,
-                    parent,
-                    FrameFailure::Csp,
-                    child_url,
-                    parent.base_url.clone(),
-                    compute_origin(kind, &requested_url, &parent.origin, meta.sandbox),
-                    parent.security,
-                    parent.csp.clone(),
-                    services.rasterizer.text_engine_mut(),
-                    prefers_dark,
-                );
-            }
+        if let Some(parent_csp) = &parent.csp
+            && !parent_csp.allows(ResourceType::Frame, &child_url, &parent.url)
+        {
+            return failed_frame_doc(
+                &meta,
+                parent,
+                FrameFailure::Csp,
+                child_url,
+                parent.base_url.clone(),
+                compute_origin(kind, &requested_url, &parent.origin, meta.sandbox),
+                parent.security,
+                parent.csp.clone(),
+                services.rasterizer.text_engine_mut(),
+                prefers_dark,
+            );
         }
         if crate::load::web_to_local_blocked(&parent.url, &child_url) {
             return failed_frame_doc(
@@ -1931,16 +1929,15 @@ fn build_frame_document(
         if dom
             .tag_name(node)
             .is_some_and(|tag| tag.eq_ignore_ascii_case("base"))
+            && let Some(href) = dom.get_attribute(node, "href")
         {
-            if let Some(href) = dom.get_attribute(node, "href") {
-                let href = href.trim();
-                if !href.is_empty() {
-                    if let Ok(base) = base_url.join(href) {
-                        base_url = base;
-                        has_base_element = true;
-                        break;
-                    }
-                }
+            let href = href.trim();
+            if !href.is_empty()
+                && let Ok(base) = base_url.join(href)
+            {
+                base_url = base;
+                has_base_element = true;
+                break;
             }
         }
     }
@@ -2461,11 +2458,11 @@ fn sync_children(
         let mut owner = owner.clone();
         owner.sandbox = merge_sandbox(parent.sandbox, owner.sandbox);
         let mut frame_id = children_map.get(&owner.node).copied();
-        if let Some(existing) = frame_id {
-            if !tree.frames.contains_key(&existing) {
-                children_map.remove(&owner.node);
-                frame_id = None;
-            }
+        if let Some(existing) = frame_id
+            && !tree.frames.contains_key(&existing)
+        {
+            children_map.remove(&owner.node);
+            frame_id = None;
         }
         let mut created = false;
         let frame_id = match frame_id {
@@ -2511,12 +2508,11 @@ fn sync_children(
             if let LazyState::Lazy {
                 near_viewport: true,
             } = doc.lazy
+                && matches!(owner.lazy, LazyState::Lazy { .. })
             {
-                if matches!(owner.lazy, LazyState::Lazy { .. }) {
-                    owner.lazy = LazyState::Lazy {
-                        near_viewport: true,
-                    };
-                }
+                owner.lazy = LazyState::Lazy {
+                    near_viewport: true,
+                };
             }
             if !doc.is_loaded() {
                 doc.lazy = owner.lazy;
@@ -2539,28 +2535,28 @@ fn sync_children(
         }
 
         if depth > limits.max_depth {
-            if let Some(doc) = tree.frames.get_mut(&frame_id) {
-                if !matches!(doc.load, FrameLoadState::Failed(FrameFailure::DepthCap)) {
-                    degrade_to_placeholder(
-                        doc,
-                        FrameFailure::DepthCap,
-                        services.rasterizer.text_engine_mut(),
-                        services.cfg.prefers_dark,
-                    );
-                }
+            if let Some(doc) = tree.frames.get_mut(&frame_id)
+                && !matches!(doc.load, FrameLoadState::Failed(FrameFailure::DepthCap))
+            {
+                degrade_to_placeholder(
+                    doc,
+                    FrameFailure::DepthCap,
+                    services.rasterizer.text_engine_mut(),
+                    services.cfg.prefers_dark,
+                );
             }
             continue;
         }
         if frame_ordinal > tree.budget.frames {
-            if let Some(doc) = tree.frames.get_mut(&frame_id) {
-                if !matches!(doc.load, FrameLoadState::Failed(FrameFailure::CountCap)) {
-                    degrade_to_placeholder(
-                        doc,
-                        FrameFailure::CountCap,
-                        services.rasterizer.text_engine_mut(),
-                        services.cfg.prefers_dark,
-                    );
-                }
+            if let Some(doc) = tree.frames.get_mut(&frame_id)
+                && !matches!(doc.load, FrameLoadState::Failed(FrameFailure::CountCap))
+            {
+                degrade_to_placeholder(
+                    doc,
+                    FrameFailure::CountCap,
+                    services.rasterizer.text_engine_mut(),
+                    services.cfg.prefers_dark,
+                );
             }
             continue;
         }
@@ -2570,10 +2566,8 @@ fn sync_children(
                 FrameLoadState::Failed(FrameFailure::CountCap | FrameFailure::DepthCap)
             )
         });
-        if cap_cleared {
-            if let Some(doc) = tree.frames.get_mut(&frame_id) {
-                doc.load = FrameLoadState::Pending;
-            }
+        if cap_cleared && let Some(doc) = tree.frames.get_mut(&frame_id) {
+            doc.load = FrameLoadState::Pending;
         }
 
         let need_load = created
@@ -2765,10 +2759,11 @@ impl crate::page::PageEngine {
         tree.root_children = child_order;
         self.frames = tree;
         self.init_pending_child_js();
-        if let Some(target) = self.pointer_target {
-            if target.frame_id() != FrameId::ROOT && self.frames.get(target.frame_id()).is_none() {
-                self.pointer_target = None;
-            }
+        if let Some(target) = self.pointer_target
+            && target.frame_id() != FrameId::ROOT
+            && self.frames.get(target.frame_id()).is_none()
+        {
+            self.pointer_target = None;
         }
         if self.focused_frame != FrameId::ROOT && self.frames.get(self.focused_frame).is_none() {
             self.focused_frame = FrameId::ROOT;
@@ -3276,13 +3271,12 @@ fn auto_cursor_for_doc(
         d.tag_name(id)
             .is_some_and(|tag| tag.eq_ignore_ascii_case("a"))
     });
-    if let Some(anchor) = anchor {
-        if dom
+    if let Some(anchor) = anchor
+        && dom
             .get_attribute(anchor, "href")
             .is_some_and(|href| !href.trim().is_empty())
-        {
-            return CursorIcon::Pointer;
-        }
+    {
+        return CursorIcon::Pointer;
     }
     let _ = frame;
     if let Some(tag) = dom.tag_name(node).map(|tag| tag.to_ascii_lowercase()) {
@@ -3362,22 +3356,17 @@ impl crate::page::PageEngine {
             tag.eq_ignore_ascii_case("frame") || tag.eq_ignore_ascii_case("iframe")
         });
         if is_frame {
-            if depth < MAX_FRAME_DEPTH + 1 {
-                if let Some(child_id) = self.frames.child_for_owner(frame, node) {
-                    if let Some(child_doc) = self.frames.get(child_id) {
-                        if let Some(local) = layout.frame_local_point(node, point, scroll) {
-                            let inside = local.x >= 0.0
-                                && local.y >= 0.0
-                                && local.x <= child_doc.viewport.width.max(0.0)
-                                && local.y <= child_doc.viewport.height.max(0.0);
-                            if inside {
-                                if let Some(target) = self.hit_target_at(child_id, local, depth + 1)
-                                {
-                                    return Some(target);
-                                }
-                            }
-                        }
-                    }
+            if depth < MAX_FRAME_DEPTH + 1
+                && let Some(child_id) = self.frames.child_for_owner(frame, node)
+                && let Some(child_doc) = self.frames.get(child_id)
+                && let Some(local) = layout.frame_local_point(node, point, scroll)
+            {
+                let inside = local.x >= 0.0
+                    && local.y >= 0.0
+                    && local.x <= child_doc.viewport.width.max(0.0)
+                    && local.y <= child_doc.viewport.height.max(0.0);
+                if inside && let Some(target) = self.hit_target_at(child_id, local, depth + 1) {
+                    return Some(target);
                 }
             }
             return Some(HitTarget::Frame(frame, node));
@@ -3468,23 +3457,21 @@ impl crate::page::PageEngine {
         let mut changed = false;
         if let Some(doc) = tree.get_mut(frame_id) {
             for id in &doc.hover_chain {
-                if !chain.contains(id) {
-                    if let Some(node) = doc.dom.node_mut(*id) {
-                        if node.flags.contains(browser_dom::NodeFlags::IS_HOVERED) {
-                            node.flags.set_hovered(false);
-                            changed = true;
-                        }
-                    }
+                if !chain.contains(id)
+                    && let Some(node) = doc.dom.node_mut(*id)
+                    && node.flags.contains(browser_dom::NodeFlags::IS_HOVERED)
+                {
+                    node.flags.set_hovered(false);
+                    changed = true;
                 }
             }
             for id in chain {
-                if !doc.hover_chain.contains(id) {
-                    if let Some(node) = doc.dom.node_mut(*id) {
-                        if !node.flags.contains(browser_dom::NodeFlags::IS_HOVERED) {
-                            node.flags.set_hovered(true);
-                            changed = true;
-                        }
-                    }
+                if !doc.hover_chain.contains(id)
+                    && let Some(node) = doc.dom.node_mut(*id)
+                    && !node.flags.contains(browser_dom::NodeFlags::IS_HOVERED)
+                {
+                    node.flags.set_hovered(true);
+                    changed = true;
                 }
             }
             if changed {
@@ -3607,22 +3594,22 @@ impl crate::page::PageEngine {
                 return self.set_focused_node(target);
             }
             let mut changed = false;
-            if let Some(doc) = self.frames.get_mut(frame) {
-                if doc.focused != target {
-                    if let Some(old) = doc.focused {
-                        if let Some(node) = doc.dom.node_mut(old) {
-                            node.flags.set_focused(false);
-                        }
-                    }
-                    if let Some(new) = target {
-                        if let Some(node) = doc.dom.node_mut(new) {
-                            node.flags.set_focused(true);
-                        }
-                    }
-                    doc.focused = target;
-                    doc.dom.bump_generation();
-                    changed = true;
+            if let Some(doc) = self.frames.get_mut(frame)
+                && doc.focused != target
+            {
+                if let Some(old) = doc.focused
+                    && let Some(node) = doc.dom.node_mut(old)
+                {
+                    node.flags.set_focused(false);
                 }
+                if let Some(new) = target
+                    && let Some(node) = doc.dom.node_mut(new)
+                {
+                    node.flags.set_focused(true);
+                }
+                doc.focused = target;
+                doc.dom.bump_generation();
+                changed = true;
             }
             if changed {
                 self.relayout_child_frame(frame);
@@ -3634,14 +3621,14 @@ impl crate::page::PageEngine {
             self.set_focused_node(None);
         } else {
             let mut clear = false;
-            if let Some(doc) = self.frames.get_mut(previous) {
-                if let Some(old) = doc.focused.take() {
-                    if let Some(node) = doc.dom.node_mut(old) {
-                        node.flags.set_focused(false);
-                    }
-                    doc.dom.bump_generation();
-                    clear = true;
+            if let Some(doc) = self.frames.get_mut(previous)
+                && let Some(old) = doc.focused.take()
+            {
+                if let Some(node) = doc.dom.node_mut(old) {
+                    node.flags.set_focused(false);
                 }
+                doc.dom.bump_generation();
+                clear = true;
             }
             if clear {
                 self.relayout_child_frame(previous);
@@ -3653,15 +3640,15 @@ impl crate::page::PageEngine {
             true
         } else {
             if let Some(doc) = self.frames.get_mut(frame) {
-                if let Some(old) = doc.focused {
-                    if let Some(node) = doc.dom.node_mut(old) {
-                        node.flags.set_focused(false);
-                    }
+                if let Some(old) = doc.focused
+                    && let Some(node) = doc.dom.node_mut(old)
+                {
+                    node.flags.set_focused(false);
                 }
-                if let Some(new) = target {
-                    if let Some(node) = doc.dom.node_mut(new) {
-                        node.flags.set_focused(true);
-                    }
+                if let Some(new) = target
+                    && let Some(node) = doc.dom.node_mut(new)
+                {
+                    node.flags.set_focused(true);
                 }
                 doc.focused = target;
                 doc.dom.bump_generation();
@@ -4194,10 +4181,10 @@ fn child_load_script_source(
         .map(str::to_string);
     if let Some(src) = src {
         let abs = crate::load::resolve_url(&doc.base_url, &src).ok_or(())?;
-        if let Some(csp) = &doc.csp {
-            if !csp.allows(ResourceType::Script, &abs, &doc.url) {
-                return Err(());
-            }
+        if let Some(csp) = &doc.csp
+            && !csp.allows(ResourceType::Script, &abs, &doc.url)
+        {
+            return Err(());
         }
         let request = FetchRequest::document(abs.clone())
             .with_resource_type(ResourceType::Script)
@@ -4216,10 +4203,10 @@ fn child_load_script_source(
             Err(_) => Err(()),
         }
     } else {
-        if let Some(csp) = &doc.csp {
-            if !csp.allows_inline_script() {
-                return Err(());
-            }
+        if let Some(csp) = &doc.csp
+            && !csp.allows_inline_script()
+        {
+            return Err(());
         }
         let text = doc.dom.text_content(node);
         Ok((text, format!("{}#inline-{inline_index}", doc.url)))
@@ -5016,29 +5003,29 @@ impl crate::page::PageEngine {
                         }
                     }
                     NavRequest::Reload => {
-                        if frame_id != FrameId::ROOT {
-                            if let Some(doc) = self.frames.get(frame_id) {
-                                let url = doc.url.clone();
-                                let mut produced = self.navigate_child_frame_events(
-                                    frame_id,
-                                    url,
-                                    None,
-                                    source_url.clone(),
-                                    None,
-                                );
-                                events.append(&mut produced);
-                            }
+                        if frame_id != FrameId::ROOT
+                            && let Some(doc) = self.frames.get(frame_id)
+                        {
+                            let url = doc.url.clone();
+                            let mut produced = self.navigate_child_frame_events(
+                                frame_id,
+                                url,
+                                None,
+                                source_url.clone(),
+                                None,
+                            );
+                            events.append(&mut produced);
                         }
                     }
                     NavRequest::PushState(url, state) | NavRequest::ReplaceState(url, state) => {
-                        if let Some(doc) = self.frames.get_mut(frame_id) {
-                            if crate::load::same_origin(&doc.url, &url) {
-                                doc.url = url.clone();
-                                if !doc.has_base_element {
-                                    doc.base_url = url;
-                                }
-                                doc.history_state = state;
+                        if let Some(doc) = self.frames.get_mut(frame_id)
+                            && crate::load::same_origin(&doc.url, &url)
+                        {
+                            doc.url = url.clone();
+                            if !doc.has_base_element {
+                                doc.base_url = url;
                             }
+                            doc.history_state = state;
                         }
                     }
                     NavRequest::Back | NavRequest::Forward => {}

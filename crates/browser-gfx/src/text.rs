@@ -458,14 +458,14 @@ impl TextEngine {
             for id in ids.iter().copied() {
                 if let Some(face) = state.font_system.db().face(id) {
                     added += 1;
-                    if actual_family.is_none() {
-                        if let Some((name, _)) = face.families.first() {
-                            let name = name.clone();
-                            state
-                                .available_families
-                                .insert(family_key(&name), name.clone());
-                            actual_family = Some(name);
-                        }
+                    if actual_family.is_none()
+                        && let Some((name, _)) = face.families.first()
+                    {
+                        let name = name.clone();
+                        state
+                            .available_families
+                            .insert(family_key(&name), name.clone());
+                        actual_family = Some(name);
                     }
                 }
             }
@@ -582,10 +582,10 @@ impl TextEngine {
         }
 
         let hash = hash_measure(text, style);
-        if let Some(entry) = self.measure_cache.get(&hash) {
-            if entry.matches(text, style) {
-                return entry.metrics;
-            }
+        if let Some(entry) = self.measure_cache.get(&hash)
+            && entry.matches(text, style)
+        {
+            return entry.metrics;
         }
 
         if !self.ensure_fonts_loaded() {
@@ -881,10 +881,9 @@ impl TextEngine {
                 .shape_cache
                 .get(&old_hash)
                 .is_some_and(|entry| entry.generation == generation)
+                && let Some(old) = self.shape_cache.remove(&old_hash)
             {
-                if let Some(old) = self.shape_cache.remove(&old_hash) {
-                    self.shape_cache_bytes = self.shape_cache_bytes.saturating_sub(old.bytes);
-                }
+                self.shape_cache_bytes = self.shape_cache_bytes.saturating_sub(old.bytes);
             }
         }
         let generation = self.shape_cache_next_generation;
@@ -1265,12 +1264,13 @@ fn fallback_paragraph(
                     0.0
                 })
             .max(0.0);
-            if let Some(cap) = width_cap {
-                if line_width > 0.0 && line_width + advance > cap {
-                    max_line_width = max_line_width.max(line_width);
-                    line_count += 1;
-                    line_width = 0.0;
-                }
+            if let Some(cap) = width_cap
+                && line_width > 0.0
+                && line_width + advance > cap
+            {
+                max_line_width = max_line_width.max(line_width);
+                line_count += 1;
+                line_width = 0.0;
             }
             line_width += advance;
         }

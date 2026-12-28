@@ -116,16 +116,16 @@ impl DomTree {
     fn alloc_node_owned(&mut self, data: NodeData, owner: Option<NodeId>) -> NodeId {
         while let Some(id) = self.free_list.pop() {
             let idx = id.index();
-            if let Some(slot) = self.nodes.get_mut(idx) {
-                if self.freed.get(idx).copied().unwrap_or(false) {
-                    *slot = Node::new(data);
-                    slot.owner = owner;
-                    if let Some(f) = self.freed.get_mut(idx) {
-                        *f = false;
-                    }
-                    self.bump_generation();
-                    return id;
+            if let Some(slot) = self.nodes.get_mut(idx)
+                && self.freed.get(idx).copied().unwrap_or(false)
+            {
+                *slot = Node::new(data);
+                slot.owner = owner;
+                if let Some(f) = self.freed.get_mut(idx) {
+                    *f = false;
                 }
+                self.bump_generation();
+                return id;
             }
         }
         let id = NodeId(self.nodes.len() as u32);
@@ -381,12 +381,11 @@ impl DomTree {
     /// a shadow tree exposes its assigned light nodes or its fallback children;
     /// all other nodes expose their regular DOM children.
     pub fn flat_child_ids(&self, node: NodeId) -> Vec<NodeId> {
-        if let Some(el) = self.element_data(node) {
-            if let Some(root) = el.shadow_root {
-                if self.is_shadow_root(root) {
-                    return self.child_ids(root);
-                }
-            }
+        if let Some(el) = self.element_data(node)
+            && let Some(root) = el.shadow_root
+            && self.is_shadow_root(root)
+        {
+            return self.child_ids(root);
         }
         if self
             .tag_name(node)
@@ -584,10 +583,10 @@ impl DomTree {
                 p.first_child = Some(child);
             }
         }
-        if let Some(last) = last {
-            if let Some(n) = self.node_mut(last) {
-                n.next_sibling = Some(child);
-            }
+        if let Some(last) = last
+            && let Some(n) = self.node_mut(last)
+        {
+            n.next_sibling = Some(child);
         }
         self.bump_generation();
     }
@@ -666,15 +665,15 @@ impl DomTree {
                 p.last_child = prev;
             }
         }
-        if let Some(prev) = prev {
-            if let Some(n) = self.node_mut(prev) {
-                n.next_sibling = next;
-            }
+        if let Some(prev) = prev
+            && let Some(n) = self.node_mut(prev)
+        {
+            n.next_sibling = next;
         }
-        if let Some(next) = next {
-            if let Some(n) = self.node_mut(next) {
-                n.prev_sibling = prev;
-            }
+        if let Some(next) = next
+            && let Some(n) = self.node_mut(next)
+        {
+            n.prev_sibling = prev;
         }
         if let Some(n) = self.node_mut(child) {
             n.parent = None;
@@ -725,12 +724,11 @@ impl DomTree {
             let mut children = self.child_ids(id);
             children.reverse();
             stack.extend(children);
-            if let Some(host) = self.shadow_host(id) {
-                if let Some(NodeData::Element(el)) = self.node_mut(host).map(|n| &mut n.data) {
-                    if el.shadow_root == Some(id) {
-                        el.shadow_root = None;
-                    }
-                }
+            if let Some(host) = self.shadow_host(id)
+                && let Some(NodeData::Element(el)) = self.node_mut(host).map(|n| &mut n.data)
+                && el.shadow_root == Some(id)
+            {
+                el.shadow_root = None;
             }
             if let Some(NodeData::Element(el)) = self.node(id).map(|n| &n.data) {
                 if let Some(fragment) = el.template_contents {
@@ -743,14 +741,13 @@ impl DomTree {
         }
         let mut freed_count = 0usize;
         for id in ids {
-            if let Some(node) = self.node(id).cloned() {
-                if let NodeData::Element(el) = &node.data {
-                    if let Some(atom) = el.id {
-                        let text = self.atoms.resolve(atom).to_string();
-                        if self.id_index.get(&text) == Some(&id) {
-                            self.id_index.remove(&text);
-                        }
-                    }
+            if let Some(node) = self.node(id).cloned()
+                && let NodeData::Element(el) = &node.data
+                && let Some(atom) = el.id
+            {
+                let text = self.atoms.resolve(atom).to_string();
+                if self.id_index.get(&text) == Some(&id) {
+                    self.id_index.remove(&text);
                 }
             }
             let idx = id.index();
@@ -834,10 +831,10 @@ impl DomTree {
             el.classes = classes;
         }
         if atom == ID_ATOM {
-            if let Some(old) = old_id_text {
-                if self.id_index.get(&old) == Some(&elem) {
-                    self.id_index.remove(&old);
-                }
+            if let Some(old) = old_id_text
+                && self.id_index.get(&old) == Some(&elem)
+            {
+                self.id_index.remove(&old);
             }
             if new_id_atom.is_some() && index_global_id {
                 self.id_index.insert(value.to_string(), elem);
@@ -899,10 +896,10 @@ impl DomTree {
         } else if atom == CLASS_ATOM {
             el.classes.clear();
         }
-        if let Some(old) = old_id_text {
-            if self.id_index.get(&old) == Some(&elem) {
-                self.id_index.remove(&old);
-            }
+        if let Some(old) = old_id_text
+            && self.id_index.get(&old) == Some(&elem)
+        {
+            self.id_index.remove(&old);
         }
         self.bump_generation();
     }
@@ -1106,15 +1103,15 @@ impl DomTree {
         if matches!(node.data, NodeData::Document { .. }) {
             return Some(id);
         }
-        if let NodeData::ShadowRoot(data) = &node.data {
-            if let Some(doc) = self.resolve_owner_document(data.host, depth + 1) {
-                return Some(doc);
-            }
+        if let NodeData::ShadowRoot(data) = &node.data
+            && let Some(doc) = self.resolve_owner_document(data.host, depth + 1)
+        {
+            return Some(doc);
         }
-        if let Some(owner) = node.owner {
-            if let Some(doc) = self.resolve_owner_document(owner, depth + 1) {
-                return Some(doc);
-            }
+        if let Some(owner) = node.owner
+            && let Some(doc) = self.resolve_owner_document(owner, depth + 1)
+        {
+            return Some(doc);
         }
         if let Some(parent) = node.parent {
             return self.resolve_owner_document(parent, depth + 1);
@@ -1173,13 +1170,12 @@ impl DomTree {
         if id.is_empty() {
             return None;
         }
-        if let Some(&elem) = self.id_index.get(id) {
-            if self.tree_root(elem) == Some(NodeId::ROOT)
-                && self.is_connected(elem)
-                && self.get_attribute(elem, "id") == Some(id)
-            {
-                return Some(elem);
-            }
+        if let Some(&elem) = self.id_index.get(id)
+            && self.tree_root(elem) == Some(NodeId::ROOT)
+            && self.is_connected(elem)
+            && self.get_attribute(elem, "id") == Some(id)
+        {
+            return Some(elem);
         }
         // The global index can be clobbered by detached/inert documents or
         // stale after subtree moves; fall back to a bounded document scan.

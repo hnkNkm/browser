@@ -1724,10 +1724,9 @@ fn worker_stop_cancels_slow_fetch_and_shutdown_is_bounded() {
     while Instant::now() < deadline && !finished_fast {
         if let Ok(EngineToUi::LoadFinished { final_url, .. }) =
             worker.events.recv_timeout(Duration::from_millis(200))
+            && final_url.scheme() == "file"
         {
-            if final_url.scheme() == "file" {
-                finished_fast = true;
-            }
+            finished_fast = true;
         }
     }
     assert!(finished_fast, "subsequent navigation did not complete");

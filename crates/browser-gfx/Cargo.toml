@@ -12,7 +12,6 @@ svg = ["dep:resvg"]
 
 [dependencies]
 browser-common.workspace = true
-browser-platform.workspace = true
 tiny-skia.workspace = true
 cosmic-text.workspace = true
 flate2.workspace = true

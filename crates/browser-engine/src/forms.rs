@@ -420,14 +420,14 @@ pub(crate) fn owning_form(dom: &DomTree, node: NodeId) -> Option<NodeId> {
         if tag.eq_ignore_ascii_case("form") {
             return Some(node);
         }
-        if is_form_associated(tag) {
-            if let Some(form_id) = dom.get_attribute(node, "form") {
-                let scope = dom.tree_root(node).unwrap_or(NodeId::ROOT);
-                return dom.get_element_by_id_in(scope, form_id).filter(|target| {
-                    dom.tag_name(*target)
-                        .is_some_and(|tag| tag.eq_ignore_ascii_case("form"))
-                });
-            }
+        if is_form_associated(tag)
+            && let Some(form_id) = dom.get_attribute(node, "form")
+        {
+            let scope = dom.tree_root(node).unwrap_or(NodeId::ROOT);
+            return dom.get_element_by_id_in(scope, form_id).filter(|target| {
+                dom.tag_name(*target)
+                    .is_some_and(|tag| tag.eq_ignore_ascii_case("form"))
+            });
         }
     }
     nearest_ancestor(dom, node, |dom, id| {

@@ -375,12 +375,12 @@ impl<'d, 'i> XmlParser<'d, 'i> {
         if text.is_empty() {
             return Ok(());
         }
-        if let Some(last) = self.dom.last_child(parent) {
-            if let Some(NodeData::Text(existing)) = self.dom.node_mut(last).map(|n| &mut n.data) {
-                existing.push_str(text);
-                self.dom.bump_generation();
-                return Ok(());
-            }
+        if let Some(last) = self.dom.last_child(parent)
+            && let Some(NodeData::Text(existing)) = self.dom.node_mut(last).map(|n| &mut n.data)
+        {
+            existing.push_str(text);
+            self.dom.bump_generation();
+            return Ok(());
         }
         self.bump_nodes()?;
         let owner = self.owner(parent);

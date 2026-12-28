@@ -404,14 +404,13 @@ pub fn split_whitespace(toks: &[Token]) -> Vec<&[Token]> {
             prev = None;
             continue;
         }
-        if depth <= 0 {
-            if let (Some(s), Some(p)) = (start, prev) {
-                if component_boundary(p, t) {
-                    out.push(trim_ws(&toks[s..i]));
-                    start = None;
-                    prev = None;
-                }
-            }
+        if depth <= 0
+            && let (Some(s), Some(p)) = (start, prev)
+            && component_boundary(p, t)
+        {
+            out.push(trim_ws(&toks[s..i]));
+            start = None;
+            prev = None;
         }
         match t {
             Token::LParen | Token::LBracket | Token::LBrace | Token::Function(_) => {

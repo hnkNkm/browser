@@ -315,23 +315,22 @@ pub fn decode_into(input: &str, amp_pos: usize, in_attr: bool, out: &mut String)
     if end == start {
         return 0;
     }
-    if bytes.get(end) == Some(&b';') {
-        if let Some(value) = lookup_named_without_semicolon(&input[start..end]) {
-            out.push_str(value);
-            return (end + 1) - amp_pos;
-        }
+    if bytes.get(end) == Some(&b';')
+        && let Some(value) = lookup_named_without_semicolon(&input[start..end])
+    {
+        out.push_str(value);
+        return (end + 1) - amp_pos;
     }
     // Legacy reference without semicolon: longest prefix match.
     let available = end - start;
     for len in (1..=available).rev() {
         let candidate = &input[start..start + len];
         if LEGACY.binary_search(&candidate).is_ok() {
-            if in_attr {
-                if let Some(&next) = bytes.get(start + len) {
-                    if next == b'=' || next.is_ascii_alphanumeric() {
-                        return 0;
-                    }
-                }
+            if in_attr
+                && let Some(&next) = bytes.get(start + len)
+                && (next == b'=' || next.is_ascii_alphanumeric())
+            {
+                return 0;
             }
             if let Some(value) = lookup_named_without_semicolon(candidate) {
                 out.push_str(value);

@@ -57,10 +57,10 @@ pub fn resolve_input(input: &str) -> Result<Url, String> {
             &Config::default().general.search_engine_url,
         ));
     }
-    if let Ok(url) = Url::parse(trimmed) {
-        if matches!(url.scheme(), "http" | "https" | "file" | "about" | "data") {
-            return Ok(url);
-        }
+    if let Ok(url) = Url::parse(trimmed)
+        && matches!(url.scheme(), "http" | "https" | "file" | "about" | "data")
+    {
+        return Ok(url);
     }
     let (path_part, fragment) = match trimmed.split_once('#') {
         Some((path, fragment)) => (path, Some(fragment)),

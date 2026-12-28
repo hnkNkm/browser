@@ -871,10 +871,11 @@ fn custom_props_arc_eq(a: &Arc<CustomProps>, b: &Arc<CustomProps>) -> bool {
     let cached = CUSTOM_EQ_CACHE.with(|cell| {
         let cache = cell.borrow();
         for entry in cache.iter() {
-            if let (Some(ea), Some(eb)) = (entry.a.upgrade(), entry.b.upgrade()) {
-                if Arc::as_ptr(&ea) as usize == a_ptr && Arc::as_ptr(&eb) as usize == b_ptr {
-                    return Some(entry.equal);
-                }
+            if let (Some(ea), Some(eb)) = (entry.a.upgrade(), entry.b.upgrade())
+                && Arc::as_ptr(&ea) as usize == a_ptr
+                && Arc::as_ptr(&eb) as usize == b_ptr
+            {
+                return Some(entry.equal);
             }
         }
         None
@@ -1831,17 +1832,16 @@ fn applicable_scopes(dom: &DomTree, node: NodeId) -> Vec<Option<NodeId>> {
     let mut out = Vec::new();
     let own = dom.tree_root(node).filter(|root| dom.is_shadow_root(*root));
     out.push(own);
-    if let Some(root) = dom.shadow_root(node) {
-        if !out.contains(&Some(root)) {
-            out.push(Some(root));
-        }
+    if let Some(root) = dom.shadow_root(node)
+        && !out.contains(&Some(root))
+    {
+        out.push(Some(root));
     }
-    if let Some(slot) = dom.assigned_slot(node) {
-        if let Some(root) = dom.tree_root(slot).filter(|root| dom.is_shadow_root(*root)) {
-            if !out.contains(&Some(root)) {
-                out.push(Some(root));
-            }
-        }
+    if let Some(slot) = dom.assigned_slot(node)
+        && let Some(root) = dom.tree_root(slot).filter(|root| dom.is_shadow_root(*root))
+        && !out.contains(&Some(root))
+    {
+        out.push(Some(root));
     }
     out
 }
@@ -1874,10 +1874,10 @@ fn cascade_element(
         if let Some(list) = index.id_map.get(id) {
             candidates.extend(list.iter());
         }
-    } else if let Some(id) = dom.get_attribute(node, "id") {
-        if let Some(list) = index.id_map.get(id) {
-            candidates.extend(list.iter());
-        }
+    } else if let Some(id) = dom.get_attribute(node, "id")
+        && let Some(list) = index.id_map.get(id)
+    {
+        candidates.extend(list.iter());
     }
     for cls_atom in &elem.classes {
         let cls = dom.resolve(*cls_atom);
@@ -1885,10 +1885,10 @@ fn cascade_element(
             candidates.extend(list.iter());
         }
     }
-    if let Some(tag) = dom.tag_name(node) {
-        if let Some(list) = index.tag_map.get(&tag.to_ascii_lowercase()) {
-            candidates.extend(list.iter());
-        }
+    if let Some(tag) = dom.tag_name(node)
+        && let Some(list) = index.tag_map.get(&tag.to_ascii_lowercase())
+    {
+        candidates.extend(list.iter());
     }
     for attr in &elem.attrs {
         let name = dom.resolve(attr.name);

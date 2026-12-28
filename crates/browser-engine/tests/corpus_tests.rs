@@ -15,7 +15,9 @@ fn assert_non_blank(frame: &browser_common::RenderedFrame, label: &str) {
     assert!(
         frame
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|pixel| pixel != background),
         "{label}: frame is uniformly background"
     );

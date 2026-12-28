@@ -599,8 +599,10 @@ fn renders_japanese_text_when_fonts_available() {
     assert_eq!((hi_dpi.width, hi_dpi.height), (280, 120));
     let hi_ink = hi_dpi
         .pixels
-        .chunks_exact(4)
-        .filter(|p| *p != [255, 255, 255, 255])
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| **p != [255, 255, 255, 255])
         .count();
     assert!(hi_ink > ink, "2x text should cover more physical pixels");
 }
@@ -864,7 +866,9 @@ fn svg_text_renders_with_system_fonts() {
     assert_eq!((image.width, image.height), (140, 48));
     let dark = image
         .pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| p[0] < 128 && p[1] < 128 && p[2] < 128 && p[3] > 200)
         .count();
     assert!(
@@ -877,7 +881,9 @@ fn svg_text_renders_with_system_fonts() {
     let image = decode_svg(wordmark, None, None).unwrap();
     let dark = image
         .pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| p[0] < 128 && p[1] < 128 && p[2] < 128 && p[3] > 200)
         .count();
     assert!(
@@ -891,7 +897,9 @@ fn svg_text_renders_with_system_fonts() {
     let image = decode_svg(colored, None, None).unwrap();
     let red = image
         .pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| p[0] > 160 && p[1] < 80 && p[2] < 100 && p[3] > 200)
         .count();
     assert!(
@@ -922,7 +930,7 @@ fn svg_does_not_load_external_file_hrefs() {
     let image = result.unwrap();
     assert_eq!((image.width, image.height), (4, 4));
     assert!(
-        image.pixels.chunks_exact(4).all(|p| p[3] == 0),
+        image.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0),
         "external SVG href must not be loaded"
     );
 }

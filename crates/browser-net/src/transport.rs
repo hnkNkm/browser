@@ -87,10 +87,10 @@ impl ConnLease {
     /// Return the connection to the pool when `keep_alive` is true and the
     /// connection is still healthy; otherwise close it.
     pub(crate) fn finish(mut self, keep_alive: bool) {
-        if let Some(conn) = self.conn.take() {
-            if keep_alive {
-                self.transport.release(self.key.clone(), conn);
-            }
+        if let Some(conn) = self.conn.take()
+            && keep_alive
+        {
+            self.transport.release(self.key.clone(), conn);
         }
     }
 }

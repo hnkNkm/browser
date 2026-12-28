@@ -462,70 +462,71 @@ impl NetClient {
         let body_stream = response.into_body();
 
         // 304 Not Modified revalidation of a stale cache entry.
-        if status == 304 && !redirected && !conditional.is_empty() {
-            if let Some(entry) = stale_entry {
-                let _ = read_raw_body(
-                    body_stream,
-                    config.max_response_bytes,
-                    None,
-                    req.cancellation.as_ref(),
-                )
-                .await?;
-                lease.finish(keep_alive);
-                let merged = merge_304_headers(&entry.headers, &headers);
-                let etag = header_value(&merged, "etag")
-                    .map(str::to_string)
-                    .or_else(|| entry.etag.clone());
-                let last_modified = header_value(&merged, "last-modified")
-                    .map(str::to_string)
-                    .or_else(|| entry.last_modified.clone());
-                if allow_store {
-                    let policy = response_cache_policy(
-                        &merged,
-                        last_modified.as_deref().and_then(parse_http_date),
-                        now,
-                    );
-                    if policy.store {
-                        let refreshed = CacheEntry {
-                            url: key.to_string(),
-                            final_url: final_url.as_str().to_string(),
-                            status: 200,
-                            headers: merged.clone(),
-                            body: entry.body.clone(),
-                            stored_at: now,
-                            expires_at: now.saturating_add(policy.lifetime_secs),
-                            etag: etag.clone(),
-                            last_modified: last_modified.clone(),
-                        };
-                        self.inner.cache.put(key, refreshed);
-                    }
+        if status == 304
+            && !redirected
+            && !conditional.is_empty()
+            && let Some(entry) = stale_entry
+        {
+            let _ = read_raw_body(
+                body_stream,
+                config.max_response_bytes,
+                None,
+                req.cancellation.as_ref(),
+            )
+            .await?;
+            lease.finish(keep_alive);
+            let merged = merge_304_headers(&entry.headers, &headers);
+            let etag = header_value(&merged, "etag")
+                .map(str::to_string)
+                .or_else(|| entry.etag.clone());
+            let last_modified = header_value(&merged, "last-modified")
+                .map(str::to_string)
+                .or_else(|| entry.last_modified.clone());
+            if allow_store {
+                let policy = response_cache_policy(
+                    &merged,
+                    last_modified.as_deref().and_then(parse_http_date),
+                    now,
+                );
+                if policy.store {
+                    let refreshed = CacheEntry {
+                        url: key.to_string(),
+                        final_url: final_url.as_str().to_string(),
+                        status: 200,
+                        headers: merged.clone(),
+                        body: entry.body.clone(),
+                        stored_at: now,
+                        expires_at: now.saturating_add(policy.lifetime_secs),
+                        etag: etag.clone(),
+                        last_modified: last_modified.clone(),
+                    };
+                    self.inner.cache.put(key, refreshed);
                 }
-                let security = security_for_url(&final_url);
-                let is_third_party = is_third_party_url(&final_url, document_source);
-                let mut response = ResourceResponse {
-                    url: final_url,
-                    status: 200,
-                    headers: merged,
-                    content_type: None,
-                    charset: None,
-                    body: entry.body.clone(),
-                    from_cache: true,
-                    security,
-                    is_third_party,
-                    https_fallback,
-                };
-                response.apply_content_type();
-                cors::apply_cors_response(req, &mut response)?;
-                return Ok(response);
             }
+            let security = security_for_url(&final_url);
+            let is_third_party = is_third_party_url(&final_url, document_source);
+            let mut response = ResourceResponse {
+                url: final_url,
+                status: 200,
+                headers: merged,
+                content_type: None,
+                charset: None,
+                body: entry.body.clone(),
+                from_cache: true,
+                security,
+                is_third_party,
+                https_fallback,
+            };
+            response.apply_content_type();
+            cors::apply_cors_response(req, &mut response)?;
+            return Ok(response);
         }
 
         if let Some(length) = header_value(&headers, "content-length")
             .and_then(|value| value.trim().parse::<u64>().ok())
+            && length > config.max_response_bytes as u64
         {
-            if length > config.max_response_bytes as u64 {
-                return Err(NetError::TooLarge);
-            }
+            return Err(NetError::TooLarge);
         }
         let hint = header_value(&headers, "content-length")
             .and_then(|value| value.trim().parse::<usize>().ok());
@@ -691,63 +692,61 @@ impl NetClient {
                 }
             }
 
-            if is_redirect_status(status) {
-                if let Some(location) = header_value(&headers, "location").map(str::to_string) {
-                    drop(response);
-                    drop(lease);
-                    if redirects >= config.max_redirects {
-                        return Err(NetError::Network(format!(
-                            "too many redirects (max {})",
-                            config.max_redirects
-                        )));
-                    }
-                    let next = used_url.join(location.trim()).map_err(|error| {
-                        NetError::InvalidUrl(format!(
-                            "invalid redirect location {location:?}: {error}"
-                        ))
-                    })?;
-                    if !matches!(next.scheme(), "http" | "https") {
-                        return Err(NetError::Security(format!(
-                            "redirect to forbidden scheme: {}",
-                            next.scheme()
-                        )));
-                    }
-                    if !visited.insert(next.as_str().to_string()) {
-                        return Err(NetError::Network("redirect loop detected".to_string()));
-                    }
-                    if req.cors.is_some() {
-                        cors::check_redirect_cors(&headers, req, &used_url, &next)?;
-                    }
-                    match status {
-                        303 if !matches!(method, HttpMethod::Get | HttpMethod::Head) => {
-                            method = HttpMethod::Get;
-                            body = None;
-                            strip_body_headers(&mut custom_headers);
-                        }
-                        301 | 302 if method == HttpMethod::Post => {
-                            method = HttpMethod::Get;
-                            body = None;
-                            strip_body_headers(&mut custom_headers);
-                        }
-                        _ => {}
-                    }
-                    // Custom cookies must not leak across hops; jar cookies
-                    // are recomputed for each target URL.
-                    custom_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("cookie"));
-                    let cross_origin_redirect = match (origin_of(&used_url), origin_of(&next)) {
-                        (Some(from), Some(to)) => !from.eq_ignore_ascii_case(&to),
-                        _ => true,
-                    };
-                    if cross_origin_redirect {
-                        custom_headers.retain(|(name, _)| {
-                            !name.eq_ignore_ascii_case("authorization")
-                                && !name.eq_ignore_ascii_case("proxy-authorization")
-                        });
-                    }
-                    redirects += 1;
-                    current_url = next;
-                    continue;
+            if is_redirect_status(status)
+                && let Some(location) = header_value(&headers, "location").map(str::to_string)
+            {
+                drop(response);
+                drop(lease);
+                if redirects >= config.max_redirects {
+                    return Err(NetError::Network(format!(
+                        "too many redirects (max {})",
+                        config.max_redirects
+                    )));
                 }
+                let next = used_url.join(location.trim()).map_err(|error| {
+                    NetError::InvalidUrl(format!("invalid redirect location {location:?}: {error}"))
+                })?;
+                if !matches!(next.scheme(), "http" | "https") {
+                    return Err(NetError::Security(format!(
+                        "redirect to forbidden scheme: {}",
+                        next.scheme()
+                    )));
+                }
+                if !visited.insert(next.as_str().to_string()) {
+                    return Err(NetError::Network("redirect loop detected".to_string()));
+                }
+                if req.cors.is_some() {
+                    cors::check_redirect_cors(&headers, req, &used_url, &next)?;
+                }
+                match status {
+                    303 if !matches!(method, HttpMethod::Get | HttpMethod::Head) => {
+                        method = HttpMethod::Get;
+                        body = None;
+                        strip_body_headers(&mut custom_headers);
+                    }
+                    301 | 302 if method == HttpMethod::Post => {
+                        method = HttpMethod::Get;
+                        body = None;
+                        strip_body_headers(&mut custom_headers);
+                    }
+                    _ => {}
+                }
+                // Custom cookies must not leak across hops; jar cookies
+                // are recomputed for each target URL.
+                custom_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("cookie"));
+                let cross_origin_redirect = match (origin_of(&used_url), origin_of(&next)) {
+                    (Some(from), Some(to)) => !from.eq_ignore_ascii_case(&to),
+                    _ => true,
+                };
+                if cross_origin_redirect {
+                    custom_headers.retain(|(name, _)| {
+                        !name.eq_ignore_ascii_case("authorization")
+                            && !name.eq_ignore_ascii_case("proxy-authorization")
+                    });
+                }
+                redirects += 1;
+                current_url = next;
+                continue;
             }
 
             return Ok(StreamingResponse {
@@ -879,14 +878,13 @@ impl NetClient {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             cache.retain(|_, expires_at| *expires_at > now);
-            if cache.len() >= MAX_PREFLIGHT_CACHE_ENTRIES {
-                if let Some(oldest) = cache
+            if cache.len() >= MAX_PREFLIGHT_CACHE_ENTRIES
+                && let Some(oldest) = cache
                     .iter()
                     .min_by_key(|(_, expires_at)| **expires_at)
                     .map(|(key, _)| key.clone())
-                {
-                    cache.remove(&oldest);
-                }
+            {
+                cache.remove(&oldest);
             }
             cache.insert(key, now.saturating_add(max_age));
         }
@@ -981,12 +979,11 @@ impl NetClient {
                 set_header(&mut headers, &name, &value);
             }
         }
-        if let Some(cors) = cors {
-            if cors.mode == CorsMode::Cors {
-                if let Some((name, value)) = sanitize_header("origin", cors.serialized_origin()) {
-                    set_header(&mut headers, &name, &value);
-                }
-            }
+        if let Some(cors) = cors
+            && cors.mode == CorsMode::Cors
+            && let Some((name, value)) = sanitize_header("origin", cors.serialized_origin())
+        {
+            set_header(&mut headers, &name, &value);
         }
         if method == HttpMethod::Get {
             for (name, value) in conditional {
@@ -1200,10 +1197,10 @@ fn load_or_build_blocker(config: &NetConfig) -> BlockerEngine {
         Err(error) => {
             tracing::debug!(%error, path = %path.display(), "compiling built-in blocker rules");
             let engine = BlockerEngine::with_builtin_rules();
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
             }
             if let Err(save_error) = engine.save_index(&path) {
                 tracing::debug!(%save_error, "failed to save blocker index cache");
@@ -1215,12 +1212,11 @@ fn load_or_build_blocker(config: &NetConfig) -> BlockerEngine {
 
 fn blocker_index_path(config: &NetConfig) -> Option<std::path::PathBuf> {
     let dir = config.cache_dir.as_ref()?;
-    if dir.file_name().and_then(|name| name.to_str()) == Some("http") {
-        if let Some(parent) = dir.parent() {
-            if !parent.as_os_str().is_empty() {
-                return Some(parent.join("blocker-index.bin"));
-            }
-        }
+    if dir.file_name().and_then(|name| name.to_str()) == Some("http")
+        && let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        return Some(parent.join("blocker-index.bin"));
     }
     Some(dir.join("blocker-index.bin"))
 }

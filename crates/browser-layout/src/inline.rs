@@ -482,10 +482,11 @@ impl<'a> LayoutState<'a> {
         // Non-baseline aligned atomics (top/middle/bottom) enlarge the line if taller.
         let mut line_height = (line_ascent + line_descent).max(0.0);
         for item in &ls.items {
-            if let ItemKind::Atomic(ai) = &item.kind {
-                if !ai.is_baseline_aligned() && ai.height > line_height {
-                    line_height = ai.height;
-                }
+            if let ItemKind::Atomic(ai) = &item.kind
+                && !ai.is_baseline_aligned()
+                && ai.height > line_height
+            {
+                line_height = ai.height;
             }
         }
         let line_top = ls.y;

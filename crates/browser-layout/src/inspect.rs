@@ -83,10 +83,10 @@ pub(crate) fn hit_test(tree: &LayoutTree, viewport_point: Point, scroll: Point) 
         if e.pointer_none || !e.visible {
             continue;
         }
-        if let Some(c) = e.clip {
-            if !c.contains(point) {
-                continue;
-            }
+        if let Some(c) = e.clip
+            && !c.contains(point)
+        {
+            continue;
         }
         let Some(inverse) = e.inverse else {
             continue;
@@ -332,10 +332,10 @@ pub(crate) fn frame_local_point(
                     && b.tag.as_deref().is_some_and(crate::util::is_frame_tag)
             })
     })?;
-    if let Some(clip) = entry.clip {
-        if !clip.contains(point) {
-            return None;
-        }
+    if let Some(clip) = entry.clip
+        && !clip.contains(point)
+    {
+        return None;
     }
     let local = entry.inverse?.transform_point(point);
     let content = tree.boxes.get(entry.box_id as usize)?.content_rect();
@@ -516,18 +516,19 @@ pub(crate) fn find_matches(tree: &LayoutTree, query: &str, case_sensitive: bool)
                     let x0 = f.rect.x + f.rect.width * (rel0 as f32 / total);
                     let x1 = f.rect.x + f.rect.width * (rel1 as f32 / total);
                     let r = Rect::new(x0, f.rect.y, (x1 - x0).max(0.0), f.rect.height);
-                    if let Some(last) = rects.last_mut() {
-                        if (last.y - r.y).abs() < 0.5 && r.x <= last.right() + 0.5 {
-                            last.width = (r.right() - last.x).max(last.width);
-                            continue;
-                        }
+                    if let Some(last) = rects.last_mut()
+                        && (last.y - r.y).abs() < 0.5
+                        && r.x <= last.right() + 0.5
+                    {
+                        last.width = (r.right() - last.x).max(last.width);
+                        continue;
                     }
                     rects.push(r);
                 }
-                if let Some(node) = node {
-                    if !rects.is_empty() {
-                        matches.push(FindMatch { rects, node });
-                    }
+                if let Some(node) = node
+                    && !rects.is_empty()
+                {
+                    matches.push(FindMatch { rects, node });
                 }
                 pos += q.len();
             } else {
@@ -822,11 +823,12 @@ pub(crate) fn selection_rects(
         let Some(rect) = fragment_range_rect(fragment, range.start, range.end) else {
             continue;
         };
-        if let Some(last) = rects.last_mut() {
-            if (last.y - rect.y).abs() < 0.5 && rect.x <= last.right() + 0.5 {
-                last.width = (rect.right() - last.x).max(last.width);
-                continue;
-            }
+        if let Some(last) = rects.last_mut()
+            && (last.y - rect.y).abs() < 0.5
+            && rect.x <= last.right() + 0.5
+        {
+            last.width = (rect.right() - last.x).max(last.width);
+            continue;
         }
         rects.push(rect);
     }

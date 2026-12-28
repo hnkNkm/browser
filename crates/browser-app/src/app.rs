@@ -331,10 +331,10 @@ fn is_paste_shortcut(key: &KeyEvent, had_text_focus: bool) -> bool {
 
 fn parse_url_input(raw: &str, search_engine_url: &str) -> Url {
     let trimmed = raw.trim();
-    if let Ok(url) = Url::parse(trimmed) {
-        if matches!(url.scheme(), "http" | "https" | "file" | "about" | "data") {
-            return url;
-        }
+    if let Ok(url) = Url::parse(trimmed)
+        && matches!(url.scheme(), "http" | "https" | "file" | "about" | "data")
+    {
+        return url;
     }
     normalize_user_input(trimmed, search_engine_url)
 }
@@ -354,10 +354,9 @@ fn expand_gui_path(trimmed: &str) -> PathBuf {
     } else if let Some(rest) = trimmed
         .strip_prefix("~/")
         .or_else(|| trimmed.strip_prefix("~\\"))
+        && let Some(home) = home_path()
     {
-        if let Some(home) = home_path() {
-            return home.join(rest);
-        }
+        return home.join(rest);
     }
     PathBuf::from(trimmed)
 }
@@ -374,23 +373,23 @@ fn resolve_gui_input(input: &str, search_engine_url: &str) -> Url {
     if trimmed.is_empty() {
         return normalize_user_input("", search_engine_url);
     }
-    if let Ok(url) = Url::parse(trimmed) {
-        if matches!(url.scheme(), "http" | "https" | "file" | "about" | "data") {
-            return url;
-        }
+    if let Ok(url) = Url::parse(trimmed)
+        && matches!(url.scheme(), "http" | "https" | "file" | "about" | "data")
+    {
+        return url;
     }
     let (path_part, fragment) = match trimmed.split_once('#') {
         Some((path, fragment)) => (path, Some(fragment)),
         None => (trimmed, None),
     };
     let path = Path::new(path_part);
-    if path.is_file() {
-        if let Some(mut url) = path_to_file_url(path) {
-            if let Some(fragment) = fragment {
-                url.set_fragment(Some(fragment));
-            }
-            return url;
+    if path.is_file()
+        && let Some(mut url) = path_to_file_url(path)
+    {
+        if let Some(fragment) = fragment {
+            url.set_fragment(Some(fragment));
         }
+        return url;
     }
     if looks_like_local_path(path_part) {
         let expanded = expand_gui_path(path_part);
@@ -890,14 +889,14 @@ impl App {
         let Some((tab_id, delta_x, delta_y)) = self.pending_scroll.take() else {
             return;
         };
-        if let Some(idx) = self.tabs.index_of(tab_id) {
-            if let Some(slot) = self.tabs.slots.get(idx) {
-                let _ = slot.send(UiToEngine::Scroll {
-                    tab_id,
-                    delta_x,
-                    delta_y,
-                });
-            }
+        if let Some(idx) = self.tabs.index_of(tab_id)
+            && let Some(slot) = self.tabs.slots.get(idx)
+        {
+            let _ = slot.send(UiToEngine::Scroll {
+                tab_id,
+                delta_x,
+                delta_y,
+            });
         }
     }
 
@@ -1073,10 +1072,10 @@ impl App {
 
     fn finish_exit_state(&mut self) {
         self.persist_session();
-        if self.config.privacy.clear_history_on_exit {
-            if let Err(error) = lock_storage(&self.storage).clear_history() {
-                warn!(%error, "failed to clear history on exit");
-            }
+        if self.config.privacy.clear_history_on_exit
+            && let Err(error) = lock_storage(&self.storage).clear_history()
+        {
+            warn!(%error, "failed to clear history on exit");
         }
         self.tabs.shutdown_all();
     }
@@ -1406,10 +1405,8 @@ impl App {
                 if !background {
                     let old_idx = self.tabs.active;
                     let had_find = self.prepare_active_tab_change();
-                    if had_find {
-                        if let Some(slot) = self.tabs.slots.get(old_idx) {
-                            let _ = slot.send(UiToEngine::ClearFind { tab_id: slot.id });
-                        }
+                    if had_find && let Some(slot) = self.tabs.slots.get(old_idx) {
+                        let _ = slot.send(UiToEngine::ClearFind { tab_id: slot.id });
                     }
                 }
                 self.tabs.spawn_tab(Some(url), None, background);
@@ -1715,10 +1712,8 @@ impl App {
             UiAction::NewTab { url } => {
                 let old_idx = self.tabs.active;
                 let had_find = self.prepare_active_tab_change();
-                if had_find {
-                    if let Some(slot) = self.tabs.slots.get(old_idx) {
-                        let _ = slot.send(UiToEngine::ClearFind { tab_id: slot.id });
-                    }
+                if had_find && let Some(slot) = self.tabs.slots.get(old_idx) {
+                    let _ = slot.send(UiToEngine::ClearFind { tab_id: slot.id });
                 }
                 let target =
                     url.map(|raw| parse_url_input(&raw, &self.config.general.search_engine_url));
@@ -1758,10 +1753,8 @@ impl App {
                 }
                 let old_idx = self.tabs.active;
                 let had_find = self.prepare_active_tab_change();
-                if had_find {
-                    if let Some(slot) = self.tabs.slots.get(old_idx) {
-                        let _ = slot.send(UiToEngine::ClearFind { tab_id: slot.id });
-                    }
+                if had_find && let Some(slot) = self.tabs.slots.get(old_idx) {
+                    let _ = slot.send(UiToEngine::ClearFind { tab_id: slot.id });
                 }
                 if self.tabs.undo_close().is_some() {
                     self.mark_session_dirty();
@@ -1796,10 +1789,8 @@ impl App {
                 if !background {
                     let old_idx = self.tabs.active;
                     let had_find = self.prepare_active_tab_change();
-                    if had_find {
-                        if let Some(slot) = self.tabs.slots.get(old_idx) {
-                            let _ = slot.send(UiToEngine::ClearFind { tab_id: slot.id });
-                        }
+                    if had_find && let Some(slot) = self.tabs.slots.get(old_idx) {
+                        let _ = slot.send(UiToEngine::ClearFind { tab_id: slot.id });
                     }
                 }
                 let target = parse_url_input(&url, &self.config.general.search_engine_url);
@@ -1836,10 +1827,10 @@ impl App {
             }
             UiAction::FocusOmnibox => {
                 self.ui_state.status_url = None;
-                if self.ui_state.omnibox.text.is_empty() {
-                    if let Some(url) = self.active_omnibox_url() {
-                        self.ui_state.omnibox.set_text(url);
-                    }
+                if self.ui_state.omnibox.text.is_empty()
+                    && let Some(url) = self.active_omnibox_url()
+                {
+                    self.ui_state.omnibox.set_text(url);
                 }
                 self.ui_state.omnibox.focused = true;
             }
@@ -2064,10 +2055,10 @@ impl App {
             }
             UiAction::SelectAllOmnibox => {
                 if self.ui_state.omnibox.focused {
-                    if self.ui_state.omnibox.text.is_empty() {
-                        if let Some(url) = self.active_omnibox_url() {
-                            self.ui_state.omnibox.set_text(url);
-                        }
+                    if self.ui_state.omnibox.text.is_empty()
+                        && let Some(url) = self.active_omnibox_url()
+                    {
+                        self.ui_state.omnibox.set_text(url);
                     }
                     self.ui_state.omnibox.select_all();
                 }
@@ -2141,10 +2132,8 @@ impl App {
         }
         let old_idx = self.tabs.active;
         let had_find = self.ui_state.find.is_some();
-        if had_find {
-            if let Some(slot) = self.tabs.slots.get(old_idx) {
-                let _ = slot.send(UiToEngine::ClearFind { tab_id: slot.id });
-            }
+        if had_find && let Some(slot) = self.tabs.slots.get(old_idx) {
+            let _ = slot.send(UiToEngine::ClearFind { tab_id: slot.id });
         }
         self.prepare_active_tab_change();
         self.tabs.select_tab(idx);
@@ -2195,12 +2184,12 @@ impl App {
             .filter(|id| !active_ids.contains(id))
             .collect();
         for id in &finished {
-            if let Some(tab_id) = self.download_owners.remove(id) {
-                if let Some(count) = self.tab_downloads.get_mut(&tab_id) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        self.tab_downloads.remove(&tab_id);
-                    }
+            if let Some(tab_id) = self.download_owners.remove(id)
+                && let Some(count) = self.tab_downloads.get_mut(&tab_id)
+            {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.tab_downloads.remove(&tab_id);
                 }
             }
         }
@@ -2614,17 +2603,16 @@ impl App {
                     Err(error) => debug!(%error, "clipboard paste unavailable"),
                 }
             }
-            if let Some(text) = text.as_deref() {
-                if is_printable_text(text)
-                    && !self.modifiers.ctrl
-                    && !self.modifiers.meta
-                    && !self.modifiers.alt
-                {
-                    let text_actions = self.ui.handle_text(text, &mut self.ui_state);
-                    if !text_actions.is_empty() {
-                        self.handle_actions(event_loop, text_actions);
-                        changed = true;
-                    }
+            if let Some(text) = text.as_deref()
+                && is_printable_text(text)
+                && !self.modifiers.ctrl
+                && !self.modifiers.meta
+                && !self.modifiers.alt
+            {
+                let text_actions = self.ui.handle_text(text, &mut self.ui_state);
+                if !text_actions.is_empty() {
+                    self.handle_actions(event_loop, text_actions);
+                    changed = true;
                 }
             }
             if had_actions {

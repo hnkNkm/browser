@@ -1775,10 +1775,10 @@ impl JsHost<'_> {
             .with_resource_type(resource_type)
             .with_source_url(source.clone())
             .with_credentials(true);
-        if let Some(body) = body {
-            if method.allows_body() {
-                request = request.with_body(body);
-            }
+        if let Some(body) = body
+            && method.allows_body()
+        {
+            request = request.with_body(body);
         }
         for (name, value) in headers {
             if name.trim().is_empty() {
@@ -2359,22 +2359,22 @@ impl DomHostBridge for JsHost<'_> {
     }
 
     fn set_active_element(&mut self, node: Option<NodeId>) -> bool {
-        if let Some(target) = node {
-            if !self.dom.is_element(target) || !self.dom.is_connected(target) {
-                return false;
-            }
+        if let Some(target) = node
+            && (!self.dom.is_element(target) || !self.dom.is_connected(target))
+        {
+            return false;
         }
         let old = self.active;
-        if let Some(prev) = old {
-            if let Some(n) = self.dom.node_mut(prev) {
-                n.flags.set_focused(false);
-            }
+        if let Some(prev) = old
+            && let Some(n) = self.dom.node_mut(prev)
+        {
+            n.flags.set_focused(false);
         }
         self.active = node;
-        if let Some(next) = node {
-            if let Some(n) = self.dom.node_mut(next) {
-                n.flags.set_focused(true);
-            }
+        if let Some(next) = node
+            && let Some(n) = self.dom.node_mut(next)
+        {
+            n.flags.set_focused(true);
         }
         self.dom.bump_generation();
         true
@@ -2727,10 +2727,10 @@ impl DomHostBridge for JsHost<'_> {
         {
             return Err("blocked by same-origin policy".to_string());
         }
-        if let Some(csp) = &self.csp {
-            if !csp.allows(ResourceType::Script, &target, &source) {
-                return Err("blocked by Content-Security-Policy".to_string());
-            }
+        if let Some(csp) = &self.csp
+            && !csp.allows(ResourceType::Script, &target, &source)
+        {
+            return Err("blocked by Content-Security-Policy".to_string());
         }
         self.fetch_cors(
             target,
@@ -2799,22 +2799,21 @@ impl DomHostBridge for JsHost<'_> {
         {
             return Err("blocked by same-origin policy".to_string());
         }
-        if let Some(csp) = &self.csp {
-            if !csp.allows(ResourceType::Xhr, &target, &source) {
-                return Err("blocked by Content-Security-Policy".to_string());
-            }
+        if let Some(csp) = &self.csp
+            && !csp.allows(ResourceType::Xhr, &target, &source)
+        {
+            return Err("blocked by Content-Security-Policy".to_string());
         }
         let Some(method) = parse_http_method(&req.method) else {
             return Err(format!("unsupported fetch method: {}", req.method));
         };
         let mut headers = req.headers.clone();
-        if let Some(content_type) = &req.content_type {
-            if !headers
+        if let Some(content_type) = &req.content_type
+            && !headers
                 .iter()
                 .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-            {
-                headers.push(("content-type".to_string(), content_type.clone()));
-            }
+        {
+            headers.push(("content-type".to_string(), content_type.clone()));
         }
         self.fetch_cors(
             target,
@@ -3127,10 +3126,10 @@ impl DomHostBridge for JsHost<'_> {
         {
             return false;
         }
-        if let Some(submitter) = submitter {
-            if !self.dom.is_element(submitter) {
-                return false;
-            }
+        if let Some(submitter) = submitter
+            && !self.dom.is_element(submitter)
+        {
+            return false;
         }
         self.nav_requests
             .push(NavRequest::FormSubmit { form, submitter });

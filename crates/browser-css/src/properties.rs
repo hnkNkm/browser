@@ -539,10 +539,10 @@ fn parse_line_height(toks: &[Token], font_size: f32, ctx: &ResolveContext) -> Op
         }
         return None;
     }
-    if let [Token::Number(n)] = toks {
-        if *n >= 0.0 {
-            return Some(LineHeight::Number(*n));
-        }
+    if let [Token::Number(n)] = toks
+        && *n >= 0.0
+    {
+        return Some(LineHeight::Number(*n));
     }
     match parse_length_value(toks, ctx)? {
         LengthValue::Px(px) => Some(LineHeight::Px(px)),
@@ -586,23 +586,23 @@ fn parse_border_parts(
     let mut style = None;
     let mut color = None;
     for part in parts {
-        if style.is_none() {
-            if let Some(s) = parse_border_style(part) {
-                style = Some(s);
-                continue;
-            }
+        if style.is_none()
+            && let Some(s) = parse_border_style(part)
+        {
+            style = Some(s);
+            continue;
         }
-        if width.is_none() {
-            if let Some(w) = parse_border_width(part, ctx) {
-                width = Some(w);
-                continue;
-            }
+        if width.is_none()
+            && let Some(w) = parse_border_width(part, ctx)
+        {
+            width = Some(w);
+            continue;
         }
-        if color.is_none() {
-            if let Some(c) = parse_color_value(part, current_color) {
-                color = Some(c);
-                continue;
-            }
+        if color.is_none()
+            && let Some(c) = parse_color_value(part, current_color)
+        {
+            color = Some(c);
+            continue;
         }
         return None;
     }
@@ -623,12 +623,12 @@ fn parse_aspect_ratio(toks: &[Token]) -> Option<Option<f32>> {
         }
         return None;
     }
-    if let Some(Token::Ident(s)) = t.first() {
-        if s.eq_ignore_ascii_case("auto") {
-            t = trim_ws(&t[1..]);
-            if t.is_empty() {
-                return Some(None);
-            }
+    if let Some(Token::Ident(s)) = t.first()
+        && s.eq_ignore_ascii_case("auto")
+    {
+        t = trim_ws(&t[1..]);
+        if t.is_empty() {
+            return Some(None);
         }
     }
     let parse_num = |part: &[Token]| -> Option<f32> {
@@ -811,14 +811,14 @@ fn parse_grid_template_shorthand(
     ctx: &ResolveContext,
 ) -> Option<GridTemplateShorthand> {
     let toks = trim_ws(toks);
-    if let [Token::Ident(s)] = toks {
-        if s.eq_ignore_ascii_case("none") {
-            return Some(GridTemplateShorthand {
-                rows: Vec::new(),
-                columns: Vec::new(),
-                areas: Vec::new(),
-            });
-        }
+    if let [Token::Ident(s)] = toks
+        && s.eq_ignore_ascii_case("none")
+    {
+        return Some(GridTemplateShorthand {
+            rows: Vec::new(),
+            columns: Vec::new(),
+            areas: Vec::new(),
+        });
     }
     let (left, right) = split_grid_template_slash(toks)?;
     let left_parts = split_whitespace(left);
@@ -898,10 +898,10 @@ pub(crate) fn parse_grid_tracks(toks: &[Token], ctx: &ResolveContext) -> Option<
     if toks.is_empty() {
         return None;
     }
-    if let [Token::Ident(s)] = toks {
-        if s.eq_ignore_ascii_case("none") {
-            return Some(Vec::new());
-        }
+    if let [Token::Ident(s)] = toks
+        && s.eq_ignore_ascii_case("none")
+    {
+        return Some(Vec::new());
     }
     let mut tracks = Vec::new();
     let mut i = 0;
@@ -1472,11 +1472,11 @@ pub(crate) fn apply_property(
                     box_m.overflow_x = o;
                     box_m.overflow_y = o;
                 }
-            } else if parts.len() == 2 {
-                if let (Some(x), Some(y)) = (parse_overflow(parts[0]), parse_overflow(parts[1])) {
-                    box_m.overflow_x = x;
-                    box_m.overflow_y = y;
-                }
+            } else if parts.len() == 2
+                && let (Some(x), Some(y)) = (parse_overflow(parts[0]), parse_overflow(parts[1]))
+            {
+                box_m.overflow_x = x;
+                box_m.overflow_y = y;
             }
         }
         "overflow-x" => {
@@ -1722,10 +1722,10 @@ pub(crate) fn apply_property(
             }
         }
         "cursor" => {
-            if let [Token::Ident(s)] = trim_ws(value) {
-                if let Some(cursor) = parse_cursor(&s.to_ascii_lowercase()) {
-                    inherited.cursor = cursor;
-                }
+            if let [Token::Ident(s)] = trim_ws(value)
+                && let Some(cursor) = parse_cursor(&s.to_ascii_lowercase())
+            {
+                inherited.cursor = cursor;
             }
         }
         // ---- misc box properties ----
@@ -1771,12 +1771,11 @@ pub(crate) fn apply_property(
                 if let Some(v) = parse_px_len(parts[0], ctx) {
                     box_m.border_spacing = (v.max(0.0), v.max(0.0));
                 }
-            } else if parts.len() == 2 {
-                if let (Some(a), Some(b)) =
+            } else if parts.len() == 2
+                && let (Some(a), Some(b)) =
                     (parse_px_len(parts[0], ctx), parse_px_len(parts[1], ctx))
-                {
-                    box_m.border_spacing = (a.max(0.0), b.max(0.0));
-                }
+            {
+                box_m.border_spacing = (a.max(0.0), b.max(0.0));
             }
         }
         "table-layout" => {
@@ -2079,10 +2078,10 @@ pub(crate) fn apply_property(
         "flex-basis" => {
             if let Some(v) = parse_len_sizing(value, ctx) {
                 flex.basis = v;
-            } else if let [Token::Ident(s)] = trim_ws(value) {
-                if s.eq_ignore_ascii_case("content") {
-                    flex.basis = LengthValue::Auto;
-                }
+            } else if let [Token::Ident(s)] = trim_ws(value)
+                && s.eq_ignore_ascii_case("content")
+            {
+                flex.basis = LengthValue::Auto;
             }
         }
         "flex" => apply_flex_shorthand(value, flex, ctx),
@@ -2098,14 +2097,14 @@ pub(crate) fn apply_property(
                     flex.row_gap = v.clone();
                     flex.column_gap = v;
                 }
-            } else if parts.len() == 2 {
-                if let (Some(r), Some(c)) = (
+            } else if parts.len() == 2
+                && let (Some(r), Some(c)) = (
                     parse_len_sizing(parts[0], ctx).filter(|v| v.is_definite()),
                     parse_len_sizing(parts[1], ctx).filter(|v| v.is_definite()),
-                ) {
-                    flex.row_gap = r;
-                    flex.column_gap = c;
-                }
+                )
+            {
+                flex.row_gap = r;
+                flex.column_gap = c;
             }
         }
         "row-gap" => {
@@ -2353,10 +2352,10 @@ fn parse_background_image_list(
     if t.is_empty() {
         return None;
     }
-    if let [Token::Ident(s)] = t {
-        if s.eq_ignore_ascii_case("none") {
-            return Some(Vec::new());
-        }
+    if let [Token::Ident(s)] = t
+        && s.eq_ignore_ascii_case("none")
+    {
+        return Some(Vec::new());
     }
     let parts = split_commas(t);
     let mut out = Vec::new();
@@ -2366,11 +2365,11 @@ fn parse_background_image_list(
         if part.is_empty() {
             return None;
         }
-        if let [Token::Ident(s)] = part {
-            if s.eq_ignore_ascii_case("none") {
-                saw_none = true;
-                continue;
-            }
+        if let [Token::Ident(s)] = part
+            && s.eq_ignore_ascii_case("none")
+        {
+            saw_none = true;
+            continue;
         }
         out.push(parse_background_image(part, ctx, current_color, base)?);
     }
@@ -2579,23 +2578,23 @@ fn parse_gradient_stop(
         if part.is_empty() {
             continue;
         }
-        if color.is_none() {
-            if let Some(c) = parse_color_value(part, current_color) {
-                color = Some(c);
-                continue;
-            }
+        if color.is_none()
+            && let Some(c) = parse_color_value(part, current_color)
+        {
+            color = Some(c);
+            continue;
         }
-        if position.is_none() {
-            if let Some(lv) = parse_length_value(part, ctx).filter(|v| v.is_definite()) {
-                position = Some(lv);
-                continue;
-            }
+        if position.is_none()
+            && let Some(lv) = parse_length_value(part, ctx).filter(|v| v.is_definite())
+        {
+            position = Some(lv);
+            continue;
         }
-        if color.is_none() {
-            if let Some(c) = parse_color_value(part, current_color) {
-                color = Some(c);
-                continue;
-            }
+        if color.is_none()
+            && let Some(c) = parse_color_value(part, current_color)
+        {
+            color = Some(c);
+            continue;
         }
         if parse_length_value(part, ctx).is_some() {
             continue;
@@ -2810,13 +2809,13 @@ fn split_background_components(toks: &[Token]) -> (Vec<Vec<Token>>, Option<usize
     let mut slash_idx = None;
     let mut prev: Option<&Token> = None;
     for t in toks {
-        if depth <= 0 && !cur.is_empty() {
-            if let Some(p) = prev {
-                if component_boundary(p, t) {
-                    comps.push(std::mem::take(&mut cur));
-                    prev = None;
-                }
-            }
+        if depth <= 0
+            && !cur.is_empty()
+            && let Some(p) = prev
+            && component_boundary(p, t)
+        {
+            comps.push(std::mem::take(&mut cur));
+            prev = None;
         }
         match t {
             Token::Function(_) | Token::LParen | Token::LBracket => {
@@ -2901,11 +2900,11 @@ fn parse_background_shorthand(
                 recognized = true;
                 continue;
             }
-            if let [Token::Ident(s)] = trim_ws(part) {
-                if s.eq_ignore_ascii_case("none") {
-                    recognized = true;
-                    continue;
-                }
+            if let [Token::Ident(s)] = trim_ws(part)
+                && s.eq_ignore_ascii_case("none")
+            {
+                recognized = true;
+                continue;
             }
             if parse_pos_term(part, ctx).is_some() {
                 mut_pos.push(part);
@@ -3019,10 +3018,10 @@ fn parse_bg_shorthand_component(
         *layer_image = Some(img);
         return true;
     }
-    if let [Token::Ident(s)] = trim_ws(part) {
-        if s.eq_ignore_ascii_case("none") {
-            return true;
-        }
+    if let [Token::Ident(s)] = trim_ws(part)
+        && s.eq_ignore_ascii_case("none")
+    {
+        return true;
     }
     if let Some((v, _)) = parse_pos_term(part, ctx) {
         let _ = v;
@@ -3080,10 +3079,10 @@ fn parse_absolute_px(toks: &[Token], ctx: &ResolveContext) -> Option<f32> {
 }
 
 fn parse_outline_style(toks: &[Token]) -> Option<BorderStyle> {
-    if let [Token::Ident(s)] = trim_ws(toks) {
-        if s.eq_ignore_ascii_case("auto") {
-            return Some(BorderStyle::Solid);
-        }
+    if let [Token::Ident(s)] = trim_ws(toks)
+        && s.eq_ignore_ascii_case("auto")
+    {
+        return Some(BorderStyle::Solid);
     }
     parse_border_style(toks)
 }
@@ -3102,23 +3101,23 @@ fn parse_outline_shorthand(
     let mut color = None;
     for part in parts {
         let part = trim_ws(part);
-        if style.is_none() {
-            if let Some(value) = parse_outline_style(part) {
-                style = Some(value);
-                continue;
-            }
+        if style.is_none()
+            && let Some(value) = parse_outline_style(part)
+        {
+            style = Some(value);
+            continue;
         }
-        if width.is_none() {
-            if let Some(value) = parse_border_width(part, ctx) {
-                width = Some(value);
-                continue;
-            }
+        if width.is_none()
+            && let Some(value) = parse_border_width(part, ctx)
+        {
+            width = Some(value);
+            continue;
         }
-        if color.is_none() {
-            if let Some(value) = parse_color_value(part, current_color) {
-                color = Some(value);
-                continue;
-            }
+        if color.is_none()
+            && let Some(value) = parse_color_value(part, current_color)
+        {
+            color = Some(value);
+            continue;
         }
         return None;
     }
@@ -3135,10 +3134,10 @@ fn parse_box_shadow_layers(
     current_color: Color,
 ) -> Option<Vec<BoxShadow>> {
     let toks = trim_ws(toks);
-    if let [Token::Ident(s)] = toks {
-        if s.eq_ignore_ascii_case("none") {
-            return Some(Vec::new());
-        }
+    if let [Token::Ident(s)] = toks
+        && s.eq_ignore_ascii_case("none")
+    {
+        return Some(Vec::new());
     }
     let layers = split_commas(toks);
     if layers.is_empty()
@@ -3158,20 +3157,20 @@ fn parse_box_shadow_layers(
         let mut lengths = Vec::new();
         for part in parts {
             let part = trim_ws(part);
-            if let [Token::Ident(s)] = part {
-                if s.eq_ignore_ascii_case("inset") {
-                    if inset {
-                        return None;
-                    }
-                    inset = true;
-                    continue;
+            if let [Token::Ident(s)] = part
+                && s.eq_ignore_ascii_case("inset")
+            {
+                if inset {
+                    return None;
                 }
+                inset = true;
+                continue;
             }
-            if color.is_none() {
-                if let Some(value) = parse_color_value(part, current_color) {
-                    color = Some(value);
-                    continue;
-                }
+            if color.is_none()
+                && let Some(value) = parse_color_value(part, current_color)
+            {
+                color = Some(value);
+                continue;
             }
             if let Some(value) = parse_absolute_px(part, ctx) {
                 lengths.push(value);
@@ -3539,18 +3538,19 @@ fn apply_flex_shorthand(toks: &[Token], flex: &mut FlexStyle, ctx: &ResolveConte
     if let Some(n) = parse_single_number(parts[0]) {
         grow = Some(n.max(0.0));
         idx = 1;
-        if parts.len() > idx {
-            if let Some(n2) = parse_single_number(parts[idx]) {
-                shrink = Some(n2.max(0.0));
-                idx += 1;
-            }
-        }
-    }
-    if parts.len() > idx && basis.is_none() {
-        if let Some(v) = parse_len_sizing(parts[idx], ctx) {
-            basis = Some(v);
+        if parts.len() > idx
+            && let Some(n2) = parse_single_number(parts[idx])
+        {
+            shrink = Some(n2.max(0.0));
             idx += 1;
         }
+    }
+    if parts.len() > idx
+        && basis.is_none()
+        && let Some(v) = parse_len_sizing(parts[idx], ctx)
+    {
+        basis = Some(v);
+        idx += 1;
     }
     if idx != parts.len() || (grow.is_none() && basis.is_none()) {
         return;
@@ -3796,33 +3796,32 @@ pub(crate) fn presentational_hints(dom: &DomTree, node: NodeId) -> Vec<Declarati
             | "hr"
     );
     if sized_tags {
-        if let Some(w) = dom.get_attribute(node, "width") {
-            if let Some(toks) = dimension_attr_value(w) {
-                push("width", toks);
-            }
+        if let Some(w) = dom.get_attribute(node, "width")
+            && let Some(toks) = dimension_attr_value(w)
+        {
+            push("width", toks);
         }
-        if let Some(h) = dom.get_attribute(node, "height") {
-            if let Some(toks) = dimension_attr_value(h) {
-                push("height", toks);
-            }
+        if let Some(h) = dom.get_attribute(node, "height")
+            && let Some(toks) = dimension_attr_value(h)
+        {
+            push("height", toks);
         }
     }
 
     let bgcolor_tags = matches!(tag.as_str(), "body" | "table" | "tr" | "td" | "th");
-    if bgcolor_tags {
-        if let Some(bg) = dom.get_attribute(node, "bgcolor") {
-            if let Some(toks) = color_attr_tokens(bg) {
-                push("background-color", toks);
-            }
-        }
+    if bgcolor_tags
+        && let Some(bg) = dom.get_attribute(node, "bgcolor")
+        && let Some(toks) = color_attr_tokens(bg)
+    {
+        push("background-color", toks);
     }
 
-    if tag == "body" {
-        if let Some(background) = dom.get_attribute(node, "background") {
-            let url = background.trim();
-            if !url.is_empty() {
-                push("background-image", vec![Token::Url(url.to_string())]);
-            }
+    if tag == "body"
+        && let Some(background) = dom.get_attribute(node, "background")
+    {
+        let url = background.trim();
+        if !url.is_empty() {
+            push("background-image", vec![Token::Url(url.to_string())]);
         }
     }
 
@@ -3855,47 +3854,45 @@ pub(crate) fn presentational_hints(dom: &DomTree, node: NodeId) -> Vec<Declarati
     }
 
     if tag == "img" || tag == "object" {
-        if let Some(h) = dom.get_attribute(node, "hspace") {
-            if let Some(toks) = dimension_attr_value(h) {
-                push("margin-left", toks.clone());
-                push("margin-right", toks);
-            }
+        if let Some(h) = dom.get_attribute(node, "hspace")
+            && let Some(toks) = dimension_attr_value(h)
+        {
+            push("margin-left", toks.clone());
+            push("margin-right", toks);
         }
-        if let Some(v) = dom.get_attribute(node, "vspace") {
-            if let Some(toks) = dimension_attr_value(v) {
-                push("margin-top", toks.clone());
-                push("margin-bottom", toks);
-            }
-        }
-    }
-
-    if matches!(tag.as_str(), "table" | "td" | "th") {
-        if let Some(border) = dom.get_attribute(node, "border") {
-            let trimmed = border.trim();
-            if !trimmed.is_empty() && trimmed != "0" {
-                push("border-style", tokenize_value("solid"));
-                let width = dimension_attr_value(trimmed)
-                    .unwrap_or_else(|| vec![Token::Dimension(1.0, "px".to_string())]);
-                push("border-width", width);
-            }
+        if let Some(v) = dom.get_attribute(node, "vspace")
+            && let Some(toks) = dimension_attr_value(v)
+        {
+            push("margin-top", toks.clone());
+            push("margin-bottom", toks);
         }
     }
 
-    if tag == "table" {
-        if let Some(spacing) = dom.get_attribute(node, "cellspacing") {
-            if let Some(toks) = dimension_attr_value(spacing) {
-                push("border-spacing", toks);
-            }
+    if matches!(tag.as_str(), "table" | "td" | "th")
+        && let Some(border) = dom.get_attribute(node, "border")
+    {
+        let trimmed = border.trim();
+        if !trimmed.is_empty() && trimmed != "0" {
+            push("border-style", tokenize_value("solid"));
+            let width = dimension_attr_value(trimmed)
+                .unwrap_or_else(|| vec![Token::Dimension(1.0, "px".to_string())]);
+            push("border-width", width);
         }
+    }
+
+    if tag == "table"
+        && let Some(spacing) = dom.get_attribute(node, "cellspacing")
+        && let Some(toks) = dimension_attr_value(spacing)
+    {
+        push("border-spacing", toks);
     }
 
     if matches!(tag.as_str(), "td" | "th") {
-        if let Some(table) = nearest_table_ancestor(dom, node) {
-            if let Some(padding) = dom.get_attribute(table, "cellpadding") {
-                if let Some(toks) = dimension_attr_value(padding) {
-                    push("padding", toks);
-                }
-            }
+        if let Some(table) = nearest_table_ancestor(dom, node)
+            && let Some(padding) = dom.get_attribute(table, "cellpadding")
+            && let Some(toks) = dimension_attr_value(padding)
+        {
+            push("padding", toks);
         }
         if dom.has_attribute(node, "nowrap") {
             push("white-space", tokenize_value("nowrap"));
@@ -3905,12 +3902,11 @@ pub(crate) fn presentational_hints(dom: &DomTree, node: NodeId) -> Vec<Declarati
     if matches!(
         tag.as_str(),
         "td" | "th" | "tr" | "thead" | "tbody" | "tfoot"
-    ) {
-        if let Some(valign) = dom.get_attribute(node, "valign") {
-            let lower = valign.to_ascii_lowercase();
-            if matches!(lower.as_str(), "top" | "middle" | "bottom" | "baseline") {
-                push("vertical-align", vec![Token::Ident(lower)]);
-            }
+    ) && let Some(valign) = dom.get_attribute(node, "valign")
+    {
+        let lower = valign.to_ascii_lowercase();
+        if matches!(lower.as_str(), "top" | "middle" | "bottom" | "baseline") {
+            push("vertical-align", vec![Token::Ident(lower)]);
         }
     }
 

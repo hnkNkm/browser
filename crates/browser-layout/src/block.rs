@@ -150,10 +150,10 @@ impl<'a> LayoutState<'a> {
         // preferred `aspect-ratio` with auto height derives the height from the
         // resolved width.
         let mut known_h: Option<f32> = cb.height_override.or(spec_h);
-        if known_h.is_none() {
-            if let Some(r) = ratio {
-                known_h = Some((width_res.content_w / r).max(0.0));
-            }
+        if known_h.is_none()
+            && let Some(r) = ratio
+        {
+            known_h = Some((width_res.content_w / r).max(0.0));
         }
 
         // Abs descendants drained by this box when it is a containing block.
@@ -816,10 +816,10 @@ impl<'a> LayoutState<'a> {
         ) {
             return false;
         }
-        if let Some(min_h) = self.style_min_height_px(&b.style) {
-            if min_h > 0.0 {
-                return false;
-            }
+        if let Some(min_h) = self.style_min_height_px(&b.style)
+            && min_h > 0.0
+        {
+            return false;
         }
         for &c in &b.children {
             let cb = &self.boxes[c as usize];
@@ -910,10 +910,10 @@ impl<'a> LayoutState<'a> {
         if !matches!(style.height(), LengthValue::Auto | LengthValue::Keyword(_)) {
             return false;
         }
-        if let Some(min_h) = self.style_min_height_px(style) {
-            if min_h > 0.0 {
-                return false;
-            }
+        if let Some(min_h) = self.style_min_height_px(style)
+            && min_h > 0.0
+        {
+            return false;
         }
         self.last_block_child(id).is_some()
     }
@@ -924,10 +924,10 @@ impl<'a> LayoutState<'a> {
             return collapse_margins(mt, mb);
         }
         let style = &self.boxes[id as usize].style;
-        if self.can_collapse_top(id, style) {
-            if let Some(first) = self.first_block_child(id) {
-                return collapse_margins(mt, self.outer_margin_top(first, cb_width));
-            }
+        if self.can_collapse_top(id, style)
+            && let Some(first) = self.first_block_child(id)
+        {
+            return collapse_margins(mt, self.outer_margin_top(first, cb_width));
         }
         mt
     }
@@ -938,10 +938,10 @@ impl<'a> LayoutState<'a> {
             return collapse_margins(mt, mb);
         }
         let style = &self.boxes[id as usize].style;
-        if self.can_collapse_bottom(id, style) {
-            if let Some(last) = self.last_block_child(id) {
-                return collapse_margins(mb, self.outer_margin_bottom(last, cb_width));
-            }
+        if self.can_collapse_bottom(id, style)
+            && let Some(last) = self.last_block_child(id)
+        {
+            return collapse_margins(mb, self.outer_margin_bottom(last, cb_width));
         }
         mb
     }

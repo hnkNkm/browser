@@ -464,21 +464,21 @@ impl DomHostBridge for MockHost {
     }
 
     fn set_active_element(&mut self, node: Option<NodeId>) -> bool {
-        if let Some(target) = node {
-            if !self.dom.is_element(target) || !self.dom.is_connected(target) {
-                return false;
-            }
+        if let Some(target) = node
+            && (!self.dom.is_element(target) || !self.dom.is_connected(target))
+        {
+            return false;
         }
-        if let Some(prev) = self.active {
-            if let Some(n) = self.dom.node_mut(prev) {
-                n.flags.set_focused(false);
-            }
+        if let Some(prev) = self.active
+            && let Some(n) = self.dom.node_mut(prev)
+        {
+            n.flags.set_focused(false);
         }
         self.active = node;
-        if let Some(next) = node {
-            if let Some(n) = self.dom.node_mut(next) {
-                n.flags.set_focused(true);
-            }
+        if let Some(next) = node
+            && let Some(n) = self.dom.node_mut(next)
+        {
+            n.flags.set_focused(true);
         }
         self.dom.bump_generation();
         true
@@ -496,10 +496,10 @@ impl DomHostBridge for MockHost {
         if self.dom.node(parent).is_none() || self.dom.node(child).is_none() {
             return false;
         }
-        if let Some(reference) = reference {
-            if self.dom.node(reference).is_none() {
-                return false;
-            }
+        if let Some(reference) = reference
+            && self.dom.node(reference).is_none()
+        {
+            return false;
         }
         self.dom.insert_before(parent, child, reference);
         self.dom.parent(child) == Some(parent)

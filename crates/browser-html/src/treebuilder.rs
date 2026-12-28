@@ -487,24 +487,24 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
         let foster_target = self
             .current_node()
             .is_some_and(|c| self.is_table_related(c));
-        if self.foster && foster_target {
-            if let Some(table) = self
+        if self.foster
+            && foster_target
+            && let Some(table) = self
                 .open
                 .iter()
                 .rev()
                 .copied()
                 .find(|&n| self.node_tag_is(n, "table"))
-            {
-                if let Some(parent) = self.dom.parent(table) {
-                    return Some((parent, Some(table)));
-                }
-                if let Some(idx) = self.open.iter().position(|&n| n == table) {
-                    if idx > 0 {
-                        return Some((self.open[idx - 1], None));
-                    }
-                }
-                return Some((table, None));
+        {
+            if let Some(parent) = self.dom.parent(table) {
+                return Some((parent, Some(table)));
             }
+            if let Some(idx) = self.open.iter().position(|&n| n == table)
+                && idx > 0
+            {
+                return Some((self.open[idx - 1], None));
+            }
+            return Some((table, None));
         }
         Some((self.current_node()?, None))
     }
@@ -627,37 +627,36 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
         let foster_target = self
             .current_node()
             .is_some_and(|c| self.is_table_related(c));
-        if self.foster && foster_target {
-            if let Some(table) = self
+        if self.foster
+            && foster_target
+            && let Some(table) = self
                 .open
                 .iter()
                 .rev()
                 .copied()
                 .find(|&n| self.node_tag_is(n, "table"))
-            {
-                if let Some(parent) = self.dom.parent(table) {
-                    if let Some(prev) = self.dom.prev_sibling(table) {
-                        let merged = match self.dom.node_mut(prev).map(|n| &mut n.data) {
-                            Some(NodeData::Text(t)) => {
-                                t.push_str(text);
-                                true
-                            }
-                            _ => false,
-                        };
-                        if merged {
-                            self.dom.bump_generation();
-                            return;
-                        }
+            && let Some(parent) = self.dom.parent(table)
+        {
+            if let Some(prev) = self.dom.prev_sibling(table) {
+                let merged = match self.dom.node_mut(prev).map(|n| &mut n.data) {
+                    Some(NodeData::Text(t)) => {
+                        t.push_str(text);
+                        true
                     }
-                    if !self.can_create() {
-                        return;
-                    }
-                    let owner = self.owner_document_for(parent);
-                    let t = self.dom.create_text_owned(owner, text);
-                    self.dom.insert_before(parent, t, Some(table));
+                    _ => false,
+                };
+                if merged {
+                    self.dom.bump_generation();
                     return;
                 }
             }
+            if !self.can_create() {
+                return;
+            }
+            let owner = self.owner_document_for(parent);
+            let t = self.dom.create_text_owned(owner, text);
+            self.dom.insert_before(parent, t, Some(table));
+            return;
         }
         let Some(current) = self.current_node() else {
             return;
@@ -686,10 +685,10 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
     }
 
     fn ensure_html(&mut self, attrs: &[(String, String)]) -> NodeId {
-        if let Some(&first) = self.open.first() {
-            if self.node_tag_is(first, "html") {
-                return first;
-            }
+        if let Some(&first) = self.open.first()
+            && self.node_tag_is(first, "html")
+        {
+            return first;
         }
         match self.create_element_attached("html", attrs, Namespace::Html, self.root, None) {
             Some(id) => {
@@ -795,10 +794,10 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
 
     fn has_any_in_scope(&self, tags: &[&str], scope: Scope) -> bool {
         for &id in self.open.iter().rev() {
-            if let Some(tag) = self.dom.tag_name(id) {
-                if tags.contains(&tag) {
-                    return true;
-                }
+            if let Some(tag) = self.dom.tag_name(id)
+                && tags.contains(&tag)
+            {
+                return true;
             }
             if self.scope_boundary(id, scope) {
                 return false;
@@ -1106,11 +1105,10 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
             .rev()
             .copied()
             .find(|&n| self.node_tag_is(n, "table"))
+            && let Some(parent) = self.dom.parent(table)
         {
-            if let Some(parent) = self.dom.parent(table) {
-                self.dom.insert_before(parent, node, Some(table));
-                return;
-            }
+            self.dom.insert_before(parent, node, Some(table));
+            return;
         }
         self.dom.append_child(ca, node);
     }
@@ -1169,16 +1167,16 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
     }
 
     fn discover_img(&mut self, attrs: &[(String, String)]) {
-        if let Some(src) = attr_get(attrs, "src") {
-            if !src.is_empty() {
-                self.discover(src, ResourceType::Image, None, None);
-                return;
-            }
+        if let Some(src) = attr_get(attrs, "src")
+            && !src.is_empty()
+        {
+            self.discover(src, ResourceType::Image, None, None);
+            return;
         }
-        if let Some(srcset) = attr_get(attrs, "srcset") {
-            if let Some(url) = first_srcset_url(srcset) {
-                self.discover(url, ResourceType::Image, None, None);
-            }
+        if let Some(srcset) = attr_get(attrs, "srcset")
+            && let Some(url) = first_srcset_url(srcset)
+        {
+            self.discover(url, ResourceType::Image, None, None);
         }
     }
 
@@ -1188,16 +1186,16 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
         } else {
             ResourceType::Other
         };
-        if let Some(src) = attr_get(attrs, "src") {
-            if !src.is_empty() {
-                self.discover(src, kind, None, None);
-                return;
-            }
+        if let Some(src) = attr_get(attrs, "src")
+            && !src.is_empty()
+        {
+            self.discover(src, kind, None, None);
+            return;
         }
-        if let Some(srcset) = attr_get(attrs, "srcset") {
-            if let Some(url) = first_srcset_url(srcset) {
-                self.discover(url, kind, None, None);
-            }
+        if let Some(srcset) = attr_get(attrs, "srcset")
+            && let Some(url) = first_srcset_url(srcset)
+        {
+            self.discover(url, kind, None, None);
         }
     }
 
@@ -1216,18 +1214,18 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
         if attr_get(attrs, "srcdoc").is_some() {
             return;
         }
-        if let Some(src) = attr_get(attrs, "src") {
-            if !src.is_empty() {
-                self.discover(src, ResourceType::Frame, None, None);
-            }
+        if let Some(src) = attr_get(attrs, "src")
+            && !src.is_empty()
+        {
+            self.discover(src, ResourceType::Frame, None, None);
         }
     }
 
     fn discover_frame(&mut self, attrs: &[(String, String)]) {
-        if let Some(src) = attr_get(attrs, "src") {
-            if !src.is_empty() {
-                self.discover(src, ResourceType::Frame, None, None);
-            }
+        if let Some(src) = attr_get(attrs, "src")
+            && !src.is_empty()
+        {
+            self.discover(src, ResourceType::Frame, None, None);
         }
     }
 
@@ -1653,10 +1651,10 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
                 false
             }
             Token::EndTag { .. } => {
-                if let Some(node) = self.text_node {
-                    if self.open.last() == Some(&node) {
-                        self.open.pop();
-                    }
+                if let Some(node) = self.text_node
+                    && self.open.last() == Some(&node)
+                {
+                    self.open.pop();
                 }
                 self.text_node = None;
                 self.mode = self.original_mode;
@@ -1679,12 +1677,13 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
         if el.namespace == Namespace::MathMl && matches!(tag, "mi" | "mo" | "mn" | "ms" | "mtext") {
             return None;
         }
-        if el.namespace == Namespace::MathMl && tag == "annotation-xml" {
-            if let Some(enc) = self.dom.get_attribute(cur, "encoding") {
-                let lower = enc.to_ascii_lowercase();
-                if lower == "text/html" || lower == "application/xhtml+xml" {
-                    return None;
-                }
+        if el.namespace == Namespace::MathMl
+            && tag == "annotation-xml"
+            && let Some(enc) = self.dom.get_attribute(cur, "encoding")
+        {
+            let lower = enc.to_ascii_lowercase();
+            if lower == "text/html" || lower == "application/xhtml+xml" {
+                return None;
             }
         }
         Some(el.namespace)
@@ -1762,10 +1761,10 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
     ) -> bool {
         match name {
             "html" => {
-                if let Some(&first) = self.open.first() {
-                    if self.node_tag_is(first, "html") {
-                        self.merge_attributes(first, attrs);
-                    }
+                if let Some(&first) = self.open.first()
+                    && self.node_tag_is(first, "html")
+                {
+                    self.merge_attributes(first, attrs);
                 }
                 false
             }
@@ -1795,16 +1794,15 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
                 false
             }
             "body" => {
-                if self.template_modes.is_empty() {
-                    if let Some(body) = self
+                if self.template_modes.is_empty()
+                    && let Some(body) = self
                         .open
                         .iter()
                         .copied()
                         .find(|&n| self.node_tag_is(n, "body"))
-                    {
-                        self.frameset_ok = false;
-                        self.merge_attributes(body, attrs);
-                    }
+                {
+                    self.frameset_ok = false;
+                    self.merge_attributes(body, attrs);
                 }
                 false
             }
@@ -1977,10 +1975,10 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
                 let hidden =
                     attr_get(attrs, "type").is_some_and(|t| t.eq_ignore_ascii_case("hidden"));
                 self.reconstruct_formatting();
-                if attr_get(attrs, "type").is_some_and(|t| t.eq_ignore_ascii_case("image")) {
-                    if let Some(src) = attr_get(attrs, "src") {
-                        self.discover(src, ResourceType::Image, None, None);
-                    }
+                if attr_get(attrs, "type").is_some_and(|t| t.eq_ignore_ascii_case("image"))
+                    && let Some(src) = attr_get(attrs, "src")
+                {
+                    self.discover(src, ResourceType::Image, None, None);
                 }
                 self.insert_void_element("input", attrs);
                 if !hidden {
@@ -2092,24 +2090,22 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
             "math" => {
                 self.reconstruct_formatting();
                 let id = self.insert_foreign_element("math", attrs, Namespace::MathMl);
-                if self_closing {
-                    if let Some(id) = id {
-                        if self.open.last() == Some(&id) {
-                            self.open.pop();
-                        }
-                    }
+                if self_closing
+                    && let Some(id) = id
+                    && self.open.last() == Some(&id)
+                {
+                    self.open.pop();
                 }
                 false
             }
             "svg" => {
                 self.reconstruct_formatting();
                 let id = self.insert_foreign_element("svg", attrs, Namespace::Svg);
-                if self_closing {
-                    if let Some(id) = id {
-                        if self.open.last() == Some(&id) {
-                            self.open.pop();
-                        }
-                    }
+                if self_closing
+                    && let Some(id) = id
+                    && self.open.last() == Some(&id)
+                {
+                    self.open.pop();
                 }
                 false
             }
@@ -2127,12 +2123,11 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
                         return true;
                     }
                     let id = self.insert_foreign_element(name, attrs, ns);
-                    if self_closing {
-                        if let Some(id) = id {
-                            if self.open.last() == Some(&id) {
-                                self.open.pop();
-                            }
-                        }
+                    if self_closing
+                        && let Some(id) = id
+                        && self.open.last() == Some(&id)
+                    {
+                        self.open.pop();
                     }
                     return false;
                 }
@@ -2217,11 +2212,11 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
             }
             "form" => {
                 if self.template_modes.is_empty() {
-                    if let Some(node) = self.form.take() {
-                        if self.in_scope_node(node, Scope::Default) {
-                            self.generate_implied_end_tags(None);
-                            self.remove_from_open(node);
-                        }
+                    if let Some(node) = self.form.take()
+                        && self.in_scope_node(node, Scope::Default)
+                    {
+                        self.generate_implied_end_tags(None);
+                        self.remove_from_open(node);
                     }
                 } else if self.has_in_scope("form", Scope::Default) {
                     self.generate_implied_end_tags(None);
@@ -2390,11 +2385,12 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
                     }
                 }
                 "form" => {
-                    if self.form.is_none() && self.template_modes.is_empty() {
-                        if let Some(id) = self.insert_html_element("form", attrs) {
-                            self.form = Some(id);
-                            self.remove_from_open(id);
-                        }
+                    if self.form.is_none()
+                        && self.template_modes.is_empty()
+                        && let Some(id) = self.insert_html_element("form", attrs)
+                    {
+                        self.form = Some(id);
+                        self.remove_from_open(id);
                     }
                     false
                 }
@@ -3212,10 +3208,10 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
                     self.mode = InsertionMode::InBody;
                 }
                 InsertionMode::Text => {
-                    if let Some(node) = self.text_node {
-                        if self.open.last() == Some(&node) {
-                            self.open.pop();
-                        }
+                    if let Some(node) = self.text_node
+                        && self.open.last() == Some(&node)
+                    {
+                        self.open.pop();
                     }
                     self.text_node = None;
                     self.mode = self.original_mode;
@@ -3339,13 +3335,12 @@ fn classify_quirks(
             return QuirksMode::Quirks;
         }
         let sys_lower = sys.to_ascii_lowercase();
-        if let Some(pub_id) = public {
-            if (pub_id == "-//w3c//dtd html 4.01 frameset//"
+        if let Some(pub_id) = public
+            && (pub_id == "-//w3c//dtd html 4.01 frameset//"
                 || pub_id == "-//w3c//dtd html 4.01 transitional//")
-                && !sys_lower.starts_with("http://www.w3.org/tr/html4/")
-            {
-                return QuirksMode::Quirks;
-            }
+            && !sys_lower.starts_with("http://www.w3.org/tr/html4/")
+        {
+            return QuirksMode::Quirks;
         }
     }
     QuirksMode::NoQuirks
@@ -3606,10 +3601,10 @@ fn finalize_form_states(dom: &mut DomTree, from: usize, extra_select: Option<Nod
         .map(|i| NodeId(i as u32))
         .filter(|&id| dom.element_data(id).is_some())
         .collect();
-    if let Some(sel) = extra_select {
-        if !ids.contains(&sel) {
-            ids.push(sel);
-        }
+    if let Some(sel) = extra_select
+        && !ids.contains(&sel)
+    {
+        ids.push(sel);
     }
     for id in ids {
         let Some(el) = dom.element_data(id) else {

@@ -121,10 +121,9 @@ impl PageEngine {
             && !events
                 .iter()
                 .any(|event| matches!(event, EngineToUi::FindResults { .. }))
+            && let Some(find) = self.find_results_event()
         {
-            if let Some(find) = self.find_results_event() {
-                events.push(find);
-            }
+            events.push(find);
         }
         events
     }
@@ -237,10 +236,10 @@ impl PageEngine {
             .pointer_target
             .map(HitTarget::frame_id)
             .unwrap_or(FrameId::ROOT);
-        if let Some(HitTarget::Frame(parent, owner)) = self.pointer_target {
-            if let Some(child) = self.frames.child_for_owner(parent, owner) {
-                current = child;
-            }
+        if let Some(HitTarget::Frame(parent, owner)) = self.pointer_target
+            && let Some(child) = self.frames.child_for_owner(parent, owner)
+        {
+            current = child;
         }
         let mut remaining_x = delta_x;
         let mut remaining_y = delta_y;
@@ -660,10 +659,10 @@ impl PageEngine {
                 ) {
                     return true;
                 }
-                if let Some(value) = dom.get_attribute(id, "contenteditable") {
-                    if !value.eq_ignore_ascii_case("false") {
-                        return true;
-                    }
+                if let Some(value) = dom.get_attribute(id, "contenteditable")
+                    && !value.eq_ignore_ascii_case("false")
+                {
+                    return true;
                 }
             }
             current = dom.parent(id);
@@ -736,10 +735,10 @@ impl PageEngine {
                 ) {
                     return true;
                 }
-                if let Some(value) = self.dom.get_attribute(id, "contenteditable") {
-                    if !value.eq_ignore_ascii_case("false") {
-                        return true;
-                    }
+                if let Some(value) = self.dom.get_attribute(id, "contenteditable")
+                    && !value.eq_ignore_ascii_case("false")
+                {
+                    return true;
                 }
             }
             current = self.dom.parent(id);
@@ -932,13 +931,11 @@ impl PageEngine {
                 }
                 let mut changed = false;
                 if let Some(position) = self.layout.text_position_at(Point::new(x, y), self.scroll)
+                    && let Some(selection) = self.selection.as_mut()
+                    && selection.focus != position
                 {
-                    if let Some(selection) = self.selection.as_mut() {
-                        if selection.focus != position {
-                            selection.focus = position;
-                            changed = true;
-                        }
-                    }
+                    selection.focus = position;
+                    changed = true;
                 }
                 if changed {
                     self.notify_selection_changed(&mut events);
@@ -955,19 +952,18 @@ impl PageEngine {
                 return events;
             }
             let mut changed = false;
-            if let Some(local) = self.point_in_frame(frame, x, y) {
-                if let Some(position) = self.child_selection_position(frame, local) {
-                    if let Some(doc) = self.frames.get_mut(frame) {
-                        if let Some(selection) = doc.selection.as_mut() {
-                            if selection.focus != position {
-                                selection.focus = position;
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            doc.display_list_valid = false;
-                        }
-                    }
+            if let Some(local) = self.point_in_frame(frame, x, y)
+                && let Some(position) = self.child_selection_position(frame, local)
+                && let Some(doc) = self.frames.get_mut(frame)
+            {
+                if let Some(selection) = doc.selection.as_mut()
+                    && selection.focus != position
+                {
+                    selection.focus = position;
+                    changed = true;
+                }
+                if changed {
+                    doc.display_list_valid = false;
                 }
             }
             if changed {
@@ -1091,90 +1087,89 @@ impl PageEngine {
         let target = self.hit_target(x, y);
         self.pointer_target = target;
         self.pressed_target = target;
-        if let Some(HitTarget::Node(frame, node)) = target {
-            if frame != FrameId::ROOT {
-                let local = self
-                    .point_in_frame(frame, x, y)
-                    .unwrap_or(Point::new(0.0, 0.0));
-                let mut mousedown = DomEvent::new("mousedown");
-                mousedown.target = node;
-                mousedown.mouse = Some(MouseEventData {
-                    x: local.x,
-                    y: local.y,
-                    button,
-                    modifiers,
-                });
-                let (_prevented, mut side) = self.dispatch_child_js_event(frame, node, &mousedown);
-                events.append(&mut side);
-                if has_navigation(&events) {
-                    self.pressed = None;
-                    self.pressed_target = None;
-                    return events;
-                }
-                let mut changed = false;
-                if button == MouseButton::Left {
-                    if self.selection.is_some() {
-                        self.clear_selection_without_repaint(&mut events);
-                    }
-                    if self.clear_child_selections() {
-                        changed = true;
-                    }
-                    let focus_target = self.frames.get(frame).and_then(|doc| {
-                        if forms::is_focusable(&doc.dom, node) {
-                            Some(node)
-                        } else {
-                            forms::nearest_ancestor(&doc.dom, node, forms::is_focusable)
-                        }
-                    });
-                    if self.set_focus_in_frame(frame, focus_target) {
-                        changed = true;
-                    }
-                    if !self.is_selection_blocked_target_in_frame(frame, node) {
-                        if let Some(local) = self.point_in_frame(frame, x, y) {
-                            if let Some(position) = self.child_selection_position(frame, local) {
-                                if let Some(doc) = self.frames.get_mut(frame) {
-                                    doc.selection = Some(TextSelection {
-                                        anchor: position,
-                                        focus: position,
-                                    });
-                                    doc.display_list_valid = false;
-                                }
-                                self.selection_drag = true;
-                                self.selection_frame = frame;
-                                changed = true;
-                            }
-                        }
-                    }
-                }
+        if let Some(HitTarget::Node(frame, node)) = target
+            && frame != FrameId::ROOT
+        {
+            let local = self
+                .point_in_frame(frame, x, y)
+                .unwrap_or(Point::new(0.0, 0.0));
+            let mut mousedown = DomEvent::new("mousedown");
+            mousedown.target = node;
+            mousedown.mouse = Some(MouseEventData {
+                x: local.x,
+                y: local.y,
+                button,
+                modifiers,
+            });
+            let (_prevented, mut side) = self.dispatch_child_js_event(frame, node, &mousedown);
+            events.append(&mut side);
+            if has_navigation(&events) {
                 self.pressed = None;
-                let root_dirty = self.dom.generation() != self.last_built_generation;
-                if root_dirty {
-                    let frame_img = self.relayout_and_paint();
-                    events.push(EngineToUi::FrameReady {
-                        tab_id: self.tab_id,
-                        frame: frame_img,
-                    });
-                } else if changed {
+                self.pressed_target = None;
+                return events;
+            }
+            let mut changed = false;
+            if button == MouseButton::Left {
+                if self.selection.is_some() {
+                    self.clear_selection_without_repaint(&mut events);
+                }
+                if self.clear_child_selections() {
+                    changed = true;
+                }
+                let focus_target = self.frames.get(frame).and_then(|doc| {
+                    if forms::is_focusable(&doc.dom, node) {
+                        Some(node)
+                    } else {
+                        forms::nearest_ancestor(&doc.dom, node, forms::is_focusable)
+                    }
+                });
+                if self.set_focus_in_frame(frame, focus_target) {
+                    changed = true;
+                }
+                if !self.is_selection_blocked_target_in_frame(frame, node)
+                    && let Some(local) = self.point_in_frame(frame, x, y)
+                    && let Some(position) = self.child_selection_position(frame, local)
+                {
+                    if let Some(doc) = self.frames.get_mut(frame) {
+                        doc.selection = Some(TextSelection {
+                            anchor: position,
+                            focus: position,
+                        });
+                        doc.display_list_valid = false;
+                    }
+                    self.selection_drag = true;
+                    self.selection_frame = frame;
+                    changed = true;
+                }
+            }
+            self.pressed = None;
+            let root_dirty = self.dom.generation() != self.last_built_generation;
+            if root_dirty {
+                let frame_img = self.relayout_and_paint();
+                events.push(EngineToUi::FrameReady {
+                    tab_id: self.tab_id,
+                    frame: frame_img,
+                });
+            } else if changed {
+                self.repaint_composed(&mut events);
+            }
+            return events;
+        }
+        if let Some(HitTarget::Frame(frame, owner)) = target
+            && frame != FrameId::ROOT
+        {
+            if button == MouseButton::Left {
+                let child = self.frames.child_for_owner(frame, owner);
+                let changed = if let Some(child) = child {
+                    self.set_focus_in_frame(child, None)
+                } else {
+                    self.set_focus_in_frame(frame, None)
+                };
+                if changed {
                     self.repaint_composed(&mut events);
                 }
-                return events;
             }
-        }
-        if let Some(HitTarget::Frame(frame, owner)) = target {
-            if frame != FrameId::ROOT {
-                if button == MouseButton::Left {
-                    let child = self.frames.child_for_owner(frame, owner);
-                    let changed = if let Some(child) = child {
-                        self.set_focus_in_frame(child, None)
-                    } else {
-                        self.set_focus_in_frame(frame, None)
-                    };
-                    if changed {
-                        self.repaint_composed(&mut events);
-                    }
-                }
-                return events;
-            }
+            return events;
         }
         let hit = target.map(HitTarget::node_id);
         self.pressed = hit;
@@ -1293,14 +1288,12 @@ impl PageEngine {
             let frame = self.selection_frame;
             self.selection_drag = false;
             let previous = self.frames.get(frame).and_then(|doc| doc.selection);
-            if let Some(local) = self.point_in_frame(frame, x, y) {
-                if let Some(position) = self.child_selection_position(frame, local) {
-                    if let Some(doc) = self.frames.get_mut(frame) {
-                        if let Some(selection) = doc.selection.as_mut() {
-                            selection.focus = position;
-                        }
-                    }
-                }
+            if let Some(local) = self.point_in_frame(frame, x, y)
+                && let Some(position) = self.child_selection_position(frame, local)
+                && let Some(doc) = self.frames.get_mut(frame)
+                && let Some(selection) = doc.selection.as_mut()
+            {
+                selection.focus = position;
             }
             let current = self.frames.get(frame).and_then(|doc| doc.selection);
             if current != previous {
@@ -1336,10 +1329,10 @@ impl PageEngine {
         if self.selection_drag {
             self.selection_drag = false;
             let previous = self.selection;
-            if let Some(position) = self.layout.text_position_at(Point::new(x, y), self.scroll) {
-                if let Some(selection) = self.selection.as_mut() {
-                    selection.focus = position;
-                }
+            if let Some(position) = self.layout.text_position_at(Point::new(x, y), self.scroll)
+                && let Some(selection) = self.selection.as_mut()
+            {
+                selection.focus = position;
             }
             if self.selection != previous {
                 self.notify_selection_changed(&mut events);
@@ -1375,57 +1368,56 @@ impl PageEngine {
                 return events;
             }
         };
-        if let HitTarget::Node(frame, node) = target {
-            if frame != FrameId::ROOT {
-                let local = self
-                    .point_in_frame(frame, x, y)
-                    .unwrap_or(Point::new(0.0, 0.0));
-                let mut click = DomEvent::click(local.x, local.y, button);
-                click.target = node;
-                click.mouse = Some(MouseEventData {
-                    x: local.x,
-                    y: local.y,
-                    button,
-                    modifiers,
-                });
-                let (prevented, mut side) = self.dispatch_child_js_event(frame, node, &click);
-                events.append(&mut side);
-                if has_navigation(&events) {
-                    return events;
-                }
-                let mut produced = if prevented {
-                    Vec::new()
-                } else {
-                    self.perform_child_click_default(frame, node, button, modifiers, Some((x, y)))
-                };
-                events.append(&mut produced);
-                let dirty = !self.display_list_valid
-                    || self
-                        .frames
-                        .get(frame)
-                        .is_some_and(|doc| !doc.display_list_valid);
-                if !has_navigation(&events) && (dirty || (selection_cleared && produced.is_empty()))
-                {
-                    if self.dom.generation() != self.last_built_generation {
-                        let frame_img = self.relayout_and_paint();
-                        events.push(EngineToUi::FrameReady {
-                            tab_id: self.tab_id,
-                            frame: frame_img,
-                        });
-                    } else {
-                        self.repaint_composed(&mut events);
-                    }
-                }
+        if let HitTarget::Node(frame, node) = target
+            && frame != FrameId::ROOT
+        {
+            let local = self
+                .point_in_frame(frame, x, y)
+                .unwrap_or(Point::new(0.0, 0.0));
+            let mut click = DomEvent::click(local.x, local.y, button);
+            click.target = node;
+            click.mouse = Some(MouseEventData {
+                x: local.x,
+                y: local.y,
+                button,
+                modifiers,
+            });
+            let (prevented, mut side) = self.dispatch_child_js_event(frame, node, &click);
+            events.append(&mut side);
+            if has_navigation(&events) {
                 return events;
             }
-        }
-        if let HitTarget::Frame(frame, _) = target {
-            if frame != FrameId::ROOT {
-                if selection_cleared {
+            let mut produced = if prevented {
+                Vec::new()
+            } else {
+                self.perform_child_click_default(frame, node, button, modifiers, Some((x, y)))
+            };
+            events.append(&mut produced);
+            let dirty = !self.display_list_valid
+                || self
+                    .frames
+                    .get(frame)
+                    .is_some_and(|doc| !doc.display_list_valid);
+            if !has_navigation(&events) && (dirty || (selection_cleared && produced.is_empty())) {
+                if self.dom.generation() != self.last_built_generation {
+                    let frame_img = self.relayout_and_paint();
+                    events.push(EngineToUi::FrameReady {
+                        tab_id: self.tab_id,
+                        frame: frame_img,
+                    });
+                } else {
                     self.repaint_composed(&mut events);
                 }
-                return events;
             }
+            return events;
+        }
+        if let HitTarget::Frame(frame, _) = target
+            && frame != FrameId::ROOT
+        {
+            if selection_cleared {
+                self.repaint_composed(&mut events);
+            }
+            return events;
         }
         let target = target.node_id();
         let mut click = DomEvent::click(x, y, button);
@@ -1516,33 +1508,33 @@ impl PageEngine {
                 "input" | "button" | "select" | "textarea"
             )
         });
-        if !target_is_control {
-            if let Some(label) = forms::nearest_ancestor(&self.dom, target, |dom, id| {
+        if !target_is_control
+            && let Some(label) = forms::nearest_ancestor(&self.dom, target, |dom, id| {
                 dom.tag_name(id)
                     .is_some_and(|tag| tag.eq_ignore_ascii_case("label"))
-            }) {
-                let label_scope = self.dom.tree_root(label).unwrap_or(NodeId::ROOT);
-                let control = self
-                    .dom
-                    .get_attribute(label, "for")
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                    .and_then(|id| self.dom.get_element_by_id_in(label_scope, id))
-                    .or_else(|| {
-                        self.dom.descendants(label).into_iter().find(|node| {
-                            self.dom.tag_name(*node).is_some_and(|tag| {
-                                matches!(
-                                    tag.to_ascii_lowercase().as_str(),
-                                    "input" | "button" | "select" | "textarea"
-                                )
-                            })
+            })
+        {
+            let label_scope = self.dom.tree_root(label).unwrap_or(NodeId::ROOT);
+            let control = self
+                .dom
+                .get_attribute(label, "for")
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .and_then(|id| self.dom.get_element_by_id_in(label_scope, id))
+                .or_else(|| {
+                    self.dom.descendants(label).into_iter().find(|node| {
+                        self.dom.tag_name(*node).is_some_and(|tag| {
+                            matches!(
+                                tag.to_ascii_lowercase().as_str(),
+                                "input" | "button" | "select" | "textarea"
+                            )
                         })
-                    });
-                if let Some(control) = control {
-                    return self.activate_control_node(control, button, modifiers, coords);
-                }
-                return Vec::new();
+                    })
+                });
+            if let Some(control) = control {
+                return self.activate_control_node(control, button, modifiers, coords);
             }
+            return Vec::new();
         }
         self.perform_control_default(target, button, modifiers, coords)
     }
@@ -1672,10 +1664,10 @@ impl PageEngine {
                     Some(FormControlState::Select { is_open, .. }) => !*is_open,
                     _ => true,
                 };
-                if let Some(previous) = self.open_select() {
-                    if previous != target {
-                        self.set_select_open(previous, false);
-                    }
+                if let Some(previous) = self.open_select()
+                    && previous != target
+                {
+                    self.set_select_open(previous, false);
                 }
                 self.set_select_open(target, open);
                 let frame = self.relayout_and_paint();
@@ -2458,12 +2450,11 @@ impl PageEngine {
             .collect();
         let mut emitted = 0usize;
         let emit_frame = |owner: NodeId, out: &mut Vec<(FrameId, NodeId)>| {
-            if let Some(child) = self.frames.child_for_owner(frame, owner) {
-                if let Some(doc) = self.frames.get(child) {
-                    if doc.load == FrameLoadState::Loaded {
-                        self.collect_focus_sequence(child, &doc.dom, out, depth + 1);
-                    }
-                }
+            if let Some(child) = self.frames.child_for_owner(frame, owner)
+                && let Some(doc) = self.frames.get(child)
+                && doc.load == FrameLoadState::Loaded
+            {
+                self.collect_focus_sequence(child, &doc.dom, out, depth + 1);
             }
         };
         for node in forms::focusable_elements(dom) {
@@ -2504,19 +2495,18 @@ impl PageEngine {
                 .get(self.focused_frame)
                 .and_then(|doc| doc.focused)
         };
-        if let Some(focused) = current_node {
-            if let Some(position) = sequence
+        if let Some(focused) = current_node
+            && let Some(position) = sequence
                 .iter()
                 .position(|target| *target == (self.focused_frame, focused))
-            {
-                let len = sequence.len();
-                let next = if backwards {
-                    (position + len - 1) % len
-                } else {
-                    (position + 1) % len
-                };
-                return sequence.get(next).copied();
-            }
+        {
+            let len = sequence.len();
+            let next = if backwards {
+                (position + len - 1) % len
+            } else {
+                (position + 1) % len
+            };
+            return sequence.get(next).copied();
         }
         if let Some(position) = sequence
             .iter()
@@ -2614,41 +2604,41 @@ impl PageEngine {
                 key_name.eq_ignore_ascii_case(name) || key.code.eq_ignore_ascii_case(code)
             };
             if primary && !key.modifiers.alt {
-                if is_shortcut_key("a", "KeyA") && !editing_focus {
-                    if let Some(selection) = self.layout.select_all_text() {
-                        self.set_selection(Some(selection), &mut events, true);
-                        return self.finish_key_input(events, keyup_key);
-                    }
+                if is_shortcut_key("a", "KeyA")
+                    && !editing_focus
+                    && let Some(selection) = self.layout.select_all_text()
+                {
+                    self.set_selection(Some(selection), &mut events, true);
+                    return self.finish_key_input(events, keyup_key);
                 }
-                if is_shortcut_key("c", "KeyC") {
-                    if let Some(text) = self.selection_text() {
-                        events.push(EngineToUi::CopyText(text));
-                        return self.finish_key_input(events, keyup_key);
-                    }
+                if is_shortcut_key("c", "KeyC")
+                    && let Some(text) = self.selection_text()
+                {
+                    events.push(EngineToUi::CopyText(text));
+                    return self.finish_key_input(events, keyup_key);
                 }
             }
             if let Some(focus) = self.focused {
                 if editing_focus {
-                    if let Some(state) = self.dom.form_state(focus).cloned() {
-                        if let Some(outcome) = apply_edit_key(state, key_name, key.modifiers) {
-                            if outcome.submit {
-                                if let Some(form) = forms::owning_form(&self.dom, focus) {
-                                    let mut produced = self.interactive_form_submit(form, None);
-                                    events.append(&mut produced);
-                                }
-                                return self.finish_key_input(events, keyup_key);
-                            }
-                            self.dom.set_form_state(focus, outcome.state);
-                            if outcome.value_changed {
-                                let (_, mut side) =
-                                    self.dispatch_js_event(focus, &DomEvent::input());
-                                events.append(&mut side);
-                                if has_navigation(&events) {
-                                    return events;
-                                }
+                    if let Some(state) = self.dom.form_state(focus).cloned()
+                        && let Some(outcome) = apply_edit_key(state, key_name, key.modifiers)
+                    {
+                        if outcome.submit {
+                            if let Some(form) = forms::owning_form(&self.dom, focus) {
+                                let mut produced = self.interactive_form_submit(form, None);
+                                events.append(&mut produced);
                             }
                             return self.finish_key_input(events, keyup_key);
                         }
+                        self.dom.set_form_state(focus, outcome.state);
+                        if outcome.value_changed {
+                            let (_, mut side) = self.dispatch_js_event(focus, &DomEvent::input());
+                            events.append(&mut side);
+                            if has_navigation(&events) {
+                                return events;
+                            }
+                        }
+                        return self.finish_key_input(events, keyup_key);
                     }
                 } else if (key_name.eq_ignore_ascii_case("Enter") || key_name == " ")
                     && self.is_activatable(focus)
@@ -2746,11 +2736,11 @@ impl PageEngine {
                     return events;
                 }
             }
-            if is_shortcut_key("c", "KeyC") {
-                if let Some(text) = self.selection_text_in_frame(frame) {
-                    events.push(EngineToUi::CopyText(text));
-                    return events;
-                }
+            if is_shortcut_key("c", "KeyC")
+                && let Some(text) = self.selection_text_in_frame(frame)
+            {
+                events.push(EngineToUi::CopyText(text));
+                return events;
             }
         }
         if let Some(focus) = focus {
@@ -2759,28 +2749,27 @@ impl PageEngine {
                     .frames
                     .get(frame)
                     .and_then(|doc| doc.dom.form_state(focus).cloned());
-                if let Some(state) = state {
-                    if let Some(outcome) = apply_edit_key(state, key_name, key.modifiers) {
-                        if outcome.submit {
-                            let form = self
-                                .frames
-                                .get(frame)
-                                .and_then(|doc| forms::owning_form(&doc.dom, focus));
-                            if let Some(form) = form {
-                                let mut produced =
-                                    self.form_submit_in_frame(frame, form, None, true);
-                                events.append(&mut produced);
-                            }
-                            return events;
+                if let Some(state) = state
+                    && let Some(outcome) = apply_edit_key(state, key_name, key.modifiers)
+                {
+                    if outcome.submit {
+                        let form = self
+                            .frames
+                            .get(frame)
+                            .and_then(|doc| forms::owning_form(&doc.dom, focus));
+                        if let Some(form) = form {
+                            let mut produced = self.form_submit_in_frame(frame, form, None, true);
+                            events.append(&mut produced);
                         }
-                        if let Some(doc) = self.frames.get_mut(frame) {
-                            doc.dom.set_form_state(focus, outcome.state);
-                        }
-                        self.relayout_child_frame(frame);
-                        self.invalidate_frame_composition();
-                        self.repaint_composed(&mut events);
                         return events;
                     }
+                    if let Some(doc) = self.frames.get_mut(frame) {
+                        doc.dom.set_form_state(focus, outcome.state);
+                    }
+                    self.relayout_child_frame(frame);
+                    self.invalidate_frame_composition();
+                    self.repaint_composed(&mut events);
+                    return events;
                 }
             } else if (key_name.eq_ignore_ascii_case("Enter") || key_name == " ")
                 && self.is_activatable_in_frame(frame, focus)
@@ -2809,14 +2798,14 @@ impl PageEngine {
         mut events: Vec<EngineToUi>,
         key: Option<&KeyEvent>,
     ) -> Vec<EngineToUi> {
-        if let Some(key) = key {
-            if !has_navigation(&events) {
-                let target = self.focused.unwrap_or(NodeId::ROOT);
-                let mut keyup = DomEvent::keyup(key.clone());
-                keyup.target = target;
-                let (_, mut side) = self.dispatch_js_event(target, &keyup);
-                events.append(&mut side);
-            }
+        if let Some(key) = key
+            && !has_navigation(&events)
+        {
+            let target = self.focused.unwrap_or(NodeId::ROOT);
+            let mut keyup = DomEvent::keyup(key.clone());
+            keyup.target = target;
+            let (_, mut side) = self.dispatch_js_event(target, &keyup);
+            events.append(&mut side);
         }
         self.finish_key_events(events)
     }
@@ -2982,20 +2971,20 @@ impl PageEngine {
                     .frames
                     .get(frame)
                     .and_then(|doc| doc.dom.form_state(focus).cloned());
-                if let Some(state) = state {
-                    if let Some(updated) = apply_text_input(state, text) {
-                        if let Some(doc) = self.frames.get_mut(frame) {
-                            doc.dom.set_form_state(focus, updated);
-                        }
-                        let mut side = self.dispatch_child_value_change_events(frame, focus);
-                        events.append(&mut side);
-                        if has_navigation(&events) {
-                            return events;
-                        }
-                        self.relayout_child_frame(frame);
-                        self.invalidate_frame_composition();
-                        self.repaint_composed(&mut events);
+                if let Some(state) = state
+                    && let Some(updated) = apply_text_input(state, text)
+                {
+                    if let Some(doc) = self.frames.get_mut(frame) {
+                        doc.dom.set_form_state(focus, updated);
                     }
+                    let mut side = self.dispatch_child_value_change_events(frame, focus);
+                    events.append(&mut side);
+                    if has_navigation(&events) {
+                        return events;
+                    }
+                    self.relayout_child_frame(frame);
+                    self.invalidate_frame_composition();
+                    self.repaint_composed(&mut events);
                 }
             }
             let mut keyup = DomEvent::keyup(key);
@@ -3020,16 +3009,15 @@ impl PageEngine {
                 return events;
             }
         }
-        if let Some(focus) = edit_target {
-            if let Some(state) = self.dom.form_state(focus).cloned() {
-                if let Some(updated) = apply_text_input(state, text) {
-                    self.dom.set_form_state(focus, updated);
-                    let (_, mut side) = self.dispatch_js_event(focus, &DomEvent::input());
-                    events.append(&mut side);
-                    if has_navigation(&events) {
-                        return events;
-                    }
-                }
+        if let Some(focus) = edit_target
+            && let Some(state) = self.dom.form_state(focus).cloned()
+            && let Some(updated) = apply_text_input(state, text)
+        {
+            self.dom.set_form_state(focus, updated);
+            let (_, mut side) = self.dispatch_js_event(focus, &DomEvent::input());
+            events.append(&mut side);
+            if has_navigation(&events) {
+                return events;
             }
         }
         let mut keyup = DomEvent::keyup(key);

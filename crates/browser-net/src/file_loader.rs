@@ -20,13 +20,13 @@ pub fn load_file(url: &Url, source_url: Option<&Url>) -> Result<ResourceResponse
     if url.scheme() != "file" {
         return Err(NetError::UnsupportedScheme(url.scheme().to_string()));
     }
-    if let Some(source) = source_url {
-        if source.scheme() != "file" {
-            return Err(NetError::Security(format!(
-                "file access denied from {} page",
-                source.scheme()
-            )));
-        }
+    if let Some(source) = source_url
+        && source.scheme() != "file"
+    {
+        return Err(NetError::Security(format!(
+            "file access denied from {} page",
+            source.scheme()
+        )));
     }
     let path = url
         .to_file_path()

@@ -382,18 +382,18 @@ pub(crate) fn push_cjk_atom(this: &mut LayoutState<'_>, out: &mut Vec<Token>, at
         let style = Arc::clone(&atom.style);
         let lh = atom.height;
         let merge_text = atom.text.clone();
-        if let Some(Token::Atom(prev)) = out.last_mut() {
-            if !prev.collapsible_space {
-                let merged = format!("{}{}", prev.text, merge_text);
-                let m = this.text.measure(&merged, &style);
-                prev.text = merged;
-                prev.width = m.width.max(0.0);
-                prev.ascent = m.ascent + (lh - m.height) * 0.5;
-                prev.text_ascent = m.ascent;
-                prev.text_descent = m.descent;
-                prev.break_after = atom.break_after;
-                return;
-            }
+        if let Some(Token::Atom(prev)) = out.last_mut()
+            && !prev.collapsible_space
+        {
+            let merged = format!("{}{}", prev.text, merge_text);
+            let m = this.text.measure(&merged, &style);
+            prev.text = merged;
+            prev.width = m.width.max(0.0);
+            prev.ascent = m.ascent + (lh - m.height) * 0.5;
+            prev.text_ascent = m.ascent;
+            prev.text_descent = m.descent;
+            prev.break_after = atom.break_after;
+            return;
         }
     }
     out.push(Token::Atom(atom));

@@ -663,10 +663,10 @@ impl TabManager {
         let target = self.slots.iter().take_while(|slot| slot.pinned).count();
         let target = target.min(self.slots.len());
         self.slots.insert(target, slot);
-        if let Some(active_id) = active_id {
-            if let Some(position) = self.slots.iter().position(|slot| slot.id == active_id) {
-                self.active = position;
-            }
+        if let Some(active_id) = active_id
+            && let Some(position) = self.slots.iter().position(|slot| slot.id == active_id)
+        {
+            self.active = position;
         }
         true
     }
@@ -745,11 +745,11 @@ impl TabManager {
         if let Some(snapshot) = &slot.snapshot {
             return snapshot.clone();
         }
-        if let Some(worker) = &slot.worker {
-            if let Some(snapshot) = worker.capture_snapshot(timeout) {
-                slot.cached_snapshot = Some(snapshot.clone());
-                return snapshot;
-            }
+        if let Some(worker) = &slot.worker
+            && let Some(snapshot) = worker.capture_snapshot(timeout)
+        {
+            slot.cached_snapshot = Some(snapshot.clone());
+            return snapshot;
         }
         if let Some(mut snapshot) = slot.cached_snapshot.clone() {
             snapshot.tab_id = slot.id;

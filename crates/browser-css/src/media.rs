@@ -133,14 +133,14 @@ fn parse_query(toks: &[Token]) -> MediaQuery {
     if toks.is_empty() {
         return MediaQuery::Never;
     }
-    if let Token::Ident(first) = &toks[0] {
-        if first.eq_ignore_ascii_case("not") {
-            let rest = trim_ws(&toks[1..]);
-            if rest.is_empty() {
-                return MediaQuery::Never;
-            }
-            return MediaQuery::Not(Box::new(parse_query(rest)));
+    if let Token::Ident(first) = &toks[0]
+        && first.eq_ignore_ascii_case("not")
+    {
+        let rest = trim_ws(&toks[1..]);
+        if rest.is_empty() {
+            return MediaQuery::Never;
         }
+        return MediaQuery::Not(Box::new(parse_query(rest)));
     }
     let mut p = MqParser {
         toks,
@@ -179,11 +179,11 @@ impl<'a> MqParser<'a> {
 
     fn eat_ident(&mut self, name: &str) -> bool {
         self.skip_ws();
-        if let Some(Token::Ident(s)) = self.peek() {
-            if s.eq_ignore_ascii_case(name) {
-                self.pos += 1;
-                return true;
-            }
+        if let Some(Token::Ident(s)) = self.peek()
+            && s.eq_ignore_ascii_case(name)
+        {
+            self.pos += 1;
+            return true;
         }
         false
     }

@@ -30,19 +30,19 @@ pub fn normalize_user_input(input: &str, search_engine_url: &str) -> Url {
         };
     }
 
-    if looks_like_host_input(trimmed) {
-        if let Ok(http_url) = Url::parse(&format!("http://{trimmed}")) {
-            let is_local = http_url
-                .host_str()
-                .is_some_and(|host| is_local_host(host) || is_private_ipv4(host));
-            if is_local {
-                return http_url;
-            }
-            if let Ok(https_url) = Url::parse(&format!("https://{trimmed}")) {
-                return https_url;
-            }
+    if looks_like_host_input(trimmed)
+        && let Ok(http_url) = Url::parse(&format!("http://{trimmed}"))
+    {
+        let is_local = http_url
+            .host_str()
+            .is_some_and(|host| is_local_host(host) || is_private_ipv4(host));
+        if is_local {
             return http_url;
         }
+        if let Ok(https_url) = Url::parse(&format!("https://{trimmed}")) {
+            return https_url;
+        }
+        return http_url;
     }
 
     search_fallback(trimmed, search_engine_url)
@@ -118,10 +118,10 @@ pub fn upgrade_to_https(url: &Url) -> Option<Url> {
     if url.scheme() != "http" {
         return None;
     }
-    if let Some(host) = url.host_str() {
-        if is_local_host(host) || is_private_ipv4(host) {
-            return None;
-        }
+    if let Some(host) = url.host_str()
+        && (is_local_host(host) || is_private_ipv4(host))
+    {
+        return None;
     }
     let mut upgraded = url.clone();
     upgraded.set_scheme("https").ok()?;
@@ -246,10 +246,12 @@ fn strip_port(authority: &str) -> &str {
             None => authority,
         };
     }
-    if let Some((host, port)) = authority.rsplit_once(':') {
-        if !host.contains(':') && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
-            return host;
-        }
+    if let Some((host, port)) = authority.rsplit_once(':')
+        && !host.contains(':')
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+    {
+        return host;
     }
     authority
 }

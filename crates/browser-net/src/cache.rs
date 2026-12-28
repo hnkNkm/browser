@@ -125,10 +125,10 @@ impl HttpCache {
     /// only) at startup.
     pub(crate) fn new(memory_budget: usize, disk_budget: usize, disk_dir: Option<PathBuf>) -> Self {
         let disk_dir = disk_dir.filter(|_| disk_budget > 0);
-        if let Some(dir) = &disk_dir {
-            if let Err(error) = std::fs::create_dir_all(dir) {
-                tracing::warn!(?error, path = %dir.display(), "failed to create HTTP cache directory");
-            }
+        if let Some(dir) = &disk_dir
+            && let Err(error) = std::fs::create_dir_all(dir)
+        {
+            tracing::warn!(?error, path = %dir.display(), "failed to create HTTP cache directory");
         }
         let cache = Self {
             memory_budget,

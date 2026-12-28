@@ -644,19 +644,18 @@ impl Rasterizer {
                            scope_raw_bounds: &mut Option<Rect>,
                            out: &mut Vec<(u32, u32, u32, u32)>,
                            signature: &mut Vec<(i64, i64, i64, i64)>| {
-            if let Some(bounds) = scope_bounds.take() {
-                if bounds.x.is_finite()
-                    && bounds.y.is_finite()
-                    && bounds.width.is_finite()
-                    && bounds.height.is_finite()
-                {
-                    let x0 = (bounds.x - 2.0).floor().clamp(0.0, width as f32);
-                    let y0 = (bounds.y - 2.0).floor().clamp(0.0, height as f32);
-                    let x1 = (bounds.right() + 2.0).ceil().clamp(0.0, width as f32);
-                    let y1 = (bounds.bottom() + 2.0).ceil().clamp(0.0, height as f32);
-                    if x1 > x0 && y1 > y0 {
-                        out.push((x0 as u32, y0 as u32, x1 as u32, y1 as u32));
-                    }
+            if let Some(bounds) = scope_bounds.take()
+                && bounds.x.is_finite()
+                && bounds.y.is_finite()
+                && bounds.width.is_finite()
+                && bounds.height.is_finite()
+            {
+                let x0 = (bounds.x - 2.0).floor().clamp(0.0, width as f32);
+                let y0 = (bounds.y - 2.0).floor().clamp(0.0, height as f32);
+                let x1 = (bounds.right() + 2.0).ceil().clamp(0.0, width as f32);
+                let y1 = (bounds.bottom() + 2.0).ceil().clamp(0.0, height as f32);
+                if x1 > x0 && y1 > y0 {
+                    out.push((x0 as u32, y0 as u32, x1 as u32, y1 as u32));
                 }
             }
             let raw = match scope_raw_bounds.take() {
@@ -1054,7 +1053,7 @@ impl Rasterizer {
             let mut max_y = 0u32;
             for row in 0..part_h as usize {
                 let row_data = &data[row * stride..(row + 1) * stride];
-                for (col, px) in row_data.chunks_exact(4).enumerate() {
+                for (col, px) in row_data.as_chunks::<4>().0.iter().enumerate() {
                     if px[3] != 0 {
                         let col = col as u32;
                         min_x = min_x.min(col);
@@ -1077,7 +1076,7 @@ impl Rasterizer {
                 let src_start = (row as usize * part_w as usize + min_x as usize) * 4;
                 let src = &data[src_start..src_start + crop_stride];
                 pixels.extend_from_slice(src);
-                let row_is_opaque = src.chunks_exact(4).all(|px| px[3] == 255);
+                let row_is_opaque = src.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
                 row_opaque.push(row_is_opaque);
                 if !row_is_opaque {
                     all_opaque = false;
@@ -1178,7 +1177,12 @@ impl Rasterizer {
                     dst.copy_from_slice(src_row);
                     continue;
                 }
-                for (dst_px, src_px) in dst.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                for (dst_px, src_px) in dst
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src_row.as_chunks::<4>().0.iter())
+                {
                     let alpha = u32::from(src_px[3]);
                     match alpha {
                         0 => {}
@@ -1786,13 +1790,13 @@ impl Rasterizer {
                     let after_len = glyph_cache.image_cache.len();
                     let after_cap = glyph_cache.image_cache.capacity();
                     let mut delta = after_cap.saturating_sub(before_cap).saturating_mul(96);
-                    if after_len > before_len {
-                        if let Some(Some(image)) = glyph_cache.image_cache.get(&cache_key) {
-                            delta = delta
-                                .saturating_add(image.data.capacity().max(image.data.len()))
-                                .saturating_add(std::mem::size_of::<cosmic_text::SwashImage>())
-                                .saturating_add(64);
-                        }
+                    if after_len > before_len
+                        && let Some(Some(image)) = glyph_cache.image_cache.get(&cache_key)
+                    {
+                        delta = delta
+                            .saturating_add(image.data.capacity().max(image.data.len()))
+                            .saturating_add(std::mem::size_of::<cosmic_text::SwashImage>())
+                            .saturating_add(64);
                     }
                     added_glyph_bytes = added_glyph_bytes.saturating_add(delta);
                 }
@@ -1966,26 +1970,25 @@ impl Rasterizer {
                         }
                         stats.scaled_image_cache_misses =
                             stats.scaled_image_cache_misses.saturating_add(1);
-                        if let Some(entry_bytes) = scaled_entry_bytes(width, height) {
-                            if entry_bytes <= scaled_images.budget() {
-                                if let Some(pixels) = build_scaled_pixels(
-                                    image, width, height, phase_x, phase_y, dw, dh, sampling,
-                                ) {
-                                    scaled_images.insert(key, width, height, pixels);
-                                    if let Some(entry) = scaled_images.get(key) {
-                                        draw_scaled_entry(
-                                            pixmap,
-                                            entry,
-                                            origin_x as i64,
-                                            origin_y as i64,
-                                            opacity,
-                                            clip,
-                                        );
-                                        stats.images_drawn = stats.images_drawn.saturating_add(1);
-                                        stats.items_drawn = stats.items_drawn.saturating_add(1);
-                                        return;
-                                    }
-                                }
+                        if let Some(entry_bytes) = scaled_entry_bytes(width, height)
+                            && entry_bytes <= scaled_images.budget()
+                            && let Some(pixels) = build_scaled_pixels(
+                                image, width, height, phase_x, phase_y, dw, dh, sampling,
+                            )
+                        {
+                            scaled_images.insert(key, width, height, pixels);
+                            if let Some(entry) = scaled_images.get(key) {
+                                draw_scaled_entry(
+                                    pixmap,
+                                    entry,
+                                    origin_x as i64,
+                                    origin_y as i64,
+                                    opacity,
+                                    clip,
+                                );
+                                stats.images_drawn = stats.images_drawn.saturating_add(1);
+                                stats.items_drawn = stats.items_drawn.saturating_add(1);
+                                return;
                             }
                         }
                     }
@@ -2370,11 +2373,11 @@ fn build_path_clip(
     let Some(mut mask) = Mask::new(mask_width, mask_height) else {
         return (ClipState::empty(), 0);
     };
-    if let Some(clamped) = clamp_rect(rect) {
-        if let Some(path) = rounded_rect_path(clamped, radii) {
-            let combined = Affine2D::translate(-(mask_x0 as f32), -(mask_y0 as f32)) * transform;
-            mask.fill_path(&path, FillRule::Winding, true, to_skia_transform(combined));
-        }
+    if let Some(clamped) = clamp_rect(rect)
+        && let Some(path) = rounded_rect_path(clamped, radii)
+    {
+        let combined = Affine2D::translate(-(mask_x0 as f32), -(mask_y0 as f32)) * transform;
+        mask.fill_path(&path, FillRule::Winding, true, to_skia_transform(combined));
     }
     if let Some(parent) = current.mask.as_deref() {
         let row_width = mask_width as usize;
@@ -2693,10 +2696,9 @@ impl ScaledImageCache {
                 .entries
                 .get(&key)
                 .is_some_and(|entry| entry.generation == generation)
+                && let Some(old) = self.entries.remove(&key)
             {
-                if let Some(old) = self.entries.remove(&key) {
-                    self.current_bytes = self.current_bytes.saturating_sub(old.bytes);
-                }
+                self.current_bytes = self.current_bytes.saturating_sub(old.bytes);
             }
         }
     }
@@ -2775,7 +2777,7 @@ fn scaled_entry_bytes(width: u32, height: u32) -> Option<usize> {
 /// floating-point division for fully transparent and fully opaque pixels,
 /// which dominate chrome overlays and opaque page frames.
 fn demultiply_pixels(mut pixels: Vec<u8>) -> Vec<u8> {
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         let alpha = pixel[3];
         if alpha == 0 {
             pixel[0] = 0;
@@ -2970,7 +2972,7 @@ fn fill_axis_aligned_rect(
             if full_x0 < full_x1 {
                 let span_start = row_start + full_x0 as usize * 4;
                 let span_end = row_start + full_x1 as usize * 4;
-                for pixel in data[span_start..span_end].chunks_exact_mut(4) {
+                for pixel in data[span_start..span_end].as_chunks_mut::<4>().0 {
                     pixel[0] = color.r;
                     pixel[1] = color.g;
                     pixel[2] = color.b;
@@ -3881,7 +3883,12 @@ fn fill_rounded_mask(
                 [sy * mask_w + (x0 - origin_x) as usize..sy * mask_w + (x1 - origin_x) as usize];
             let dst_start = (y as usize * dst_w_us + x0 as usize) * 4;
             let dst_row = &mut data[dst_start..dst_start + (x1 - x0) as usize * 4];
-            for (dst_px, &coverage) in dst_row.chunks_exact_mut(4).zip(mask_row.iter()) {
+            for (dst_px, &coverage) in dst_row
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(mask_row.iter())
+            {
                 match coverage {
                     0 => {}
                     255 => {

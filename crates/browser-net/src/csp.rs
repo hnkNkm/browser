@@ -295,14 +295,13 @@ fn parse_source(token: &str) -> CspSource {
             return CspSource::Hash(inner.to_string());
         }
     }
-    if let Some(scheme) = lower.strip_suffix(':') {
-        if !scheme.is_empty()
-            && scheme
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
-        {
-            return CspSource::Scheme(scheme.to_string());
-        }
+    if let Some(scheme) = lower.strip_suffix(':')
+        && !scheme.is_empty()
+        && scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    {
+        return CspSource::Scheme(scheme.to_string());
     }
     parse_host_source(token).unwrap_or_else(|| CspSource::Other(token.to_string()))
 }
