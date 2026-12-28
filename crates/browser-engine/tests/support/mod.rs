@@ -1,8 +1,8 @@
 //! Local blocking HTTP test server and shared helpers for engine tests.
 #![allow(dead_code)]
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -112,6 +112,9 @@ impl TestServer {
             while !stop_flag.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        // BSD/macOS accepted sockets inherit the listener's
+                        // non-blocking flag; force blocking I/O before timeouts.
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                         handle_connection(stream, &handler, &reqs);
@@ -178,6 +181,7 @@ fn handle_connection(
                     return;
                 }
             }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(_) => return,
         }
     };
@@ -207,6 +211,7 @@ fn handle_connection(
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(count) => buffer.extend_from_slice(&chunk[..count]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
@@ -249,6 +254,7 @@ fn handle_connection(
     let _ = stream.write_all(b"\r\n");
     let _ = stream.write_all(&response.body);
     let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
 }
 
 fn find_header_end(buffer: &[u8]) -> Option<usize> {

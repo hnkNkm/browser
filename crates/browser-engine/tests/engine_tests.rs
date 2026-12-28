@@ -2,6 +2,7 @@
 
 mod support;
 
+use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -83,6 +84,27 @@ fn find_results(events: &[EngineToUi]) -> Option<(usize, usize)> {
         EngineToUi::FindResults { current, total, .. } => Some((*current, *total)),
         _ => None,
     })
+}
+
+#[test]
+fn test_server_handles_delayed_request_after_accept() {
+    let server = TestServer::start(|_| TestResponse::html("ok"));
+    let url = server.url("/delayed");
+    let addr = format!("{}:{}", url.host_str().unwrap(), url.port().unwrap());
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    // Let the accept loop accept the socket before request bytes arrive:
+    // macOS/BSD accepted sockets inherit O_NONBLOCK from the listener.
+    std::thread::sleep(Duration::from_millis(200));
+    stream
+        .write_all(b"GET /delayed HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    assert!(response.ends_with("ok"), "{response}");
 }
 
 #[test]
