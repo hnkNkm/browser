@@ -99,6 +99,7 @@ Guidance for AI coding assistants working on this repository. The browser is a f
 | `docs/` | Japanese normative specs `01`–`09` and `adr/` decision records (incl. ADR-0005 web fonts, ADR-0006 Web platform subset, ADR-0007 frames) |
 | `scripts/bench.sh` | Local benchmark and binary-size script |
 | `.github/workflows/ci.yml` | CI formatting, clippy, tests, release builds |
+| `.github/workflows/release.yml` | Tagged/manual cross-platform release builds and GitHub Release publishing |
 
 Embedded assets loaded via `include_str!`: `crates/browser-blocker/assets/builtin_rules.txt`, `crates/browser-css/assets/ua.css`, and `crates/browser-js/src/bootstrap.js`. Engine test fixtures live under `crates/browser-engine/tests/fixtures/`.
 
@@ -123,6 +124,7 @@ cargo run -p browser-app -- --zoom <f>
 # Format, lint, test
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy --workspace --all-targets --no-default-features -- -D warnings
 cargo test --workspace --all-features
 cargo test -p browser-layout
 cargo test -p browser-engine --test engine_tests <name>
@@ -144,7 +146,7 @@ scripts/bench.sh                # BENCH_FIXTURE=<path> selects fixture
 
 ## Code Conventions & Common Patterns
 
-- **Edition/toolchain:** Rust edition 2024, `rust-version = "1.85"`, resolver 2.
+- **Edition/toolchain:** Rust edition 2024, `rust-version = "1.92"` (actual dependency MSRV, e.g. `rfd 0.18`), resolver 2.
 - **Errors:** `thiserror` per-crate error enums with `From` conversions; `anyhow` only in `browser-app`.
 - **Panics:** no `.unwrap()`, `.expect()`, or `panic!` in production code. Workspace clippy warns, and CI `-D warnings` makes them fatal. Tests opt in with `#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]`.
 - **Unsafe:** `#![forbid(unsafe_code)]` on library crates except `browser-js` (one scoped transmute in `quickjs.rs` under `js-engine`); `browser-app` uses `#![deny(unsafe_code)]` with the mimalloc constructor exception.
@@ -161,7 +163,7 @@ scripts/bench.sh                # BENCH_FIXTURE=<path> selects fixture
 
 ## Important Files
 
-- Workspace/build: `Cargo.toml`, `Cargo.lock`, `flake.nix`, `.github/workflows/ci.yml`, `scripts/bench.sh`.
+- Workspace/build: `Cargo.toml`, `Cargo.lock`, `flake.nix`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `LICENSE-MIT`, `LICENSE-APACHE`, `scripts/bench.sh`.
 - Shared/app: `crates/browser-common/src/{ipc,error,session,ids,security,geometry,memory,url}.rs`; `crates/browser-app/src/{main,app,tabs,session,compose,cli}.rs`.
 - Engine/UI: `crates/browser-engine/src/{lib,page,worker,load,interact,js_host,config,frames,headless,snapshot,forms}.rs`; `crates/browser-ui/src/{ui,state,render}.rs`; engine tests `crates/browser-engine/tests/{rendering_tests,sticky_tests,webfont_tests,scroll_perf_tests,frames_tests}.rs`.
 - DOM/HTML/CSS/layout/gfx: `crates/browser-dom/src/{tree,serialize}.rs`; `crates/browser-html/src/{lib,treebuilder,xml}.rs`; `crates/browser-css/src/{parser,style,selector,properties}.rs`; `crates/browser-layout/src/{lib,boxtree,paint,flex,grid,frameset,inspect,util}.rs`; `crates/browser-gfx/src/{display_list,raster,text,image,webfont}.rs`; `crates/browser-gfx/tests/viewport.rs`.
@@ -188,6 +190,6 @@ scripts/bench.sh                # BENCH_FIXTURE=<path> selects fixture
 - Network tests use local loopback servers (`browser-net/src/tests.rs`, engine support `TestServer`). Use a manual Tokio runtime + `block_on`; do not use `#[tokio::test]`. Use local `TempDir` helpers under `std::env::temp_dir()` instead of `tempfile`.
 - `browser-net` tests use real sleeps and are slower/timing-sensitive; worker tests wait up to 10–20s.
 - `crates/browser-engine/tests/js_tests.rs` is gated with `#![cfg(feature = "js-engine")]`; run with `--features js-engine` or `--all-features`. `crates/browser-engine/tests/frames_tests.rs` has 43 tests covering Phase 1–3 frames (child JS tests require `js-engine`); `crates/browser-gfx/tests/viewport.rs` covers `DrawFrame`/`PushViewport`; `browser-layout/src/frameset.rs` and `browser-engine/src/frames.rs` have inline unit tests. Web font tests use `fixtures/Inter-Regular.woff` and `crates/browser-gfx/tests/fixtures/Abel.google.woff2` (OFL 1.1). Run `cargo test -p browser-net` for CORS/cookie persistence tests.
-- CI (`.github/workflows/ci.yml`, Ubuntu + macOS on pushes to `main` and PRs): `cargo fmt --all -- --check`; clippy with `-D warnings`; `cargo test --workspace --all-features`; release builds with default and `--no-default-features`; Linux reports `ls -l target/release/browser` size only. Current verified counts: `cargo test --workspace --all-features` 838 passed; `cargo test --workspace --no-default-features` 740 passed; release binary 15,947,072 bytes (~15.9 MB, SHA-256 `f5892940…`). Phase 3 QA harness (`/tmp/frames_phase3_qa`) reports 132 PASS / 0 FAIL; live abehiroshi QA renders left/right frames 230.22/1048.78 px (17.99%/81.94%) with `target="right"` navigation and no top-level history change; Google/FreeBSD/GitHub rust/YouTube default renders match the Phase 2 baseline.
-- No Windows CI, GUI/Xvfb test job, or benchmark job. All tests must run headless without external network access.
+- CI (`.github/workflows/ci.yml`, `ubuntu-24.04` + `macos-15` on pushes to `main`, PRs, and `workflow_dispatch`): `cargo fmt --all -- --check`; clippy with `-D warnings` (all-features, Linux also no-default-features); `cargo test --workspace --all-features` and `--no-default-features`; release builds with default and `--no-default-features` (`--locked`); `./target/release/browser --version` smoke; Linux reports `ls -l target/release/browser`. Release workflow `.github/workflows/release.yml` builds `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`, and `macos-15-intel`, packages `browser-<version>-<target>.tar.gz` with `LICENSE-MIT`/`LICENSE-APACHE`, generates `SHA256SUMS`, and publishes via `gh` on `v*` tags or manual `workflow_dispatch`. Current verified counts: `cargo test --workspace --all-features` 838 passed; `cargo test --workspace --no-default-features` 740 passed; release binary 15,947,072 bytes (~15.9 MB, SHA-256 `f5892940…`). Phase 3 QA harness (`/tmp/frames_phase3_qa`) reports 132 PASS / 0 FAIL; live abehiroshi QA renders left/right frames 230.22/1048.78 px (17.99%/81.94%) with `target="right"` navigation and no top-level history change; Google/FreeBSD/GitHub rust/YouTube default renders match the Phase 2 baseline.
+- No Windows CI, GUI/Xvfb test job, or benchmark job; Windows is Tier 2/future and not a release target. All tests must run headless without external network access.
 - `scripts/bench.sh` runs blocker bench + headless render timing + binary size + optional GUI RSS hint. `crates/browser-blocker/examples/bench.rs` is the manual release benchmark.

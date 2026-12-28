@@ -33,7 +33,7 @@ Linux・macOS（および将来の Windows）間の OS 差異をすべて `brows
 
 ## 2. 開発環境設計（Nix `flake.nix`）
 
-現在のリポジトリには `flakelight` + `rust-overlay` を用いた `flake.nix`（`x86_64-linux` 向け・`rust-bin.stable.latest.default`）が用意されている。これは開発シェル（devShell）のみを提供し、パッケージ出力は持たない。Linux (Wayland/X11/fontconfig) および macOS の開発環境を整える。
+現在のリポジトリには `flakelight` + `rust-overlay` を用いた `flake.nix`（`x86_64-linux` / `aarch64-linux` / `x86_64-darwin` / `aarch64-darwin` 向け・`rust-bin.stable.latest.default`）が用意されている。これは開発シェル（devShell）のみを提供し、パッケージ出力は持たない。Linux (Wayland/X11/fontconfig) および macOS の開発環境を整える。
 
 ### `flake.nix` 構成方針
 
@@ -77,7 +77,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.92"
 license = "MIT OR Apache-2.0"
 
 [workspace.lints.clippy]
@@ -85,6 +85,13 @@ unwrap_used = "warn"
 expect_used = "warn"
 panic = "warn"
 ```
+
+ビルド・実行環境とライセンスの補足:
+- `rust-version = "1.92"` はロックされた依存クレート（`rfd 0.18` など）の MSRV に合わせた値（edition 2024）。
+- Linux のビルドには C コンパイラ（`build-essential`）と `pkg-config`（推奨）のみ必要。`fontdb` の fontconfig 対応は pure Rust の `fontconfig-parser` を使い、`winit` / `softbuffer` は X11 / Wayland ライブラリを実行時に dlopen するため、X11 / Wayland / fontconfig / freetype の開発パッケージは不要。
+- 生成バイナリが動的リンクするのは `libc` / `libm` / `libgcc_s` 程度。実行時は Wayland（`libwayland-client`、`libxkbcommon`）または X11（`libX11`、`libXcursor`、`libXi`、`libXrandr`）とシステムフォントが必要。
+- 公式 Linux バイナリは Ubuntu 24.04 でビルドするため glibc 2.39 以上が必要。古いディストリビューションではソースからビルドする。
+- ライセンスは `MIT OR Apache-2.0`。全文を `LICENSE-MIT` / `LICENSE-APACHE` に置き、Copyright (c) 2026 hnk。
 
 ### 3.1.1 アプリ識別子の一元管理（`browser_common::app_info`）
 将来的なリネームコストをゼロにするため、以下の識別子は `browser_common::app_info` に集約し他クレートでハードコードしない：
@@ -147,12 +154,17 @@ panic = "unwind"       # タブ境界の catch_unwind によるクラッシュ�
 
 ---
 
-## 5. CI（継続的インテグレーション）構成方針
+## 5. CI / CD（継続的インテグレーション・リリース）構成方針
 
-- **ターゲットランナー**: `ubuntu-latest`（Linux）および `macos-latest`（macOS Apple Silicon）の両方で自動検証する。
-- **検証ジョブ**:
-  1. `cargo fmt --all -- --check`
-  2. `cargo clippy --workspace --all-targets --all-features -- -D warnings`
-  3. `cargo test --workspace --all-features`（単体テスト + 統合テスト + `tests/fixtures/` を使ったヘッドレス検証）
-  4. リリースビルド確認（`browser-app` のデフォルト機能と `--no-default-features`。Linux ではバイナリサイズをログ出力）
-- Windows CI、GUI/Xvfb テストジョブ、ベンチマークジョブは現状なし。テストは外部ネットワークに依存せずヘッドレスで実行できること。
+- **CI（`.github/workflows/ci.yml`）**: `push`（`main`）、`pull_request`、`workflow_dispatch` で起動。トップレベル `permissions: contents: read`、`concurrency` で古い実行をキャンセル、`timeout-minutes` を設定。
+  - `fmt`: `ubuntu-24.04` で `cargo fmt --all -- --check`
+  - `check` matrix: `ubuntu-24.04` / `macos-15` で clippy（all-features、Linux は no-default-features も）、`cargo test --workspace --all-features` / `--no-default-features`、リリースビルド（`--locked`、Linux は `--no-default-features` も）、`./target/release/browser --version` スモーク、Linux でサイズ表示
+  - アクションは `actions/checkout@v7`、`dtolnay/rust-toolchain@stable`、`Swatinem/rust-cache@v2` を使用（2026-12 時点のメジャータグ）。
+- **リリース（`.github/workflows/release.yml`）**: `v*` タグ push と `workflow_dispatch`（任意の既存 `tag`、`publish` boolean、既定 false）。ネイティブランナー 4 ターゲット:
+  - `ubuntu-24.04` → `x86_64-unknown-linux-gnu`
+  - `ubuntu-24.04-arm` → `aarch64-unknown-linux-gnu`
+  - `macos-15` → `aarch64-apple-darwin`
+  - `macos-15-intel` → `x86_64-apple-darwin`
+  - 各ビルドで `browser-<version>-<target>.tar.gz`（`browser` + `LICENSE-MIT` + `LICENSE-APACHE`）を作成し、`browser --version` が `Browser <version>` と一致することを確認。リリースジョブ（`permissions: contents: write`、`gh` CLI）が `SHA256SUMS` を生成・検証して GitHub Release を作成/更新。`workflow_dispatch` で `tag` 未指定の場合はアーティファクトのみ生成。
+  - アクションは `actions/checkout@v7`、`actions/upload-artifact@v7`、`actions/download-artifact@v8` を使用（2026-12 時点のメジャータグ）。
+- **未対応 / 延期**: Windows は Tier 2（将来対応）としてリリース対象外。GUI/Xvfb テストジョブ、ベンチマークジョブは現状なし。テストは外部ネットワーク非依存・ヘッドレスで実行可能であること。

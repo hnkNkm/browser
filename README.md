@@ -1,5 +1,7 @@
 # Browser
 
+[![CI](https://github.com/hnkNkm/browser/actions/workflows/ci.yml/badge.svg)](https://github.com/hnkNkm/browser/actions/workflows/ci.yml)
+
 Rust でフルスクラッチ実装する軽量・省メモリなデスクトップ Web ブラウザです。単一バイナリ `browser` として、HTML / CSS / レイアウト / ペイントのエンジンをワークスペース内の独立クレートで構築し、`winit` + `softbuffer` + `tiny-skia` による CPU 描画で動作します。Linux と macOS を Tier 1（Wayland 優先・X11 フォールバック）、Windows は将来対応（Tier 2）としています。
 
 設計仕様は日本語の [docs/](docs/README.md) にあり、実装上の規範ドキュメントとして扱います。本 README は利用者・コントリビュータ向けの入口であり、AI アシスタント向けの詳細な規約は [AGENTS.md](AGENTS.md) を参照してください。
@@ -59,9 +61,10 @@ Rust でフルスクラッチ実装する軽量・省メモリなデスクトッ
 
 ### 前提環境
 
-- **Rust**: 1.85 以上（edition 2024）
+- **Rust**: 1.92 以上（edition 2024。依存クレートの MSRV に合わせています）
 - **C コンパイラ**: `rusqlite`（bundled）、`mimalloc`、任意の `rquickjs` のビルドに必要
-- **Linux**: Wayland または X11、`pkg-config`、`libxkbcommon`、X11 系ライブラリ、`fontconfig`、`freetype`
+- **Linux（ビルド）**: `build-essential`（C コンパイラ）と `pkg-config`（推奨）。フォント設定は pure Rust で解析し、ディスプレイライブラリは実行時に動的ロードするため、X11 / Wayland / fontconfig / freetype の開発パッケージは不要です
+- **Linux（実行）**: Wayland（`libwayland-client`、`libxkbcommon`）または X11（`libX11`、`libXcursor`、`libXi`、`libXrandr`）とシステムフォント。公式バイナリは Ubuntu 24.04 でビルドするため glibc 2.39 以上が必要です（古いディストリビューションではソースからビルドしてください）
 - **macOS**: AppKit / CoreText などのシステムフレームワーク（`winit` のイベントループはメインスレッドで実行）
 - **Nix（推奨）**: `flake.nix` は開発シェル（devShell）のみを提供します。パッケージ出力はありません。`direnv allow` または `nix develop` で Rust・`cargo-nextest`・ネイティブライブラリを揃えられます。
 
@@ -104,6 +107,36 @@ cargo run -p browser-app --no-default-features -- https://example.com
 
 `browser-app` のデフォルト機能 `js-engine` を外すと QuickJS ランタイムをバイナリから完全に除外できます（スクリプトはパースされますが実行されません）。なお `--no-default-features` で無効になるのは JS のみで、`browser-gfx` の SVG サポート（resvg の `text` / `system-fonts` を含む）と WOFF2 デコードは依存クレートのデフォルト機能を通じて有効のままです。
 
+## リリース / ダウンロード
+
+ビルド済みバイナリは [GitHub Releases](https://github.com/hnkNkm/browser/releases) で配布しています。
+
+| ターゲット | ビルド環境 / 備考 |
+| --- | --- |
+| Linux x86_64 (`x86_64-unknown-linux-gnu`) | Ubuntu 24.04 ビルド（glibc 2.39 以上） |
+| Linux aarch64 (`aarch64-unknown-linux-gnu`) | Ubuntu 24.04 arm64 ビルド |
+| macOS Apple Silicon (`aarch64-apple-darwin`) | macOS 15 arm64 ランナーでビルド |
+| macOS Intel (`x86_64-apple-darwin`) | macOS 15 Intel ランナーでビルド |
+| Windows | 未対応（Tier 2・将来対応） |
+
+アーカイブ名は `browser-<version>-<target>.tar.gz` で、中に `browser` 実行ファイルと `LICENSE-MIT` / `LICENSE-APACHE` を含みます。
+
+```bash
+VERSION=0.1.0
+TARGET=x86_64-unknown-linux-gnu
+curl -LO "https://github.com/hnkNkm/browser/releases/download/v${VERSION}/browser-${VERSION}-${TARGET}.tar.gz"
+curl -LO "https://github.com/hnkNkm/browser/releases/download/v${VERSION}/SHA256SUMS"
+sha256sum -c SHA256SUMS
+tar -xzf "browser-${VERSION}-${TARGET}.tar.gz"
+./browser --version   # Browser 0.1.0
+./browser https://example.com
+```
+
+- macOS ではチェックサム検証に `shasum -a 256 -c SHA256SUMS` を使用します。
+- macOS のバイナリは署名・公証を行っていません。Gatekeeper により起動がブロックされる場合は `xattr -d com.apple.quarantine ./browser` を実行してください。
+- Linux 公式バイナリは glibc 2.39 以上が必要です。Ubuntu 22.04 など古いディストリビューションではソースからビルドしてください。
+- リリースは `v*` タグの push（例: `git tag v0.1.0 && git push origin v0.1.0`）または GitHub Actions の `Release` workflow の手動実行（`workflow_dispatch` の既存 `tag` と `publish`）で作成されます。タグのバージョンは `Cargo.toml` の version と一致させてください（ビルド時に `browser --version` で検証します）。`tag` を指定しない手動実行はアーティファクトのみを生成します。
+
 ## アーキテクチャ
 
 詳細な設計は [docs/02-architecture.md](docs/02-architecture.md) を参照してください。
@@ -140,6 +173,7 @@ flowchart LR
 | `docs/` | 日本語の規範仕様 `01`–`09` と `adr/` |
 | `scripts/bench.sh` | ブロッカー・ヘッドレス描画・バイナリサイズの簡易ベンチマーク |
 | `.github/workflows/ci.yml` | Linux / macOS でのフォーマット、clippy、テスト、リリースビルド |
+| `.github/workflows/release.yml` | `v*` タグ / 手動実行でのクロスプラットフォームリリースビルドと GitHub Release 公開 |
 
 ## 開発
 
@@ -148,9 +182,11 @@ CI（`.github/workflows/ci.yml`）と同じ検証コマンドです。
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy --workspace --all-targets --no-default-features -- -D warnings
 cargo test --workspace --all-features
-cargo build --release -p browser-app
-cargo build --release -p browser-app --no-default-features
+cargo test --workspace --no-default-features
+cargo build --release --locked -p browser-app
+cargo build --release --locked -p browser-app --no-default-features
 scripts/bench.sh
 ```
 
@@ -161,7 +197,6 @@ cargo test -p browser-layout
 cargo test -p browser-engine --test engine_tests
 cargo test -p browser-engine --test frames_tests
 cargo test -p browser-engine --features js-engine --test js_tests
-cargo test --workspace --no-default-features
 cargo doc --workspace --no-deps --open
 ```
 
@@ -187,4 +222,4 @@ cargo doc --workspace --no-deps --open
 
 ## ライセンス
 
-本プロジェクトは `MIT OR Apache-2.0` のデュアルライセンスです（`Cargo.toml` の `workspace.package.license` に準拠）。
+本プロジェクトは `MIT OR Apache-2.0` のデュアルライセンスです（`Cargo.toml` の `workspace.package.license` に準拠）。ライセンス全文は [LICENSE-MIT](LICENSE-MIT) と [LICENSE-APACHE](LICENSE-APACHE) を参照してください。Copyright (c) 2026 hnk。
