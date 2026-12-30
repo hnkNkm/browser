@@ -25,6 +25,16 @@
 //! `max(0, content_size - viewport())` and multiplies by `zoom` when passing it
 //! to the rasterizer (the display list transform already includes zoom).
 //!
+//! `overflow: auto/scroll` containers additionally support inner scrolling:
+//! [`LayoutTree::max_inner_scroll`] reports each container's scrollable
+//! overflow extent relative to its padding box, [`LayoutTree::set_inner_scroll_offsets`]
+//! installs the current per-container offsets, painting translates descendants
+//! by the offsets inside the container's padding-box clip, and hit testing /
+//! text position queries apply the same offsets. The engine owns the
+//! persistent offsets and rebuilds the display list when they change. No
+//! scrollbars are painted, and `overflow: hidden/clip` boxes remain
+//! non-scrollable.
+//!
 //! # Formatting contexts
 //!
 //! The crate implements block formatting contexts (width resolution, margin
@@ -33,9 +43,7 @@
 //! vertical-align, inline-blocks, replaced elements), positioned layout
 //! (`relative`, `absolute`, `fixed`, basic `sticky`), flexbox level 1, table
 //! layout (`colspan`/`rowspan`, border-collapse approximation) and basic CSS
-//! grid. Only the page scroll offset is modelled; `overflow: auto/scroll`
-//! containers clip their content and contribute to scrollable overflow, but
-//! inner scrolling is not implemented.
+//! grid.
 
 mod block;
 mod boxtree;
@@ -56,6 +64,7 @@ use browser_common::{ImageId, MemoryUsage, NodeId, Point, Rect, Size};
 use browser_css::{MediaContext, StyleTree};
 use browser_dom::DomTree;
 use browser_gfx::{DisplayList, StickyInsets, TextEngine, TextStyle};
+use rustc_hash::FxHashMap;
 
 use crate::boxtree::BoxId;
 use crate::state::LayoutState;
@@ -251,6 +260,14 @@ pub struct LayoutTree {
     pub(crate) capped: bool,
     /// Whether the tree contains sticky or fixed boxes painted as overlays.
     pub(crate) has_overlay: bool,
+    /// Current inner scroll offsets keyed by scroll container DOM node.
+    pub(crate) scroll_offsets: FxHashMap<NodeId, Point>,
+    /// Maximum inner scroll offset per `overflow: auto/scroll` container.
+    pub(crate) scroll_extents: FxHashMap<NodeId, Point>,
+    /// Accumulated ancestor inner-scroll translation per layout box.
+    pub(crate) box_scroll_shifts: Vec<Point>,
+    /// Accumulated ancestor inner-scroll translation per text fragment.
+    pub(crate) fragment_scroll_shifts: Vec<Point>,
 }
 
 impl LayoutTree {
@@ -332,6 +349,200 @@ impl LayoutTree {
     /// The engine computes `max_scroll = max(0, content_size - viewport())`.
     pub fn content_size(&self) -> Size {
         self.content_size
+    }
+
+    /// Maximum inner scroll offset for a scroll container (`overflow: auto` /
+    /// `overflow: scroll`) in unzoomed CSS pixels, or `None` when `node` is
+    /// not a laid-out scroll container.
+    pub fn max_inner_scroll(&self, node: NodeId) -> Option<Point> {
+        self.scroll_extents.get(&node).copied()
+    }
+
+    /// Current inner scroll offset for `node` in unzoomed CSS pixels.
+    pub fn inner_scroll(&self, node: NodeId) -> Point {
+        self.scroll_offsets
+            .get(&node)
+            .copied()
+            .map(sanitize_scroll_point)
+            .unwrap_or(Point::ZERO)
+    }
+
+    /// Total inner scroll translation applied to `node` by its scroll
+    /// container ancestors (excluding `node`'s own scroll offset).
+    ///
+    /// Subtracting this from [`LayoutTree::node_rect`] yields the node's
+    /// visual position in root content coordinates before page scroll.
+    pub fn node_scroll_shift(&self, node: NodeId) -> Point {
+        let Some(box_id) = self.primary_box_for_node(node) else {
+            return Point::ZERO;
+        };
+        self.box_scroll_shifts
+            .get(box_id as usize)
+            .copied()
+            .map(sanitize_scroll_point)
+            .unwrap_or(Point::ZERO)
+    }
+
+    /// Set the inner scroll offset for `node`, clamping to its scrollable
+    /// overflow extent. Non-scrollable nodes are ignored.
+    pub fn set_inner_scroll_offset(&mut self, node: NodeId, offset: Point) {
+        let offset = sanitize_scroll_point(offset);
+        let Some(max) = self.scroll_extents.get(&node).copied() else {
+            return;
+        };
+        let clamped = Point::new(offset.x.clamp(0.0, max.x), offset.y.clamp(0.0, max.y));
+        if clamped == Point::ZERO {
+            self.scroll_offsets.remove(&node);
+        } else {
+            self.scroll_offsets.insert(node, clamped);
+        }
+        self.recompute_scroll_shifts();
+    }
+
+    /// Replace all inner scroll offsets, keeping only laid-out scroll
+    /// containers and clamping each to its scrollable overflow extent.
+    pub fn set_inner_scroll_offsets(&mut self, offsets: &FxHashMap<NodeId, Point>) {
+        let mut next: FxHashMap<NodeId, Point> = FxHashMap::default();
+        for (&node, &offset) in offsets {
+            let Some(max) = self.scroll_extents.get(&node).copied() else {
+                continue;
+            };
+            let offset = sanitize_scroll_point(offset);
+            let clamped = Point::new(offset.x.clamp(0.0, max.x), offset.y.clamp(0.0, max.y));
+            if clamped != Point::ZERO {
+                next.insert(node, clamped);
+            }
+        }
+        self.scroll_offsets = next;
+        self.recompute_scroll_shifts();
+    }
+
+    /// Compute clamped inner scroll offsets for the scroll containers
+    /// enclosing `node` that would bring `rect` (in layout/content
+    /// coordinates) into view. Returns the changed `(node, offset)` pairs and
+    /// the resulting visual rect after applying all container offsets.
+    ///
+    /// Containers that already show `rect` keep their current offset. The
+    /// result is deterministic and does not mutate the tree; callers apply
+    /// the returned offsets with [`LayoutTree::set_inner_scroll_offset`].
+    pub fn scroll_offsets_to_reveal(
+        &self,
+        node: NodeId,
+        rect: Rect,
+    ) -> (Vec<(NodeId, Point)>, Rect) {
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
+            || !rect.height.is_finite()
+        {
+            return (Vec::new(), rect);
+        }
+        let chain = self.scroll_chain_with_nodes(node);
+        let mut effective = rect;
+        let mut updates = Vec::new();
+        for (container, pad, offset) in chain.iter().rev() {
+            if *container == node {
+                continue;
+            }
+            let Some(max) = self.scroll_extents.get(container).copied() else {
+                continue;
+            };
+            let mut next_x = offset.x;
+            let mut next_y = offset.y;
+            if effective.x < pad.x + offset.x {
+                next_x = effective.x - pad.x;
+            } else if effective.right() > pad.right() + offset.x {
+                next_x = effective.right() - pad.right();
+            }
+            if effective.y < pad.y + offset.y {
+                next_y = effective.y - pad.y;
+            } else if effective.bottom() > pad.bottom() + offset.y {
+                next_y = effective.bottom() - pad.bottom();
+            }
+            let next = Point::new(next_x.clamp(0.0, max.x), next_y.clamp(0.0, max.y));
+            effective = Rect::new(
+                effective.x - next.x,
+                effective.y - next.y,
+                effective.width,
+                effective.height,
+            );
+            if next != *offset {
+                updates.push((*container, next));
+            }
+        }
+        updates.reverse();
+        (updates, effective)
+    }
+
+    /// Nearest-first chain of scroll container ancestors of `node`, including
+    /// `node` itself when it is a scroll container.
+    pub fn scrollable_ancestors(&self, node: NodeId) -> Vec<NodeId> {
+        let Some(start) = self.primary_box_for_node(node) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut current = Some(start);
+        let mut guard = 0usize;
+        while let Some(id) = current {
+            guard += 1;
+            if guard > 2048 {
+                break;
+            }
+            let Some(b) = self.boxes.get(id as usize) else {
+                break;
+            };
+            if b.laid_out
+                && b.is_scroll_container()
+                && self.scroll_extents.contains_key(&b.node)
+                && out.last().copied() != Some(b.node)
+            {
+                out.push(b.node);
+            }
+            current = b.parent;
+        }
+        out
+    }
+
+    /// Visual (inner-scroll-adjusted) rectangle of a laid-out text fragment in
+    /// root content coordinates before page scroll.
+    pub fn text_fragment_rect(&self, index: usize) -> Option<Rect> {
+        let fragment = self.fragments.get(index)?;
+        let shift = self
+            .fragment_scroll_shifts
+            .get(index)
+            .copied()
+            .unwrap_or(Point::ZERO);
+        Some(Rect::new(
+            fragment.rect.x - shift.x,
+            fragment.rect.y - shift.y,
+            fragment.rect.width,
+            fragment.rect.height,
+        ))
+    }
+
+    /// Whether any visible text fragment contains `content_point` after
+    /// accounting for inner scroll offsets.
+    pub fn text_fragment_at_content(&self, content_point: Point) -> bool {
+        if !content_point.x.is_finite() || !content_point.y.is_finite() {
+            return false;
+        }
+        self.fragments.iter().enumerate().any(|(index, fragment)| {
+            if !fragment.visible || fragment.text.is_empty() {
+                return false;
+            }
+            let shift = self
+                .fragment_scroll_shifts
+                .get(index)
+                .copied()
+                .unwrap_or(Point::ZERO);
+            let rect = Rect::new(
+                fragment.rect.x - shift.x,
+                fragment.rect.y - shift.y,
+                fragment.rect.width,
+                fragment.rect.height,
+            );
+            rect.contains(content_point)
+        })
     }
 
     /// Whether any laid-out box is sticky or fixed and must be painted as a
@@ -680,7 +891,11 @@ impl LayoutTree {
     pub fn estimated_bytes(&self) -> usize {
         let mut bytes = std::mem::size_of::<Self>()
             + self.boxes.capacity() * std::mem::size_of::<boxtree::LayoutBox>()
-            + self.fragments.capacity() * std::mem::size_of::<TextFragment>();
+            + self.fragments.capacity() * std::mem::size_of::<TextFragment>()
+            + self.scroll_offsets.capacity() * std::mem::size_of::<(NodeId, Point)>()
+            + self.scroll_extents.capacity() * std::mem::size_of::<(NodeId, Point)>()
+            + self.box_scroll_shifts.capacity() * std::mem::size_of::<Point>()
+            + self.fragment_scroll_shifts.capacity() * std::mem::size_of::<Point>();
         for b in &self.boxes {
             bytes = bytes.saturating_add(b.children.capacity() * std::mem::size_of::<BoxId>());
             bytes = bytes.saturating_add(b.frag_indices.capacity() * std::mem::size_of::<usize>());
@@ -715,12 +930,158 @@ impl LayoutTree {
     pub(crate) fn root_box(&self) -> BoxId {
         self.root
     }
+
+    pub(crate) fn primary_box_for_node(&self, node: NodeId) -> Option<BoxId> {
+        let mut fallback = None;
+        for (index, b) in self.boxes.iter().enumerate() {
+            if b.node != node || !b.laid_out {
+                continue;
+            }
+            if b.kind == boxtree::BoxKind::Element {
+                return Some(index as BoxId);
+            }
+            if fallback.is_none() {
+                fallback = Some(index as BoxId);
+            }
+        }
+        fallback
+    }
+
+    pub(crate) fn inner_scroll_for_box(&self, b: &boxtree::LayoutBox) -> Point {
+        if !b.is_scroll_container() {
+            return Point::ZERO;
+        }
+        sanitize_scroll_point(
+            self.scroll_offsets
+                .get(&b.node)
+                .copied()
+                .unwrap_or(Point::ZERO),
+        )
+    }
+
+    /// Nearest `overflow: auto/scroll` ancestor scrollport (padding rect and
+    /// inner scroll offset) for a box, used for container-relative sticky
+    /// positioning.
+    pub(crate) fn nearest_scrollport(&self, box_id: BoxId) -> Option<(Rect, Point)> {
+        let mut current = self.boxes.get(box_id as usize).and_then(|b| b.parent);
+        let mut guard = 0usize;
+        while let Some(id) = current {
+            guard += 1;
+            if guard > 2048 {
+                break;
+            }
+            let b = self.boxes.get(id as usize)?;
+            if b.laid_out && b.is_scroll_container() {
+                return Some((b.padding_rect(), self.inner_scroll_for_box(b)));
+            }
+            current = b.parent;
+        }
+        None
+    }
+
+    /// Outer-to-inner scroll container chain (padding rect, offset) for a DOM
+    /// node, used to place/clip find-in-page highlight rects.
+    pub(crate) fn scroll_chain_for_node(&self, node: NodeId) -> Vec<(Rect, Point)> {
+        self.scroll_chain_with_nodes(node)
+            .into_iter()
+            .map(|(_, rect, offset)| (rect, offset))
+            .collect()
+    }
+
+    fn scroll_chain_with_nodes(&self, node: NodeId) -> Vec<(NodeId, Rect, Point)> {
+        let Some(start) = self.primary_box_for_node(node) else {
+            return Vec::new();
+        };
+        let mut chain = Vec::new();
+        let mut current = Some(start);
+        let mut guard = 0usize;
+        while let Some(id) = current {
+            guard += 1;
+            if guard > 2048 {
+                break;
+            }
+            let Some(b) = self.boxes.get(id as usize) else {
+                break;
+            };
+            if b.laid_out && b.is_scroll_container() {
+                chain.push((b.node, b.padding_rect(), self.inner_scroll_for_box(b)));
+            }
+            current = b.parent;
+        }
+        chain.reverse();
+        chain
+    }
+
+    pub(crate) fn recompute_scroll_shifts(&mut self) {
+        let box_count = self.boxes.len();
+        let mut box_shifts = vec![Point::ZERO; box_count];
+        let mut stack = vec![(self.root, Point::ZERO)];
+        let mut guard = 0usize;
+        while let Some((id, shift)) = stack.pop() {
+            guard += 1;
+            if guard > box_count.saturating_mul(2).saturating_add(16) {
+                break;
+            }
+            let Some(b) = self.boxes.get(id as usize) else {
+                continue;
+            };
+            if let Some(slot) = box_shifts.get_mut(id as usize) {
+                *slot = shift;
+            }
+            let own = self.inner_scroll_for_box(b);
+            let child_shift = Point::new(
+                if shift.x.is_finite() {
+                    shift.x + own.x
+                } else {
+                    0.0
+                },
+                if shift.y.is_finite() {
+                    shift.y + own.y
+                } else {
+                    0.0
+                },
+            );
+            for &child in &b.children {
+                stack.push((child, child_shift));
+            }
+        }
+        self.box_scroll_shifts = box_shifts;
+        let mut fragment_shifts = vec![Point::ZERO; self.fragments.len()];
+        for (index, b) in self.boxes.iter().enumerate() {
+            let shift = self
+                .box_scroll_shifts
+                .get(index)
+                .copied()
+                .unwrap_or(Point::ZERO);
+            for &fi in &b.frag_indices {
+                if let Some(slot) = fragment_shifts.get_mut(fi) {
+                    *slot = shift;
+                }
+            }
+        }
+        self.fragment_scroll_shifts = fragment_shifts;
+    }
 }
 
 impl MemoryUsage for LayoutTree {
     fn estimated_bytes(&self) -> usize {
         LayoutTree::estimated_bytes(self)
     }
+}
+
+fn sanitize_scroll_point(point: Point) -> Point {
+    Point::new(
+        if point.x.is_finite() {
+            point.x.max(0.0)
+        } else {
+            0.0
+        },
+        if point.y.is_finite() {
+            point.y.max(0.0)
+        } else {
+            0.0
+        },
+    )
 }
 
 fn form_bytes(f: &boxtree::FormInfo) -> usize {

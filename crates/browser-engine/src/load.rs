@@ -167,6 +167,7 @@ impl PageEngine {
         }
         self.update_history_scroll();
         self.sync_current_history_frames();
+        self.sync_current_history_inner_scroll();
         let index = target as usize;
         let entry = self.history[index].clone();
         let current_doc = self
@@ -185,6 +186,8 @@ impl PageEngine {
                 entry.scroll_x.clamp(0.0, max.x),
                 entry.scroll_y.clamp(0.0, max.y),
             );
+            self.inner_scroll =
+                crate::page::restore_inner_scroll(&self.dom, &mut self.layout, &entry.inner_scroll);
             let mut events = Vec::new();
             self.clear_selection_without_repaint(&mut events);
             let mut pop = DomEvent::new("popstate");
@@ -298,7 +301,8 @@ impl PageEngine {
                 SessionHistoryEntry::new(url, self.title.clone(), self.scroll.x, self.scroll.y)
                     .with_state(state)
                     .with_document_id(document_id)
-                    .with_frames(self.frames.history_entries());
+                    .with_frames(self.frames.history_entries())
+                    .with_inner_scroll(crate::page::inner_scroll_entries(&self.inner_scroll));
             if self.history.is_empty() {
                 self.history.push(entry);
                 self.history_index = 0;
@@ -314,13 +318,15 @@ impl PageEngine {
                 entry.title = self.title.clone();
                 entry.state = state;
                 entry.frames = self.frames.history_entries();
+                entry.inner_scroll = crate::page::inner_scroll_entries(&self.inner_scroll);
             }
         } else {
             let entry =
                 SessionHistoryEntry::new(url, self.title.clone(), self.scroll.x, self.scroll.y)
                     .with_state(state)
                     .with_document_id(document_id)
-                    .with_frames(self.frames.history_entries());
+                    .with_frames(self.frames.history_entries())
+                    .with_inner_scroll(crate::page::inner_scroll_entries(&self.inner_scroll));
             self.history.push(entry);
             self.history_index = 0;
         }
@@ -381,6 +387,8 @@ impl PageEngine {
         self.pending_js_title = None;
         self.pending_js_scroll.clear();
         self.js_scrolled_during_load = false;
+        self.js_inner_scrolled_during_load = false;
+        self.pending_inner_scroll_events.clear();
         self.import_map = ImportMap::default();
         self.cached_sheets = None;
         self.cached_style_index = None;
@@ -528,6 +536,14 @@ impl PageEngine {
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
+        let history_inner_scroll_to_restore = match &mode {
+            LoadMode::History { index, .. } => self
+                .history
+                .get(*index)
+                .map(|entry| entry.inner_scroll.clone())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
         self.url = final_url.clone();
         self.base_url = final_url.clone();
         self.has_base_element = false;
@@ -552,6 +568,7 @@ impl PageEngine {
         } else {
             self.update_history_scroll();
             self.sync_current_history_frames();
+            self.sync_current_history_inner_scroll();
             Some((self.history_index, self.scroll))
         };
         self.frames.clear();
@@ -563,6 +580,8 @@ impl PageEngine {
         self.pending_file_input_frame = FrameId::ROOT;
         self.user_activated = false;
         self.scroll = Point::ZERO;
+        self.inner_scroll.clear();
+        self.pending_inner_scroll_events.clear();
         self.hover_chain.clear();
         self.hover_url = None;
         self.cursor = browser_common::CursorIcon::Default;
@@ -851,6 +870,13 @@ impl PageEngine {
             self.clamp_scroll();
         }
         if is_history {
+            if !self.js_inner_scrolled_during_load {
+                self.inner_scroll = crate::page::restore_inner_scroll(
+                    &self.dom,
+                    &mut self.layout,
+                    &history_inner_scroll_to_restore,
+                );
+            }
             if !history_frames_to_restore.is_empty() {
                 self.restore_frame_history(&history_frames_to_restore);
             }
@@ -938,6 +964,7 @@ impl PageEngine {
         });
         events.extend(js_events);
         events.extend(pop_events);
+        self.flush_inner_scroll_events(&mut events);
 
         if !script_navs.is_empty() {
             let mut extra = self.process_nav_requests(script_navs);
@@ -1275,7 +1302,8 @@ impl PageEngine {
             self.scroll.y,
         )
         .with_document_id(document_id)
-        .with_frames(self.frames.history_entries());
+        .with_frames(self.frames.history_entries())
+        .with_inner_scroll(crate::page::inner_scroll_entries(&self.inner_scroll));
         if self.history.is_empty() {
             self.history.push(entry);
             self.history_index = 0;
@@ -1385,6 +1413,8 @@ impl PageEngine {
         self.pending_file_input_frame = FrameId::ROOT;
         self.user_activated = false;
         self.scroll = Point::ZERO;
+        self.inner_scroll.clear();
+        self.pending_inner_scroll_events.clear();
         self.hover_chain.clear();
         self.hover_url = None;
         self.cursor = browser_common::CursorIcon::Default;
@@ -1530,6 +1560,7 @@ impl PageEngine {
         let local_origin = crate::frames::FrameOrigin::from_url(&self.url);
         let local_url = self.url.to_string();
         let local_title = self.title.clone();
+        let layout_valid = self.dom.generation() == self.last_built_generation;
         let js = self.js.as_mut()?;
         let storage_map = self.local_storage.entry(key).or_default();
         let mut host = JsHost {
@@ -1550,6 +1581,9 @@ impl PageEngine {
             zoom: self.zoom,
             prefers_dark: self.cfg.prefers_dark,
             scroll: self.scroll,
+            inner_scroll: &self.inner_scroll,
+            pending_inner_scroll: FxHashMap::default(),
+            layout_valid,
             scroll_requests: Vec::new(),
             dynamic_scripts: Vec::new(),
             dynamic_images: Vec::new(),
@@ -1579,6 +1613,7 @@ impl PageEngine {
                 focus_requests: Vec::new(),
                 dirty_root: false,
                 dirty_frames: Vec::new(),
+                inner_scroll_events: Vec::new(),
             }),
         };
         let result = f(js.as_mut(), &mut host);
@@ -1600,15 +1635,24 @@ impl PageEngine {
             let focus_requests = std::mem::take(&mut world.focus_requests);
             let dirty_root = world.dirty_root;
             let dirty_frames = std::mem::take(&mut world.dirty_frames);
+            let inner_scroll_events = std::mem::take(&mut world.inner_scroll_events);
             (
                 messages,
                 remote_navs,
                 focus_requests,
                 dirty_root,
                 dirty_frames,
+                inner_scroll_events,
             )
         });
-        if let Some((messages, remote_navs, focus_requests, dirty_root, dirty_frames)) = world_side
+        if let Some((
+            messages,
+            remote_navs,
+            focus_requests,
+            dirty_root,
+            dirty_frames,
+            inner_scroll_events,
+        )) = world_side
         {
             self.pending_frame_messages.extend(messages);
             self.pending_frame_navs.extend(remote_navs);
@@ -1623,6 +1667,9 @@ impl PageEngine {
             if dirty_root {
                 self.display_list_valid = false;
                 self.invalidate_frame_composition();
+            }
+            for (frame, node) in inner_scroll_events {
+                self.queue_inner_scroll_event(frame, node);
             }
         }
         self.apply_canvas_commits(canvas_commits);
@@ -1988,7 +2035,39 @@ impl PageEngine {
                 });
             }
         }
+        self.flush_inner_scroll_events(events);
         false
+    }
+
+    /// Dispatch queued non-bubbling `scroll` events for inner containers whose
+    /// offsets changed. Bounded to avoid scroll-handler feedback loops.
+    pub(crate) fn flush_inner_scroll_events(&mut self, events: &mut Vec<EngineToUi>) {
+        if self.dispatching_inner_scroll_events {
+            return;
+        }
+        let mut rounds = 0u32;
+        while !self.pending_inner_scroll_events.is_empty() && rounds < 4 {
+            rounds += 1;
+            let pending = std::mem::take(&mut self.pending_inner_scroll_events);
+            self.dispatching_inner_scroll_events = true;
+            for (frame, node) in pending {
+                let mut event = DomEvent::new("scroll");
+                event.bubbles = false;
+                event.cancelable = false;
+                event.target = node;
+                if frame == FrameId::ROOT {
+                    let (_prevented, mut side) = self.dispatch_js_event(node, &event);
+                    events.append(&mut side);
+                } else {
+                    let (_prevented, mut side) = self.dispatch_child_js_event(frame, node, &event);
+                    events.append(&mut side);
+                }
+            }
+            self.dispatching_inner_scroll_events = false;
+        }
+        if rounds >= 4 {
+            self.pending_inner_scroll_events.clear();
+        }
     }
 
     /// Dispatches an internal script/image event and leaves its title/nav

@@ -178,6 +178,22 @@ impl LayoutBox {
         self.kind == BoxKind::Anonymous
     }
 
+    /// Per-axis scrollability for `overflow: auto` / `overflow: scroll`.
+    pub(crate) fn scroll_axes(&self) -> (bool, bool) {
+        let bm = &self.style.box_model;
+        (
+            matches!(bm.overflow_x, Overflow::Auto | Overflow::Scroll),
+            matches!(bm.overflow_y, Overflow::Auto | Overflow::Scroll),
+        )
+    }
+
+    /// True when this box is a user-scrollable `overflow: auto/scroll`
+    /// container on at least one axis.
+    pub(crate) fn is_scroll_container(&self) -> bool {
+        let (x, y) = self.scroll_axes();
+        x || y
+    }
+
     /// Whether this box is a `<button>` form control with layout children
     /// (elements, text or generated pseudo content) instead of an empty
     /// replaced widget.

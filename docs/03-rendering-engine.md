@@ -173,6 +173,7 @@ WHATWG HTML Living Standard の構文解析仕様に準拠した **ストリー�
 - リサイズはフルレイアウト/ラスタライズで、GitHub では約 1 秒かかることがある。古いジオメトリのフレームは拒否され、合流後のリサイズフレームが届くまでページ領域が一時的に空白になることがある（旧 `last_frame` は内部的に保持されても不一致ジオメトリでは提示しない）。
 - `aspect-ratio` は置換要素と片軸が確定したボックスに適用し、`object-fit` は `object-position` なしで画像をフィットする。`box-shadow` は近似ブラー/角丸インセット、`outline` はアウトラインとして描画する。`text-overflow: ellipsis` は 1 行の溢れに省略記号を付ける。
 - 子フレームのレイアウトは `viewport = frame content rect`、`zoom = 1.0`、`MediaContext` も content rect 基準で行う（親の全体ズームは親 display list の transform が子にも掛かるため、子側で再適用しない）。content rect の変化が 0.5px 未満なら子の再レイアウトを省略する。子のスクロール / 再レイアウト / ナビゲーションは `invalidate_frame_composition()` で親 display list・overlay layer・タイルキャッシュを全体リセットする（子矩形の部分無効化は未実装）。
+- `overflow: auto/scroll` コンテナは内部スクロールに対応する。レイアウトは各コンテナのスクロール可能オーバーフロー（padding box 基準、ネストしたクリップと abs/fixed のクリップ脱出を考慮）を計算し、`LayoutTree` は `NodeId -> Point` の現在オフセットを保持する。エンジンはルートの `PageEngine.inner_scroll` と子フレームの `FrameDocument.inner_scroll` でオフセットを永続化し、リサイズ / 再レイアウト時にクランプ、ナビゲーションでリセットする。ペイントは padding box の `PushClip` の内側で `PushTransform(-scroll)` を発行し、絶対 / 固定ボックスがクリップを脱出する場合は補正する。ヒットテスト、テキスト位置 / 選択、検索ハイライトの描画も同じオフセットを反映し、内部スクロールが変化した際は display list とタイルキャッシュを再構築する。ホイール / トラックパッドはポインタ下の最も内側のスクロールコンテナから祖先コンテナ、最後にページ（子フレームでは親フレームへ）へ残差分をチェインする。スクロールバーは描画せず、`overflow: hidden/clip` はスクロール不可。JS の `Element.scrollTop` / `scrollLeft` / `scrollTo()` / `scrollBy()` / `scroll()` は各文書（ルート / 子フレーム）の内部スクロールオフセットへ接続し、クランプ後にレイアウトと display list を更新して内部コンテナの `scroll` イベントを発火する。検索の初期移動と次 / 前移動は一致箇所を含む内部コンテナ（親フレームの内部コンテナを含む）を可視になるよう自動スクロールする。内部スクロールオフセットは `TabSnapshot.inner_scroll` / `SessionHistoryEntry.inner_scroll` / `FrameHistoryEntry.inner_scroll` としてスナップショット・セッション保存・履歴に保存し、復元時に接続ノードとスクロール範囲を検証してクランプする。
 - CSS keyframes / animation timeline は未対応で、アニメーションは静的状態で描画する。
 
 ---
@@ -211,7 +212,7 @@ pub enum DisplayItem {
   PopViewport
   PopClip
   ```
-  未ロード・lazy 待機・失敗フレームは同じ clip の下に有界の placeholder（`FillRect` + `DrawText`）を出力し、展開後の項目数が上限を超えた場合は残りを placeholder に落とす。ラスタライザの `PushViewport` は子ビューポートのローカル座標系を確立して `translate(-scroll)` を適用し、内側の `PushFixed` は子スクロールだけを打ち消し、`PushSticky` は子ビューポートと子スクロールでオフセットを計算する。`PushViewport` / `PushFixed` / `PushSticky` はビューポートスタックで管理し、`RenderPass::StaticOnly` は子の fixed/sticky もスキップする。`DrawFrame` 自体はラスタライザでは no-op。
+  未ロード・lazy 待機・失敗フレームは同じ clip の下に有界の placeholder（`FillRect` + `DrawText`）を出力し、展開後の項目数が上限を超えた場合は残りを placeholder に落とす。ラスタライザの `PushViewport` は子ビューポートのローカル座標系を確立して `translate(-scroll)` を適用し、内側の `PushFixed` は子スクロールだけを打ち消し、`PushSticky` は子ビューポートと子スクロールでオフセットを計算する。`PushViewport` / `PushFixed` / `PushSticky` はビューポートスタックで管理し、`RenderPass::StaticOnly` は子の fixed/sticky もスキップする。`DrawFrame` 自体はラスタライザでは no-op。`overflow: auto/scroll` の内部スクロールは padding box の `PushClip` 内に `PushTransform(-scroll)` を出力し、コンテナ内の sticky はスクロールポート基準のオフセットを事前計算した `PushTransform` として描画する。
 
 ### 5.2 ビューポートカリングとタイルラスタライズ
 - 縦に長いページ全体を 1 枚の巨大ビットマップに描くと数十〜数百 MB のメモリを消費する。

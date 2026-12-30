@@ -13,6 +13,7 @@ use browser_dom::DomTree;
 use browser_gfx::{
     BorderColors, BorderLineStyle, BorderStyles, DisplayItem, DisplayList, GradientKind,
     GradientSpec, GradientStop as DisplayGradientStop, ImageSampling, TextStyle,
+    compute_sticky_offset,
 };
 
 use crate::boxtree::{BoxId, BoxKind, FormWidget, LayoutBox};
@@ -65,12 +66,30 @@ pub(crate) fn build_display_list(
             } else {
                 Color::rgba(255, 235, 0, 120)
             };
+            let chain = tree.scroll_chain_for_node(m.node);
+            for (rect, offset) in &chain {
+                painter.list.push(DisplayItem::PushClip {
+                    rect: *rect,
+                    border_radius: BorderRadii::ZERO,
+                });
+                if offset.x != 0.0 || offset.y != 0.0 {
+                    painter.list.push(DisplayItem::PushTransform {
+                        matrix: Affine2D::translate(-offset.x, -offset.y),
+                    });
+                }
+            }
             for r in &m.rects {
                 painter.list.push(DisplayItem::FillRect {
                     rect: *r,
                     color,
                     border_radius: BorderRadii::ZERO,
                 });
+            }
+            for (_, offset) in chain.iter().rev() {
+                if offset.x != 0.0 || offset.y != 0.0 {
+                    painter.list.push(DisplayItem::PopTransform);
+                }
+                painter.list.push(DisplayItem::PopClip);
             }
         }
     }
@@ -84,6 +103,8 @@ pub(crate) fn build_display_list(
 struct ClipFrame {
     owner: BoxId,
     rect: Rect,
+    /// Inner scroll offset translated into `list` for this clip, if any.
+    scroll: Option<Point>,
 }
 
 struct Painter<'a> {
@@ -111,7 +132,9 @@ impl<'a> Painter<'a> {
         let position = style.position();
         // Positioned boxes whose containing block lies outside an active
         // overflow clip escape that clip; pop the inapplicable suffix of the
-        // clip stack and restore it after painting this subtree.
+        // clip stack and restore it after painting this subtree. Any escaped
+        // inner-scroll translations are compensated so the positioned box
+        // keeps its layout coordinates.
         let mut popped_clips: Vec<ClipFrame> = Vec::new();
         if matches!(position, Position::Absolute | Position::Fixed) {
             while let Some(top) = self.clips.last().copied() {
@@ -119,6 +142,11 @@ impl<'a> Painter<'a> {
                     break;
                 }
                 self.clips.pop();
+                if let Some(offset) = top.scroll {
+                    self.list.push(DisplayItem::PushTransform {
+                        matrix: Affine2D::translate(offset.x, offset.y),
+                    });
+                }
                 self.list.push(DisplayItem::PopClip);
                 popped_clips.push(top);
             }
@@ -126,15 +154,7 @@ impl<'a> Painter<'a> {
         let sticky_marker = position == Position::Sticky && b.sticky.is_some();
         let fixed_marker = position == Position::Fixed;
         if sticky_marker {
-            if let Some(info) = &b.sticky {
-                let containing_rect = self.tree.sticky_containing_rect(info);
-                self.list.push(DisplayItem::PushSticky {
-                    normal_rect: b.rect,
-                    containing_rect,
-                    insets: info.insets,
-                    viewport: self.tree.viewport,
-                });
-            }
+            self.push_sticky_scope(id, b);
         } else if fixed_marker {
             self.list.push(DisplayItem::PushFixed);
         }
@@ -159,15 +179,7 @@ impl<'a> Painter<'a> {
 
         let clips = b.clips;
         if clips {
-            let pad = b.padding_rect();
-            self.list.push(DisplayItem::PushClip {
-                rect: pad,
-                border_radius: BorderRadii::ZERO,
-            });
-            self.clips.push(ClipFrame {
-                owner: id,
-                rect: pad,
-            });
+            self.push_box_clip(id, b);
         }
 
         // Categorize children by paint phase.
@@ -240,8 +252,7 @@ impl<'a> Painter<'a> {
         }
 
         if clips {
-            self.clips.pop();
-            self.list.push(DisplayItem::PopClip);
+            self.pop_box_clip();
         }
         if visible {
             self.paint_outline(b);
@@ -253,16 +264,101 @@ impl<'a> Painter<'a> {
             self.list.push(DisplayItem::PopTransform);
         }
         if sticky_marker {
-            self.list.push(DisplayItem::PopSticky);
+            if self.tree.nearest_scrollport(id).is_some() {
+                self.list.push(DisplayItem::PopTransform);
+            } else {
+                self.list.push(DisplayItem::PopSticky);
+            }
         } else if fixed_marker {
             self.list.push(DisplayItem::PopFixed);
         }
+        for frame in &popped_clips {
+            if frame.scroll.is_some() {
+                self.list.push(DisplayItem::PopTransform);
+            }
+        }
+        // Restore escaped clips outer-to-inner. Current transforms still
+        // include the escaped scroll containers' translations, so adjust each
+        // restored clip rect back into the current local coordinate system.
+        let mut remaining_shift = Point::ZERO;
+        for frame in &popped_clips {
+            if let Some(offset) = frame.scroll {
+                remaining_shift.x += offset.x;
+                remaining_shift.y += offset.y;
+            }
+        }
         for frame in popped_clips.into_iter().rev() {
+            let rect = frame.rect.translate(remaining_shift.x, remaining_shift.y);
             self.list.push(DisplayItem::PushClip {
-                rect: frame.rect,
+                rect,
                 border_radius: BorderRadii::ZERO,
             });
             self.clips.push(frame);
+            if let Some(offset) = frame.scroll {
+                remaining_shift.x -= offset.x;
+                remaining_shift.y -= offset.y;
+            }
+        }
+    }
+
+    fn push_box_clip(&mut self, id: BoxId, b: &LayoutBox) {
+        let pad = b.padding_rect();
+        self.list.push(DisplayItem::PushClip {
+            rect: pad,
+            border_radius: BorderRadii::ZERO,
+        });
+        let scroll = self.tree.inner_scroll_for_box(b);
+        let clip_scroll = if scroll.x != 0.0 || scroll.y != 0.0 {
+            self.list.push(DisplayItem::PushTransform {
+                matrix: Affine2D::translate(-scroll.x, -scroll.y),
+            });
+            Some(scroll)
+        } else {
+            None
+        };
+        self.clips.push(ClipFrame {
+            owner: id,
+            rect: pad,
+            scroll: clip_scroll,
+        });
+    }
+
+    fn pop_box_clip(&mut self) {
+        if self
+            .clips
+            .last()
+            .is_some_and(|frame| frame.scroll.is_some())
+        {
+            self.list.push(DisplayItem::PopTransform);
+        }
+        self.clips.pop();
+        self.list.push(DisplayItem::PopClip);
+    }
+
+    fn push_sticky_scope(&mut self, id: BoxId, b: &LayoutBox) {
+        let Some(info) = &b.sticky else {
+            return;
+        };
+        let containing_rect = self.tree.sticky_containing_rect(info);
+        if let Some((port, offset)) = self.tree.nearest_scrollport(id) {
+            let scroll_origin = Point::new(port.x + offset.x, port.y + offset.y);
+            let delta = compute_sticky_offset(
+                b.rect,
+                containing_rect,
+                info.insets,
+                port.size(),
+                scroll_origin,
+            );
+            self.list.push(DisplayItem::PushTransform {
+                matrix: Affine2D::translate(delta.x, delta.y),
+            });
+        } else {
+            self.list.push(DisplayItem::PushSticky {
+                normal_rect: b.rect,
+                containing_rect,
+                insets: info.insets,
+                viewport: self.tree.viewport,
+            });
         }
     }
 

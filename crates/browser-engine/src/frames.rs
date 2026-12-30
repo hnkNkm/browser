@@ -271,6 +271,8 @@ pub struct FrameDocument {
     pub sandbox: Option<SandboxFlags>,
     pub viewport: Size,
     pub scroll: Point,
+    /// Per-container inner scroll offsets (unzoomed CSS px) for this document.
+    pub inner_scroll: FxHashMap<NodeId, Point>,
     pub url: Url,
     pub base_url: Url,
     pub origin: FrameOrigin,
@@ -622,13 +624,16 @@ impl FrameTree {
         };
         let mut path = parent_path.to_vec();
         path.push(index.unwrap_or(0).min(u16::MAX as usize) as u16);
-        out.push(FrameHistoryEntry::new(
-            doc.name.clone(),
-            path.clone(),
-            truncate_history_url(&doc.url),
-            doc.scroll.x,
-            doc.scroll.y,
-        ));
+        out.push(
+            FrameHistoryEntry::new(
+                doc.name.clone(),
+                path.clone(),
+                truncate_history_url(&doc.url),
+                doc.scroll.x,
+                doc.scroll.y,
+            )
+            .with_inner_scroll(crate::page::inner_scroll_entries(&doc.inner_scroll)),
+        );
         for child in &doc.child_order {
             if out.len() >= FRAME_HISTORY_MAX_ENTRIES {
                 break;
@@ -1062,6 +1067,7 @@ fn placeholder_document(
         sandbox: meta.sandbox,
         viewport: meta.viewport,
         scroll: Point::ZERO,
+        inner_scroll: FxHashMap::default(),
         url,
         base_url,
         origin,
@@ -1275,6 +1281,32 @@ fn layout_frame_document_inner(
     )
 }
 
+/// Clamp retained inner scroll offsets for a child document against its
+/// current layout and push them into the layout tree.
+fn clamp_frame_inner_scroll(doc: &mut FrameDocument) {
+    let mut map = std::mem::take(&mut doc.inner_scroll);
+    map.retain(|node, _| doc.dom.is_connected(*node));
+    for (node, offset) in map.iter_mut() {
+        let x = if offset.x.is_finite() {
+            offset.x.max(0.0)
+        } else {
+            0.0
+        };
+        let y = if offset.y.is_finite() {
+            offset.y.max(0.0)
+        } else {
+            0.0
+        };
+        if let Some(max) = doc.layout.max_inner_scroll(*node) {
+            *offset = Point::new(x.clamp(0.0, max.x), y.clamp(0.0, max.y));
+        } else {
+            *offset = Point::new(x, y);
+        }
+    }
+    doc.inner_scroll = map;
+    doc.layout.set_inner_scroll_offsets(&doc.inner_scroll);
+}
+
 /// Recompute styles and layout for an existing child document (viewport
 /// change or hover style change) using its cached parsed stylesheets when
 /// available.
@@ -1368,6 +1400,7 @@ pub(crate) fn relayout_frame_document(
     }
     doc.layout = layout;
     doc.clamp_scroll();
+    clamp_frame_inner_scroll(doc);
     doc.display_list_valid = false;
     doc.generation = doc.dom.generation();
     doc.pending_hover_generation = None;
@@ -2104,6 +2137,7 @@ fn build_frame_document(
         sandbox: meta.sandbox,
         viewport,
         scroll: Point::ZERO,
+        inner_scroll: FxHashMap::default(),
         url,
         base_url,
         origin,
@@ -3218,6 +3252,12 @@ impl crate::page::PageEngine {
             if let Some(doc) = self.frames.get_mut(frame_id) {
                 doc.scroll = Point::new(entry.scroll_x, entry.scroll_y);
                 doc.clamp_scroll();
+                doc.inner_scroll = crate::page::restore_inner_scroll(
+                    &doc.dom,
+                    &mut doc.layout,
+                    &entry.inner_scroll,
+                );
+                doc.display_list_valid = false;
             }
         }
         self.invalidate_frame_composition();
@@ -3227,6 +3267,22 @@ impl crate::page::PageEngine {
             self.invalidate_child_display_lists();
         }
     }
+}
+
+fn frame_scroll_target(rect: Rect, vp: Size, max: Point, scroll: Point) -> Point {
+    let mut x = scroll.x;
+    let mut y = scroll.y;
+    if rect.x < x {
+        x = rect.x;
+    } else if rect.right() > x + vp.width {
+        x = rect.right() - vp.width;
+    }
+    if rect.y < y {
+        y = rect.y;
+    } else if rect.bottom() > y + vp.height {
+        y = rect.bottom() - vp.height;
+    }
+    Point::new(x.clamp(0.0, max.x), y.clamp(0.0, max.y))
 }
 
 /// Resolved `target` browsing context for a link/form navigation.
@@ -3300,12 +3356,7 @@ fn auto_cursor_for_doc(
         }
     }
     let content = Point::new(local_point.x + doc.scroll.x, local_point.y + doc.scroll.y);
-    if doc
-        .layout
-        .text_fragments()
-        .iter()
-        .any(|fragment| fragment.visible && fragment.rect.contains(content))
-    {
+    if doc.layout.text_fragment_at_content(content) {
         CursorIcon::Text
     } else {
         CursorIcon::Default
@@ -3558,17 +3609,15 @@ impl crate::page::PageEngine {
     ) -> Option<TextPosition> {
         let doc = self.frames.get(frame)?;
         let position = doc.layout.text_position_at(local_point, doc.scroll)?;
-        let fragment = doc.layout.text_fragments().get(position.fragment)?;
+        let rect = doc.layout.text_fragment_rect(position.fragment)?;
         let content = Point::new(local_point.x + doc.scroll.x, local_point.y + doc.scroll.y);
         if !content.x.is_finite() || !content.y.is_finite() {
             return None;
         }
-        let pad_y = (fragment.rect.height * 0.5).max(2.0);
+        let pad_y = (rect.height * 0.5).max(2.0);
         let pad_x = 4.0;
-        let near_x =
-            content.x >= fragment.rect.x - pad_x && content.x <= fragment.rect.right() + pad_x;
-        let near_y =
-            content.y >= fragment.rect.y - pad_y && content.y <= fragment.rect.bottom() + pad_y;
+        let near_x = content.x >= rect.x - pad_x && content.x <= rect.right() + pad_x;
+        let near_y = content.y >= rect.y - pad_y && content.y <= rect.bottom() + pad_y;
         (near_x && near_y).then_some(position)
     }
 
@@ -3956,52 +4005,71 @@ impl crate::page::PageEngine {
                 continue;
             };
             let parent = doc.parent.unwrap_or(FrameId::ROOT);
-            let (rect, vp, scroll, max) = if parent == FrameId::ROOT {
+            if parent == FrameId::ROOT {
                 let Some(rect) = self.layout.frame_content_rect(owner) else {
                     continue;
                 };
+                let (updates, visual) = self.layout.scroll_offsets_to_reveal(owner, rect);
+                let mut inner_changed = false;
+                for (node, offset) in updates {
+                    if offset.x == 0.0 && offset.y == 0.0 {
+                        self.inner_scroll.remove(&node);
+                    } else {
+                        self.inner_scroll.insert(node, offset);
+                    }
+                    self.layout.set_inner_scroll_offset(node, offset);
+                    inner_changed = true;
+                }
                 let vp = self.layout.viewport();
                 let max = self.max_scroll();
-                (rect, vp, self.scroll, max)
+                let scroll = self.scroll;
+                let next = frame_scroll_target(visual, vp, max, scroll);
+                let page_changed = next != scroll;
+                if page_changed {
+                    self.scroll = next;
+                    self.update_history_scroll();
+                }
+                if inner_changed || page_changed {
+                    if inner_changed {
+                        self.display_list_valid = false;
+                    }
+                    self.invalidate_frame_composition();
+                }
             } else {
-                let Some(parent_doc) = self.frames.get(parent) else {
+                let mut inner_changed = false;
+                let page_changed;
+                if let Some(parent_doc) = self.frames.get_mut(parent) {
+                    let Some(rect) = parent_doc.layout.frame_content_rect(owner) else {
+                        continue;
+                    };
+                    let (updates, visual) = parent_doc.layout.scroll_offsets_to_reveal(owner, rect);
+                    for (node, offset) in updates {
+                        if offset.x == 0.0 && offset.y == 0.0 {
+                            parent_doc.inner_scroll.remove(&node);
+                        } else {
+                            parent_doc.inner_scroll.insert(node, offset);
+                        }
+                        parent_doc.layout.set_inner_scroll_offset(node, offset);
+                        inner_changed = true;
+                    }
+                    if inner_changed {
+                        parent_doc.display_list_valid = false;
+                    }
+                    let vp = parent_doc.layout.viewport();
+                    let max = parent_doc.max_scroll();
+                    let scroll = parent_doc.scroll;
+                    let next = frame_scroll_target(visual, vp, max, scroll);
+                    page_changed = next != scroll;
+                    if page_changed {
+                        parent_doc.scroll = next;
+                    }
+                } else {
                     continue;
-                };
-                let Some(rect) = parent_doc.layout.frame_content_rect(owner) else {
-                    continue;
-                };
-                (
-                    rect,
-                    parent_doc.layout.viewport(),
-                    parent_doc.scroll,
-                    parent_doc.max_scroll(),
-                )
-            };
-            let mut x = scroll.x;
-            let mut y = scroll.y;
-            if rect.x < x {
-                x = rect.x;
-            } else if rect.right() > x + vp.width {
-                x = rect.right() - vp.width;
+                }
+                if inner_changed || page_changed {
+                    self.invalidate_frame_composition();
+                }
             }
-            if rect.y < y {
-                y = rect.y;
-            } else if rect.bottom() > y + vp.height {
-                y = rect.bottom() - vp.height;
-            }
-            x = x.clamp(0.0, max.x);
-            y = y.clamp(0.0, max.y);
-            let next = Point::new(x, y);
-            if next == scroll {
-                continue;
-            }
-            if parent == FrameId::ROOT {
-                self.scroll = next;
-                self.update_history_scroll();
-            } else if let Some(parent_doc) = self.frames.get_mut(parent) {
-                parent_doc.scroll = next;
-            }
-            self.invalidate_frame_composition();
         }
         self.sync_current_history_frames();
     }
@@ -4247,6 +4315,8 @@ impl crate::page::PageEngine {
         tree: &mut FrameTree,
         f: impl FnOnce(&mut dyn JsEngine, &mut JsHost<'_>) -> R,
     ) -> Option<(R, ChildHostEffects)> {
+        let layout_valid = doc.dom.generation() == doc.generation;
+        let frame_id = doc.id;
         let FrameDocument {
             id,
             parent,
@@ -4260,6 +4330,8 @@ impl crate::page::PageEngine {
             dom,
             styles,
             layout,
+            inner_scroll,
+            display_list_valid,
             import_map,
             adopted_stylesheets,
             selection,
@@ -4321,6 +4393,9 @@ impl crate::page::PageEngine {
             zoom: 1.0,
             prefers_dark,
             scroll: *scroll,
+            inner_scroll,
+            pending_inner_scroll: FxHashMap::default(),
+            layout_valid,
             scroll_requests: Vec::new(),
             dynamic_scripts: Vec::new(),
             dynamic_images: Vec::new(),
@@ -4336,8 +4411,9 @@ impl crate::page::PageEngine {
             world: Some(HostWorld {
                 root: Some(RootDocRefs {
                     dom: &mut self.dom,
-                    layout: &self.layout,
+                    layout: &mut self.layout,
                     styles: &self.styles,
+                    inner_scroll: &mut self.inner_scroll,
                     url: &self.url,
                     base_url: &self.base_url,
                     title: &mut self.title,
@@ -4359,10 +4435,27 @@ impl crate::page::PageEngine {
                 focus_requests: Vec::new(),
                 dirty_root: false,
                 dirty_frames: Vec::new(),
+                inner_scroll_events: Vec::new(),
             }),
         };
         let result = f(js.as_mut(), &mut host);
         let world = host.world.take();
+        let world_side = world.map(|mut world| {
+            let messages = std::mem::take(&mut world.messages);
+            let remote_navs = std::mem::take(&mut world.remote_navs);
+            let focus_requests = std::mem::take(&mut world.focus_requests);
+            let dirty_root = world.dirty_root;
+            let dirty_frames = std::mem::take(&mut world.dirty_frames);
+            let inner_scroll_events = std::mem::take(&mut world.inner_scroll_events);
+            (
+                messages,
+                remote_navs,
+                focus_requests,
+                dirty_root,
+                dirty_frames,
+                inner_scroll_events,
+            )
+        });
         let navs = std::mem::take(&mut host.nav_requests);
         let scroll_requests = std::mem::take(&mut host.scroll_requests);
         let dynamic_scripts = std::mem::take(&mut host.dynamic_scripts);
@@ -4379,46 +4472,63 @@ impl crate::page::PageEngine {
         }
         pending_dynamic_scripts.extend(dynamic_scripts);
         pending_dynamic_images.extend(dynamic_images);
-        // Apply child window scroll requests against the current layout.
+        // Apply child window and element inner scroll requests against the
+        // current layout.
         let mut scrolled = false;
+        let mut changed_inner: Vec<NodeId> = Vec::new();
         if !scroll_requests.is_empty() {
             let vp = layout.viewport();
             let content = layout.content_size();
             let max_x = (content.width - vp.width).max(0.0);
             let max_y = (content.height - vp.height).max(0.0);
             for request in scroll_requests {
-                let old = *scroll;
                 match request {
                     ScrollRequest::To { x, y } => {
+                        let old = *scroll;
                         let x = if x.is_finite() { x } else { scroll.x };
                         let y = if y.is_finite() { y } else { scroll.y };
                         *scroll = Point::new(x.clamp(0.0, max_x), y.clamp(0.0, max_y));
+                        if *scroll != old {
+                            scrolled = true;
+                        }
                     }
                     ScrollRequest::By { dx, dy } => {
+                        let old = *scroll;
                         let x = scroll.x + if dx.is_finite() { dx } else { 0.0 };
                         let y = scroll.y + if dy.is_finite() { dy } else { 0.0 };
                         *scroll = Point::new(x.clamp(0.0, max_x), y.clamp(0.0, max_y));
+                        if *scroll != old {
+                            scrolled = true;
+                        }
                     }
-                }
-                if *scroll != old {
-                    scrolled = true;
+                    ScrollRequest::ElementTo { node, x, y } => {
+                        let Some(max) = layout.max_inner_scroll(node) else {
+                            inner_scroll.remove(&node);
+                            continue;
+                        };
+                        let old_layout = layout.inner_scroll(node);
+                        let old = inner_scroll.get(&node).copied().unwrap_or(Point::ZERO);
+                        let x = if x.is_finite() { x } else { old.x };
+                        let y = if y.is_finite() { y } else { old.y };
+                        let next = Point::new(x.clamp(0.0, max.x), y.clamp(0.0, max.y));
+                        if next.x == 0.0 && next.y == 0.0 {
+                            inner_scroll.remove(&node);
+                        } else {
+                            inner_scroll.insert(node, next);
+                        }
+                        if next != old_layout {
+                            layout.set_inner_scroll_offset(node, next);
+                            *display_list_valid = false;
+                            changed_inner.push(node);
+                            scrolled = true;
+                        }
+                    }
                 }
             }
         }
-        let world_side = world.map(|mut world| {
-            let messages = std::mem::take(&mut world.messages);
-            let remote_navs = std::mem::take(&mut world.remote_navs);
-            let focus_requests = std::mem::take(&mut world.focus_requests);
-            let dirty_root = world.dirty_root;
-            let dirty_frames = std::mem::take(&mut world.dirty_frames);
-            (
-                messages,
-                remote_navs,
-                focus_requests,
-                dirty_root,
-                dirty_frames,
-            )
-        });
+        for node in changed_inner {
+            self.queue_inner_scroll_event(frame_id, node);
+        }
         let mut effects = ChildHostEffects {
             navs,
             canvas_commits,
@@ -4426,13 +4536,23 @@ impl crate::page::PageEngine {
             dirty_frames: Vec::new(),
             scrolled,
         };
-        if let Some((messages, remote_navs, focus_requests, dirty_root, dirty_frames)) = world_side
+        if let Some((
+            messages,
+            remote_navs,
+            focus_requests,
+            dirty_root,
+            dirty_frames,
+            inner_scroll_events,
+        )) = world_side
         {
             self.pending_frame_messages.extend(messages);
             self.pending_frame_navs.extend(remote_navs);
             self.pending_frame_focus.extend(focus_requests);
             effects.dirty_root = dirty_root;
             effects.dirty_frames = dirty_frames;
+            for (frame, node) in inner_scroll_events {
+                self.queue_inner_scroll_event(frame, node);
+            }
         }
         Some((result, effects))
     }

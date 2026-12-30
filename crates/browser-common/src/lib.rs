@@ -28,6 +28,7 @@ pub use ipc::{EngineToUi, UiToEngine};
 pub use memory::MemoryUsage;
 pub use security::{MemoryTrimLevel, ResourceType, SandboxFlags, SecurityState};
 pub use session::{
-    FormDraftEntry, FrameHistoryEntry, SessionHistoryEntry, TabMemoryStats, TabSnapshot,
+    FormDraftEntry, FrameHistoryEntry, InnerScrollEntry, SessionHistoryEntry, TabMemoryStats,
+    TabSnapshot,
 };
 pub use url::Url;

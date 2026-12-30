@@ -1,9 +1,25 @@
 //! Tab suspend snapshot and memory accounting types (docs/06).
 
-use crate::ids::TabId;
+use crate::ids::{NodeId, TabId};
 use crate::memory::MemoryUsage;
 use crate::url::Url;
 use serde::{Deserialize, Serialize};
+
+/// One inner scroll container offset (unzoomed CSS px) keyed by DOM node.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct InnerScrollEntry {
+    /// DOM node id of the scroll container (stable within a snapshot DOM).
+    pub node: NodeId,
+    pub x: f32,
+    pub y: f32,
+}
+
+impl InnerScrollEntry {
+    /// Construct an inner scroll entry.
+    pub const fn new(node: NodeId, x: f32, y: f32) -> Self {
+        Self { node, x, y }
+    }
+}
 
 /// One child frame position recorded in a history entry or tab snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -19,6 +35,9 @@ pub struct FrameHistoryEntry {
     pub scroll_x: f32,
     /// Vertical scroll offset in logical pixels.
     pub scroll_y: f32,
+    /// Per-container inner scroll offsets for this child frame document.
+    #[serde(default)]
+    pub inner_scroll: Vec<InnerScrollEntry>,
 }
 
 impl FrameHistoryEntry {
@@ -36,7 +55,14 @@ impl FrameHistoryEntry {
             url,
             scroll_x,
             scroll_y,
+            inner_scroll: Vec::new(),
         }
+    }
+
+    /// Set the recorded inner scroll container offsets.
+    pub fn with_inner_scroll(mut self, inner_scroll: Vec<InnerScrollEntry>) -> Self {
+        self.inner_scroll = inner_scroll;
+        self
     }
 }
 
@@ -53,6 +79,12 @@ fn frame_entries_bytes(entries: &Vec<FrameHistoryEntry>) -> usize {
                     .index_path
                     .capacity()
                     .saturating_mul(std::mem::size_of::<u16>()),
+            )
+            .saturating_add(
+                entry
+                    .inner_scroll
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<InnerScrollEntry>()),
             );
     }
     total
@@ -79,6 +111,9 @@ pub struct SessionHistoryEntry {
     /// Recorded child frame positions for this top-level history entry.
     #[serde(default)]
     pub frames: Vec<FrameHistoryEntry>,
+    /// Per-container inner scroll offsets for the top-level document.
+    #[serde(default)]
+    pub inner_scroll: Vec<InnerScrollEntry>,
 }
 
 fn default_history_state() -> String {
@@ -96,12 +131,19 @@ impl SessionHistoryEntry {
             state: default_history_state(),
             document_id: 0,
             frames: Vec::new(),
+            inner_scroll: Vec::new(),
         }
     }
 
     /// Set the recorded child frame positions.
     pub fn with_frames(mut self, frames: Vec<FrameHistoryEntry>) -> Self {
         self.frames = frames;
+        self
+    }
+
+    /// Set the recorded root inner scroll container offsets.
+    pub fn with_inner_scroll(mut self, inner_scroll: Vec<InnerScrollEntry>) -> Self {
+        self.inner_scroll = inner_scroll;
         self
     }
 
@@ -165,6 +207,9 @@ pub struct TabSnapshot {
     /// Recorded child frame positions for the current top-level entry.
     #[serde(default)]
     pub frames: Vec<FrameHistoryEntry>,
+    /// Per-container inner scroll offsets for the top-level document.
+    #[serde(default)]
+    pub inner_scroll: Vec<InnerScrollEntry>,
     /// Non-password form input drafts, restored after the first layout.
     pub form_drafts: Vec<FormDraftEntry>,
     /// Wall-clock suspension time as **Unix epoch milliseconds (UTC)**.
@@ -197,6 +242,11 @@ impl MemoryUsage for TabSnapshot {
                 .saturating_add(frame_entries_bytes(&entry.frames));
         }
         total = total.saturating_add(frame_entries_bytes(&self.frames));
+        total = total.saturating_add(
+            self.inner_scroll
+                .capacity()
+                .saturating_mul(std::mem::size_of::<InnerScrollEntry>()),
+        );
         total = total.saturating_add(
             self.form_drafts
                 .capacity()
@@ -266,7 +316,8 @@ mod tests {
                 0.0,
                 0.0,
             ),
-            SessionHistoryEntry::new(url.clone(), "Article", 0.0, 640.5),
+            SessionHistoryEntry::new(url.clone(), "Article", 0.0, 640.5)
+                .with_inner_scroll(vec![InnerScrollEntry::new(NodeId(3), 0.0, 42.0)]),
         ];
         TabSnapshot {
             tab_id: TabId(42),
@@ -278,13 +329,21 @@ mod tests {
             zoom: 1.25,
             history_stack: history,
             history_index: 1,
-            frames: vec![FrameHistoryEntry::new(
-                "left",
-                vec![0],
-                Url::from_str("https://example.com/menu.htm").unwrap(),
-                0.0,
-                12.5,
-            )],
+            frames: vec![
+                FrameHistoryEntry::new(
+                    "left",
+                    vec![0],
+                    Url::from_str("https://example.com/menu.htm").unwrap(),
+                    0.0,
+                    12.5,
+                )
+                .with_inner_scroll(vec![InnerScrollEntry::new(
+                    NodeId(7),
+                    5.0,
+                    9.0,
+                )]),
+            ],
+            inner_scroll: vec![InnerScrollEntry::new(NodeId(3), 0.0, 42.0)],
             form_drafts: vec![
                 FormDraftEntry::new("form[0]/input[0]", Some("q".to_string()), "rust browser"),
                 FormDraftEntry::new("form[0]/textarea[1]", None, "line1\nline2"),
@@ -310,6 +369,18 @@ mod tests {
         assert_eq!(
             decoded.frames[0].url.as_str(),
             "https://example.com/menu.htm"
+        );
+        assert_eq!(
+            decoded.frames[0].inner_scroll,
+            vec![InnerScrollEntry::new(NodeId(7), 5.0, 9.0)]
+        );
+        assert_eq!(
+            decoded.inner_scroll,
+            vec![InnerScrollEntry::new(NodeId(3), 0.0, 42.0)]
+        );
+        assert_eq!(
+            decoded.history_stack[1].inner_scroll,
+            vec![InnerScrollEntry::new(NodeId(3), 0.0, 42.0)]
         );
         assert!(decoded.estimated_bytes() > 0);
     }
@@ -357,6 +428,7 @@ mod tests {
         let mut value = serde_json::to_value(&snapshot).unwrap();
         let object = value.as_object_mut().unwrap();
         object.remove("frames");
+        object.remove("inner_scroll");
         if let Some(history) = object
             .get_mut("history_stack")
             .and_then(|v| v.as_array_mut())
@@ -364,17 +436,68 @@ mod tests {
             for entry in history {
                 if let Some(entry) = entry.as_object_mut() {
                     entry.remove("frames");
+                    entry.remove("inner_scroll");
                 }
             }
         }
         let decoded: TabSnapshot = serde_json::from_value(value).unwrap();
         assert!(decoded.frames.is_empty());
+        assert!(decoded.inner_scroll.is_empty());
         assert!(
             decoded
                 .history_stack
                 .iter()
-                .all(|entry| entry.frames.is_empty())
+                .all(|entry| entry.frames.is_empty() && entry.inner_scroll.is_empty())
         );
+    }
+
+    #[test]
+    fn legacy_snapshots_default_missing_inner_scroll_fields() {
+        let snapshot = sample_snapshot();
+        let mut value = serde_json::to_value(&snapshot).unwrap();
+        if let Some(object) = value.as_object_mut() {
+            object.remove("inner_scroll");
+            if let Some(frames) = object.get_mut("frames").and_then(|v| v.as_array_mut()) {
+                for frame in frames {
+                    if let Some(frame) = frame.as_object_mut() {
+                        frame.remove("inner_scroll");
+                    }
+                }
+            }
+            if let Some(history) = object
+                .get_mut("history_stack")
+                .and_then(|v| v.as_array_mut())
+            {
+                for entry in history {
+                    let Some(entry) = entry.as_object_mut() else {
+                        continue;
+                    };
+                    entry.remove("inner_scroll");
+                    if let Some(frames) = entry.get_mut("frames").and_then(|v| v.as_array_mut()) {
+                        for frame in frames {
+                            if let Some(frame) = frame.as_object_mut() {
+                                frame.remove("inner_scroll");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let decoded: TabSnapshot = serde_json::from_value(value).unwrap();
+        assert!(decoded.inner_scroll.is_empty());
+        assert!(
+            decoded
+                .frames
+                .iter()
+                .all(|entry| entry.inner_scroll.is_empty())
+        );
+        assert!(decoded.history_stack.iter().all(|entry| {
+            entry.inner_scroll.is_empty()
+                && entry
+                    .frames
+                    .iter()
+                    .all(|frame| frame.inner_scroll.is_empty())
+        }));
     }
 
     #[test]

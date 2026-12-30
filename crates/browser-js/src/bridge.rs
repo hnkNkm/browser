@@ -647,6 +647,26 @@ pub trait DomHostBridge {
         false
     }
 
+    /// Returns the current inner scroll offset of an `overflow: auto/scroll`
+    /// element in unzoomed CSS pixels (`(0, 0)` when not scrollable or not
+    /// scrolled).
+    fn element_scroll_offset(&mut self, _node: NodeId) -> (f32, f32) {
+        (0.0, 0.0)
+    }
+
+    /// Queues a request to scroll the inner container `node` to `(x, y)` in
+    /// CSS pixels, clamped to the container's scrollable overflow. Returns
+    /// `true` when the request was accepted.
+    fn element_scroll_to(&mut self, _node: NodeId, _x: f32, _y: f32) -> bool {
+        false
+    }
+
+    /// Queues a relative inner scroll request for `node` in CSS pixels.
+    /// Returns `true` when the request was accepted.
+    fn element_scroll_by(&mut self, _node: NodeId, _dx: f32, _dy: f32) -> bool {
+        false
+    }
+
     // ---------------------------------------------------------------------
     // Module resolution / cookies / computed style
     // ---------------------------------------------------------------------

@@ -16,6 +16,11 @@ use crate::frames::{FrameLoadState, HitTarget, MAX_FRAME_DEPTH};
 use crate::load::web_to_local_blocked;
 use crate::page::{PageEngine, PostRequest};
 
+enum ScrollTarget {
+    Container { frame: FrameId, node: NodeId },
+    Page(FrameId),
+}
+
 fn has_navigation(events: &[EngineToUi]) -> bool {
     events
         .iter()
@@ -114,6 +119,7 @@ impl PageEngine {
             UiToEngine::FileInputResult { path, .. } => self.apply_file_input_result(path),
         };
         events.append(&mut produced);
+        self.flush_inner_scroll_events(&mut events);
         if !is_scroll
             && events
                 .iter()
@@ -155,6 +161,7 @@ impl PageEngine {
         }
         let mut child_js_events = self.run_child_js_tick(now_ms);
         events.append(&mut child_js_events);
+        self.flush_inner_scroll_events(&mut events);
         let mut frame_nav_events = self.process_pending_frame_navs();
         events.append(&mut frame_nav_events);
         let mut message_events = self.deliver_pending_frame_messages();
@@ -228,63 +235,149 @@ impl PageEngine {
     // Viewport / scroll / zoom / find
     // ------------------------------------------------------------------
 
+    fn scroll_targets(&self) -> Vec<ScrollTarget> {
+        let mut targets = Vec::new();
+        let (mut frame, mut entry_node) = match self.pointer_target {
+            None => (FrameId::ROOT, None),
+            Some(HitTarget::Node(frame, node)) => (frame, Some(node)),
+            Some(HitTarget::Frame(parent, owner)) => {
+                if let Some(child) = self.frames.child_for_owner(parent, owner) {
+                    (child, None)
+                } else {
+                    (parent, Some(owner))
+                }
+            }
+        };
+        let mut guard = 0usize;
+        loop {
+            guard += 1;
+            if guard > MAX_FRAME_DEPTH + 4 {
+                break;
+            }
+            let layout = if frame == FrameId::ROOT {
+                &self.layout
+            } else if let Some(doc) = self.frames.get(frame) {
+                &doc.layout
+            } else {
+                break;
+            };
+            if let Some(node) = entry_node {
+                for ancestor in layout.scrollable_ancestors(node) {
+                    targets.push(ScrollTarget::Container {
+                        frame,
+                        node: ancestor,
+                    });
+                }
+            }
+            targets.push(ScrollTarget::Page(frame));
+            if frame == FrameId::ROOT {
+                break;
+            }
+            let Some(doc) = self.frames.get(frame) else {
+                break;
+            };
+            entry_node = doc.owner_node;
+            let Some(parent) = doc.parent else {
+                break;
+            };
+            frame = parent;
+        }
+        targets
+    }
+
     pub(crate) fn scroll_by(&mut self, delta_x: f32, delta_y: f32) -> Vec<EngineToUi> {
         if !delta_x.is_finite() || !delta_y.is_finite() {
             return Vec::new();
         }
-        let mut current = self
-            .pointer_target
-            .map(HitTarget::frame_id)
-            .unwrap_or(FrameId::ROOT);
-        if let Some(HitTarget::Frame(parent, owner)) = self.pointer_target
-            && let Some(child) = self.frames.child_for_owner(parent, owner)
-        {
-            current = child;
-        }
+        let targets = self.scroll_targets();
         let mut remaining_x = delta_x;
         let mut remaining_y = delta_y;
-        let mut root_changed = false;
-        let mut child_changed = false;
-        let mut guard = 0usize;
-        while (remaining_x != 0.0 || remaining_y != 0.0) && guard < 16 {
-            guard += 1;
-            if current == FrameId::ROOT {
-                let max = self.max_scroll();
-                let old = self.scroll;
-                let nx = (self.scroll.x + remaining_x).clamp(0.0, max.x);
-                let ny = (self.scroll.y + remaining_y).clamp(0.0, max.y);
-                let ax = nx - old.x;
-                let ay = ny - old.y;
-                self.scroll = Point::new(nx, ny);
-                if ax != 0.0 || ay != 0.0 {
-                    root_changed = true;
-                    self.update_history_scroll();
-                }
-                break;
-            }
-            let (ax, ay, parent) = if let Some(doc) = self.frames.get_mut(current) {
-                let max = doc.max_scroll();
-                let old = doc.scroll;
-                let nx = (doc.scroll.x + remaining_x).clamp(0.0, max.x);
-                let ny = (doc.scroll.y + remaining_y).clamp(0.0, max.y);
-                let ax = nx - old.x;
-                let ay = ny - old.y;
-                doc.scroll = Point::new(nx, ny);
-                (ax, ay, doc.parent)
-            } else {
-                break;
-            };
-            if ax != 0.0 || ay != 0.0 {
-                child_changed = true;
-            }
-            remaining_x -= ax;
-            remaining_y -= ay;
-            current = parent.unwrap_or(FrameId::ROOT);
+        let mut root_page_changed = false;
+        let mut child_page_changed = false;
+        let mut root_inner_changed = false;
+        let mut child_inner_changed = false;
+        let mut changed_inner: Vec<(FrameId, NodeId)> = Vec::new();
+        for target in targets {
             if remaining_x == 0.0 && remaining_y == 0.0 {
                 break;
             }
+            match target {
+                ScrollTarget::Container { frame, node } => {
+                    if frame == FrameId::ROOT {
+                        let max = self.layout.max_inner_scroll(node).unwrap_or(Point::ZERO);
+                        let old = self.inner_scroll.get(&node).copied().unwrap_or(Point::ZERO);
+                        let nx = (old.x + remaining_x).clamp(0.0, max.x);
+                        let ny = (old.y + remaining_y).clamp(0.0, max.y);
+                        let ax = nx - old.x;
+                        let ay = ny - old.y;
+                        if ax != 0.0 || ay != 0.0 {
+                            let next = Point::new(nx, ny);
+                            self.inner_scroll.insert(node, next);
+                            self.layout.set_inner_scroll_offset(node, next);
+                            changed_inner.push((FrameId::ROOT, node));
+                            root_inner_changed = true;
+                        }
+                        remaining_x -= ax;
+                        remaining_y -= ay;
+                    } else {
+                        let Some(doc) = self.frames.get_mut(frame) else {
+                            break;
+                        };
+                        let max = doc.layout.max_inner_scroll(node).unwrap_or(Point::ZERO);
+                        let old = doc.inner_scroll.get(&node).copied().unwrap_or(Point::ZERO);
+                        let nx = (old.x + remaining_x).clamp(0.0, max.x);
+                        let ny = (old.y + remaining_y).clamp(0.0, max.y);
+                        let ax = nx - old.x;
+                        let ay = ny - old.y;
+                        if ax != 0.0 || ay != 0.0 {
+                            let next = Point::new(nx, ny);
+                            doc.inner_scroll.insert(node, next);
+                            doc.layout.set_inner_scroll_offset(node, next);
+                            doc.display_list_valid = false;
+                            changed_inner.push((frame, node));
+                            child_inner_changed = true;
+                        }
+                        remaining_x -= ax;
+                        remaining_y -= ay;
+                    }
+                }
+                ScrollTarget::Page(frame) => {
+                    if frame == FrameId::ROOT {
+                        let max = self.max_scroll();
+                        let old = self.scroll;
+                        let nx = (old.x + remaining_x).clamp(0.0, max.x);
+                        let ny = (old.y + remaining_y).clamp(0.0, max.y);
+                        let ax = nx - old.x;
+                        let ay = ny - old.y;
+                        self.scroll = Point::new(nx, ny);
+                        if ax != 0.0 || ay != 0.0 {
+                            root_page_changed = true;
+                            self.update_history_scroll();
+                        }
+                        remaining_x -= ax;
+                        remaining_y -= ay;
+                    } else {
+                        let Some(doc) = self.frames.get_mut(frame) else {
+                            break;
+                        };
+                        let max = doc.max_scroll();
+                        let old = doc.scroll;
+                        let nx = (old.x + remaining_x).clamp(0.0, max.x);
+                        let ny = (old.y + remaining_y).clamp(0.0, max.y);
+                        let ax = nx - old.x;
+                        let ay = ny - old.y;
+                        doc.scroll = Point::new(nx, ny);
+                        if ax != 0.0 || ay != 0.0 {
+                            child_page_changed = true;
+                        }
+                        remaining_x -= ax;
+                        remaining_y -= ay;
+                    }
+                }
+            }
         }
-        if !root_changed && !child_changed {
+        let child_changed = child_page_changed || child_inner_changed;
+        if !root_page_changed && !root_inner_changed && !child_changed {
             return Vec::new();
         }
         if child_changed {
@@ -293,18 +386,24 @@ impl PageEngine {
         }
         self.notify_js_observers();
         let lazy_changed = self.check_lazy_frames_and_trim();
+        let rebuild = root_inner_changed || child_changed || lazy_changed;
         let frame = if self.dom.generation() != self.last_built_generation {
             self.relayout_and_paint()
-        } else if child_changed || lazy_changed {
+        } else if rebuild {
             self.rebuild_display_list();
             self.paint_scroll_frame()
         } else {
             self.paint_scroll_frame()
         };
-        vec![EngineToUi::FrameReady {
+        for (frame_id, node) in changed_inner {
+            self.queue_inner_scroll_event(frame_id, node);
+        }
+        let mut events = vec![EngineToUi::FrameReady {
             tab_id: self.tab_id,
             frame,
-        }]
+        }];
+        self.flush_inner_scroll_events(&mut events);
+        events
     }
 
     pub(crate) fn scroll_to(&mut self, x: f32, y: f32) {
@@ -507,18 +606,43 @@ impl PageEngine {
             .copied()
             .unwrap_or(FrameId::ROOT);
         if frame == FrameId::ROOT {
+            let (updates, visual) = self.layout.scroll_offsets_to_reveal(found.node, bbox);
+            if !updates.is_empty() {
+                for (node, offset) in updates {
+                    if offset.x == 0.0 && offset.y == 0.0 {
+                        self.inner_scroll.remove(&node);
+                    } else {
+                        self.inner_scroll.insert(node, offset);
+                    }
+                    self.layout.set_inner_scroll_offset(node, offset);
+                }
+                self.display_list_valid = false;
+            }
             let vp = self.layout.viewport();
-            let x = bbox.x + bbox.width / 2.0 - vp.width / 2.0;
-            let y = bbox.y + bbox.height / 2.0 - vp.height / 2.0;
+            let x = visual.x + visual.width / 2.0 - vp.width / 2.0;
+            let y = visual.y + visual.height / 2.0 - vp.height / 2.0;
             self.scroll_to(x, y);
             return;
         }
         let mut changed = false;
         if let Some(doc) = self.frames.get_mut(frame) {
+            let (updates, visual) = doc.layout.scroll_offsets_to_reveal(found.node, bbox);
+            if !updates.is_empty() {
+                for (node, offset) in updates {
+                    if offset.x == 0.0 && offset.y == 0.0 {
+                        doc.inner_scroll.remove(&node);
+                    } else {
+                        doc.inner_scroll.insert(node, offset);
+                    }
+                    doc.layout.set_inner_scroll_offset(node, offset);
+                }
+                doc.display_list_valid = false;
+                changed = true;
+            }
             let vp = doc.layout.viewport();
             let max = doc.max_scroll();
-            let x = (bbox.x + bbox.width / 2.0 - vp.width / 2.0).clamp(0.0, max.x);
-            let y = (bbox.y + bbox.height / 2.0 - vp.height / 2.0).clamp(0.0, max.y);
+            let x = (visual.x + visual.width / 2.0 - vp.width / 2.0).clamp(0.0, max.x);
+            let y = (visual.y + visual.height / 2.0 - vp.height / 2.0).clamp(0.0, max.y);
             let next = Point::new(x, y);
             if next != doc.scroll {
                 doc.scroll = next;
@@ -753,17 +877,15 @@ impl PageEngine {
         let position = self
             .layout
             .text_position_at(Point::new(x, y), self.scroll)?;
-        let fragment = self.layout.text_fragments().get(position.fragment)?;
+        let rect = self.layout.text_fragment_rect(position.fragment)?;
         let content = Point::new(x / self.zoom + self.scroll.x, y / self.zoom + self.scroll.y);
         if !content.x.is_finite() || !content.y.is_finite() {
             return None;
         }
-        let pad_y = (fragment.rect.height * 0.5).max(2.0);
+        let pad_y = (rect.height * 0.5).max(2.0);
         let pad_x = 4.0;
-        let near_x =
-            content.x >= fragment.rect.x - pad_x && content.x <= fragment.rect.right() + pad_x;
-        let near_y =
-            content.y >= fragment.rect.y - pad_y && content.y <= fragment.rect.bottom() + pad_y;
+        let near_x = content.x >= rect.x - pad_x && content.x <= rect.right() + pad_x;
+        let near_y = content.y >= rect.y - pad_y && content.y <= rect.bottom() + pad_y;
         (near_x && near_y).then_some(position)
     }
 
@@ -888,12 +1010,7 @@ impl PageEngine {
             }
         }
         let content = Point::new(x / self.zoom + self.scroll.x, y / self.zoom + self.scroll.y);
-        if self
-            .layout
-            .text_fragments()
-            .iter()
-            .any(|fragment| fragment.visible && fragment.rect.contains(content))
-        {
+        if self.layout.text_fragment_at_content(content) {
             CursorIcon::Text
         } else {
             CursorIcon::Default

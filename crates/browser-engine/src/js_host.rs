@@ -42,7 +42,8 @@ pub(crate) enum NavRequest {
     },
 }
 
-/// Page scroll request queued by `window.scrollTo` / `window.scrollBy`.
+/// Scroll request queued by `window.scrollTo` / `window.scrollBy` or by
+/// `Element.scrollTop` / `scrollLeft` / `scrollTo` / `scrollBy`.
 ///
 /// Applied by `PageEngine` after the current JS callback returns so the host
 /// bridge remains synchronous and non-reentrant.
@@ -50,6 +51,7 @@ pub(crate) enum NavRequest {
 pub(crate) enum ScrollRequest {
     To { x: f32, y: f32 },
     By { dx: f32, dy: f32 },
+    ElementTo { node: NodeId, x: f32, y: f32 },
 }
 
 /// Inline `<script type="importmap">` mapping resolved against the document
@@ -224,6 +226,13 @@ pub(crate) struct JsHost<'a> {
     pub zoom: f32,
     pub prefers_dark: bool,
     pub scroll: Point,
+    /// Current applied per-container inner scroll offsets for this document.
+    pub inner_scroll: &'a FxHashMap<NodeId, Point>,
+    /// Synchronous view of inner scroll changes requested during this JS call.
+    pub pending_inner_scroll: FxHashMap<NodeId, Point>,
+    /// Whether `layout` reflects the current DOM (false while classic scripts
+    /// run before the initial layout).
+    pub layout_valid: bool,
     pub scroll_requests: Vec<ScrollRequest>,
     /// Script elements that became connected during DOM mutations.
     pub dynamic_scripts: Vec<NodeId>,
@@ -255,8 +264,9 @@ pub(crate) struct JsHost<'a> {
 /// Mutable access to the root document from a child-frame JS host.
 pub(crate) struct RootDocRefs<'a> {
     pub dom: &'a mut DomTree,
-    pub layout: &'a LayoutTree,
+    pub layout: &'a mut LayoutTree,
     pub styles: &'a StyleTree,
+    pub inner_scroll: &'a mut FxHashMap<NodeId, Point>,
     pub url: &'a Url,
     pub base_url: &'a Url,
     pub title: &'a mut String,
@@ -301,12 +311,14 @@ pub(crate) struct HostWorld<'a> {
     pub focus_requests: Vec<(FrameId, Option<NodeId>)>,
     pub dirty_root: bool,
     pub dirty_frames: Vec<FrameId>,
+    pub inner_scroll_events: Vec<(FrameId, NodeId)>,
 }
 
 struct DocParts<'b> {
     dom: &'b mut DomTree,
-    layout: &'b LayoutTree,
+    layout: &'b mut LayoutTree,
     styles: &'b StyleTree,
+    inner_scroll: &'b mut FxHashMap<NodeId, Point>,
     title: &'b mut String,
     focused: Option<NodeId>,
     scroll: Point,
@@ -578,6 +590,7 @@ impl<'a> HostWorld<'a> {
                 dom: root.dom,
                 layout: root.layout,
                 styles: root.styles,
+                inner_scroll: root.inner_scroll,
                 title: root.title,
                 focused: root.focused,
                 scroll: root.scroll,
@@ -589,6 +602,7 @@ impl<'a> HostWorld<'a> {
                 dom,
                 layout,
                 styles,
+                inner_scroll,
                 title,
                 focused,
                 scroll: scroll_ref,
@@ -598,6 +612,7 @@ impl<'a> HostWorld<'a> {
                 dom,
                 layout,
                 styles,
+                inner_scroll,
                 title,
                 focused: *focused,
                 scroll: *scroll_ref,
@@ -1754,6 +1769,27 @@ impl JsHost<'_> {
         )
     }
 
+    /// Inner scroll translation for `node`, including offsets requested earlier
+    /// in the current JS callback that `PageEngine` has not applied yet.
+    fn inner_scroll_shift(&self, node: NodeId) -> Point {
+        let mut shift = self.layout.node_scroll_shift(node);
+        if self.pending_inner_scroll.is_empty() {
+            return shift;
+        }
+        for container in self.layout.scrollable_ancestors(node) {
+            if container == node {
+                continue;
+            }
+            let Some(pending) = self.pending_inner_scroll.get(&container) else {
+                continue;
+            };
+            let applied = self.layout.inner_scroll(container);
+            shift.x += pending.x - applied.x;
+            shift.y += pending.y - applied.y;
+        }
+        shift
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fetch_cors(
         &mut self,
@@ -2004,26 +2040,44 @@ impl DomHostBridge for JsHost<'_> {
         if !self.is_connected(node) || self.dom.node(node).is_none() {
             return None;
         }
-        self.layout.node_rect(node)
+        let rect = self.layout.node_rect(node)?;
+        let shift = self.inner_scroll_shift(node);
+        Some(Rect::new(
+            rect.x - shift.x,
+            rect.y - shift.y,
+            rect.width,
+            rect.height,
+        ))
     }
 
     fn node_content_rect(&mut self, node: NodeId) -> Option<Rect> {
         if !self.is_connected(node) || self.dom.node(node).is_none() {
             return None;
         }
-        self.layout.node_content_rect(node)
+        let rect = self.layout.node_content_rect(node)?;
+        let shift = self.inner_scroll_shift(node);
+        Some(Rect::new(
+            rect.x - shift.x,
+            rect.y - shift.y,
+            rect.width,
+            rect.height,
+        ))
     }
 
     fn node_client_rects(&mut self, node: NodeId) -> Vec<Rect> {
         if !self.is_connected(node) || self.dom.node(node).is_none() {
             return Vec::new();
         }
-        let fragments = self.layout.node_fragments(node);
+        let shift = self.inner_scroll_shift(node);
+        let mut fragments = self.layout.node_fragments(node);
         if fragments.is_empty() {
-            self.layout.node_rect(node).into_iter().collect()
-        } else {
-            fragments
+            fragments = self.layout.node_rect(node).into_iter().collect();
         }
+        for rect in &mut fragments {
+            rect.x -= shift.x;
+            rect.y -= shift.y;
+        }
+        fragments
     }
 
     fn scroll_offset(&mut self) -> (f32, f32) {
@@ -2051,6 +2105,69 @@ impl DomHostBridge for JsHost<'_> {
         self.scroll = Point::new(x, y);
         self.scroll_requests.push(ScrollRequest::By { dx, dy });
         true
+    }
+
+    fn element_scroll_offset(&mut self, node: NodeId) -> (f32, f32) {
+        let point = self
+            .pending_inner_scroll
+            .get(&node)
+            .or_else(|| self.inner_scroll.get(&node))
+            .copied()
+            .unwrap_or(Point::ZERO);
+        (point.x, point.y)
+    }
+
+    fn element_scroll_to(&mut self, node: NodeId, x: f32, y: f32) -> bool {
+        if !self.is_connected(node) || self.dom.node(node).is_none() {
+            return false;
+        }
+        let (cur_x, cur_y) = self.element_scroll_offset(node);
+        let raw_x = if x.is_finite() { x } else { cur_x };
+        let raw_y = if y.is_finite() { y } else { cur_y };
+        let next = if self.layout_valid {
+            match self.layout.max_inner_scroll(node) {
+                Some(max) => Point::new(raw_x.clamp(0.0, max.x), raw_y.clamp(0.0, max.y)),
+                None => return false,
+            }
+        } else {
+            Point::new(raw_x.max(0.0), raw_y.max(0.0))
+        };
+        let current = Point::new(cur_x, cur_y);
+        if next == current {
+            return true;
+        }
+        self.pending_inner_scroll.insert(node, next);
+        // Queue the raw target: a DOM mutation in the same callback may change
+        // the scrollable extent before `PageEngine` applies the request.
+        self.scroll_requests.push(ScrollRequest::ElementTo {
+            node,
+            x: raw_x,
+            y: raw_y,
+        });
+        true
+    }
+
+    fn element_scroll_by(&mut self, node: NodeId, dx: f32, dy: f32) -> bool {
+        let (cur_x, cur_y) = self.element_scroll_offset(node);
+        let dx = if dx.is_finite() { dx } else { 0.0 };
+        let dy = if dy.is_finite() { dy } else { 0.0 };
+        let raw_x = cur_x + dx;
+        let raw_y = cur_y + dy;
+        let target_x = if raw_x.is_finite() {
+            raw_x
+        } else if dx > 0.0 {
+            f32::MAX
+        } else {
+            0.0
+        };
+        let target_y = if raw_y.is_finite() {
+            raw_y
+        } else if dy > 0.0 {
+            f32::MAX
+        } else {
+            0.0
+        };
+        self.element_scroll_to(node, target_x, target_y)
     }
 
     fn get_elements_by_tag_name(&mut self, tag: &str) -> Vec<NodeId> {
@@ -4122,11 +4239,12 @@ impl DomHostBridge for JsHost<'_> {
                             } else {
                                 doc.layout.node_content_rect(node)
                             };
+                            let shift = doc.layout.node_scroll_shift(node);
                             (
                                 rect.map(|rect| {
                                     vec![
-                                        rect.x - doc.scroll.x,
-                                        rect.y - doc.scroll.y,
+                                        rect.x - shift.x - doc.scroll.x,
+                                        rect.y - shift.y - doc.scroll.y,
                                         rect.width,
                                         rect.height,
                                     ]
@@ -4144,6 +4262,7 @@ impl DomHostBridge for JsHost<'_> {
                     .as_mut()
                     .and_then(|world| {
                         world.with_parts(target, |doc| {
+                            let shift = doc.layout.node_scroll_shift(node);
                             let mut fragments = doc.layout.node_fragments(node);
                             if fragments.is_empty() {
                                 fragments = doc.layout.node_rect(node).into_iter().collect();
@@ -4153,8 +4272,8 @@ impl DomHostBridge for JsHost<'_> {
                                     .into_iter()
                                     .map(|rect| {
                                         vec![
-                                            rect.x - doc.scroll.x,
-                                            rect.y - doc.scroll.y,
+                                            rect.x - shift.x - doc.scroll.x,
+                                            rect.y - shift.y - doc.scroll.y,
                                             rect.width,
                                             rect.height,
                                         ]
@@ -4175,6 +4294,123 @@ impl DomHostBridge for JsHost<'_> {
                         world.with_parts(target, |doc| (vec![doc.scroll.x, doc.scroll.y], false))
                     })
                     .unwrap_or_else(|| vec![0.0, 0.0]);
+                serde_json::json!(value)
+            }
+            "elementScrollOffset" => {
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        world.with_parts(target, |doc| {
+                            let offset = doc.layout.inner_scroll(node);
+                            (vec![offset.x, offset.y], false)
+                        })
+                    })
+                    .unwrap_or_else(|| vec![0.0, 0.0]);
+                serde_json::json!(value)
+            }
+            "elementScrollTo" => {
+                let x = args
+                    .get(1)
+                    .and_then(serde_json::Value::as_f64)
+                    .map(|value| value as f32)
+                    .filter(|value| value.is_finite());
+                let y = args
+                    .get(2)
+                    .and_then(serde_json::Value::as_f64)
+                    .map(|value| value as f32)
+                    .filter(|value| value.is_finite());
+                let mut changed = false;
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        let result = world.with_parts(target, |doc| {
+                            let Some(max) = doc.layout.max_inner_scroll(node) else {
+                                return (false, false);
+                            };
+                            let current = doc.layout.inner_scroll(node);
+                            let x = x.unwrap_or(current.x).clamp(0.0, max.x);
+                            let y = y.unwrap_or(current.y).clamp(0.0, max.y);
+                            let next = Point::new(x, y);
+                            if next == current {
+                                return (true, false);
+                            }
+                            if next.x == 0.0 && next.y == 0.0 {
+                                doc.inner_scroll.remove(&node);
+                            } else {
+                                doc.inner_scroll.insert(node, next);
+                            }
+                            doc.layout.set_inner_scroll_offset(node, next);
+                            changed = true;
+                            (true, true)
+                        });
+                        if changed {
+                            world.inner_scroll_events.push((target, node));
+                        }
+                        result
+                    })
+                    .unwrap_or(false);
+                serde_json::json!(value)
+            }
+            "elementScrollBy" => {
+                let dx = args
+                    .get(1)
+                    .and_then(serde_json::Value::as_f64)
+                    .map(|value| value as f32)
+                    .filter(|value| value.is_finite())
+                    .unwrap_or(0.0);
+                let dy = args
+                    .get(2)
+                    .and_then(serde_json::Value::as_f64)
+                    .map(|value| value as f32)
+                    .filter(|value| value.is_finite())
+                    .unwrap_or(0.0);
+                let mut changed = false;
+                let value = self
+                    .world
+                    .as_mut()
+                    .and_then(|world| {
+                        let result = world.with_parts(target, |doc| {
+                            let Some(max) = doc.layout.max_inner_scroll(node) else {
+                                return (false, false);
+                            };
+                            let current = doc.layout.inner_scroll(node);
+                            let raw_x = current.x + dx;
+                            let raw_y = current.y + dy;
+                            let raw_x = if raw_x.is_finite() {
+                                raw_x
+                            } else if dx > 0.0 {
+                                f32::MAX
+                            } else {
+                                0.0
+                            };
+                            let raw_y = if raw_y.is_finite() {
+                                raw_y
+                            } else if dy > 0.0 {
+                                f32::MAX
+                            } else {
+                                0.0
+                            };
+                            let next = Point::new(raw_x.clamp(0.0, max.x), raw_y.clamp(0.0, max.y));
+                            if next == current {
+                                return (true, false);
+                            }
+                            if next.x == 0.0 && next.y == 0.0 {
+                                doc.inner_scroll.remove(&node);
+                            } else {
+                                doc.inner_scroll.insert(node, next);
+                            }
+                            doc.layout.set_inner_scroll_offset(node, next);
+                            changed = true;
+                            (true, true)
+                        });
+                        if changed {
+                            world.inner_scroll_events.push((target, node));
+                        }
+                        result
+                    })
+                    .unwrap_or(false);
                 serde_json::json!(value)
             }
             "isConnected" => {

@@ -1521,6 +1521,28 @@ fn register_native<'js>(
     })?;
     native.set("scrollBy", f)?;
 
+    let f = Function::new(ctx.clone(), |node: u32| -> Vec<f64> {
+        host_or(Vec::new(), |h| {
+            let (x, y) = h.element_scroll_offset(node_id(node));
+            vec![f64::from(x), f64::from(y)]
+        })
+    })?;
+    native.set("elementScrollOffset", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32, x: f64, y: f64| -> bool {
+        host_or(false, |h| {
+            h.element_scroll_to(node_id(node), x as f32, y as f32)
+        })
+    })?;
+    native.set("elementScrollTo", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32, dx: f64, dy: f64| -> bool {
+        host_or(false, |h| {
+            h.element_scroll_by(node_id(node), dx as f32, dy as f32)
+        })
+    })?;
+    native.set("elementScrollBy", f)?;
+
     let f = Function::new(ctx.clone(), || -> f64 {
         host_or(1.0, |h| f64::from(h.device_pixel_ratio()))
     })?;

@@ -18,9 +18,11 @@ impl PageEngine {
             self.history_index.min(self.history.len() - 1)
         };
         let current_frames = self.frames.history_entries();
+        let inner_scroll = crate::page::inner_scroll_entries(&self.inner_scroll);
         let mut history_stack = self.history.clone();
         if let Some(entry) = history_stack.get_mut(history_index) {
             entry.frames = current_frames.clone();
+            entry.inner_scroll = inner_scroll.clone();
         }
         TabSnapshot {
             tab_id: self.tab_id,
@@ -33,6 +35,7 @@ impl PageEngine {
             history_stack,
             history_index,
             frames: current_frames,
+            inner_scroll,
             form_drafts: forms::collect_form_drafts(&self.dom),
             suspended_at: unix_now_ms(),
         }
@@ -87,6 +90,8 @@ impl PageEngine {
         forms::ensure_form_states(&mut self.dom);
         self.rebuild_styles();
         self.rebuild_layout();
+        self.inner_scroll =
+            crate::page::restore_inner_scroll(&self.dom, &mut self.layout, &snapshot.inner_scroll);
         self.restore_frame_history(&snapshot.frames);
         self.sync_current_history_frames();
         let mut frame_messages = self.deliver_pending_frame_messages();
@@ -168,6 +173,8 @@ impl PageEngine {
         self.find_match_frames.clear();
         self.find_current = None;
         self.scroll = Point::ZERO;
+        self.inner_scroll.clear();
+        self.pending_inner_scroll_events.clear();
 
         let media = MediaContext {
             viewport_width: (self.viewport.width / self.zoom).max(1.0),

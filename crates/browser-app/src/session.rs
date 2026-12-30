@@ -115,6 +115,10 @@ pub fn snapshot_from_record(
         0.0
     };
     let (history_stack, history_index, frames) = history_from_json(&row.history_json);
+    let inner_scroll = history_stack
+        .get(history_index)
+        .map(|entry| entry.inner_scroll.clone())
+        .unwrap_or_default();
     let form_drafts = form_drafts_from_json(&row.form_drafts_json);
     TabSnapshot {
         tab_id,
@@ -127,6 +131,7 @@ pub fn snapshot_from_record(
         history_stack,
         history_index,
         frames,
+        inner_scroll,
         form_drafts,
         suspended_at,
     }
@@ -140,6 +145,10 @@ pub fn record_from_snapshot(
     is_active: bool,
     updated_at: i64,
 ) -> SessionTabRecord {
+    let mut history_stack = snapshot.history_stack.clone();
+    if let Some(entry) = history_stack.get_mut(snapshot.history_index) {
+        entry.inner_scroll = snapshot.inner_scroll.clone();
+    }
     SessionTabRecord {
         position,
         url: snapshot.url.to_string(),
@@ -149,11 +158,7 @@ pub fn record_from_snapshot(
         scroll_x: f64::from(snapshot.scroll_x),
         scroll_y: f64::from(snapshot.scroll_y),
         zoom_level: f64::from(snapshot.zoom),
-        history_json: history_to_json(
-            &snapshot.history_stack,
-            snapshot.history_index,
-            &snapshot.frames,
-        ),
+        history_json: history_to_json(&history_stack, snapshot.history_index, &snapshot.frames),
         form_drafts_json: form_drafts_to_json(&snapshot.form_drafts),
         updated_at,
     }
@@ -185,6 +190,7 @@ pub fn minimal_snapshot(
         history_stack: stack,
         history_index: 0,
         frames: Vec::new(),
+        inner_scroll: Vec::new(),
         form_drafts: Vec::new(),
         suspended_at,
     }
@@ -194,6 +200,7 @@ pub fn minimal_snapshot(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use browser_common::{InnerScrollEntry, NodeId};
 
     fn sample_snapshot() -> TabSnapshot {
         let url = Url::parse("https://example.com/article?q=1").unwrap();
@@ -220,16 +227,25 @@ mod tests {
                     Url::parse("https://example.com/menu.htm").unwrap(),
                     0.0,
                     12.5,
-                )]),
+                )])
+                .with_inner_scroll(vec![InnerScrollEntry::new(NodeId(3), 4.0, 80.0)]),
             ],
             history_index: 1,
-            frames: vec![FrameHistoryEntry::new(
-                "left",
-                vec![1, 0],
-                Url::parse("https://example.com/sidebar.htm").unwrap(),
-                2.0,
-                30.0,
-            )],
+            frames: vec![
+                FrameHistoryEntry::new(
+                    "left",
+                    vec![1, 0],
+                    Url::parse("https://example.com/sidebar.htm").unwrap(),
+                    2.0,
+                    30.0,
+                )
+                .with_inner_scroll(vec![InnerScrollEntry::new(
+                    NodeId(9),
+                    1.0,
+                    22.0,
+                )]),
+            ],
+            inner_scroll: vec![InnerScrollEntry::new(NodeId(3), 4.0, 80.0)],
             form_drafts: vec![
                 FormDraftEntry::new("form[0]/input[0]", Some("q".into()), "rust"),
                 FormDraftEntry::new("form[0]/textarea[1]", None, "line1\nline2"),
@@ -320,6 +336,7 @@ mod tests {
         assert_eq!(decoded.history_stack, snapshot.history_stack);
         assert_eq!(decoded.history_index, snapshot.history_index);
         assert_eq!(decoded.frames, snapshot.frames);
+        assert_eq!(decoded.inner_scroll, snapshot.inner_scroll);
         assert_eq!(decoded.form_drafts, snapshot.form_drafts);
         assert_eq!(decoded.suspended_at, 4321);
     }

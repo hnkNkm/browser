@@ -3,10 +3,11 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use browser_common::{EdgeSizes, Rect, Size};
+use browser_common::{EdgeSizes, NodeId, Point, Rect, Size};
 use browser_css::{BoxSizing, ComputedStyle, Display, LengthValue, Position, WhiteSpace};
 use browser_dom::DomTree;
 use browser_gfx::{TextEngine, TextMetrics};
+use rustc_hash::FxHashMap;
 
 use crate::boxtree::{
     BoxId, BoxKind, FormWidget, ImageInfo, LayoutBox, MAX_BOXES, box_escapes_clip,
@@ -827,7 +828,10 @@ impl<'a> LayoutState<'a> {
             b.laid_out && (b.sticky.is_some() || matches!(b.style.position(), Position::Fixed))
         });
         let (max_x, max_y) = scrollable_bounds(&self.boxes, root);
-        LayoutTree {
+        let scroll_extents = scroll_container_extents(&self.boxes, &self.fragments, root);
+        let box_count = self.boxes.len();
+        let fragment_count = self.fragments.len();
+        let mut tree = LayoutTree {
             boxes: self.boxes,
             fragments: self.fragments,
             root,
@@ -837,7 +841,13 @@ impl<'a> LayoutState<'a> {
             content_size: Size::new(max_x.max(0.0), max_y.max(0.0)),
             capped: self.capped,
             has_overlay,
-        }
+            scroll_offsets: FxHashMap::default(),
+            scroll_extents,
+            box_scroll_shifts: vec![Point::ZERO; box_count],
+            fragment_scroll_shifts: vec![Point::ZERO; fragment_count],
+        };
+        tree.recompute_scroll_shifts();
+        tree
     }
 }
 
@@ -936,6 +946,275 @@ fn scrollable_bounds(boxes: &[LayoutBox], root: BoxId) -> (f32, f32) {
     let mut clips: Vec<(BoxId, Rect)> = Vec::new();
     visit(boxes, root, &mut clips, &mut max_x, &mut max_y, 0);
     (max_x, max_y)
+}
+
+#[derive(Clone, Copy)]
+struct ScrollClipEntry {
+    owner: BoxId,
+    rect: Rect,
+    container: Option<BoxId>,
+}
+
+struct ScrollContainerState {
+    pad: Rect,
+    max_right: f32,
+    max_bottom: f32,
+    scroll_x: bool,
+    scroll_y: bool,
+}
+
+/// Compute the per-container scrollable overflow extents (maximum scroll
+/// offset on each axis) for every `overflow: auto/scroll` box.
+///
+/// Descendants are clamped by any nested overflow clips (matching
+/// [`scrollable_bounds`]); boxes whose containing block escapes a clip do not
+/// contribute to that container, and fixed-positioned subtrees contribute only
+/// to scroll containers inside themselves.
+fn scroll_container_extents(
+    boxes: &[LayoutBox],
+    fragments: &[TextFragment],
+    root: BoxId,
+) -> FxHashMap<NodeId, Point> {
+    fn contribute(
+        state: &mut ScrollContainerState,
+        rect: Rect,
+        margin_right: f32,
+        margin_bottom: f32,
+        inner_clip: Option<Rect>,
+    ) {
+        let mut right = rect.right() + margin_right;
+        let mut bottom = rect.bottom() + margin_bottom;
+        if let Some(clip) = inner_clip {
+            let rect = Rect::new(rect.x, rect.y, rect.width.max(0.0), rect.height.max(0.0));
+            if rect.intersect(clip).is_none() {
+                return;
+            }
+            right = right.min(clip.right());
+            bottom = bottom.min(clip.bottom());
+        }
+        if right.is_finite() && right > state.max_right {
+            state.max_right = right;
+        }
+        if bottom.is_finite() && bottom > state.max_bottom {
+            state.max_bottom = bottom;
+        }
+    }
+
+    fn box_bounds(b: &LayoutBox, fragments: &[TextFragment]) -> Option<Rect> {
+        if b.kind == BoxKind::Text && !b.frag_indices.is_empty() {
+            let mut union: Option<Rect> = None;
+            for &fi in &b.frag_indices {
+                let Some(fragment) = fragments.get(fi) else {
+                    continue;
+                };
+                union = Some(match union {
+                    Some(prev) => prev.union(fragment.rect),
+                    None => fragment.rect,
+                });
+            }
+            if union.is_some() {
+                return union;
+            }
+        }
+        if !b.inline_fragments.is_empty() {
+            let mut union: Option<Rect> = None;
+            for fragment in &b.inline_fragments {
+                union = Some(match union {
+                    Some(prev) => prev.union(*fragment),
+                    None => *fragment,
+                });
+            }
+            if union.is_some() {
+                return union;
+            }
+        }
+        if b.rect.width > 0.0 || b.rect.height > 0.0 {
+            Some(b.rect)
+        } else {
+            None
+        }
+    }
+
+    enum Step {
+        Enter {
+            id: BoxId,
+            depth: u32,
+        },
+        Exit {
+            pushed_clip: bool,
+            popped: Vec<ScrollClipEntry>,
+            saved_clips: Vec<ScrollClipEntry>,
+            is_fixed: bool,
+        },
+    }
+
+    let mut states: FxHashMap<BoxId, ScrollContainerState> = FxHashMap::default();
+    let mut clips: Vec<ScrollClipEntry> = Vec::new();
+    let mut steps: Vec<Step> = vec![Step::Enter { id: root, depth: 0 }];
+    let mut visited = 0usize;
+    let max_steps = boxes.len().saturating_mul(4).saturating_add(64);
+    while let Some(step) = steps.pop() {
+        visited += 1;
+        if visited > max_steps {
+            break;
+        }
+        match step {
+            Step::Exit {
+                pushed_clip,
+                popped,
+                saved_clips,
+                is_fixed,
+            } => {
+                if pushed_clip {
+                    clips.pop();
+                }
+                for entry in popped.into_iter().rev() {
+                    clips.push(entry);
+                }
+                if is_fixed {
+                    clips = saved_clips;
+                }
+            }
+            Step::Enter { id, depth } => {
+                if depth > 2048 {
+                    continue;
+                }
+                let Some(b) = boxes.get(id as usize) else {
+                    continue;
+                };
+                if !b.laid_out {
+                    continue;
+                }
+                let is_fixed = matches!(b.style.position(), Position::Fixed);
+                let saved_clips = if is_fixed {
+                    std::mem::take(&mut clips)
+                } else {
+                    Vec::new()
+                };
+                let mut popped: Vec<ScrollClipEntry> = Vec::new();
+                if !is_fixed {
+                    if matches!(b.style.position(), Position::Absolute) {
+                        while let Some(top) = clips.last().copied() {
+                            if box_escapes_clip(boxes, top.owner, id) {
+                                if let Some(entry) = clips.pop() {
+                                    popped.push(entry);
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(bounds) = box_bounds(b, fragments)
+                        && bounds.x.is_finite()
+                        && bounds.y.is_finite()
+                    {
+                        let margin_right = if b.margin.right.is_finite() && b.margin.right > 0.0 {
+                            b.margin.right
+                        } else {
+                            0.0
+                        };
+                        let margin_bottom = if b.margin.bottom.is_finite() && b.margin.bottom > 0.0
+                        {
+                            b.margin.bottom
+                        } else {
+                            0.0
+                        };
+                        let mut inner_clip: Option<Rect> = None;
+                        for entry in clips.iter().rev() {
+                            if let Some(container) = entry.container
+                                && let Some(state) = states.get_mut(&container)
+                            {
+                                contribute(state, bounds, margin_right, margin_bottom, inner_clip);
+                            }
+                            inner_clip = Some(match inner_clip {
+                                Some(prev) => prev.intersect(entry.rect).unwrap_or(Rect::ZERO),
+                                None => entry.rect,
+                            });
+                        }
+                    }
+                }
+                let mut pushed_clip = false;
+                let (scroll_x, scroll_y) = b.scroll_axes();
+                if b.is_scroll_container() {
+                    let pad = b.padding_rect();
+                    states.entry(id).or_insert_with(|| ScrollContainerState {
+                        pad,
+                        max_right: if pad.right().is_finite() {
+                            pad.right()
+                        } else {
+                            0.0
+                        },
+                        max_bottom: if pad.bottom().is_finite() {
+                            pad.bottom()
+                        } else {
+                            0.0
+                        },
+                        scroll_x,
+                        scroll_y,
+                    });
+                    if b.clips {
+                        clips.push(ScrollClipEntry {
+                            owner: id,
+                            rect: pad,
+                            container: Some(id),
+                        });
+                        pushed_clip = true;
+                    }
+                } else if b.clips {
+                    clips.push(ScrollClipEntry {
+                        owner: id,
+                        rect: b.padding_rect(),
+                        container: None,
+                    });
+                    pushed_clip = true;
+                }
+                steps.push(Step::Exit {
+                    pushed_clip,
+                    popped,
+                    saved_clips,
+                    is_fixed,
+                });
+                for &child in b.children.iter().rev() {
+                    steps.push(Step::Enter {
+                        id: child,
+                        depth: depth + 1,
+                    });
+                }
+            }
+        }
+    }
+    let mut out: FxHashMap<NodeId, Point> = FxHashMap::default();
+    for (box_id, state) in states {
+        let Some(b) = boxes.get(box_id as usize) else {
+            continue;
+        };
+        let pad_right = if state.pad.right().is_finite() {
+            state.pad.right()
+        } else {
+            0.0
+        };
+        let pad_bottom = if state.pad.bottom().is_finite() {
+            state.pad.bottom()
+        } else {
+            0.0
+        };
+        let max_x = if state.scroll_x {
+            (state.max_right - pad_right).max(0.0)
+        } else {
+            0.0
+        };
+        let max_y = if state.scroll_y {
+            (state.max_bottom - pad_bottom).max(0.0)
+        } else {
+            0.0
+        };
+        let max_x = if max_x.is_finite() { max_x } else { 0.0 };
+        let max_y = if max_y.is_finite() { max_y } else { 0.0 };
+        let entry = out.entry(b.node).or_insert(Point::ZERO);
+        entry.x = entry.x.max(max_x);
+        entry.y = entry.y.max(max_y);
+    }
+    out
 }
 
 /// Clamp content width using computed min/max-width.

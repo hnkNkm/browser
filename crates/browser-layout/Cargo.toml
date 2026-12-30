@@ -11,6 +11,7 @@ browser-common.workspace = true
 browser-dom.workspace = true
 browser-css.workspace = true
 browser-gfx.workspace = true
+rustc-hash.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

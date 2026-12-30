@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use browser_common::{
-    Color, CursorIcon, FrameId, ImageId, MemoryUsage, NodeId, Point, RenderedFrame, SecurityState,
-    Size, TabId, TabMemoryStats, Url,
+    Color, CursorIcon, FrameId, ImageId, InnerScrollEntry, MemoryUsage, NodeId, Point,
+    RenderedFrame, SecurityState, Size, TabId, TabMemoryStats, Url,
 };
 use browser_css::{ComputedStyle, FontFace, MediaContext, Origin, StyleSheet, StyleTree};
 use browser_dom::{DomTree, NodeFlags};
@@ -156,6 +156,64 @@ pub struct ScrollTileStats {
 
 fn duration_nanos(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Maximum number of inner scroll offsets persisted per document in session
+/// snapshots and history entries.
+pub(crate) const INNER_SCROLL_HISTORY_MAX_ENTRIES: usize = 64;
+
+/// Convert a per-container inner scroll map into deterministic, bounded,
+/// serializable entries (nonzero finite offsets only).
+pub(crate) fn inner_scroll_entries(map: &FxHashMap<NodeId, Point>) -> Vec<InnerScrollEntry> {
+    let mut out: Vec<InnerScrollEntry> = map
+        .iter()
+        .filter_map(|(node, offset)| {
+            if !offset.x.is_finite() || !offset.y.is_finite() {
+                return None;
+            }
+            let x = offset.x.max(0.0);
+            let y = offset.y.max(0.0);
+            (x > 0.0 || y > 0.0).then_some(InnerScrollEntry::new(*node, x, y))
+        })
+        .collect();
+    out.sort_by_key(|entry| entry.node.raw());
+    out.truncate(INNER_SCROLL_HISTORY_MAX_ENTRIES);
+    out
+}
+
+/// Validate restored inner scroll entries against the current DOM/layout,
+/// clamping to each container's scrollable overflow and dropping stale nodes.
+/// Pushes the resulting offsets into `layout` and returns the retained map.
+pub(crate) fn restore_inner_scroll(
+    dom: &DomTree,
+    layout: &mut LayoutTree,
+    entries: &[InnerScrollEntry],
+) -> FxHashMap<NodeId, Point> {
+    let mut map: FxHashMap<NodeId, Point> = FxHashMap::default();
+    for entry in entries.iter().take(INNER_SCROLL_HISTORY_MAX_ENTRIES) {
+        if !dom.is_connected(entry.node) {
+            continue;
+        }
+        let Some(max) = layout.max_inner_scroll(entry.node) else {
+            continue;
+        };
+        let x = if entry.x.is_finite() {
+            entry.x.max(0.0)
+        } else {
+            0.0
+        };
+        let y = if entry.y.is_finite() {
+            entry.y.max(0.0)
+        } else {
+            0.0
+        };
+        let offset = Point::new(x.clamp(0.0, max.x), y.clamp(0.0, max.y));
+        if offset.x > 0.0 || offset.y > 0.0 {
+            map.insert(entry.node, offset);
+        }
+    }
+    layout.set_inner_scroll_offsets(&map);
+    map
 }
 
 /// Maximum number of columns/rows that can be visible in a physical viewport
@@ -493,6 +551,8 @@ pub struct PageEngine {
     pub(crate) scale_factor: f32,
     pub(crate) zoom: f32,
     pub(crate) scroll: Point,
+    /// Per-container inner scroll offsets (unzoomed CSS px), keyed by DOM node.
+    pub(crate) inner_scroll: FxHashMap<NodeId, Point>,
     pub(crate) visible: bool,
     /// Child frame documents owned by this tab.
     pub(crate) frames: FrameTree,
@@ -565,6 +625,10 @@ pub struct PageEngine {
     pub(crate) pending_js_title: Option<String>,
     pub(crate) pending_js_scroll: Vec<ScrollRequest>,
     pub(crate) js_scrolled_during_load: bool,
+    pub(crate) js_inner_scrolled_during_load: bool,
+    /// Inner scroll containers whose offset changed and need a `scroll` event.
+    pub(crate) pending_inner_scroll_events: Vec<(FrameId, NodeId)>,
+    pub(crate) dispatching_inner_scroll_events: bool,
     /// Script elements already executed/queued for the current document.
     pub(crate) handled_scripts: FxHashSet<NodeId>,
     /// Script elements that became connected and still need to be run.
@@ -680,6 +744,7 @@ impl PageEngine {
             scale_factor,
             zoom,
             scroll: Point::ZERO,
+            inner_scroll: FxHashMap::default(),
             visible: true,
             last_frame: None,
             retain_last_frame: true,
@@ -724,6 +789,9 @@ impl PageEngine {
             pending_js_title: None,
             pending_js_scroll: Vec::new(),
             js_scrolled_during_load: false,
+            js_inner_scrolled_during_load: false,
+            pending_inner_scroll_events: Vec::new(),
+            dispatching_inner_scroll_events: false,
             handled_scripts: FxHashSet::default(),
             pending_dynamic_scripts: Vec::new(),
             pending_dynamic_images: Vec::new(),
@@ -790,6 +858,31 @@ impl PageEngine {
     /// Current scroll offset in unzoomed content CSS pixels.
     pub fn scroll(&self) -> Point {
         self.scroll
+    }
+
+    /// Current inner scroll offset for a scroll container in unzoomed CSS
+    /// pixels (zero when the node is not a scroll container or has not been
+    /// scrolled).
+    pub fn inner_scroll(&self, node: NodeId) -> Point {
+        self.inner_scroll.get(&node).copied().unwrap_or(Point::ZERO)
+    }
+
+    /// Queue a non-bubbling `scroll` event for a container whose inner offset
+    /// changed. Events are dispatched after the current JS callback/command
+    /// finishes so scroll listeners observe the new layout and can mutate it.
+    pub(crate) fn queue_inner_scroll_event(&mut self, frame: FrameId, node: NodeId) {
+        let key = (frame, node);
+        if !self.pending_inner_scroll_events.contains(&key) {
+            self.pending_inner_scroll_events.push(key);
+        }
+    }
+
+    /// Record the current root inner scroll offsets in the active history entry.
+    pub(crate) fn sync_current_history_inner_scroll(&mut self) {
+        let entries = inner_scroll_entries(&self.inner_scroll);
+        if let Some(entry) = self.history.get_mut(self.history_index) {
+            entry.inner_scroll = entries;
+        }
     }
 
     /// Laid-out content size in unzoomed CSS pixels.
@@ -1185,6 +1278,33 @@ impl PageEngine {
         self.update_history_scroll();
     }
 
+    /// Clamp retained inner scroll offsets to the new layout's scrollable
+    /// extents, drop offsets for removed nodes, and push them into the layout
+    /// tree used by paint/hit-testing.
+    pub(crate) fn sync_inner_scroll_offsets(&mut self) {
+        let mut map = std::mem::take(&mut self.inner_scroll);
+        map.retain(|node, _| self.dom.is_connected(*node));
+        for (node, offset) in map.iter_mut() {
+            let x = if offset.x.is_finite() {
+                offset.x.max(0.0)
+            } else {
+                0.0
+            };
+            let y = if offset.y.is_finite() {
+                offset.y.max(0.0)
+            } else {
+                0.0
+            };
+            if let Some(max) = self.layout.max_inner_scroll(*node) {
+                *offset = Point::new(x.clamp(0.0, max.x), y.clamp(0.0, max.y));
+            } else {
+                *offset = Point::new(x, y);
+            }
+        }
+        self.inner_scroll = map;
+        self.layout.set_inner_scroll_offsets(&self.inner_scroll);
+    }
+
     pub(crate) fn update_history_scroll(&mut self) {
         if !self.history.is_empty()
             && let Some(entry) = self.history.get_mut(self.history_index)
@@ -1314,20 +1434,27 @@ impl PageEngine {
         })
     }
 
-    /// Applies queued `window.scrollTo` / `scrollBy` requests without
-    /// painting. Returns `true` when the scroll offset changed.
+    /// Applies queued `window.scrollTo` / `scrollBy` and element inner scroll
+    /// requests without painting. Returns `true` when any scroll offset
+    /// changed.
     pub(crate) fn apply_pending_js_scroll(&mut self) -> bool {
         let requests = std::mem::take(&mut self.pending_js_scroll);
         if requests.is_empty() {
             return false;
         }
-        // Any explicit script scroll request overrides fragment/history
+        // Any explicit script page scroll request overrides fragment/history
         // scroll restoration, even when the clamped result is unchanged.
-        self.js_scrolled_during_load = true;
+        if requests
+            .iter()
+            .any(|request| matches!(request, ScrollRequest::To { .. } | ScrollRequest::By { .. }))
+        {
+            self.js_scrolled_during_load = true;
+        }
         let before = self.scroll;
         let max = self.max_scroll();
         let mut x = self.scroll.x;
         let mut y = self.scroll.y;
+        let mut inner_changed = false;
         for request in requests {
             match request {
                 ScrollRequest::To { x: nx, y: ny } => {
@@ -1346,17 +1473,40 @@ impl PageEngine {
                         y += dy;
                     }
                 }
+                ScrollRequest::ElementTo { node, x: nx, y: ny } => {
+                    self.js_inner_scrolled_during_load = true;
+                    let Some(layout_max) = self.layout.max_inner_scroll(node) else {
+                        self.inner_scroll.remove(&node);
+                        continue;
+                    };
+                    let old = self.inner_scroll.get(&node).copied().unwrap_or(Point::ZERO);
+                    let old_layout = self.layout.inner_scroll(node);
+                    let nx = if nx.is_finite() { nx } else { old.x };
+                    let ny = if ny.is_finite() { ny } else { old.y };
+                    let next = Point::new(nx.clamp(0.0, layout_max.x), ny.clamp(0.0, layout_max.y));
+                    if next.x == 0.0 && next.y == 0.0 {
+                        self.inner_scroll.remove(&node);
+                    } else {
+                        self.inner_scroll.insert(node, next);
+                    }
+                    if next != old_layout {
+                        self.layout.set_inner_scroll_offset(node, next);
+                        self.display_list_valid = false;
+                        self.queue_inner_scroll_event(FrameId::ROOT, node);
+                        inner_changed = true;
+                    }
+                }
             }
             x = x.clamp(0.0, max.x);
             y = y.clamp(0.0, max.y);
         }
         let next = Point::new(x, y);
-        if next == before {
-            return false;
+        let page_changed = next != before;
+        if page_changed {
+            self.scroll = next;
+            self.update_history_scroll();
         }
-        self.scroll = next;
-        self.update_history_scroll();
-        true
+        page_changed || inner_changed
     }
 
     /// Recompute styles from the cached parsed stylesheets (no CSS parsing or
@@ -1460,6 +1610,7 @@ impl PageEngine {
         }
         self.layout = layout;
         self.clamp_scroll();
+        self.sync_inner_scroll_offsets();
         self.refresh_find_matches();
         self.display_list_valid = false;
         self.geometry_dirty = false;

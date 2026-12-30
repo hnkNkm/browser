@@ -1103,6 +1103,238 @@ fn overflow_clip_paint_and_hit_test() {
     assert_eq!(hit3, Some(outside));
 }
 
+#[test]
+fn inner_scroll_extent_clamps_paint_and_hit_test() {
+    let mut f = html_doc(
+        r#"<div id="scroller"><div id="spacer"></div><div id="target"></div></div>"#,
+        r#"
+        #scroller { width: 100px; height: 80px; overflow: auto; padding: 5px; border: 2px solid black; }
+        #spacer { height: 250px; width: 150px; }
+        #target { height: 20px; width: 100px; background: rgb(255, 0, 0); }
+        "#,
+        400.0,
+        400.0,
+    );
+    let scroller = f.dom.get_element_by_id("scroller").unwrap();
+    let target = f.dom.get_element_by_id("target").unwrap();
+    let max = f
+        .layout
+        .max_inner_scroll(scroller)
+        .expect("scroll container");
+    approx(max.x, 45.0);
+    approx(max.y, 185.0);
+
+    // Clamp an oversized offset to the scrollable overflow extent.
+    f.layout
+        .set_inner_scroll_offset(scroller, Point::new(1000.0, 1000.0));
+    let offset = f.layout.inner_scroll(scroller);
+    approx(offset.x, 45.0);
+    approx(offset.y, 185.0);
+
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let mut saw_clip = false;
+    let mut saw_scroll_transform = false;
+    let mut transform_depth = 0i32;
+    for item in dl.items() {
+        match item {
+            DisplayItem::PushClip { rect, .. } => {
+                if (rect.x - 2.0).abs() < 0.6
+                    && (rect.y - 2.0).abs() < 0.6
+                    && (rect.width - 110.0).abs() < 0.6
+                    && (rect.height - 90.0).abs() < 0.6
+                {
+                    saw_clip = true;
+                }
+            }
+            DisplayItem::PushTransform { matrix } => {
+                transform_depth += 1;
+                if (matrix.e + 45.0).abs() < 0.6 && (matrix.f + 185.0).abs() < 0.6 {
+                    saw_scroll_transform = true;
+                }
+            }
+            DisplayItem::PopTransform => transform_depth -= 1,
+            _ => {}
+        }
+    }
+    assert!(saw_clip);
+    assert!(saw_scroll_transform);
+    assert_eq!(transform_depth, 0);
+
+    // The target is clipped out before scrolling.
+    let target_rect = f.layout.node_rect(target).unwrap();
+    let target_center = Point::new(
+        target_rect.x + target_rect.width / 2.0,
+        target_rect.y + target_rect.height / 2.0,
+    );
+    assert_ne!(f.layout.hit_test(target_center, Point::ZERO), Some(target));
+
+    // After scrolling, the target's visual rect moves up/left and hits.
+    let visual = Point::new(target_center.x - offset.x, target_center.y - offset.y);
+    assert_eq!(f.layout.hit_test(visual, Point::ZERO), Some(target));
+    // A point below the container's padding box still misses the scrolled child.
+    assert_ne!(
+        f.layout.hit_test(Point::new(visual.x, 200.0), Point::ZERO),
+        Some(target)
+    );
+}
+
+#[test]
+fn inner_scroll_absolute_escape_is_not_translated_or_counted() {
+    let mut f = html_doc(
+        r#"<div id="scroller"><div id="tall"></div><div id="abs"></div></div>"#,
+        r#"
+        #scroller { width: 100px; height: 100px; overflow: auto; }
+        #tall { height: 200px; }
+        #abs { position: absolute; left: 50px; top: 500px; width: 20px; height: 20px; background: rgb(1, 2, 3); }
+        "#,
+        400.0,
+        400.0,
+    );
+    let scroller = f.dom.get_element_by_id("scroller").unwrap();
+    let abs = f.dom.get_element_by_id("abs").unwrap();
+    let max = f
+        .layout
+        .max_inner_scroll(scroller)
+        .expect("scroll container");
+    approx(max.y, 100.0);
+    f.layout
+        .set_inner_scroll_offset(scroller, Point::new(0.0, 100.0));
+    let abs_rect = f.layout.node_rect(abs).unwrap();
+    let center = Point::new(
+        abs_rect.x + abs_rect.width / 2.0,
+        abs_rect.y + abs_rect.height / 2.0,
+    );
+    assert_eq!(f.layout.hit_test(center, Point::ZERO), Some(abs));
+    let dl = f.layout.build_display_list(&f.dom, &f.styles, None);
+    let mut compensation_seen = false;
+    for item in dl.items() {
+        if let DisplayItem::PushTransform { matrix } = item
+            && (matrix.e - 0.0).abs() < 0.6
+            && (matrix.f - 100.0).abs() < 0.6
+        {
+            compensation_seen = true;
+        }
+    }
+    assert!(
+        compensation_seen,
+        "escaped absolute box must compensate the inner scroll translation"
+    );
+}
+
+#[test]
+fn inner_scroll_sticky_sticks_to_container_scrollport() {
+    let mut f = html_doc(
+        r#"<div id="scroller"><div id="sticky"></div><div id="tall"></div></div>"#,
+        r#"
+        #scroller { margin-top: 100px; width: 100px; height: 100px; overflow: auto; }
+        #sticky { position: sticky; top: 0; height: 20px; }
+        #tall { height: 300px; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let scroller = f.dom.get_element_by_id("scroller").unwrap();
+    let sticky = f.dom.get_element_by_id("sticky").unwrap();
+    f.layout
+        .set_inner_scroll_offset(scroller, Point::new(0.0, 50.0));
+    // The sticky box is held at the container scrollport top (y=100) instead
+    // of moving above it with the scrolled content.
+    assert_eq!(
+        f.layout.hit_test(Point::new(10.0, 105.0), Point::ZERO),
+        Some(sticky)
+    );
+}
+
+#[test]
+fn inner_scroll_nested_clipping_and_hidden_overflow() {
+    let f = html_doc(
+        r#"<div id="outer"><div id="inner"><div id="deep"></div></div><div id="tall"></div></div><div id="hidden"><div style="height:500px"></div></div>"#,
+        r#"
+        #outer { width: 100px; height: 100px; overflow: auto; }
+        #inner { width: 80px; height: 50px; overflow: scroll; }
+        #deep { height: 300px; }
+        #tall { height: 200px; }
+        #hidden { width: 50px; height: 50px; overflow: hidden; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let outer = f.dom.get_element_by_id("outer").unwrap();
+    let inner = f.dom.get_element_by_id("inner").unwrap();
+    let hidden = f.dom.get_element_by_id("hidden").unwrap();
+    let inner_max = f.layout.max_inner_scroll(inner).expect("inner scroll");
+    approx(inner_max.y, 250.0);
+    let outer_max = f.layout.max_inner_scroll(outer).expect("outer scroll");
+    // The inner scroll container clips its 300px content, so outer only sees
+    // the inner border box (50px) plus the 200px sibling.
+    approx(outer_max.y, 150.0);
+    assert!(f.layout.max_inner_scroll(hidden).is_none());
+    assert!(f.layout.scrollable_ancestors(hidden).is_empty());
+    let chain = f
+        .layout
+        .scrollable_ancestors(f.dom.get_element_by_id("deep").unwrap());
+    assert_eq!(chain, vec![inner, outer]);
+}
+
+#[test]
+fn inner_scroll_text_overflow_contributes_to_extent() {
+    let f = html_doc(
+        r#"<div id="scroller">one two three four five six seven eight nine ten eleven twelve</div>"#,
+        r#"
+        #scroller { width: 40px; height: 20px; overflow: auto; }
+        "#,
+        200.0,
+        200.0,
+    );
+    let scroller = f.dom.get_element_by_id("scroller").unwrap();
+    let max = f
+        .layout
+        .max_inner_scroll(scroller)
+        .expect("scroll container");
+    assert!(
+        max.y > 20.0,
+        "wrapped text must expand inner scroll: {max:?}"
+    );
+}
+
+#[test]
+fn inner_scroll_text_position_and_fragment_rect_follow_offset() {
+    let mut f = html_doc(
+        r#"<div id="scroller"><div style="height: 100px"></div><p id="line" style="margin: 0; height: 20px">hello</p></div>"#,
+        r#"
+        #scroller { width: 100px; height: 50px; overflow: auto; }
+        "#,
+        400.0,
+        400.0,
+    );
+    let scroller = f.dom.get_element_by_id("scroller").unwrap();
+    let max = f
+        .layout
+        .max_inner_scroll(scroller)
+        .expect("scroll container");
+    assert!(max.y > 60.0);
+    f.layout
+        .set_inner_scroll_offset(scroller, Point::new(0.0, 60.0));
+    let visual = f.layout.text_fragment_rect(0).expect("fragment rect");
+    let raw = f.layout.text_fragments()[0].rect;
+    approx(visual.y, raw.y - 60.0);
+    let position = f
+        .layout
+        .text_position_at(
+            Point::new(
+                visual.x + visual.width / 2.0,
+                visual.y + visual.height / 2.0,
+            ),
+            Point::ZERO,
+        )
+        .expect("text position");
+    assert_eq!(position.fragment, 0);
+    assert!(
+        f.layout
+            .text_fragment_at_content(Point::new(visual.x + 1.0, visual.y + 1.0))
+    );
+}
+
 // ---- Stacking / paint order ----
 
 #[test]

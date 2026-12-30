@@ -46,6 +46,8 @@ fn invert_affine(m: Affine2D) -> Option<Affine2D> {
 struct HitClip {
     owner: BoxId,
     rect: Rect,
+    /// Inner scroll offset translated into `acc` for this clip, if any.
+    scroll: Option<Point>,
 }
 
 fn active_clip(clips: &[HitClip]) -> Option<Rect> {
@@ -123,18 +125,52 @@ fn collect_hit_entries(
     let visible = matches!(style.visibility(), Visibility::Visible);
     let pointer_none = matches!(style.pointer_events(), PointerEvents::None);
 
+    // Pop clip frames this positioned box escapes (its containing block lies
+    // outside them); restore after its subtree. Undo any escaped inner-scroll
+    // translations so the box keeps its layout coordinates.
+    let mut popped_clips: Vec<HitClip> = Vec::new();
+    let mut escape_shift = Point::ZERO;
+    if matches!(style.position(), Position::Absolute | Position::Fixed) {
+        while let Some(top) = clips.last().copied() {
+            if !tree.box_escapes_clip(top.owner, id) {
+                break;
+            }
+            clips.pop();
+            if let Some(offset) = top.scroll {
+                escape_shift.x += offset.x;
+                escape_shift.y += offset.y;
+            }
+            popped_clips.push(top);
+        }
+        if escape_shift.x != 0.0 || escape_shift.y != 0.0 {
+            acc = acc * Affine2D::translate(escape_shift.x, escape_shift.y);
+        }
+    }
+
     // Apply this box's sticky or fixed translation (in content coordinates).
     if let Some(info) = &b.sticky {
         let containing_rect = tree.sticky_containing_rect(info);
-        let effective = Point::new(scroll.x - acc.e, scroll.y - acc.f);
-        let delta = compute_sticky_offset(
-            b.rect,
-            containing_rect,
-            info.insets,
-            tree.viewport,
-            effective,
-        );
-        acc = Affine2D::translate(delta.x, delta.y) * acc;
+        if let Some((port, offset)) = tree.nearest_scrollport(id) {
+            let scroll_origin = Point::new(port.x + offset.x, port.y + offset.y);
+            let delta = compute_sticky_offset(
+                b.rect,
+                containing_rect,
+                info.insets,
+                port.size(),
+                scroll_origin,
+            );
+            acc = Affine2D::translate(delta.x, delta.y) * acc;
+        } else {
+            let effective = Point::new(scroll.x - acc.e, scroll.y - acc.f);
+            let delta = compute_sticky_offset(
+                b.rect,
+                containing_rect,
+                info.insets,
+                tree.viewport,
+                effective,
+            );
+            acc = Affine2D::translate(delta.x, delta.y) * acc;
+        }
     } else if matches!(style.position(), Position::Fixed) {
         acc = Affine2D::translate(scroll.x, scroll.y);
     }
@@ -143,19 +179,6 @@ fn collect_hit_entries(
         None => acc,
     };
     let inverse = invert_affine(box_acc);
-
-    // Pop clip frames this positioned box escapes (its containing block lies
-    // outside them); restore after its subtree.
-    let mut popped_clips: Vec<HitClip> = Vec::new();
-    if matches!(style.position(), Position::Absolute | Position::Fixed) {
-        while let Some(top) = clips.last().copied() {
-            if !tree.box_escapes_clip(top.owner, id) {
-                break;
-            }
-            clips.pop();
-            popped_clips.push(top);
-        }
-    }
     let clip = active_clip(clips);
 
     // Own entry (background/border area).
@@ -208,16 +231,25 @@ fn collect_hit_entries(
         }
     }
 
-    // Clip applies to descendants for overflow != visible.
+    // Clip applies to descendants for overflow != visible. Scroll containers
+    // additionally translate descendants by their inner scroll offset.
+    let scroll_offset = tree.inner_scroll_for_box(b);
+    let has_scroll = scroll_offset.x != 0.0 || scroll_offset.y != 0.0;
     let pushed_clip = if b.clips {
         let pad = box_acc.transform_rect(b.padding_rect());
         clips.push(HitClip {
             owner: id,
             rect: pad,
+            scroll: has_scroll.then_some(scroll_offset),
         });
         true
     } else {
         false
+    };
+    let child_acc = if has_scroll {
+        box_acc * Affine2D::translate(-scroll_offset.x, -scroll_offset.y)
+    } else {
+        box_acc
     };
 
     // Partition children into paint-order buckets.
@@ -275,19 +307,19 @@ fn collect_hit_entries(
     positioned.sort_by_key(|(z, i, _)| (*z, *i));
 
     for (_, _, c) in neg {
-        collect_hit_entries(tree, c, clips, box_acc, scroll, out, depth + 1);
+        collect_hit_entries(tree, c, clips, child_acc, scroll, out, depth + 1);
     }
     for c in normal_blocks {
-        collect_hit_entries(tree, c, clips, box_acc, scroll, out, depth + 1);
+        collect_hit_entries(tree, c, clips, child_acc, scroll, out, depth + 1);
     }
     for c in floats {
-        collect_hit_entries(tree, c, clips, box_acc, scroll, out, depth + 1);
+        collect_hit_entries(tree, c, clips, child_acc, scroll, out, depth + 1);
     }
     for c in inline {
-        collect_hit_entries(tree, c, clips, box_acc, scroll, out, depth + 1);
+        collect_hit_entries(tree, c, clips, child_acc, scroll, out, depth + 1);
     }
     for (_, _, c) in positioned {
-        collect_hit_entries(tree, c, clips, box_acc, scroll, out, depth + 1);
+        collect_hit_entries(tree, c, clips, child_acc, scroll, out, depth + 1);
     }
     if pushed_clip {
         clips.pop();
@@ -746,7 +778,7 @@ pub(crate) fn text_position_at_content(
     if !content_point.x.is_finite() || !content_point.y.is_finite() {
         return None;
     }
-    let mut best: Option<(usize, f32)> = None;
+    let mut best: Option<(usize, f32, Point)> = None;
     for (index, fragment) in tree.fragments.iter().enumerate() {
         if !fragment.visible || fragment.text.is_empty() {
             continue;
@@ -761,38 +793,44 @@ pub(crate) fn text_position_at_content(
         {
             continue;
         }
-        let dx = if content_point.x < rect.x {
-            rect.x - content_point.x
-        } else if content_point.x > rect.right() {
-            content_point.x - rect.right()
+        let shift = tree
+            .fragment_scroll_shifts
+            .get(index)
+            .copied()
+            .unwrap_or(Point::ZERO);
+        let local = Point::new(content_point.x + shift.x, content_point.y + shift.y);
+        let dx = if local.x < rect.x {
+            rect.x - local.x
+        } else if local.x > rect.right() {
+            local.x - rect.right()
         } else {
             0.0
         };
-        let dy = if content_point.y < rect.y {
-            rect.y - content_point.y
-        } else if content_point.y > rect.bottom() {
-            content_point.y - rect.bottom()
+        let dy = if local.y < rect.y {
+            rect.y - local.y
+        } else if local.y > rect.bottom() {
+            local.y - rect.bottom()
         } else {
             0.0
         };
         let distance = dx * dx + dy * dy;
-        if best.is_none_or(|(_, best_distance)| distance < best_distance) {
-            best = Some((index, distance));
+        if best.is_none_or(|(_, best_distance, _)| distance < best_distance) {
+            best = Some((index, distance, local));
         }
     }
-    let (index, _) = best?;
+    let (index, _, local) = best?;
     let fragment = tree.fragments.get(index)?;
     let count = fragment.text.chars().count();
     if count == 0 {
         return None;
     }
     let rect = fragment.rect;
-    let offset = if content_point.x <= rect.x {
+    let offset = if local.x <= rect.x {
         0
-    } else if content_point.x >= rect.right() {
+    } else if local.x >= rect.right() {
         count
     } else {
-        let fraction = (content_point.x - rect.x) / rect.width;
+        let fraction = (local.x - rect.x) / rect.width;
         ((fraction * count as f32).round() as usize).min(count)
     };
     Some(TextPosition {

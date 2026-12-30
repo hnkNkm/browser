@@ -4439,6 +4439,60 @@
     return node === doc.documentElement || node === doc.body;
   }
 
+  function elementScrollOffset(node) {
+    if (typeof __native.elementScrollOffset === 'function') {
+      const raw = __native.elementScrollOffset(nodeIdOf(node));
+      if (raw && raw.length >= 2) {
+        const x = Number(raw[0]);
+        const y = Number(raw[1]);
+        return { x: isFinite(x) ? x : 0, y: isFinite(y) ? y : 0 };
+      }
+    }
+    return { x: Number(node.__scrollLeft) || 0, y: Number(node.__scrollTop) || 0 };
+  }
+
+  function elementScrollCoordinates(node, args, relative) {
+    let left;
+    let top;
+    if (args.length >= 2 && (typeof args[0] !== 'object' || args[0] === null)) {
+      left = Number(args[0]);
+      top = Number(args[1]);
+    } else if (args[0] && typeof args[0] === 'object') {
+      if (args[0].left !== undefined) left = Number(args[0].left);
+      if (args[0].top !== undefined) top = Number(args[0].top);
+    }
+    const hasLeft = left !== undefined && isFinite(left);
+    const hasTop = top !== undefined && isFinite(top);
+    if (isScrollingElement(node)) {
+      if (relative) {
+        __native.scrollBy(hasLeft ? left : 0, hasTop ? top : 0);
+      } else {
+        const currentX = Number(__native.scrollX()) || 0;
+        const currentY = Number(__native.scrollY()) || 0;
+        __native.scrollTo(hasLeft ? left : currentX, hasTop ? top : currentY);
+      }
+      return;
+    }
+    if (typeof __native.elementScrollTo === 'function') {
+      const id = nodeIdOf(node);
+      if (relative) {
+        __native.elementScrollBy(id, hasLeft ? left : 0, hasTop ? top : 0);
+      } else {
+        const current = elementScrollOffset(node);
+        __native.elementScrollTo(id, hasLeft ? left : current.x, hasTop ? top : current.y);
+      }
+      return;
+    }
+    const current = elementScrollOffset(node);
+    if (relative) {
+      node.__scrollLeft = current.x + (hasLeft ? left : 0);
+      node.__scrollTop = current.y + (hasTop ? top : 0);
+    } else {
+      node.__scrollLeft = hasLeft ? left : current.x;
+      node.__scrollTop = hasTop ? top : current.y;
+    }
+  }
+
   Object.defineProperties(Element.prototype, {
     attributes: {
       configurable: true, enumerable: true,
@@ -4618,12 +4672,15 @@
       configurable: true, enumerable: true,
       get: function () {
         if (isScrollingElement(this)) return Math.round(Number(__native.scrollX()) || 0);
-        return Number(this.__scrollLeft) || 0;
+        return elementScrollOffset(this).x;
       },
       set: function (value) {
         const next = Number(value) || 0;
         if (isScrollingElement(this)) {
           __native.scrollTo(next, Number(__native.scrollY()) || 0);
+        } else if (typeof __native.elementScrollTo === 'function') {
+          const current = elementScrollOffset(this);
+          __native.elementScrollTo(nodeIdOf(this), next, current.y);
         } else {
           this.__scrollLeft = next;
         }
@@ -4633,15 +4690,36 @@
       configurable: true, enumerable: true,
       get: function () {
         if (isScrollingElement(this)) return Math.round(Number(__native.scrollY()) || 0);
-        return Number(this.__scrollTop) || 0;
+        return elementScrollOffset(this).y;
       },
       set: function (value) {
         const next = Number(value) || 0;
         if (isScrollingElement(this)) {
           __native.scrollTo(Number(__native.scrollX()) || 0, next);
+        } else if (typeof __native.elementScrollTo === 'function') {
+          const current = elementScrollOffset(this);
+          __native.elementScrollTo(nodeIdOf(this), current.x, next);
         } else {
           this.__scrollTop = next;
         }
+      },
+    },
+    scrollTo: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (...args) {
+        elementScrollCoordinates(this, args, false);
+      },
+    },
+    scrollBy: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (...args) {
+        elementScrollCoordinates(this, args, true);
+      },
+    },
+    scroll: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (...args) {
+        elementScrollCoordinates(this, args, false);
       },
     },
     scrollIntoView: {
@@ -11508,6 +11586,55 @@
       get offsetHeight() { return Math.round(this.getBoundingClientRect().height); },
       get clientWidth() { return Math.round(this.getBoundingClientRect().width); },
       get clientHeight() { return Math.round(this.getBoundingClientRect().height); },
+      get scrollLeft() {
+        const raw = frameCall(frameId, 'elementScrollOffset', [nodeId]);
+        return raw && raw.length >= 2 ? Number(raw[0]) || 0 : 0;
+      },
+      set scrollLeft(value) {
+        frameCall(frameId, 'elementScrollTo', [nodeId, Number(value) || 0, null]);
+      },
+      get scrollTop() {
+        const raw = frameCall(frameId, 'elementScrollOffset', [nodeId]);
+        return raw && raw.length >= 2 ? Number(raw[1]) || 0 : 0;
+      },
+      set scrollTop(value) {
+        frameCall(frameId, 'elementScrollTo', [nodeId, null, Number(value) || 0]);
+      },
+      scrollTo(leftOrOptions, topValue) {
+        let left;
+        let top;
+        if (arguments.length >= 2 && (typeof leftOrOptions !== 'object' || leftOrOptions === null)) {
+          left = Number(leftOrOptions);
+          top = Number(topValue);
+        } else if (leftOrOptions && typeof leftOrOptions === 'object') {
+          if (leftOrOptions.left !== undefined) left = Number(leftOrOptions.left);
+          if (leftOrOptions.top !== undefined) top = Number(leftOrOptions.top);
+        }
+        frameCall(frameId, 'elementScrollTo', [
+          nodeId,
+          left !== undefined && isFinite(left) ? left : null,
+          top !== undefined && isFinite(top) ? top : null,
+        ]);
+      },
+      scrollBy(leftOrOptions, topValue) {
+        let dx;
+        let dy;
+        if (arguments.length >= 2 && (typeof leftOrOptions !== 'object' || leftOrOptions === null)) {
+          dx = Number(leftOrOptions);
+          dy = Number(topValue);
+        } else if (leftOrOptions && typeof leftOrOptions === 'object') {
+          if (leftOrOptions.left !== undefined) dx = Number(leftOrOptions.left);
+          if (leftOrOptions.top !== undefined) dy = Number(leftOrOptions.top);
+        }
+        frameCall(frameId, 'elementScrollBy', [
+          nodeId,
+          dx !== undefined && isFinite(dx) ? dx : 0,
+          dy !== undefined && isFinite(dy) ? dy : 0,
+        ]);
+      },
+      scroll(leftOrOptions, topValue) {
+        return this.scrollTo(leftOrOptions, topValue);
+      },
       focus() { frameCall(frameId, 'focus', [nodeId]); },
       blur() { frameCall(frameId, 'focus', [null]); },
       scrollIntoView() {},

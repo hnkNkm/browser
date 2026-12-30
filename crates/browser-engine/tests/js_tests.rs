@@ -1280,6 +1280,194 @@ setTimeout(function () {\
 }
 
 #[test]
+fn js_element_scroll_top_left_and_scroll_methods_clamp() {
+    let html = r#"<!doctype html><title>ElementScroll</title><style>
+html,body{margin:0;padding:0}
+#scroller{width:200px;height:100px;overflow:auto}
+#content{width:400px;height:500px}
+</style><div id="scroller"><div id="content"></div></div><p id="out">none</p>
+<script type="module">
+const s = document.getElementById('scroller');
+const out = [];
+let scrollEvents = 0;
+s.addEventListener('scroll', function () {
+  scrollEvents++;
+  document.getElementById('out').textContent = out.join(',') + '|evt' + scrollEvents + ':' + s.scrollTop + ',' + s.scrollLeft;
+});
+out.push(s.scrollTop, s.scrollLeft);
+s.scrollTop = 120;
+out.push(s.scrollTop);
+s.scrollLeft = 40;
+out.push(s.scrollLeft);
+s.scrollTop = 9999;
+out.push(s.scrollTop);
+s.scrollLeft = 9999;
+out.push(s.scrollLeft);
+s.scrollTo(20, 60);
+out.push(s.scrollTop, s.scrollLeft);
+s.scrollBy(10, -15);
+out.push(s.scrollTop, s.scrollLeft);
+s.scroll({left: 5, top: 30});
+out.push(s.scrollTop, s.scrollLeft);
+s.scrollTop = -50;
+s.scrollLeft = -50;
+out.push(s.scrollTop, s.scrollLeft);
+s.scrollTo({left: 15, top: 75});
+out.push(s.scrollTop, s.scrollLeft);
+out.push(Math.round(document.getElementById('content').getBoundingClientRect().y));
+document.getElementById('out').textContent = out.join(',');
+</script>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/js"), None);
+    let scroller = engine.dom().get_element_by_id("scroller").unwrap();
+    let max = engine
+        .layout()
+        .max_inner_scroll(scroller)
+        .expect("scroll container");
+    assert_eq!(max, browser_common::Point::new(200.0, 400.0));
+    assert_eq!(
+        engine
+            .dom()
+            .text_content(engine.dom().get_element_by_id("out").unwrap()),
+        "0,0,120,40,400,200,60,20,45,30,30,5,0,0,75,15,-75|evt1:75,15"
+    );
+    assert_eq!(
+        engine.inner_scroll(scroller),
+        browser_common::Point::new(15.0, 75.0)
+    );
+}
+
+#[test]
+fn js_element_scroll_inside_child_frame_updates_child_layout() {
+    let server = TestServer::start(|request| match request.path() {
+        "/" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0}iframe{display:block;width:200px;height:150px;border:0}</style>\
+             <iframe name=\"child\" src=\"/child\"></iframe>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0}#scroller{width:150px;height:80px;overflow:auto}#content{height:300px}</style>\
+             <div id=\"scroller\"><div id=\"content\"></div></div><p id=\"out\">none</p>\
+             <script type=\"module\">\
+             const s = document.getElementById('scroller');\
+             s.scrollTop = 120;\
+             const a = s.scrollTop;\
+             s.scrollTo({top: 9999});\
+             const b = s.scrollTop;\
+             s.scrollBy(0, -20);\
+             const c = s.scrollTop;\
+             document.getElementById('out').textContent = a + '|' + b + '|' + c;\
+             </script>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/"), None);
+    let child_id = engine
+        .frames()
+        .document_order()
+        .into_iter()
+        .find(|id| engine.frame_document(*id).unwrap().name == "child")
+        .unwrap();
+    let doc = engine.frame_document(child_id).unwrap();
+    assert!(doc.js_enabled && doc.js.is_some());
+    let scroller = doc.dom.get_element_by_id("scroller").unwrap();
+    let out = doc.dom.get_element_by_id("out").unwrap();
+    assert_eq!(doc.dom.text_content(out), "120|220|200");
+    assert_eq!(
+        doc.inner_scroll
+            .get(&scroller)
+            .copied()
+            .unwrap_or(browser_common::Point::ZERO),
+        browser_common::Point::new(0.0, 200.0)
+    );
+    assert_eq!(doc.layout.inner_scroll(scroller).y, 200.0);
+}
+
+#[test]
+fn js_inner_scroll_event_fires_for_wheel_scroll() {
+    let html = r#"<!doctype html><title>WheelScrollEvent</title><style>
+html,body{margin:0}
+#scroller{width:200px;height:100px;overflow:auto}
+#content{height:400px}
+</style><div id="scroller"><div id="content"></div></div><p id="out">none</p>
+<script type="module">
+const s = document.getElementById('scroller');
+s.addEventListener('scroll', function () {
+  document.getElementById('out').textContent = String(s.scrollTop);
+});
+</script>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/js"), None);
+    let scroller = engine.dom().get_element_by_id("scroller").unwrap();
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 20.0,
+        y: 20.0,
+    });
+    let events = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 100.0,
+    });
+    assert!(last_frame(&events).is_some());
+    assert_eq!(engine.inner_scroll(scroller).y, 100.0);
+    assert_eq!(
+        engine
+            .dom()
+            .text_content(engine.dom().get_element_by_id("out").unwrap()),
+        "100"
+    );
+}
+
+#[test]
+fn js_cross_frame_element_scroll_proxy_updates_child_layout() {
+    let server = TestServer::start(|request| match request.path() {
+        "/" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0}iframe{display:block;width:200px;height:150px;border:0}</style>\
+             <iframe id=\"f\" name=\"child\" src=\"/child\"></iframe><p id=\"out\">none</p>\
+             <script type=\"module\">\
+             const s = document.getElementById('f').contentDocument.getElementById('scroller');\
+             s.scrollTop = 90;\
+             s.scrollBy(0, 20);\
+             document.getElementById('out').textContent = s.scrollTop + '|' + s.scrollLeft;\
+             </script>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0}#scroller{width:150px;height:80px;overflow:auto}#content{height:300px}</style>\
+             <div id=\"scroller\"><div id=\"content\"></div></div>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/"), None);
+    let child_id = engine
+        .frames()
+        .document_order()
+        .into_iter()
+        .find(|id| engine.frame_document(*id).unwrap().name == "child")
+        .unwrap();
+    let doc = engine.frame_document(child_id).unwrap();
+    let scroller = doc.dom.get_element_by_id("scroller").unwrap();
+    assert_eq!(
+        doc.inner_scroll
+            .get(&scroller)
+            .copied()
+            .unwrap_or(browser_common::Point::ZERO)
+            .y,
+        110.0
+    );
+    assert_eq!(doc.layout.inner_scroll(scroller).y, 110.0);
+    assert_eq!(
+        engine
+            .dom()
+            .text_content(engine.dom().get_element_by_id("out").unwrap()),
+        "110|0"
+    );
+}
+
+#[test]
 fn js_defer_and_module_scripts_see_layout_and_spec_lifecycle() {
     let server = TestServer::start(|request| {
         match request.path() {
