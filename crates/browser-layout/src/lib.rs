@@ -230,6 +230,33 @@ pub struct SelectionHighlight {
     pub ranges: Vec<SelectionFragmentRange>,
 }
 
+/// Alignment requested by `Element.scrollIntoView()` on one axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollAlign {
+    /// Align the target's leading edge with the scrollport's leading edge.
+    Start,
+    /// Center the target within the scrollport.
+    Center,
+    /// Align the target's trailing edge with the scrollport's trailing edge.
+    End,
+    /// Scroll the minimum distance needed to make the target visible.
+    Nearest,
+}
+
+impl ScrollAlign {
+    /// Parse a `scrollIntoView` `block`/`inline` option value. Returns `None`
+    /// for unrecognized values so callers can leave the axis unchanged.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "start" => Some(Self::Start),
+            "center" => Some(Self::Center),
+            "end" => Some(Self::End),
+            "nearest" => Some(Self::Nearest),
+            _ => None,
+        }
+    }
+}
+
 /// Resolved sticky-positioning metadata for one laid-out box.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StickyBox {
@@ -430,6 +457,29 @@ impl LayoutTree {
         node: NodeId,
         rect: Rect,
     ) -> (Vec<(NodeId, Point)>, Rect) {
+        self.scroll_offsets_to_reveal_with(
+            node,
+            rect,
+            Some(ScrollAlign::Nearest),
+            Some(ScrollAlign::Nearest),
+        )
+    }
+
+    /// Compute clamped inner scroll offsets for the scroll containers
+    /// enclosing `node` using the requested per-axis alignment.
+    ///
+    /// `block` controls the vertical axis and `inline` the horizontal axis;
+    /// `None` leaves that axis unchanged. Containers that already satisfy the
+    /// requested alignment keep their current offset. The result is
+    /// deterministic and does not mutate the tree; callers apply the returned
+    /// offsets with [`LayoutTree::set_inner_scroll_offset`].
+    pub fn scroll_offsets_to_reveal_with(
+        &self,
+        node: NodeId,
+        rect: Rect,
+        block: Option<ScrollAlign>,
+        inline: Option<ScrollAlign>,
+    ) -> (Vec<(NodeId, Point)>, Rect) {
         if !rect.x.is_finite()
             || !rect.y.is_finite()
             || !rect.width.is_finite()
@@ -447,18 +497,40 @@ impl LayoutTree {
             let Some(max) = self.scroll_extents.get(container).copied() else {
                 continue;
             };
-            let mut next_x = offset.x;
-            let mut next_y = offset.y;
-            if effective.x < pad.x + offset.x {
-                next_x = effective.x - pad.x;
-            } else if effective.right() > pad.right() + offset.x {
-                next_x = effective.right() - pad.right();
-            }
-            if effective.y < pad.y + offset.y {
-                next_y = effective.y - pad.y;
-            } else if effective.bottom() > pad.bottom() + offset.y {
-                next_y = effective.bottom() - pad.bottom();
-            }
+            let next_x = match inline {
+                Some(ScrollAlign::Start) => effective.x - pad.x,
+                Some(ScrollAlign::Center) => {
+                    effective.x + effective.width / 2.0 - (pad.x + pad.width / 2.0)
+                }
+                Some(ScrollAlign::End) => effective.right() - pad.right(),
+                Some(ScrollAlign::Nearest) => {
+                    if effective.x < pad.x + offset.x {
+                        effective.x - pad.x
+                    } else if effective.right() > pad.right() + offset.x {
+                        effective.right() - pad.right()
+                    } else {
+                        offset.x
+                    }
+                }
+                None => offset.x,
+            };
+            let next_y = match block {
+                Some(ScrollAlign::Start) => effective.y - pad.y,
+                Some(ScrollAlign::Center) => {
+                    effective.y + effective.height / 2.0 - (pad.y + pad.height / 2.0)
+                }
+                Some(ScrollAlign::End) => effective.bottom() - pad.bottom(),
+                Some(ScrollAlign::Nearest) => {
+                    if effective.y < pad.y + offset.y {
+                        effective.y - pad.y
+                    } else if effective.bottom() > pad.bottom() + offset.y {
+                        effective.bottom() - pad.bottom()
+                    } else {
+                        offset.y
+                    }
+                }
+                None => offset.y,
+            };
             let next = Point::new(next_x.clamp(0.0, max.x), next_y.clamp(0.0, max.y));
             effective = Rect::new(
                 effective.x - next.x,

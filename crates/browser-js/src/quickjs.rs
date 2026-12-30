@@ -1543,6 +1543,33 @@ fn register_native<'js>(
     })?;
     native.set("elementScrollBy", f)?;
 
+    let f = Function::new(
+        ctx.clone(),
+        |node: u32, block: String, inline: String| -> bool {
+            host_or(false, |h| {
+                h.element_scroll_into_view(node_id(node), &block, &inline)
+            })
+        },
+    )?;
+    native.set("elementScrollIntoView", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> Vec<f64> {
+        host_or(Vec::new(), |h| {
+            h.element_max_scroll(node_id(node))
+                .map(|(x, y)| vec![f64::from(x), f64::from(y)])
+                .unwrap_or_default()
+        })
+    })?;
+    native.set("elementMaxScroll", f)?;
+
+    let f = Function::new(ctx.clone(), || -> Vec<f64> {
+        host_or(Vec::new(), |h| {
+            let (w, h) = h.content_size();
+            vec![f64::from(w), f64::from(h)]
+        })
+    })?;
+    native.set("contentSize", f)?;
+
     let f = Function::new(ctx.clone(), || -> f64 {
         host_or(1.0, |h| f64::from(h.device_pixel_ratio()))
     })?;

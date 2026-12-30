@@ -14,7 +14,7 @@ use browser_css::{
 };
 use browser_dom::{DomTree, FormControlState, Namespace, NodeData, QuirksMode};
 use browser_js::{DomHostBridge, FetchBridgeRequest, FetchBridgeResponse};
-use browser_layout::{LayoutTree, TextSelection};
+use browser_layout::{LayoutTree, ScrollAlign, TextSelection};
 use browser_net::{
     CorsMode, CorsRequest, CredentialsMode, CspPolicy, FetchRequest, HttpMethod, NetClient,
     NetError,
@@ -49,9 +49,24 @@ pub(crate) enum NavRequest {
 /// bridge remains synchronous and non-reentrant.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ScrollRequest {
-    To { x: f32, y: f32 },
-    By { dx: f32, dy: f32 },
-    ElementTo { node: NodeId, x: f32, y: f32 },
+    To {
+        x: f32,
+        y: f32,
+    },
+    By {
+        dx: f32,
+        dy: f32,
+    },
+    ElementTo {
+        node: NodeId,
+        x: f32,
+        y: f32,
+    },
+    IntoView {
+        node: NodeId,
+        block: Option<ScrollAlign>,
+        inline: Option<ScrollAlign>,
+    },
 }
 
 /// Inline `<script type="importmap">` mapping resolved against the document
@@ -312,6 +327,7 @@ pub(crate) struct HostWorld<'a> {
     pub dirty_root: bool,
     pub dirty_frames: Vec<FrameId>,
     pub inner_scroll_events: Vec<(FrameId, NodeId)>,
+    pub scroll_into_view_requests: Vec<(FrameId, NodeId, Option<ScrollAlign>, Option<ScrollAlign>)>,
 }
 
 struct DocParts<'b> {
@@ -2145,6 +2161,30 @@ impl DomHostBridge for JsHost<'_> {
             y: raw_y,
         });
         true
+    }
+
+    fn element_scroll_into_view(&mut self, node: NodeId, block: &str, inline: &str) -> bool {
+        if !self.is_connected(node) || self.dom.node(node).is_none() {
+            return false;
+        }
+        self.scroll_requests.push(ScrollRequest::IntoView {
+            node,
+            block: ScrollAlign::parse(block),
+            inline: ScrollAlign::parse(inline),
+        });
+        true
+    }
+
+    fn element_max_scroll(&mut self, node: NodeId) -> Option<(f32, f32)> {
+        if !self.is_connected(node) || self.dom.node(node).is_none() {
+            return None;
+        }
+        self.layout.max_inner_scroll(node).map(|max| (max.x, max.y))
+    }
+
+    fn content_size(&mut self) -> (f32, f32) {
+        let size = self.layout.content_size();
+        (size.width, size.height)
     }
 
     fn element_scroll_by(&mut self, node: NodeId, dx: f32, dy: f32) -> bool {
@@ -4412,6 +4452,30 @@ impl DomHostBridge for JsHost<'_> {
                     })
                     .unwrap_or(false);
                 serde_json::json!(value)
+            }
+            "scrollIntoView" => {
+                let block = ScrollAlign::parse(&arg_str(1));
+                let inline = ScrollAlign::parse(&arg_str(2));
+                let ok = self.world.as_ref().is_some_and(|world| {
+                    if target == world.local_frame {
+                        return false;
+                    }
+                    if target == FrameId::ROOT {
+                        world.root.as_ref().is_some_and(|root| {
+                            root.dom.is_connected(node) && root.dom.node(node).is_some()
+                        })
+                    } else {
+                        world.frames.get(target).is_some_and(|doc| {
+                            doc.dom.is_connected(node) && doc.dom.node(node).is_some()
+                        })
+                    }
+                });
+                if ok && let Some(world) = self.world.as_mut() {
+                    world
+                        .scroll_into_view_requests
+                        .push((target, node, block, inline));
+                }
+                serde_json::json!(ok)
             }
             "isConnected" => {
                 let value = self

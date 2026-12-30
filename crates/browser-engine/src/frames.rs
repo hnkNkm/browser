@@ -23,7 +23,8 @@ use browser_gfx::{DisplayItem, DisplayList, Rasterizer, TextEngine, TextStyle};
 use browser_html::{ParseOptions, decode_html_bytes, parse_document_with_options};
 use browser_js::{JsEngine, JsError, JsLimits, LifecyclePhase};
 use browser_layout::{
-    FindHighlight, LayoutContext, LayoutTree, SelectionHighlight, TextPosition, TextSelection,
+    FindHighlight, LayoutContext, LayoutTree, ScrollAlign, SelectionHighlight, TextPosition,
+    TextSelection,
 };
 use browser_net::{CancellationToken, CspPolicy, FetchRequest, NetClient, NetError};
 use browser_storage::Storage;
@@ -3249,15 +3250,21 @@ impl crate::page::PageEngine {
             if !loaded || current_url != entry.url {
                 self.navigate_child_frame(frame_id, entry.url.clone(), None, current_url, None);
             }
+            let mut scroll_changed = false;
             if let Some(doc) = self.frames.get_mut(frame_id) {
+                let old_scroll = doc.scroll;
                 doc.scroll = Point::new(entry.scroll_x, entry.scroll_y);
                 doc.clamp_scroll();
+                scroll_changed = doc.scroll != old_scroll;
                 doc.inner_scroll = crate::page::restore_inner_scroll(
                     &doc.dom,
                     &mut doc.layout,
                     &entry.inner_scroll,
                 );
                 doc.display_list_valid = false;
+            }
+            if scroll_changed {
+                self.queue_page_scroll_event(frame_id);
             }
         }
         self.invalidate_frame_composition();
@@ -3283,6 +3290,310 @@ fn frame_scroll_target(rect: Rect, vp: Size, max: Point, scroll: Point) -> Point
         y = rect.bottom() - vp.height;
     }
     Point::new(x.clamp(0.0, max.x), y.clamp(0.0, max.y))
+}
+
+/// Page scroll target that aligns `rect` (already adjusted for inner container
+/// scroll offsets) inside the document viewport.
+fn align_scroll_target(
+    rect: Rect,
+    vp: Size,
+    max: Point,
+    scroll: Point,
+    block: Option<ScrollAlign>,
+    inline: Option<ScrollAlign>,
+) -> Point {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+    {
+        return scroll;
+    }
+    let vw = if vp.width.is_finite() {
+        vp.width.max(1.0)
+    } else {
+        1.0
+    };
+    let vh = if vp.height.is_finite() {
+        vp.height.max(1.0)
+    } else {
+        1.0
+    };
+    let mut x = scroll.x;
+    let mut y = scroll.y;
+    match block {
+        Some(ScrollAlign::Start) => y = rect.y,
+        Some(ScrollAlign::Center) => y = rect.y + rect.height / 2.0 - vh / 2.0,
+        Some(ScrollAlign::End) => y = rect.bottom() - vh,
+        Some(ScrollAlign::Nearest) => {
+            if rect.y < y {
+                y = rect.y;
+            } else if rect.bottom() > y + vh {
+                y = rect.bottom() - vh;
+            }
+        }
+        None => {}
+    }
+    match inline {
+        Some(ScrollAlign::Start) => x = rect.x,
+        Some(ScrollAlign::Center) => x = rect.x + rect.width / 2.0 - vw / 2.0,
+        Some(ScrollAlign::End) => x = rect.right() - vw,
+        Some(ScrollAlign::Nearest) => {
+            if rect.x < x {
+                x = rect.x;
+            } else if rect.right() > x + vw {
+                x = rect.right() - vw;
+            }
+        }
+        None => {}
+    }
+    Point::new(x.clamp(0.0, max.x), y.clamp(0.0, max.y))
+}
+
+/// Inner scroll containers and documents changed by a `scrollIntoView` pass.
+#[derive(Default)]
+pub(crate) struct ScrollIntoViewChanges {
+    pub inner: Vec<(FrameId, NodeId)>,
+    pub pages: Vec<FrameId>,
+}
+
+/// Per-axis `scrollIntoView` alignment options.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ScrollIntoViewOptions {
+    pub block: Option<ScrollAlign>,
+    pub inline: Option<ScrollAlign>,
+}
+
+/// Mutable scroll state for one document during a `scrollIntoView` pass.
+pub(crate) struct DocScrollState<'a> {
+    pub frame: FrameId,
+    pub layout: &'a mut LayoutTree,
+    pub inner_scroll: &'a mut FxHashMap<NodeId, Point>,
+    pub scroll: &'a mut Point,
+}
+
+/// Detached child document being mutated by its own JS host (its frame is not
+/// currently in the frame tree while the child callback runs).
+pub(crate) struct LocalScrollDoc<'a> {
+    pub frame: FrameId,
+    pub parent: FrameId,
+    pub owner: Option<NodeId>,
+    pub layout: &'a mut LayoutTree,
+    pub inner_scroll: &'a mut FxHashMap<NodeId, Point>,
+    pub scroll: &'a mut Point,
+    pub display_list_valid: &'a mut bool,
+}
+
+impl LocalScrollDoc<'_> {
+    fn state(&mut self) -> DocScrollState<'_> {
+        DocScrollState {
+            frame: self.frame,
+            layout: &mut *self.layout,
+            inner_scroll: &mut *self.inner_scroll,
+            scroll: &mut *self.scroll,
+        }
+    }
+}
+
+fn scroll_doc_into_view(
+    doc: DocScrollState<'_>,
+    node: NodeId,
+    options: ScrollIntoViewOptions,
+    changes: &mut ScrollIntoViewChanges,
+) -> bool {
+    let DocScrollState {
+        frame,
+        layout,
+        inner_scroll,
+        scroll,
+    } = doc;
+    let Some(rect) = layout.node_rect(node) else {
+        return false;
+    };
+    let (updates, visual) =
+        layout.scroll_offsets_to_reveal_with(node, rect, options.block, options.inline);
+    let mut changed = false;
+    for (container, offset) in updates {
+        if offset.x == 0.0 && offset.y == 0.0 {
+            inner_scroll.remove(&container);
+        } else {
+            inner_scroll.insert(container, offset);
+        }
+        layout.set_inner_scroll_offset(container, offset);
+        changes.inner.push((frame, container));
+        changed = true;
+    }
+    let vp = layout.viewport();
+    let content = layout.content_size();
+    let max = Point::new(
+        (content.width - vp.width).max(0.0),
+        (content.height - vp.height).max(0.0),
+    );
+    let next = align_scroll_target(visual, vp, max, *scroll, options.block, options.inline);
+    if next != *scroll {
+        *scroll = next;
+        changes.pages.push(frame);
+        changed = true;
+    }
+    changed
+}
+
+fn reveal_frame_owner_in_doc(
+    parent_frame: FrameId,
+    doc: DocScrollState<'_>,
+    owner: NodeId,
+    changes: &mut ScrollIntoViewChanges,
+) -> bool {
+    let DocScrollState {
+        layout,
+        inner_scroll,
+        scroll,
+        ..
+    } = doc;
+    let Some(rect) = layout.frame_content_rect(owner) else {
+        return false;
+    };
+    let (updates, visual) = layout.scroll_offsets_to_reveal(owner, rect);
+    let mut changed = false;
+    for (container, offset) in updates {
+        if offset.x == 0.0 && offset.y == 0.0 {
+            inner_scroll.remove(&container);
+        } else {
+            inner_scroll.insert(container, offset);
+        }
+        layout.set_inner_scroll_offset(container, offset);
+        changes.inner.push((parent_frame, container));
+        changed = true;
+    }
+    let vp = layout.viewport();
+    let content = layout.content_size();
+    let max = Point::new(
+        (content.width - vp.width).max(0.0),
+        (content.height - vp.height).max(0.0),
+    );
+    let next = frame_scroll_target(visual, vp, max, *scroll);
+    if next != *scroll {
+        *scroll = next;
+        changes.pages.push(parent_frame);
+        changed = true;
+    }
+    changed
+}
+
+fn reveal_owner_chain(
+    root: DocScrollState<'_>,
+    frames: &mut FrameTree,
+    mut local: Option<&mut LocalScrollDoc<'_>>,
+    mut parent: FrameId,
+    mut owner: NodeId,
+    changes: &mut ScrollIntoViewChanges,
+) {
+    let mut guard = 0usize;
+    while guard <= MAX_FRAME_DEPTH + 4 {
+        guard += 1;
+        if parent == FrameId::ROOT {
+            reveal_frame_owner_in_doc(
+                FrameId::ROOT,
+                DocScrollState {
+                    frame: root.frame,
+                    layout: &mut *root.layout,
+                    inner_scroll: &mut *root.inner_scroll,
+                    scroll: &mut *root.scroll,
+                },
+                owner,
+                changes,
+            );
+            break;
+        }
+        if let Some(doc) = local.as_deref_mut().filter(|doc| doc.frame == parent) {
+            let changed = reveal_frame_owner_in_doc(parent, doc.state(), owner, changes);
+            if changed {
+                *doc.display_list_valid = false;
+            }
+        } else if let Some(doc) = frames.get_mut(parent) {
+            let changed = reveal_frame_owner_in_doc(
+                parent,
+                DocScrollState {
+                    frame: parent,
+                    layout: &mut doc.layout,
+                    inner_scroll: &mut doc.inner_scroll,
+                    scroll: &mut doc.scroll,
+                },
+                owner,
+                changes,
+            );
+            if changed {
+                doc.display_list_valid = false;
+            }
+        } else {
+            break;
+        }
+        let next = if let Some(doc) = local.as_deref().filter(|doc| doc.frame == parent) {
+            doc.owner.map(|owner| (doc.parent, owner))
+        } else {
+            frames.get(parent).and_then(|doc| {
+                doc.owner_node
+                    .map(|owner| (doc.parent.unwrap_or(FrameId::ROOT), owner))
+            })
+        };
+        let Some((next_parent, next_owner)) = next else {
+            break;
+        };
+        parent = next_parent;
+        owner = next_owner;
+    }
+}
+
+pub(crate) fn scroll_into_view_in_tree(
+    root: DocScrollState<'_>,
+    frames: &mut FrameTree,
+    target: FrameId,
+    node: NodeId,
+    options: ScrollIntoViewOptions,
+    mut local: Option<&mut LocalScrollDoc<'_>>,
+) -> ScrollIntoViewChanges {
+    let mut changes = ScrollIntoViewChanges::default();
+    let mut ancestors: Option<(FrameId, NodeId)> = None;
+    if target == FrameId::ROOT {
+        scroll_doc_into_view(
+            DocScrollState {
+                frame: FrameId::ROOT,
+                layout: &mut *root.layout,
+                inner_scroll: &mut *root.inner_scroll,
+                scroll: &mut *root.scroll,
+            },
+            node,
+            options,
+            &mut changes,
+        );
+    } else if let Some(doc) = local.as_deref_mut().filter(|doc| doc.frame == target) {
+        if scroll_doc_into_view(doc.state(), node, options, &mut changes) {
+            *doc.display_list_valid = false;
+        }
+        ancestors = doc.owner.map(|owner| (doc.parent, owner));
+    } else if let Some(doc) = frames.get_mut(target) {
+        let changed = scroll_doc_into_view(
+            DocScrollState {
+                frame: target,
+                layout: &mut doc.layout,
+                inner_scroll: &mut doc.inner_scroll,
+                scroll: &mut doc.scroll,
+            },
+            node,
+            options,
+            &mut changes,
+        );
+        if changed {
+            doc.display_list_valid = false;
+        }
+        ancestors = doc
+            .owner_node
+            .map(|owner| (doc.parent.unwrap_or(FrameId::ROOT), owner));
+    }
+    if let Some((parent, owner)) = ancestors {
+        reveal_owner_chain(root, frames, local, parent, owner, &mut changes);
+    }
+    changes
 }
 
 /// Resolved `target` browsing context for a link/form navigation.
@@ -3910,6 +4221,7 @@ impl crate::page::PageEngine {
         url: Url,
     ) -> Vec<EngineToUi> {
         let mut target_scroll = None;
+        let mut scroll_changed = false;
         if let Some(doc) = self.frames.get_mut(frame_id) {
             doc.url = url.clone();
             if !doc.has_base_element {
@@ -3941,9 +4253,14 @@ impl crate::page::PageEngine {
                 }
             }
             if let Some(scroll) = target_scroll {
+                let old_scroll = doc.scroll;
                 doc.scroll = scroll;
                 doc.clamp_scroll();
+                scroll_changed = doc.scroll != old_scroll;
             }
+        }
+        if scroll_changed {
+            self.queue_page_scroll_event(frame_id);
         }
         self.invalidate_frame_composition();
         self.sync_current_history_frames();
@@ -3976,6 +4293,89 @@ impl crate::page::PageEngine {
         self.frames = tree;
     }
 
+    /// Scroll the enclosing inner containers and page for `node` using the
+    /// requested `scrollIntoView` alignment. `frame` is the document that owns
+    /// `node`; child frames also scroll parent containers around their frame
+    /// owners up to the root document.
+    pub(crate) fn scroll_into_view_node(
+        &mut self,
+        frame: FrameId,
+        node: NodeId,
+        block: Option<ScrollAlign>,
+        inline: Option<ScrollAlign>,
+    ) -> bool {
+        let changes = scroll_into_view_in_tree(
+            DocScrollState {
+                frame: FrameId::ROOT,
+                layout: &mut self.layout,
+                inner_scroll: &mut self.inner_scroll,
+                scroll: &mut self.scroll,
+            },
+            &mut self.frames,
+            frame,
+            node,
+            ScrollIntoViewOptions { block, inline },
+            None,
+        );
+        self.apply_scroll_into_view_changes(changes)
+    }
+
+    fn apply_child_scroll_changes(&mut self, changes: ScrollIntoViewChanges) -> (bool, bool) {
+        let any = !changes.inner.is_empty() || !changes.pages.is_empty();
+        if !any {
+            return (false, false);
+        }
+        let root_page = changes.pages.contains(&FrameId::ROOT);
+        let root_changed = root_page
+            || changes
+                .inner
+                .iter()
+                .any(|(frame, _)| *frame == FrameId::ROOT);
+        if root_page {
+            self.js_scrolled_during_load = true;
+            self.update_history_scroll();
+        }
+        if root_changed {
+            self.js_inner_scrolled_during_load = true;
+            self.display_list_valid = false;
+        }
+        for (frame, node) in changes.inner {
+            self.queue_inner_scroll_event(frame, node);
+        }
+        for frame in changes.pages {
+            self.queue_page_scroll_event(frame);
+        }
+        (true, root_changed)
+    }
+
+    fn apply_scroll_into_view_changes(&mut self, changes: ScrollIntoViewChanges) -> bool {
+        if changes.inner.is_empty() && changes.pages.is_empty() {
+            return false;
+        }
+        let root_inner = changes
+            .inner
+            .iter()
+            .any(|(frame, _)| *frame == FrameId::ROOT);
+        let root_page = changes.pages.contains(&FrameId::ROOT);
+        if root_page {
+            self.js_scrolled_during_load = true;
+            self.update_history_scroll();
+        }
+        if root_inner || root_page {
+            self.js_inner_scrolled_during_load = true;
+            self.display_list_valid = false;
+        }
+        self.invalidate_frame_composition();
+        for (frame, node) in changes.inner {
+            self.queue_inner_scroll_event(frame, node);
+        }
+        for frame in changes.pages {
+            self.queue_page_scroll_event(frame);
+        }
+        self.sync_current_history_frames();
+        true
+    }
+
     /// Scroll a child frame's ancestors so the frame's content box is visible
     /// in each parent viewport.
     pub(crate) fn scroll_frame_into_view(&mut self, frame: FrameId) {
@@ -3997,6 +4397,8 @@ impl crate::page::PageEngine {
             }
         }
         chain.reverse();
+        let mut changed_inner: Vec<(FrameId, NodeId)> = Vec::new();
+        let mut changed_pages: Vec<FrameId> = Vec::new();
         for id in chain {
             let Some(doc) = self.frames.get(id) else {
                 continue;
@@ -4018,6 +4420,7 @@ impl crate::page::PageEngine {
                         self.inner_scroll.insert(node, offset);
                     }
                     self.layout.set_inner_scroll_offset(node, offset);
+                    changed_inner.push((FrameId::ROOT, node));
                     inner_changed = true;
                 }
                 let vp = self.layout.viewport();
@@ -4028,6 +4431,7 @@ impl crate::page::PageEngine {
                 if page_changed {
                     self.scroll = next;
                     self.update_history_scroll();
+                    changed_pages.push(FrameId::ROOT);
                 }
                 if inner_changed || page_changed {
                     if inner_changed {
@@ -4050,6 +4454,7 @@ impl crate::page::PageEngine {
                             parent_doc.inner_scroll.insert(node, offset);
                         }
                         parent_doc.layout.set_inner_scroll_offset(node, offset);
+                        changed_inner.push((parent, node));
                         inner_changed = true;
                     }
                     if inner_changed {
@@ -4062,6 +4467,7 @@ impl crate::page::PageEngine {
                     page_changed = next != scroll;
                     if page_changed {
                         parent_doc.scroll = next;
+                        changed_pages.push(parent);
                     }
                 } else {
                     continue;
@@ -4070,6 +4476,12 @@ impl crate::page::PageEngine {
                     self.invalidate_frame_composition();
                 }
             }
+        }
+        for (frame, node) in changed_inner {
+            self.queue_inner_scroll_event(frame, node);
+        }
+        for frame in changed_pages {
+            self.queue_page_scroll_event(frame);
         }
         self.sync_current_history_frames();
     }
@@ -4362,8 +4774,10 @@ impl crate::page::PageEngine {
         let local_url = url.to_string();
         let local_name = name.clone();
         let local_title = title.clone();
-        let local_parent = Some(parent.unwrap_or(FrameId::ROOT));
-        let local_owner = *owner_node;
+        let local_parent_frame = parent.unwrap_or(FrameId::ROOT);
+        let local_owner_node = *owner_node;
+        let local_parent = Some(local_parent_frame);
+        let local_owner = local_owner_node;
         let local_children = &*children;
         let local_child_order = &*child_order;
         let root_focused = self.focused;
@@ -4436,6 +4850,7 @@ impl crate::page::PageEngine {
                 dirty_root: false,
                 dirty_frames: Vec::new(),
                 inner_scroll_events: Vec::new(),
+                scroll_into_view_requests: Vec::new(),
             }),
         };
         let result = f(js.as_mut(), &mut host);
@@ -4447,6 +4862,7 @@ impl crate::page::PageEngine {
             let dirty_root = world.dirty_root;
             let dirty_frames = std::mem::take(&mut world.dirty_frames);
             let inner_scroll_events = std::mem::take(&mut world.inner_scroll_events);
+            let scroll_into_view_requests = std::mem::take(&mut world.scroll_into_view_requests);
             (
                 messages,
                 remote_navs,
@@ -4454,6 +4870,7 @@ impl crate::page::PageEngine {
                 dirty_root,
                 dirty_frames,
                 inner_scroll_events,
+                scroll_into_view_requests,
             )
         });
         let navs = std::mem::take(&mut host.nav_requests);
@@ -4475,12 +4892,14 @@ impl crate::page::PageEngine {
         // Apply child window and element inner scroll requests against the
         // current layout.
         let mut scrolled = false;
+        let mut root_scrolled = false;
         let mut changed_inner: Vec<NodeId> = Vec::new();
         if !scroll_requests.is_empty() {
             let vp = layout.viewport();
             let content = layout.content_size();
             let max_x = (content.width - vp.width).max(0.0);
             let max_y = (content.height - vp.height).max(0.0);
+            let mut page_changed = false;
             for request in scroll_requests {
                 match request {
                     ScrollRequest::To { x, y } => {
@@ -4490,6 +4909,7 @@ impl crate::page::PageEngine {
                         *scroll = Point::new(x.clamp(0.0, max_x), y.clamp(0.0, max_y));
                         if *scroll != old {
                             scrolled = true;
+                            page_changed = true;
                         }
                     }
                     ScrollRequest::By { dx, dy } => {
@@ -4499,6 +4919,7 @@ impl crate::page::PageEngine {
                         *scroll = Point::new(x.clamp(0.0, max_x), y.clamp(0.0, max_y));
                         if *scroll != old {
                             scrolled = true;
+                            page_changed = true;
                         }
                     }
                     ScrollRequest::ElementTo { node, x, y } => {
@@ -4523,7 +4944,45 @@ impl crate::page::PageEngine {
                             scrolled = true;
                         }
                     }
+                    ScrollRequest::IntoView {
+                        node,
+                        block,
+                        inline,
+                    } => {
+                        let mut local_doc = LocalScrollDoc {
+                            frame: frame_id,
+                            parent: local_parent_frame,
+                            owner: local_owner_node,
+                            layout: &mut *layout,
+                            inner_scroll: &mut *inner_scroll,
+                            scroll: &mut *scroll,
+                            display_list_valid: &mut *display_list_valid,
+                        };
+                        let changes = scroll_into_view_in_tree(
+                            DocScrollState {
+                                frame: FrameId::ROOT,
+                                layout: &mut self.layout,
+                                inner_scroll: &mut self.inner_scroll,
+                                scroll: &mut self.scroll,
+                            },
+                            tree,
+                            frame_id,
+                            node,
+                            ScrollIntoViewOptions { block, inline },
+                            Some(&mut local_doc),
+                        );
+                        let (changed, root_changed) = self.apply_child_scroll_changes(changes);
+                        if changed {
+                            scrolled = true;
+                        }
+                        if root_changed {
+                            root_scrolled = true;
+                        }
+                    }
                 }
+            }
+            if page_changed {
+                self.queue_page_scroll_event(frame_id);
             }
         }
         for node in changed_inner {
@@ -4532,7 +4991,7 @@ impl crate::page::PageEngine {
         let mut effects = ChildHostEffects {
             navs,
             canvas_commits,
-            dirty_root: false,
+            dirty_root: root_scrolled,
             dirty_frames: Vec::new(),
             scrolled,
         };
@@ -4543,15 +5002,47 @@ impl crate::page::PageEngine {
             dirty_root,
             dirty_frames,
             inner_scroll_events,
+            scroll_into_view_requests,
         )) = world_side
         {
             self.pending_frame_messages.extend(messages);
             self.pending_frame_navs.extend(remote_navs);
             self.pending_frame_focus.extend(focus_requests);
-            effects.dirty_root = dirty_root;
+            effects.dirty_root = effects.dirty_root || dirty_root;
             effects.dirty_frames = dirty_frames;
             for (frame, node) in inner_scroll_events {
                 self.queue_inner_scroll_event(frame, node);
+            }
+            for (frame, node, block, inline) in scroll_into_view_requests {
+                let mut local_doc = LocalScrollDoc {
+                    frame: frame_id,
+                    parent: local_parent_frame,
+                    owner: local_owner_node,
+                    layout: &mut *layout,
+                    inner_scroll: &mut *inner_scroll,
+                    scroll: &mut *scroll,
+                    display_list_valid: &mut *display_list_valid,
+                };
+                let changes = scroll_into_view_in_tree(
+                    DocScrollState {
+                        frame: FrameId::ROOT,
+                        layout: &mut self.layout,
+                        inner_scroll: &mut self.inner_scroll,
+                        scroll: &mut self.scroll,
+                    },
+                    tree,
+                    frame,
+                    node,
+                    ScrollIntoViewOptions { block, inline },
+                    Some(&mut local_doc),
+                );
+                let (changed, root_changed) = self.apply_child_scroll_changes(changes);
+                if changed {
+                    effects.scrolled = true;
+                }
+                if root_changed {
+                    effects.dirty_root = true;
+                }
             }
         }
         Some((result, effects))

@@ -1,6 +1,6 @@
 //! Tab suspend snapshot capture, restoration and heavy-state release.
 
-use browser_common::{EngineToUi, Point, SessionHistoryEntry, TabSnapshot};
+use browser_common::{EngineToUi, FrameId, Point, SessionHistoryEntry, TabSnapshot};
 use browser_css::MediaContext;
 use browser_dom::DomTree;
 use browser_layout::{LayoutContext, LayoutTree, NoImages};
@@ -85,11 +85,15 @@ impl PageEngine {
         }
 
         self.zoom = sanitize_zoom(snapshot.zoom);
+        let old_scroll = self.scroll;
         self.scroll = Point::new(snapshot.scroll_x, snapshot.scroll_y);
         forms::apply_form_drafts(&mut self.dom, &snapshot.form_drafts);
         forms::ensure_form_states(&mut self.dom);
         self.rebuild_styles();
         self.rebuild_layout();
+        if self.scroll != old_scroll {
+            self.queue_page_scroll_event(FrameId::ROOT);
+        }
         self.inner_scroll =
             crate::page::restore_inner_scroll(&self.dom, &mut self.layout, &snapshot.inner_scroll);
         self.restore_frame_history(&snapshot.frames);
@@ -119,6 +123,7 @@ impl PageEngine {
             tab_id: self.tab_id,
             frame,
         });
+        self.flush_scroll_events(&mut events);
         events
     }
 
@@ -175,6 +180,7 @@ impl PageEngine {
         self.scroll = Point::ZERO;
         self.inner_scroll.clear();
         self.pending_inner_scroll_events.clear();
+        self.pending_page_scroll_events.clear();
 
         let media = MediaContext {
             viewport_width: (self.viewport.width / self.zoom).max(1.0),

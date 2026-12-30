@@ -4451,6 +4451,17 @@
     return { x: Number(node.__scrollLeft) || 0, y: Number(node.__scrollTop) || 0 };
   }
 
+  function scrollIntoViewAlignment(options) {
+    let block = 'start';
+    let inline = 'nearest';
+    if (options === false) block = 'end';
+    else if (options && typeof options === 'object') {
+      if (options.block !== undefined) block = String(options.block);
+      if (options.inline !== undefined) inline = String(options.inline);
+    }
+    return { block: block, inline: inline };
+  }
+
   function elementScrollCoordinates(node, args, relative) {
     let left;
     let top;
@@ -4636,6 +4647,10 @@
       configurable: true, enumerable: true,
       get: function () {
         if (getComputedStyleFn(this).display === 'inline') return 0;
+        if (isScrollingElement(this) && typeof __native.viewportWidth === 'function') {
+          const vw = Number(__native.viewportWidth());
+          if (isFinite(vw) && vw > 0) return Math.round(vw);
+        }
         const rect = elementContentRectOf(this);
         if (!rect) return 0;
         const pad = elementPaddingPx(this);
@@ -4646,6 +4661,10 @@
       configurable: true, enumerable: true,
       get: function () {
         if (getComputedStyleFn(this).display === 'inline') return 0;
+        if (isScrollingElement(this) && typeof __native.viewportHeight === 'function') {
+          const vh = Number(__native.viewportHeight());
+          if (isFinite(vh) && vh > 0) return Math.round(vh);
+        }
         const rect = elementContentRectOf(this);
         if (!rect) return 0;
         const pad = elementPaddingPx(this);
@@ -4662,11 +4681,51 @@
     },
     scrollWidth: {
       configurable: true, enumerable: true,
-      get: function () { return this.clientWidth; },
+      get: function () {
+        const client = this.clientWidth;
+        if (isScrollingElement(this)) {
+          if (typeof __native.contentSize === 'function') {
+            const raw = __native.contentSize();
+            if (raw && raw.length >= 2) {
+              const width = Number(raw[0]);
+              if (isFinite(width)) return Math.max(client, Math.round(width));
+            }
+          }
+          return client;
+        }
+        if (typeof __native.elementMaxScroll === 'function') {
+          const raw = __native.elementMaxScroll(nodeIdOf(this));
+          if (raw && raw.length >= 2) {
+            const max = Number(raw[0]);
+            if (isFinite(max)) return Math.round(client + Math.max(0, max));
+          }
+        }
+        return client;
+      },
     },
     scrollHeight: {
       configurable: true, enumerable: true,
-      get: function () { return this.clientHeight; },
+      get: function () {
+        const client = this.clientHeight;
+        if (isScrollingElement(this)) {
+          if (typeof __native.contentSize === 'function') {
+            const raw = __native.contentSize();
+            if (raw && raw.length >= 2) {
+              const height = Number(raw[1]);
+              if (isFinite(height)) return Math.max(client, Math.round(height));
+            }
+          }
+          return client;
+        }
+        if (typeof __native.elementMaxScroll === 'function') {
+          const raw = __native.elementMaxScroll(nodeIdOf(this));
+          if (raw && raw.length >= 2) {
+            const max = Number(raw[1]);
+            if (isFinite(max)) return Math.round(client + Math.max(0, max));
+          }
+        }
+        return client;
+      },
     },
     scrollLeft: {
       configurable: true, enumerable: true,
@@ -4725,16 +4784,16 @@
     scrollIntoView: {
       configurable: true, writable: true, enumerable: true,
       value: function (options) {
+        const align = scrollIntoViewAlignment(options);
+        if (typeof __native.elementScrollIntoView === 'function' &&
+            __native.elementScrollIntoView(nodeIdOf(this), align.block, align.inline)) {
+          return;
+        }
         const rect = this.getBoundingClientRect();
         const vw = Number(windowObj.innerWidth) || 0;
         const vh = Number(windowObj.innerHeight) || 0;
-        let block = 'start';
-        let inline = 'nearest';
-        if (options === false) block = 'end';
-        else if (options && typeof options === 'object') {
-          if (options.block !== undefined) block = String(options.block);
-          if (options.inline !== undefined) inline = String(options.inline);
-        }
+        const block = align.block;
+        const inline = align.inline;
         let dy = 0;
         if (block === 'start') dy = rect.top;
         else if (block === 'center') dy = rect.top + rect.height / 2 - vh / 2;
@@ -11637,7 +11696,10 @@
       },
       focus() { frameCall(frameId, 'focus', [nodeId]); },
       blur() { frameCall(frameId, 'focus', [null]); },
-      scrollIntoView() {},
+      scrollIntoView(options) {
+        const align = scrollIntoViewAlignment(options);
+        frameCall(frameId, 'scrollIntoView', [nodeId, align.block, align.inline]);
+      },
       click() {
         frameCall(frameId, 'focus', [nodeId]);
       },

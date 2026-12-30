@@ -628,7 +628,9 @@ pub struct PageEngine {
     pub(crate) js_inner_scrolled_during_load: bool,
     /// Inner scroll containers whose offset changed and need a `scroll` event.
     pub(crate) pending_inner_scroll_events: Vec<(FrameId, NodeId)>,
-    pub(crate) dispatching_inner_scroll_events: bool,
+    /// Documents whose page scroll offset changed and need a `scroll` event.
+    pub(crate) pending_page_scroll_events: Vec<FrameId>,
+    pub(crate) dispatching_scroll_events: bool,
     /// Script elements already executed/queued for the current document.
     pub(crate) handled_scripts: FxHashSet<NodeId>,
     /// Script elements that became connected and still need to be run.
@@ -791,7 +793,8 @@ impl PageEngine {
             js_scrolled_during_load: false,
             js_inner_scrolled_during_load: false,
             pending_inner_scroll_events: Vec::new(),
-            dispatching_inner_scroll_events: false,
+            pending_page_scroll_events: Vec::new(),
+            dispatching_scroll_events: false,
             handled_scripts: FxHashSet::default(),
             pending_dynamic_scripts: Vec::new(),
             pending_dynamic_images: Vec::new(),
@@ -874,6 +877,15 @@ impl PageEngine {
         let key = (frame, node);
         if !self.pending_inner_scroll_events.contains(&key) {
             self.pending_inner_scroll_events.push(key);
+        }
+    }
+
+    /// Queue a `scroll` event for a document whose page scroll offset changed.
+    /// The event is dispatched at the document (bubbling to `window`) after
+    /// the current JS callback/command finishes.
+    pub(crate) fn queue_page_scroll_event(&mut self, frame: FrameId) {
+        if !self.pending_page_scroll_events.contains(&frame) {
+            self.pending_page_scroll_events.push(frame);
         }
     }
 
@@ -1444,10 +1456,14 @@ impl PageEngine {
         }
         // Any explicit script page scroll request overrides fragment/history
         // scroll restoration, even when the clamped result is unchanged.
-        if requests
-            .iter()
-            .any(|request| matches!(request, ScrollRequest::To { .. } | ScrollRequest::By { .. }))
-        {
+        if requests.iter().any(|request| {
+            matches!(
+                request,
+                ScrollRequest::To { .. }
+                    | ScrollRequest::By { .. }
+                    | ScrollRequest::IntoView { .. }
+            )
+        }) {
             self.js_scrolled_during_load = true;
         }
         let before = self.scroll;
@@ -1496,6 +1512,22 @@ impl PageEngine {
                         inner_changed = true;
                     }
                 }
+                ScrollRequest::IntoView {
+                    node,
+                    block,
+                    inline,
+                } => {
+                    self.js_inner_scrolled_during_load = true;
+                    let pending = Point::new(x.clamp(0.0, max.x), y.clamp(0.0, max.y));
+                    if pending != self.scroll {
+                        self.scroll = pending;
+                    }
+                    if self.scroll_into_view_node(FrameId::ROOT, node, block, inline) {
+                        inner_changed = true;
+                    }
+                    x = self.scroll.x;
+                    y = self.scroll.y;
+                }
             }
             x = x.clamp(0.0, max.x);
             y = y.clamp(0.0, max.y);
@@ -1505,6 +1537,7 @@ impl PageEngine {
         if page_changed {
             self.scroll = next;
             self.update_history_scroll();
+            self.queue_page_scroll_event(FrameId::ROOT);
         }
         page_changed || inner_changed
     }

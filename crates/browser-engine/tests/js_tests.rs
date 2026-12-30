@@ -1468,6 +1468,380 @@ fn js_cross_frame_element_scroll_proxy_updates_child_layout() {
 }
 
 #[test]
+fn js_window_and_document_scroll_events_fire_for_page_scrolls() {
+    let html = r#"<!doctype html><title>PageScrollEvents</title><style>
+html,body{margin:0}
+#tall{height:2000px}
+</style><div id="tall"></div><p id="out">none</p>
+<script type="module">
+const out = [];
+function record(kind) {
+  out.push(kind + ':' + Math.round(scrollY));
+  document.getElementById('out').textContent = out.join('|');
+}
+window.addEventListener('scroll', function (e) {
+  if (e.target !== document) { out.push('bad-window-target'); return; }
+  record('w');
+});
+document.addEventListener('scroll', function (e) {
+  if (e.target !== document) { out.push('bad-document-target'); return; }
+  record('d');
+});
+setTimeout(function () { scrollTo(0, 300); }, 10);
+setTimeout(function () { document.documentElement.scrollTop = 450; }, 20);
+</script>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/js"), None);
+    let out = engine.dom().get_element_by_id("out").unwrap();
+    assert_eq!(engine.dom().text_content(out), "none");
+    assert_eq!(engine.scroll().y, 0.0);
+
+    let events = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 120.0,
+    });
+    assert!(last_frame(&events).is_some());
+    assert_eq!(engine.scroll().y, 120.0);
+    assert_eq!(engine.dom().text_content(out), "d:120|w:120");
+
+    let now = now_ms().saturating_add(100);
+    let events = engine.tick(now);
+    assert!(last_frame(&events).is_some(), "events: {events:?}");
+    assert_eq!(engine.scroll().y, 450.0);
+    assert_eq!(engine.dom().text_content(out), "d:120|w:120|d:450|w:450");
+}
+
+#[test]
+fn js_fragment_and_history_restore_dispatch_page_scroll_events() {
+    let html = r##"<!doctype html><title>FragmentScrollEvents</title><style>
+html,body{margin:0}
+#link{display:block;height:30px}
+#bottom{height:40px;margin-top:1700px}
+</style><a id="link" href="#bottom">go</a><div id="bottom"></div>
+<p id="out">none</p>
+<script type="module">
+const out = document.getElementById('out');
+window.addEventListener('scroll', function () {
+  out.textContent = String(Math.round(scrollY));
+});
+</script>"##;
+    let server = TestServer::start(move |request| match request.path() {
+        "/page" => TestResponse::html(html),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/page"), None);
+    let out = engine.dom().get_element_by_id("out").unwrap();
+    assert_eq!(engine.dom().text_content(out), "none");
+    let link = engine.dom().get_element_by_id("link").unwrap();
+    let events = click_node(&mut engine, link);
+    assert!(last_frame(&events).is_some());
+    let anchor_scroll = engine.scroll().y;
+    assert!(anchor_scroll > 0.0);
+    assert_eq!(
+        engine.dom().text_content(out),
+        format!("{}", anchor_scroll.round() as i64)
+    );
+    let events = engine.handle_command(UiToEngine::GoBack { tab_id: tab() });
+    assert!(last_frame(&events).is_some());
+    assert_eq!(engine.scroll().y, 0.0);
+    assert_eq!(engine.dom().text_content(out), "0");
+}
+
+#[test]
+fn js_scroll_into_view_scrolls_inner_containers_and_page() {
+    let html = r#"<!doctype html><title>ScrollIntoViewInner</title><style>
+html,body{margin:0;padding:0}
+#page-top{height:400px}
+#outer{width:300px;height:200px;overflow:auto;background:#eeeeee}
+#outer-content{height:700px}
+#outer-spacer{height:320px}
+#inner{width:220px;height:120px;overflow:auto;background:#dddddd}
+#inner-content{height:500px}
+#inner-spacer{height:260px}
+#target{height:40px;background:#ffff00}
+#page-spacer{height:1200px}
+</style><div id="page-top"></div>
+<div id="outer"><div id="outer-content"><div id="outer-spacer"></div>
+<div id="inner"><div id="inner-content"><div id="inner-spacer"></div>
+<div id="target"></div><div style="height:200px"></div></div></div>
+<div style="height:200px"></div></div></div>
+<div id="page-spacer"></div>
+<p id="out">none</p>
+<script type="module">
+const t = document.getElementById('target');
+t.scrollIntoView();
+const r = t.getBoundingClientRect();
+document.getElementById('out').textContent = Math.round(r.top) + '|' + Math.round(r.left);
+</script>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/js"), None);
+    let outer = engine.dom().get_element_by_id("outer").unwrap();
+    let inner = engine.dom().get_element_by_id("inner").unwrap();
+    let target = engine.dom().get_element_by_id("target").unwrap();
+    let inner_offset = engine.inner_scroll(inner).y;
+    let outer_offset = engine.inner_scroll(outer).y;
+    assert!(inner_offset > 0.0, "inner offset {inner_offset}");
+    assert!(outer_offset > 0.0, "outer offset {outer_offset}");
+    assert!(engine.scroll().y > 0.0, "page scroll {}", engine.scroll().y);
+
+    let target_rect = engine.layout().node_rect(target).unwrap();
+    let inner_rect = engine.layout().node_rect(inner).unwrap();
+    let outer_rect = engine.layout().node_rect(outer).unwrap();
+    let inner_top = target_rect.y - inner_offset;
+    assert!(inner_top >= inner_rect.y - 0.5);
+    assert!(target_rect.bottom() - inner_offset <= inner_rect.bottom() + 0.5);
+    let outer_top = target_rect.y - inner_offset - outer_offset;
+    assert!(outer_top >= outer_rect.y - 0.5);
+    assert!(target_rect.bottom() - inner_offset - outer_offset <= outer_rect.bottom() + 0.5);
+    let viewport = engine.layout().viewport();
+    let view_top = outer_top - engine.scroll().y;
+    assert!(view_top >= -0.5);
+    assert!(
+        target_rect.bottom() - inner_offset - outer_offset - engine.scroll().y
+            <= viewport.height + 0.5
+    );
+}
+
+#[test]
+fn js_scroll_into_view_respects_block_and_inline_options() {
+    let html = r#"<!doctype html><title>ScrollIntoViewOptions</title><style>
+html,body{margin:0;padding:0}
+#wide{width:1400px;height:20px}
+#target{width:100px;height:40px;margin-left:900px}
+#tail{height:1800px}
+</style><div id="wide"></div><div id="target"></div><div id="tail"></div>
+<p id="out">none</p>
+<script type="module">
+const t = document.getElementById('target');
+t.scrollIntoView({ block: 'center', inline: 'center' });
+const r = t.getBoundingClientRect();
+document.getElementById('out').textContent = Math.round(r.top) + '|' + Math.round(r.left);
+</script>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/js"), None);
+    let target = engine.dom().get_element_by_id("target").unwrap();
+    let rect = engine.layout().node_rect(target).unwrap();
+    let vp = engine.layout().viewport();
+    let content = engine.layout().content_size();
+    let max_x = (content.width - vp.width).max(0.0);
+    let max_y = (content.height - vp.height).max(0.0);
+    let expected_y = (rect.y + rect.height / 2.0 - vp.height / 2.0).clamp(0.0, max_y);
+    let expected_x = (rect.x + rect.width / 2.0 - vp.width / 2.0).clamp(0.0, max_x);
+    assert!((engine.scroll().y - expected_y).abs() < 0.5);
+    assert!((engine.scroll().x - expected_x).abs() < 0.5);
+}
+
+#[test]
+fn js_child_frame_scroll_into_view_scrolls_child_and_parents() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0}#page-top{height:700px}#parent{width:300px;height:200px;overflow:auto;background:#eeeeee}#parent-content{height:700px}#parent-spacer{height:320px}iframe{display:block;width:260px;height:150px;border:0}</style>\
+<div id=\"page-top\"></div><div id=\"parent\"><div id=\"parent-content\"><div id=\"parent-spacer\"></div><iframe name=\"child\" src=\"/child\"></iframe><div style=\"height:200px\"></div></div></div>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0}#child-top{height:200px}#child-scroll{width:200px;height:80px;overflow:auto;background:#dddddd}#child-content{height:500px}#child-spacer{height:240px}#marker{height:30px;background:#ffff00}#child-tail{height:400px}</style>\
+<div id=\"child-top\"></div><div id=\"child-scroll\"><div id=\"child-content\"><div id=\"child-spacer\"></div><div id=\"marker\">x</div><div style=\"height:230px\"></div></div></div><div id=\"child-tail\"></div><p id=\"child-out\">none</p>\
+<script type=\"module\">const out = document.getElementById('child-out'); out.textContent = ''; window.addEventListener('scroll', function (e) { if (e.target === document) out.textContent += 'w:' + Math.round(scrollY) + '|'; }); document.addEventListener('scroll', function (e) { if (e.target === document) out.textContent += 'd:' + Math.round(scrollY) + '|'; }); document.getElementById('marker').scrollIntoView();</script>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/page"), None);
+    let parent = engine.dom().get_element_by_id("parent").unwrap();
+    let child_id = engine
+        .frames()
+        .document_order()
+        .into_iter()
+        .find(|id| engine.frame_document(*id).unwrap().name == "child")
+        .unwrap();
+    assert!(engine.inner_scroll(parent).y > 0.0);
+    assert!(engine.scroll().y > 0.0);
+    let doc = engine.frame_document(child_id).unwrap();
+    let child_scroll = doc.dom.get_element_by_id("child-scroll").unwrap();
+    let marker = doc.dom.get_element_by_id("marker").unwrap();
+    let child_inner = doc
+        .inner_scroll
+        .get(&child_scroll)
+        .copied()
+        .unwrap_or(browser_common::Point::ZERO)
+        .y;
+    assert!(child_inner > 0.0, "child inner {child_inner}");
+    assert!(doc.scroll.y > 0.0, "child page {}", doc.scroll.y);
+    let scroller_rect = doc.layout.node_rect(child_scroll).unwrap();
+    let marker_rect = doc.layout.node_rect(marker).unwrap();
+    assert!(marker_rect.y - child_inner >= scroller_rect.y - 0.5);
+    assert!(marker_rect.bottom() - child_inner <= scroller_rect.bottom() + 0.5);
+    let child_out = doc.dom.get_element_by_id("child-out").unwrap();
+    let out_text = doc.dom.text_content(child_out);
+    let rounded = doc.scroll.y.round() as i64;
+    assert_eq!(out_text, format!("d:{rounded}|w:{rounded}|"));
+}
+
+#[test]
+fn js_remote_proxy_scroll_into_view_scrolls_child_and_parents() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0}#page-top{height:700px}#parent{width:300px;height:200px;overflow:auto;background:#eeeeee}#parent-content{height:700px}#parent-spacer{height:320px}iframe{display:block;width:260px;height:150px;border:0}</style>\
+<div id=\"page-top\"></div><div id=\"parent\"><div id=\"parent-content\"><div id=\"parent-spacer\"></div><iframe id=\"f\" name=\"child\" src=\"/child\"></iframe><div style=\"height:200px\"></div></div></div>\
+<script type=\"module\">const el = document.getElementById('f').contentDocument.getElementById('marker'); el.scrollIntoView();</script>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0}#child-top{height:200px}#child-scroll{width:200px;height:80px;overflow:auto;background:#dddddd}#child-content{height:500px}#child-spacer{height:240px}#marker{height:30px;background:#ffff00}#child-tail{height:400px}</style>\
+<div id=\"child-top\"></div><div id=\"child-scroll\"><div id=\"child-content\"><div id=\"child-spacer\"></div><div id=\"marker\">x</div><div style=\"height:230px\"></div></div></div><div id=\"child-tail\"></div>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/page"), None);
+    let parent = engine.dom().get_element_by_id("parent").unwrap();
+    let child_id = engine
+        .frames()
+        .document_order()
+        .into_iter()
+        .find(|id| engine.frame_document(*id).unwrap().name == "child")
+        .unwrap();
+    assert!(engine.inner_scroll(parent).y > 0.0);
+    assert!(engine.scroll().y > 0.0);
+    let doc = engine.frame_document(child_id).unwrap();
+    let child_scroll = doc.dom.get_element_by_id("child-scroll").unwrap();
+    let marker = doc.dom.get_element_by_id("marker").unwrap();
+    let child_inner = doc
+        .inner_scroll
+        .get(&child_scroll)
+        .copied()
+        .unwrap_or(browser_common::Point::ZERO)
+        .y;
+    assert!(child_inner > 0.0, "child inner {child_inner}");
+    assert!(doc.scroll.y > 0.0, "child page {}", doc.scroll.y);
+    let scroller_rect = doc.layout.node_rect(child_scroll).unwrap();
+    let marker_rect = doc.layout.node_rect(marker).unwrap();
+    assert!(marker_rect.y - child_inner >= scroller_rect.y - 0.5);
+    assert!(marker_rect.bottom() - child_inner <= scroller_rect.bottom() + 0.5);
+}
+
+#[test]
+fn js_find_in_page_auto_scroll_dispatches_inner_scroll_events() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0}#scroller{width:200px;height:100px;overflow:auto;background:#eeeeee}#content{height:500px}#spacer{height:250px}#marker{height:30px;background:#ffff00}iframe{display:block;width:260px;height:150px;border:0}</style>\
+<div id=\"scroller\"><div id=\"content\"><div id=\"spacer\"></div><div id=\"marker\">rootneedle</div><div style=\"height:220px\"></div></div></div>\
+<iframe name=\"child\" src=\"/child\"></iframe><p id=\"root-out\">none</p>\
+<script type=\"module\">const s = document.getElementById('scroller'); s.addEventListener('scroll', function () { document.getElementById('root-out').textContent = String(s.scrollTop); });</script>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0}#child-scroller{width:200px;height:80px;overflow:auto;background:#dddddd}#child-content{height:500px}#child-spacer{height:240px}#child-marker{height:30px;background:#ffff00}</style>\
+<div id=\"child-scroller\"><div id=\"child-content\"><div id=\"child-spacer\"></div><div id=\"child-marker\">childneedle</div><div style=\"height:230px\"></div></div></div>\
+<p id=\"child-out\">none</p>\
+<script type=\"module\">const s = document.getElementById('child-scroller'); s.addEventListener('scroll', function () { document.getElementById('child-out').textContent = String(s.scrollTop); });</script>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/page"), None);
+    let root_scroller = engine.dom().get_element_by_id("scroller").unwrap();
+    let events = engine.handle_command(UiToEngine::FindInPage {
+        tab_id: tab(),
+        query: "rootneedle".to_string(),
+        case_sensitive: false,
+    });
+    assert!(last_frame(&events).is_some());
+    let root_offset = engine.inner_scroll(root_scroller).y;
+    assert!(root_offset > 0.0, "root offset {root_offset}");
+    let root_text = engine
+        .dom()
+        .text_content(engine.dom().get_element_by_id("root-out").unwrap());
+    let root_reported = root_text.parse::<f32>().unwrap();
+    assert!((root_reported - root_offset).abs() < 0.01, "{root_text}");
+
+    let child_id = engine
+        .frames()
+        .document_order()
+        .into_iter()
+        .find(|id| engine.frame_document(*id).unwrap().name == "child")
+        .unwrap();
+    let events = engine.handle_command(UiToEngine::FindInPage {
+        tab_id: tab(),
+        query: "childneedle".to_string(),
+        case_sensitive: false,
+    });
+    assert!(last_frame(&events).is_some());
+    let doc = engine.frame_document(child_id).unwrap();
+    let child_scroller = doc.dom.get_element_by_id("child-scroller").unwrap();
+    let child_out = doc.dom.get_element_by_id("child-out").unwrap();
+    let child_offset = doc
+        .inner_scroll
+        .get(&child_scroller)
+        .copied()
+        .unwrap_or(browser_common::Point::ZERO)
+        .y;
+    assert!(child_offset > 0.0, "child offset {child_offset}");
+    let child_text = doc.dom.text_content(child_out);
+    let child_reported = child_text.parse::<f32>().unwrap();
+    assert!((child_reported - child_offset).abs() < 0.01, "{child_text}");
+}
+
+#[test]
+fn js_scroll_width_height_reflect_scrollable_content() {
+    let server = TestServer::start(|request| match request.path() {
+        "/long" => TestResponse::html(
+            "<!doctype html><title>ScrollSize</title><style>html,body{margin:0;padding:0}#scroll{width:200px;height:100px;overflow:auto}#wide{width:400px;height:500px}#fit{width:200px;height:100px;overflow:auto}#small{width:50px;height:50px}#tall{height:2000px}</style>\
+<div id=\"scroll\"><div id=\"wide\"></div></div><div id=\"fit\"><div id=\"small\"></div></div><div id=\"tall\"></div>\
+<p id=\"out\">none</p>\
+<script type=\"module\">const s=document.getElementById('scroll');const f=document.getElementById('fit');const de=document.documentElement;const b=document.body;document.getElementById('out').textContent=[s.clientWidth,s.clientHeight,s.scrollWidth,s.scrollHeight,f.clientWidth,f.clientHeight,f.scrollWidth,f.scrollHeight,de.clientWidth,de.clientHeight,de.scrollWidth,de.scrollHeight,b.clientWidth,b.clientHeight,b.scrollWidth,b.scrollHeight].join(',');</script>",
+        ),
+        "/short" => TestResponse::html(
+            "<!doctype html><title>Short</title><style>html,body{margin:0;padding:0}#small{width:50px;height:50px}</style>\
+<div id=\"small\"></div><p id=\"out\">none</p>\
+<script type=\"module\">const de=document.documentElement;const b=document.body;document.getElementById('out').textContent=[de.clientHeight,de.scrollHeight,b.clientHeight,b.scrollHeight].join(',');</script>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/long"), None);
+    let out = engine.dom().get_element_by_id("out").unwrap();
+    let text = engine.dom().text_content(out);
+    let values: Vec<f32> = text
+        .split(',')
+        .map(|part| part.parse::<f32>().unwrap())
+        .collect();
+    assert_eq!(values.len(), 16, "{text}");
+    let (s_cw, s_ch, s_sw, s_sh) = (values[0], values[1], values[2], values[3]);
+    assert_eq!((s_cw, s_ch), (200.0, 100.0), "{text}");
+    assert!(s_sw > s_cw, "{text}");
+    assert!(s_sh > s_ch, "{text}");
+    assert_eq!(s_sw, 400.0, "{text}");
+    assert_eq!(s_sh, 500.0, "{text}");
+    let (f_cw, f_ch, f_sw, f_sh) = (values[4], values[5], values[6], values[7]);
+    assert_eq!((f_sw, f_sh), (f_cw, f_ch), "{text}");
+    let (de_cw, de_ch, de_sw, de_sh) = (values[8], values[9], values[10], values[11]);
+    assert!(de_sw >= de_cw, "{text}");
+    assert!(de_sh > de_ch, "{text}");
+    assert!(de_sh >= 2000.0, "{text}");
+    let (b_cw, b_ch, b_sw, b_sh) = (values[12], values[13], values[14], values[15]);
+    assert_eq!(b_cw, de_cw, "{text}");
+    assert_eq!(b_ch, de_ch, "{text}");
+    assert_eq!(b_sw, de_sw, "{text}");
+    assert_eq!(b_sh, de_sh, "{text}");
+
+    let _ = engine.navigate(server.url("/short"), None);
+    let out = engine.dom().get_element_by_id("out").unwrap();
+    let text = engine.dom().text_content(out);
+    let values: Vec<f32> = text
+        .split(',')
+        .map(|part| part.parse::<f32>().unwrap())
+        .collect();
+    assert_eq!(values.len(), 4, "{text}");
+    assert_eq!(values[0], values[1], "{text}");
+    assert_eq!(values[2], values[3], "{text}");
+    assert_eq!(values[0], values[2], "{text}");
+}
+
+#[test]
 fn js_defer_and_module_scripts_see_layout_and_spec_lifecycle() {
     let server = TestServer::start(|request| {
         match request.path() {

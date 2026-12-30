@@ -667,6 +667,28 @@ pub trait DomHostBridge {
         false
     }
 
+    /// Queues an `Element.scrollIntoView()` request for `node`.
+    ///
+    /// `block` and `inline` are the requested axis alignments
+    /// (`"start"`, `"center"`, `"end"`, `"nearest"`). The embedding engine
+    /// scrolls enclosing inner containers and the page after the current JS
+    /// callback returns so the bridge remains synchronous and non-reentrant.
+    /// Returns `true` when the request was accepted.
+    fn element_scroll_into_view(&mut self, _node: NodeId, _block: &str, _inline: &str) -> bool {
+        false
+    }
+
+    /// Returns the maximum inner scroll offsets of `node` in unzoomed CSS
+    /// pixels, or `None` when `node` is not a scroll container.
+    fn element_max_scroll(&mut self, _node: NodeId) -> Option<(f32, f32)> {
+        None
+    }
+
+    /// Returns the document's laid-out content size in unzoomed CSS pixels.
+    fn content_size(&mut self) -> (f32, f32) {
+        (0.0, 0.0)
+    }
+
     // ---------------------------------------------------------------------
     // Module resolution / cookies / computed style
     // ---------------------------------------------------------------------

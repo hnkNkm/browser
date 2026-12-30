@@ -181,11 +181,15 @@ impl PageEngine {
             if !self.has_base_element {
                 self.base_url = entry.url.clone();
             }
+            let old_scroll = self.scroll;
             let max = self.max_scroll();
             self.scroll = Point::new(
                 entry.scroll_x.clamp(0.0, max.x),
                 entry.scroll_y.clamp(0.0, max.y),
             );
+            if self.scroll != old_scroll {
+                self.queue_page_scroll_event(FrameId::ROOT);
+            }
             self.inner_scroll =
                 crate::page::restore_inner_scroll(&self.dom, &mut self.layout, &entry.inner_scroll);
             let mut events = Vec::new();
@@ -389,6 +393,7 @@ impl PageEngine {
         self.js_scrolled_during_load = false;
         self.js_inner_scrolled_during_load = false;
         self.pending_inner_scroll_events.clear();
+        self.pending_page_scroll_events.clear();
         self.import_map = ImportMap::default();
         self.cached_sheets = None;
         self.cached_style_index = None;
@@ -582,6 +587,7 @@ impl PageEngine {
         self.scroll = Point::ZERO;
         self.inner_scroll.clear();
         self.pending_inner_scroll_events.clear();
+        self.pending_page_scroll_events.clear();
         self.hover_chain.clear();
         self.hover_url = None;
         self.cursor = browser_common::CursorIcon::Default;
@@ -862,12 +868,16 @@ impl PageEngine {
             LoadMode::Restore => Point::ZERO,
         };
         self.loading_history_state = None;
+        let old_scroll = self.scroll;
         if !self.js_scrolled_during_load {
             self.scroll = target_scroll;
         }
         self.clamp_scroll();
         if self.apply_pending_js_scroll() {
             self.clamp_scroll();
+        }
+        if self.scroll != old_scroll {
+            self.queue_page_scroll_event(FrameId::ROOT);
         }
         if is_history {
             if !self.js_inner_scrolled_during_load {
@@ -964,7 +974,7 @@ impl PageEngine {
         });
         events.extend(js_events);
         events.extend(pop_events);
-        self.flush_inner_scroll_events(&mut events);
+        self.flush_scroll_events(&mut events);
 
         if !script_navs.is_empty() {
             let mut extra = self.process_nav_requests(script_navs);
@@ -1280,10 +1290,14 @@ impl PageEngine {
         if !self.has_base_element {
             self.base_url = url.clone();
         }
+        let old_scroll = self.scroll;
         let target = self.fragment_scroll(&url);
         if let Some(target) = target {
             let max = self.max_scroll();
             self.scroll = Point::new(target.x.clamp(0.0, max.x), target.y.clamp(0.0, max.y));
+        }
+        if self.scroll != old_scroll {
+            self.queue_page_scroll_event(FrameId::ROOT);
         }
         let document_id = self
             .history
@@ -1415,6 +1429,7 @@ impl PageEngine {
         self.scroll = Point::ZERO;
         self.inner_scroll.clear();
         self.pending_inner_scroll_events.clear();
+        self.pending_page_scroll_events.clear();
         self.hover_chain.clear();
         self.hover_url = None;
         self.cursor = browser_common::CursorIcon::Default;
@@ -1614,6 +1629,7 @@ impl PageEngine {
                 dirty_root: false,
                 dirty_frames: Vec::new(),
                 inner_scroll_events: Vec::new(),
+                scroll_into_view_requests: Vec::new(),
             }),
         };
         let result = f(js.as_mut(), &mut host);
@@ -1636,6 +1652,7 @@ impl PageEngine {
             let dirty_root = world.dirty_root;
             let dirty_frames = std::mem::take(&mut world.dirty_frames);
             let inner_scroll_events = std::mem::take(&mut world.inner_scroll_events);
+            let scroll_into_view_requests = std::mem::take(&mut world.scroll_into_view_requests);
             (
                 messages,
                 remote_navs,
@@ -1643,6 +1660,7 @@ impl PageEngine {
                 dirty_root,
                 dirty_frames,
                 inner_scroll_events,
+                scroll_into_view_requests,
             )
         });
         if let Some((
@@ -1652,6 +1670,7 @@ impl PageEngine {
             dirty_root,
             dirty_frames,
             inner_scroll_events,
+            scroll_into_view_requests,
         )) = world_side
         {
             self.pending_frame_messages.extend(messages);
@@ -1670,6 +1689,9 @@ impl PageEngine {
             }
             for (frame, node) in inner_scroll_events {
                 self.queue_inner_scroll_event(frame, node);
+            }
+            for (frame, node, block, inline) in scroll_into_view_requests {
+                self.scroll_into_view_node(frame, node, block, inline);
             }
         }
         self.apply_canvas_commits(canvas_commits);
@@ -2035,22 +2057,28 @@ impl PageEngine {
                 });
             }
         }
-        self.flush_inner_scroll_events(events);
+        self.flush_scroll_events(events);
         false
     }
 
-    /// Dispatch queued non-bubbling `scroll` events for inner containers whose
-    /// offsets changed. Bounded to avoid scroll-handler feedback loops.
-    pub(crate) fn flush_inner_scroll_events(&mut self, events: &mut Vec<EngineToUi>) {
-        if self.dispatching_inner_scroll_events {
+    /// Dispatch queued `scroll` events for inner containers (non-bubbling at
+    /// the element) and documents whose page offset changed (targeted at the
+    /// document so both `document` and `window` listeners observe it). Bounded
+    /// to avoid scroll-handler feedback loops.
+    pub(crate) fn flush_scroll_events(&mut self, events: &mut Vec<EngineToUi>) {
+        if self.dispatching_scroll_events {
             return;
         }
         let mut rounds = 0u32;
-        while !self.pending_inner_scroll_events.is_empty() && rounds < 4 {
+        while (!self.pending_inner_scroll_events.is_empty()
+            || !self.pending_page_scroll_events.is_empty())
+            && rounds < 4
+        {
             rounds += 1;
-            let pending = std::mem::take(&mut self.pending_inner_scroll_events);
-            self.dispatching_inner_scroll_events = true;
-            for (frame, node) in pending {
+            let pending_inner = std::mem::take(&mut self.pending_inner_scroll_events);
+            let pending_pages = std::mem::take(&mut self.pending_page_scroll_events);
+            self.dispatching_scroll_events = true;
+            for (frame, node) in pending_inner {
                 let mut event = DomEvent::new("scroll");
                 event.bubbles = false;
                 event.cancelable = false;
@@ -2063,10 +2091,25 @@ impl PageEngine {
                     events.append(&mut side);
                 }
             }
-            self.dispatching_inner_scroll_events = false;
+            for frame in pending_pages {
+                let mut event = DomEvent::new("scroll");
+                event.bubbles = true;
+                event.cancelable = false;
+                event.target = NodeId::ROOT;
+                if frame == FrameId::ROOT {
+                    let (_prevented, mut side) = self.dispatch_js_event(NodeId::ROOT, &event);
+                    events.append(&mut side);
+                } else {
+                    let (_prevented, mut side) =
+                        self.dispatch_child_js_event(frame, NodeId::ROOT, &event);
+                    events.append(&mut side);
+                }
+            }
+            self.dispatching_scroll_events = false;
         }
         if rounds >= 4 {
             self.pending_inner_scroll_events.clear();
+            self.pending_page_scroll_events.clear();
         }
     }
 

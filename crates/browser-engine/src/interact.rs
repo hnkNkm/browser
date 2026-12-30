@@ -119,7 +119,7 @@ impl PageEngine {
             UiToEngine::FileInputResult { path, .. } => self.apply_file_input_result(path),
         };
         events.append(&mut produced);
-        self.flush_inner_scroll_events(&mut events);
+        self.flush_scroll_events(&mut events);
         if !is_scroll
             && events
                 .iter()
@@ -161,7 +161,7 @@ impl PageEngine {
         }
         let mut child_js_events = self.run_child_js_tick(now_ms);
         events.append(&mut child_js_events);
-        self.flush_inner_scroll_events(&mut events);
+        self.flush_scroll_events(&mut events);
         let mut frame_nav_events = self.process_pending_frame_navs();
         events.append(&mut frame_nav_events);
         let mut message_events = self.deliver_pending_frame_messages();
@@ -297,6 +297,7 @@ impl PageEngine {
         let mut root_inner_changed = false;
         let mut child_inner_changed = false;
         let mut changed_inner: Vec<(FrameId, NodeId)> = Vec::new();
+        let mut changed_pages: Vec<FrameId> = Vec::new();
         for target in targets {
             if remaining_x == 0.0 && remaining_y == 0.0 {
                 break;
@@ -352,6 +353,7 @@ impl PageEngine {
                         self.scroll = Point::new(nx, ny);
                         if ax != 0.0 || ay != 0.0 {
                             root_page_changed = true;
+                            changed_pages.push(FrameId::ROOT);
                             self.update_history_scroll();
                         }
                         remaining_x -= ax;
@@ -369,6 +371,7 @@ impl PageEngine {
                         doc.scroll = Point::new(nx, ny);
                         if ax != 0.0 || ay != 0.0 {
                             child_page_changed = true;
+                            changed_pages.push(frame);
                         }
                         remaining_x -= ax;
                         remaining_y -= ay;
@@ -398,11 +401,14 @@ impl PageEngine {
         for (frame_id, node) in changed_inner {
             self.queue_inner_scroll_event(frame_id, node);
         }
+        for frame_id in changed_pages {
+            self.queue_page_scroll_event(frame_id);
+        }
         let mut events = vec![EngineToUi::FrameReady {
             tab_id: self.tab_id,
             frame,
         }];
-        self.flush_inner_scroll_events(&mut events);
+        self.flush_scroll_events(&mut events);
         events
     }
 
@@ -416,6 +422,7 @@ impl PageEngine {
         }
         self.scroll = next;
         self.update_history_scroll();
+        self.queue_page_scroll_event(FrameId::ROOT);
         self.notify_js_observers();
     }
 
@@ -615,6 +622,7 @@ impl PageEngine {
                         self.inner_scroll.insert(node, offset);
                     }
                     self.layout.set_inner_scroll_offset(node, offset);
+                    self.queue_inner_scroll_event(FrameId::ROOT, node);
                 }
                 self.display_list_valid = false;
             }
@@ -625,6 +633,8 @@ impl PageEngine {
             return;
         }
         let mut changed = false;
+        let mut changed_inner: Vec<NodeId> = Vec::new();
+        let mut page_changed = false;
         if let Some(doc) = self.frames.get_mut(frame) {
             let (updates, visual) = doc.layout.scroll_offsets_to_reveal(found.node, bbox);
             if !updates.is_empty() {
@@ -635,6 +645,7 @@ impl PageEngine {
                         doc.inner_scroll.insert(node, offset);
                     }
                     doc.layout.set_inner_scroll_offset(node, offset);
+                    changed_inner.push(node);
                 }
                 doc.display_list_valid = false;
                 changed = true;
@@ -646,8 +657,15 @@ impl PageEngine {
             let next = Point::new(x, y);
             if next != doc.scroll {
                 doc.scroll = next;
+                page_changed = true;
                 changed = true;
             }
+        }
+        for node in changed_inner {
+            self.queue_inner_scroll_event(frame, node);
+        }
+        if page_changed {
+            self.queue_page_scroll_event(frame);
         }
         if changed {
             self.invalidate_frame_composition();
