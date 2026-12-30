@@ -110,18 +110,34 @@ jobs:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          rm -rf dist staging
+          rm -rf staging
           mkdir -p dist staging
           cp "target/$TARGET/release/browser" staging/browser
           chmod +x staging/browser
           cp LICENSE-MIT LICENSE-APACHE staging/
           tar -czf "dist/browser-$VERSION-$TARGET.tar.gz" -C staging browser LICENSE-MIT LICENSE-APACHE
 
+      - name: Package platform bundle
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          RUNNER_OS: ${{ runner.os }}
+        run: |
+          export BROWSER_BIN="target/$TARGET/release/browser"
+          export BROWSER_TARGET_TRIPLE="$TARGET"
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            scripts/package.sh macos --skip-build
+          else
+            scripts/package.sh linux --skip-build
+          fi
+
       - name: Upload release artifact
         uses: actions/upload-artifact@v7
         with:
           name: browser-${{ matrix.target }}
-          path: dist/browser-*.tar.gz
+          path: |
+            dist/browser-*.tar.gz
+            dist/browser-*.AppImage
           if-no-files-found: error
 
   release:
@@ -141,8 +157,15 @@ jobs:
 
       - name: Create and verify checksums
         working-directory: dist
+        shell: bash
         run: |
-          sha256sum browser-*.tar.gz > SHA256SUMS
+          shopt -s nullglob
+          files=(browser-*.tar.gz browser-*.AppImage)
+          if (( ${#files[@]} == 0 )); then
+            echo "error: no release artifacts found" >&2
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS
           sha256sum -c SHA256SUMS
 
       - name: Publish release assets

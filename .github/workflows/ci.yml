@@ -75,6 +75,19 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked -p browser-app
 
+      - name: Package smoke test
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            scripts/package.sh macos --skip-build
+            test -d dist/Browser.app
+            ls dist/browser-*.app.tar.gz
+          else
+            scripts/package.sh linux --skip-build
+            test -d dist/browser-*.AppDir
+            ls dist/browser-*.AppDir.tar.gz
+          fi
+
       - name: Build release binary without JS
         if: runner.os == 'Linux'
         run: cargo build --release --locked -p browser-app --no-default-features

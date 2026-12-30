@@ -44,7 +44,7 @@ BIN="target/release/browser"
 if [[ ! -x "${BIN}" ]]; then
     cargo build --release -p browser-app --quiet
 fi
-if command -v /usr/bin/time >/dev/null 2>&1; then
+if /usr/bin/time -f "wall=%es" true >/dev/null 2>&1; then
     /usr/bin/time -f "wall=%es maxrss=%MKB" \
         "${BIN}" --headless-render "${OUT_PNG}" --window-size 1024x768 "${FIXTURE}"
 else
