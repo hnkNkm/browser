@@ -689,3 +689,680 @@ fn hover_combinators_inheritance_and_has_recompute_on_tick() {
         Color::rgb(10, 11, 12)
     );
 }
+
+#[test]
+fn hover_burst_coalesces_into_one_tick_and_skips_tile_seeding() {
+    let server = data_server(
+        "<!doctype html><title>HoverBurst</title><style>\
+         html,body{margin:0;padding:0}\
+         #a{width:120px;height:60px;background:#eeeeee}\
+         #b{width:120px;height:60px;background:#dddddd}\
+         #a:hover{background:#ff0000}\
+         #b:hover{background:#00ff00}\
+         #tall{height:1200px;background:#ffffff}\
+         </style><body><div id=\"a\"></div><div id=\"b\"></div><div id=\"tall\"></div></body>",
+    );
+    // Viewport larger than one 256x128 tile so the full paint seeds tiles.
+    let mut engine = make_engine(Size::new(320.0, 240.0), 1.0);
+    let load = engine.navigate(server.url("/page"), None);
+    assert!(last_frame(&load).is_some());
+    let seeded = engine.scroll_tile_stats();
+    assert!(
+        seeded.tiles_seeded > 0,
+        "load should seed tiles: {seeded:?}"
+    );
+    let epoch_before = engine.layout().layout_epoch();
+
+    // Hover over a node matching no :hover rule: flags change but computed
+    // styles do not, so no relayout/paint happens.
+    let moved = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 300.0,
+        y: 230.0,
+    });
+    assert!(
+        !moved
+            .iter()
+            .any(|event| matches!(event, EngineToUi::FrameReady { .. }))
+    );
+    let tick = engine.tick(1_000);
+    assert!(
+        !tick
+            .iter()
+            .any(|event| matches!(event, EngineToUi::FrameReady { .. })),
+        "non-matching hover must not repaint: {tick:?}"
+    );
+    assert_eq!(
+        engine.layout().layout_epoch(),
+        epoch_before,
+        "non-matching hover must not relayout"
+    );
+    assert_eq!(engine.scroll_tile_stats().tiles_seeded, seeded.tiles_seeded);
+
+    // Burst of pointer moves: each command only updates flags; a single tick
+    // coalesces the whole burst into one style/layout/paint pass.
+    let (ax, ay) = node_center(&engine, "a");
+    let (bx, by) = node_center(&engine, "b");
+    for (x, y) in [(ax, ay), (bx, by), (ax, ay)] {
+        let events = engine.handle_command(UiToEngine::PointerMove {
+            tab_id: tab(),
+            x,
+            y,
+        });
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, EngineToUi::FrameReady { .. })),
+            "pointer moves coalesce into tick"
+        );
+    }
+    let tick = engine.tick(2_000);
+    let frame_count = tick
+        .iter()
+        .filter(|event| matches!(event, EngineToUi::FrameReady { .. }))
+        .count();
+    assert_eq!(
+        frame_count, 1,
+        "burst must coalesce into one repaint: {tick:?}"
+    );
+    let frame = last_frame(&tick).expect("hover frame");
+    assert_eq!(
+        pixel(&frame, ax as u32, ay as u32),
+        [255, 0, 0, 255],
+        "hovered A must be red"
+    );
+    assert_eq!(
+        pixel(&frame, bx as u32, by as u32),
+        [0xdd, 0xdd, 0xdd, 255],
+        "B must stay gray"
+    );
+    let after = engine.scroll_tile_stats();
+    assert_eq!(
+        after.tiles_seeded, seeded.tiles_seeded,
+        "hover repaint must not seed scroll tiles: {after:?}"
+    );
+}
+
+#[test]
+fn selection_drag_across_lines_and_after_layout_change() {
+    let server = data_server(
+        "<!doctype html><title>Selection</title><style>\
+         html,body{margin:0;padding:0}\
+         #a,#b{font-size:24px;line-height:32px;padding:4px 8px}\
+         </style><body><div id=\"a\">Alpha beta</div><div id=\"b\">Gamma delta</div></body>",
+    );
+    let mut engine = make_engine(Size::new(300.0, 240.0), 1.0);
+    let _ = engine.navigate(server.url("/page"), None);
+    let metrics = |engine: &PageEngine, needle: &str| -> (f32, f32, f32, f32, usize) {
+        let fragment = engine
+            .layout()
+            .text_fragments()
+            .iter()
+            .find(|fragment| fragment.text.contains(needle))
+            .unwrap();
+        (
+            fragment.rect.x,
+            fragment.rect.y,
+            fragment.rect.width,
+            fragment.rect.height,
+            fragment.text.chars().count(),
+        )
+    };
+    let (ax, ay, aw, ah, acount) = metrics(&engine, "Alpha");
+    let (bx, by, bw, bh, bcount) = metrics(&engine, "Gamma");
+    let start = (ax + aw * (0.1 / acount as f32), ay + ah * 0.5);
+    let end = (bx + bw * (5.2 / bcount as f32), by + bh * 0.5);
+    let _ = engine.handle_command(UiToEngine::PointerDown {
+        tab_id: tab(),
+        x: start.0,
+        y: start.1,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    let moved = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: end.0,
+        y: end.1,
+    });
+    assert!(last_frame(&moved).is_some(), "selection drag repaints");
+    assert_eq!(engine.selected_text().as_deref(), Some("Alpha beta\nGamma"));
+    let _ = engine.handle_command(UiToEngine::PointerUp {
+        tab_id: tab(),
+        x: end.0,
+        y: end.1,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+
+    // Relayout (narrower viewport reflows/wraps text) must not leave a stale
+    // spatial index; the next drag must select the new geometry.
+    let resize = engine.handle_command(UiToEngine::Resize {
+        tab_id: tab(),
+        width: 140,
+        height: 240,
+        scale_factor: 1.0,
+    });
+    assert!(last_frame(&resize).is_some());
+    let (ax2, ay2, aw2, ah2, acount2) = metrics(&engine, "Alpha");
+    let (gx2, gy2, gw2, gh2, gcount2) = metrics(&engine, "Gamma");
+    let start2 = (ax2 + aw2 * (0.1 / acount2 as f32), ay2 + ah2 * 0.5);
+    let end2 = (gx2 + gw2 * (5.2 / gcount2 as f32), gy2 + gh2 * 0.5);
+    let _ = engine.handle_command(UiToEngine::PointerDown {
+        tab_id: tab(),
+        x: start2.0,
+        y: start2.1,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    let moved = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: end2.0,
+        y: end2.1,
+    });
+    assert!(last_frame(&moved).is_some());
+    let fragments = engine.layout().text_fragments();
+    let alpha_idx = fragments
+        .iter()
+        .position(|fragment| fragment.text.contains("Alpha"))
+        .unwrap();
+    let gamma_idx = fragments
+        .iter()
+        .position(|fragment| fragment.text.contains("Gamma"))
+        .unwrap();
+    let expected = engine.layout().selection_text(
+        browser_layout::TextPosition {
+            fragment: alpha_idx,
+            offset: 0,
+        },
+        browser_layout::TextPosition {
+            fragment: gamma_idx,
+            offset: 5,
+        },
+    );
+    assert!(!expected.is_empty());
+    assert_eq!(engine.selected_text().as_deref(), Some(expected.as_str()));
+    let _ = engine.handle_command(UiToEngine::PointerUp {
+        tab_id: tab(),
+        x: end2.0,
+        y: end2.1,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+}
+
+#[test]
+fn selection_drag_after_inner_scroll_uses_fresh_text_index() {
+    let server = data_server(
+        "<!doctype html><title>InnerSelection</title><style>\
+         html,body{margin:0;padding:0}\
+         #scroller{width:240px;height:90px;overflow:auto}\
+         #a,#b{font-size:24px;line-height:32px;padding:4px 8px}\
+         #tall{height:400px}\
+         </style><body><div id=\"scroller\"><div id=\"a\">Alpha beta</div>\
+         <div id=\"b\">Gamma delta</div><div id=\"tall\"></div></div></body>",
+    );
+    let mut engine = make_engine(Size::new(300.0, 240.0), 1.0);
+    let _ = engine.navigate(server.url("/page"), None);
+    let scroller = engine.dom().get_element_by_id("scroller").unwrap();
+
+    let drag_across = |engine: &mut PageEngine| -> Option<String> {
+        let fragments = engine.layout().text_fragments();
+        let alpha_idx = fragments
+            .iter()
+            .position(|fragment| fragment.text.contains("Alpha"))
+            .unwrap();
+        let gamma_idx = fragments
+            .iter()
+            .position(|fragment| fragment.text.contains("Gamma"))
+            .unwrap();
+        let alpha = fragments[alpha_idx].clone();
+        let gamma = fragments[gamma_idx].clone();
+        let av = engine
+            .layout()
+            .text_fragment_rect(alpha_idx)
+            .expect("alpha visual rect");
+        let gv = engine
+            .layout()
+            .text_fragment_rect(gamma_idx)
+            .expect("gamma visual rect");
+        let acount = alpha.text.chars().count();
+        let gcount = gamma.text.chars().count();
+        let start = (
+            av.x + av.width * (0.1 / acount as f32),
+            av.y + av.height * 0.5,
+        );
+        let end = (
+            gv.x + gv.width * (5.2 / gcount as f32),
+            gv.y + gv.height * 0.5,
+        );
+        let _ = engine.handle_command(UiToEngine::PointerDown {
+            tab_id: tab(),
+            x: start.0,
+            y: start.1,
+            button: MouseButton::Left,
+            modifiers: Modifiers::NONE,
+        });
+        let moved = engine.handle_command(UiToEngine::PointerMove {
+            tab_id: tab(),
+            x: end.0,
+            y: end.1,
+        });
+        assert!(last_frame(&moved).is_some(), "selection drag repaints");
+        let _ = engine.handle_command(UiToEngine::PointerUp {
+            tab_id: tab(),
+            x: end.0,
+            y: end.1,
+            button: MouseButton::Left,
+            modifiers: Modifiers::NONE,
+        });
+        engine.selected_text()
+    };
+
+    assert_eq!(
+        drag_across(&mut engine).as_deref(),
+        Some("Alpha beta\nGamma")
+    );
+
+    // Scroll the inner container: fragment visual rects shift, so the cached
+    // spatial index must be rebuilt for the new scroll revision.
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 120.0,
+        y: 50.0,
+    });
+    let scrolled = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 10.0,
+    });
+    assert!(last_frame(&scrolled).is_some());
+    assert_eq!(engine.inner_scroll(scroller).y, 10.0);
+
+    assert_eq!(
+        drag_across(&mut engine).as_deref(),
+        Some("Alpha beta\nGamma")
+    );
+}
+
+fn assert_matches_reference(
+    engine: &PageEngine,
+    frame: &browser_common::RenderedFrame,
+    label: &str,
+) {
+    let reference = reference_frame(engine);
+    assert_eq!(
+        (frame.width, frame.height),
+        (reference.width, reference.height),
+        "{label}: dimensions differ"
+    );
+    if frame.pixels != reference.pixels {
+        let mismatch = frame
+            .pixels
+            .iter()
+            .zip(reference.pixels.iter())
+            .position(|(a, b)| a != b);
+        panic!(
+            "{label}: frame differs from full render at byte {mismatch:?} (scroll {:?})",
+            engine.scroll()
+        );
+    }
+}
+
+#[test]
+fn inner_scroll_wheel_preserves_unaffected_tiles_and_overlay_parity() {
+    let rows = (0..16)
+        .map(|index| {
+            let color = if index % 2 == 0 { "#336699" } else { "#cc8844" };
+            format!("<div style=\"height:30px;background:{color}\"></div>")
+        })
+        .collect::<String>();
+    let html = format!(
+        "<!doctype html><title>InnerTiles</title><style>\
+         html,body{{margin:0;padding:0;background:#fff}}\
+         #spacer{{height:220px}}\
+         #scroller{{width:160px;height:90px;overflow:auto;background:#fff}}\
+         #content{{height:480px}}\
+         #sticky{{position:sticky;top:0;height:20px;background:#00ff00}}\
+         #esc{{position:absolute;left:300px;top:250px;width:40px;height:40px;background:#ff00ff}}\
+         #fixed{{position:fixed;left:350px;top:10px;width:30px;height:30px;background:#0000ff}}\
+         #tall{{height:1600px;background:#fff}}\
+         </style><body><div id=\"spacer\"></div>\
+         <div id=\"scroller\"><div id=\"sticky\"></div><div id=\"content\">{rows}</div>\
+         <div id=\"esc\"></div></div><div id=\"tall\"></div><div id=\"fixed\"></div></body>"
+    );
+    let server = data_server(&html);
+    let mut engine = make_engine(Size::new(400.0, 300.0), 1.0);
+    let load = engine.navigate(server.url("/page"), None);
+    assert!(last_frame(&load).is_some());
+    let scroller = engine.dom().get_element_by_id("scroller").unwrap();
+
+    // Populate the content-anchored tile cache at a non-zero page scroll.
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 390.0,
+        y: 290.0,
+    });
+    let _ = engine.tick(1_000);
+    let scrolled = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 180.0,
+    });
+    let before_frame = last_frame(&scrolled).expect("page scroll frame");
+    assert_eq_pixels(&before_frame, &reference_frame(&engine), "page scroll");
+
+    let before = engine.scroll_tile_stats();
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 80.0,
+        y: 80.0,
+    });
+    let _ = engine.tick(2_000);
+    let events = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 60.0,
+    });
+    assert_eq!(engine.inner_scroll(scroller).y, 60.0);
+    let frame = last_frame(&events).expect("inner scroll frame");
+    assert_matches_reference(&engine, &frame, "inner scroll");
+    assert_eq!(pixel(&frame, 365, 25), [0, 0, 255, 255], "fixed stays put");
+    assert_eq!(
+        pixel(&frame, 80, 45),
+        [0, 255, 0, 255],
+        "sticky stays at scroller top"
+    );
+    assert_eq!(
+        pixel(&frame, 320, 90),
+        [255, 0, 255, 255],
+        "absolute descendant escaping the scroller clip keeps its root position"
+    );
+
+    let after = engine.scroll_tile_stats();
+    assert_eq!(after.fallback_frames, before.fallback_frames);
+    assert_eq!(after.tile_frames, before.tile_frames + 1);
+    assert!(
+        after.tile_hits > before.tile_hits,
+        "tiles outside the scroller must stay cached: before {before:?} after {after:?}"
+    );
+    let rendered = after.tiles_rendered - before.tiles_rendered;
+    assert!(
+        (1..=3).contains(&rendered),
+        "only tiles intersecting the scroller should re-render, got {rendered}: {after:?}"
+    );
+}
+
+fn assert_eq_pixels(
+    frame: &browser_common::RenderedFrame,
+    reference: &browser_common::RenderedFrame,
+    label: &str,
+) {
+    assert_eq!(
+        (frame.width, frame.height),
+        (reference.width, reference.height),
+        "{label}"
+    );
+    if frame.pixels != reference.pixels {
+        let mismatch = frame
+            .pixels
+            .iter()
+            .zip(reference.pixels.iter())
+            .position(|(a, b)| a != b);
+        panic!("{label}: frame differs from full render at byte {mismatch:?}");
+    }
+}
+
+#[test]
+fn nested_inner_scrolls_preserve_unaffected_tiles() {
+    let nested_rows = (0..15)
+        .map(|index| {
+            let color = if index % 2 == 0 { "#228844" } else { "#884422" };
+            format!("<div style=\"height:20px;background:{color}\"></div>")
+        })
+        .collect::<String>();
+    let html = format!(
+        "<!doctype html><title>NestedTiles</title><style>\
+         html,body{{margin:0;padding:0;background:#fff}}\
+         #spacer{{height:120px}}\
+         #outer{{width:300px;height:200px;overflow:auto;background:#fff}}\
+         #nested{{width:150px;height:80px;overflow:auto;margin-left:20px;margin-top:60px;background:#eee}}\
+         #outer-content{{height:600px;background:#ddeeff}}\
+         #tall{{height:1600px;background:#fff}}\
+         </style><body><div id=\"spacer\"></div><div id=\"outer\">\
+         <div id=\"nested\"><div id=\"nested-content\">{nested_rows}</div></div>\
+         <div id=\"outer-content\"></div></div><div id=\"tall\"></div></body>"
+    );
+    let server = data_server(&html);
+    let mut engine = make_engine(Size::new(400.0, 300.0), 1.0);
+    let _ = engine.navigate(server.url("/page"), None);
+    let outer = engine.dom().get_element_by_id("outer").unwrap();
+    let nested = engine.dom().get_element_by_id("nested").unwrap();
+
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 390.0,
+        y: 290.0,
+    });
+    let _ = engine.tick(1_000);
+    let scrolled = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 100.0,
+    });
+    let frame = last_frame(&scrolled).expect("page scroll frame");
+    assert_eq_pixels(&frame, &reference_frame(&engine), "page scroll");
+
+    let before_nested = engine.scroll_tile_stats();
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 80.0,
+        y: 120.0,
+    });
+    let _ = engine.tick(2_000);
+    let events = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 40.0,
+    });
+    assert_eq!(engine.inner_scroll(nested).y, 40.0);
+    assert_eq!(engine.inner_scroll(outer).y, 0.0);
+    let frame = last_frame(&events).expect("nested scroll frame");
+    assert_matches_reference(&engine, &frame, "nested inner scroll");
+    let after_nested = engine.scroll_tile_stats();
+    assert_eq!(after_nested.fallback_frames, before_nested.fallback_frames);
+    assert!(after_nested.tile_hits > before_nested.tile_hits);
+    let rendered = after_nested.tiles_rendered - before_nested.tiles_rendered;
+    assert!(
+        (1..=3).contains(&rendered),
+        "nested scroll should only re-render its tiles, got {rendered}"
+    );
+
+    let before_outer = engine.scroll_tile_stats();
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 280.0,
+        y: 120.0,
+    });
+    let _ = engine.tick(3_000);
+    let events = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 30.0,
+    });
+    assert_eq!(engine.inner_scroll(outer).y, 30.0);
+    assert_eq!(engine.inner_scroll(nested).y, 40.0);
+    let frame = last_frame(&events).expect("outer scroll frame");
+    assert_matches_reference(&engine, &frame, "outer inner scroll with nested offset");
+    let after_outer = engine.scroll_tile_stats();
+    assert!(after_outer.tile_hits > before_outer.tile_hits);
+    let rendered = after_outer.tiles_rendered - before_outer.tiles_rendered;
+    assert!(
+        rendered < 8,
+        "outer scroll must keep some visible tiles cached, rendered {rendered}"
+    );
+}
+
+#[test]
+fn child_frame_scroll_preserves_root_tiles() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             #spacer{height:220px}iframe{display:block;margin-left:20px;width:200px;height:120px;border:0}\
+             #tall{height:1600px;background:#fff}</style>\
+             <div id=\"spacer\"></div><iframe name=\"child\" src=\"/child\"></iframe><div id=\"tall\"></div>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             #inner{width:160px;height:60px;overflow:auto;background:#eee}\
+             #inner-content{height:300px;background:#ccddee}#child-tall{height:1000px;background:#ffeecc}</style>\
+             <div id=\"inner\"><div id=\"inner-content\"></div></div><div id=\"child-tall\"></div>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Size::new(400.0, 300.0), 1.0);
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = engine
+        .frames()
+        .document_order()
+        .into_iter()
+        .find(|id| engine.frame_document(*id).unwrap().name == "child")
+        .expect("child frame");
+    let inner = engine
+        .frame_document(child_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("inner")
+        .unwrap();
+
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 390.0,
+        y: 290.0,
+    });
+    let _ = engine.tick(1_000);
+    let scrolled = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 150.0,
+    });
+    let frame = last_frame(&scrolled).expect("page scroll frame");
+    assert_eq_pixels(&frame, &reference_frame(&engine), "page scroll");
+
+    // Child inner scroll: only tiles intersecting the iframe rect invalidate.
+    let before_inner = engine.scroll_tile_stats();
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 70.0,
+        y: 100.0,
+    });
+    let _ = engine.tick(2_000);
+    let events = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 30.0,
+    });
+    let child_inner = engine
+        .frame_document(child_id)
+        .unwrap()
+        .inner_scroll
+        .get(&inner)
+        .copied()
+        .unwrap_or(Point::ZERO);
+    assert_eq!(child_inner.y, 30.0);
+    let frame = last_frame(&events).expect("child inner scroll frame");
+    assert_matches_reference(&engine, &frame, "child inner scroll");
+    let after_inner = engine.scroll_tile_stats();
+    assert_eq!(after_inner.fallback_frames, before_inner.fallback_frames);
+    assert!(after_inner.tile_hits > before_inner.tile_hits);
+    let rendered = after_inner.tiles_rendered - before_inner.tiles_rendered;
+    assert!(
+        (1..=3).contains(&rendered),
+        "child inner scroll should only re-render iframe tiles, got {rendered}"
+    );
+
+    // Child page scroll: still only the iframe rect invalidates.
+    let before_page = engine.scroll_tile_stats();
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 120.0,
+        y: 170.0,
+    });
+    let _ = engine.tick(3_000);
+    let events = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 40.0,
+    });
+    let child_page = engine.frame_document(child_id).unwrap().scroll;
+    assert_eq!(child_page.y, 40.0);
+    let frame = last_frame(&events).expect("child page scroll frame");
+    assert_matches_reference(&engine, &frame, "child page scroll");
+    let after_page = engine.scroll_tile_stats();
+    assert!(after_page.tile_hits > before_page.tile_hits);
+    let rendered = after_page.tiles_rendered - before_page.tiles_rendered;
+    assert!(
+        (0..=3).contains(&rendered),
+        "child page scroll should only re-render iframe tiles, got {rendered}"
+    );
+}
+
+#[test]
+fn child_frame_sticky_overlay_renders_through_sublist() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             iframe{display:block;margin:20px;width:240px;height:180px;border:0}</style>\
+             <iframe name=\"child\" src=\"/child\"></iframe>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             #header{position:sticky;top:0;height:30px;background:#cc0000}\
+             #content{height:800px;background:#ddeeff}</style>\
+             <div id=\"header\"></div><div id=\"content\"></div>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Size::new(400.0, 300.0), 1.0);
+    let load = engine.navigate(server.url("/page"), None);
+    assert!(last_frame(&load).is_some());
+    let child_id = engine
+        .frames()
+        .document_order()
+        .into_iter()
+        .find(|id| engine.frame_document(*id).unwrap().name == "child")
+        .expect("child frame");
+    let doc = engine.frame_document(child_id).unwrap();
+    let sub = engine
+        .display_list()
+        .items()
+        .iter()
+        .find_map(|item| match item {
+            browser_gfx::DisplayItem::SubList(sub) => Some(sub.clone()),
+            _ => None,
+        })
+        .expect("child frame content wrapped in SubList");
+    assert!(
+        std::sync::Arc::ptr_eq(&sub, &doc.display_list),
+        "leaf child display list must be reused via Arc without cloning items"
+    );
+
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 100.0,
+        y: 100.0,
+    });
+    let _ = engine.tick(1_000);
+    let events = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 100.0,
+    });
+    let frame = last_frame(&events).expect("child scroll frame");
+    assert_eq!(engine.frame_document(child_id).unwrap().scroll.y, 100.0);
+    assert_matches_reference(&engine, &frame, "child sticky scroll");
+    assert_eq!(
+        pixel(&frame, 100, 35),
+        [0xcc, 0, 0, 255],
+        "sticky header stays pinned to the child frame top"
+    );
+}

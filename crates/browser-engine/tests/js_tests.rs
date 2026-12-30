@@ -3627,3 +3627,103 @@ setTimeout(function () {
     let blue = support::pixel(&frame, rect.x as u32 + 10, rect.y as u32 + 10);
     assert_eq!(blue, [0, 0, 255, 255], "redrawn canvas pixel {blue:?}");
 }
+
+#[test]
+fn js_element_scroll_top_and_window_scroll_preserve_tiles() {
+    let html = r#"<!doctype html><title>JsScrollTiles</title><style>
+html,body{margin:0;padding:0;background:#fff}
+#spacer{height:220px}
+#scroller{width:160px;height:90px;overflow:auto;background:#fff}
+#content{height:600px;background:#ddeeff}
+#tall{height:1600px;background:#fff}
+</style><body><div id="spacer"></div><div id="scroller"><div id="content"></div></div>
+<div id="tall"></div>
+<script type="module">
+setTimeout(function () { document.getElementById('scroller').scrollTop = 80; }, 10);
+setTimeout(function () { scrollTo(0, 260); }, 500);
+</script></body>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let load = engine.navigate(server.url("/js"), None);
+    assert!(last_frame(&load).is_some());
+    let scroller = engine.dom().get_element_by_id("scroller").unwrap();
+
+    // Populate the tile cache at a non-zero page scroll.
+    let scrolled = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 200.0,
+    });
+    assert!(last_frame(&scrolled).is_some());
+    let before = engine.scroll_tile_stats();
+    assert!(
+        before.tile_frames > 0,
+        "page scroll should use tiles: {before:?}"
+    );
+
+    let base = now_ms();
+    let _ = engine.tick(base.saturating_add(50));
+    assert_eq!(engine.inner_scroll(scroller).y, 80.0);
+
+    // Paint after the JS scrollTop change: tiles outside the scroller stay cached.
+    let events = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1.0,
+    });
+    let frame = last_frame(&events).expect("scroll frame after JS scrollTop");
+    assert_eq!(engine.scroll().y, 201.0);
+    assert_eq!(engine.inner_scroll(scroller).y, 80.0);
+    let reference = full_render(&engine);
+    assert_eq!(
+        frame.pixels, reference.pixels,
+        "frame after JS scrollTop must match full render"
+    );
+    let after_top = engine.scroll_tile_stats();
+    assert_eq!(after_top.fallback_frames, before.fallback_frames);
+    assert!(after_top.tile_hits > before.tile_hits);
+    let rendered = after_top.tiles_rendered - before.tiles_rendered;
+    assert!(
+        (1..=3).contains(&rendered),
+        "JS scrollTop should only re-render scroller tiles, got {rendered}"
+    );
+
+    // Window scrollTo changes only the page scroll; all visible tiles hit.
+    let before_scroll_to = engine.scroll_tile_stats();
+    let events = engine.tick(base.saturating_add(2_000));
+    let frame = last_frame(&events).expect("scrollTo frame");
+    assert_eq!(engine.scroll().y, 260.0);
+    assert_eq!(engine.inner_scroll(scroller).y, 80.0);
+    let reference = full_render(&engine);
+    assert_eq!(
+        frame.pixels, reference.pixels,
+        "frame after JS scrollTo must match full render"
+    );
+    let after_scroll_to = engine.scroll_tile_stats();
+    assert_eq!(
+        after_scroll_to.fallback_frames,
+        before_scroll_to.fallback_frames
+    );
+    assert!(after_scroll_to.tile_hits > before_scroll_to.tile_hits);
+    assert_eq!(
+        after_scroll_to.tiles_rendered, before_scroll_to.tiles_rendered,
+        "window scrollTo should reuse cached tiles: {after_scroll_to:?}"
+    );
+}
+
+fn full_render(engine: &PageEngine) -> browser_common::RenderedFrame {
+    let scale = engine.scale_factor();
+    let zoom = engine.zoom();
+    let scroll = engine.scroll();
+    let phys_x = (scroll.x * zoom * scale).round();
+    let phys_y = (scroll.y * zoom * scale).round();
+    let snapped = browser_common::Point::new(phys_x / scale, phys_y / scale);
+    let mut raster = browser_gfx::Rasterizer::new();
+    raster.render(
+        engine.display_list(),
+        engine.viewport(),
+        snapped,
+        scale,
+        browser_common::Color::WHITE,
+    )
+}

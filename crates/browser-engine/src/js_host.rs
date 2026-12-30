@@ -4433,7 +4433,7 @@ impl DomHostBridge for JsHost<'_> {
                             }
                             doc.layout.set_inner_scroll_offset(node, next);
                             changed = true;
-                            (true, true)
+                            (true, false)
                         });
                         if changed {
                             world.inner_scroll_events.push((target, node));
@@ -4493,7 +4493,7 @@ impl DomHostBridge for JsHost<'_> {
                             }
                             doc.layout.set_inner_scroll_offset(node, next);
                             changed = true;
-                            (true, true)
+                            (true, false)
                         });
                         if changed {
                             world.inner_scroll_events.push((target, node));

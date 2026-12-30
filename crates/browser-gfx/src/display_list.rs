@@ -466,6 +466,10 @@ pub struct DisplayList {
     /// its matching `PopClip` (or `items.len()` if unbalanced).
     #[serde(skip)]
     pop_clip_jumps: OnceLock<Vec<u32>>,
+    /// Cached result of [`DisplayList::has_scrollbar_items`] so per-frame
+    /// raster passes do not rescan the list and nested sub-lists.
+    #[serde(skip)]
+    has_scrollbars: OnceLock<bool>,
 }
 
 impl Clone for DisplayList {
@@ -473,6 +477,7 @@ impl Clone for DisplayList {
         Self {
             items: self.items.clone(),
             pop_clip_jumps: OnceLock::new(),
+            has_scrollbars: OnceLock::new(),
         }
     }
 }
@@ -489,6 +494,7 @@ impl DisplayList {
         Self {
             items: Vec::new(),
             pop_clip_jumps: OnceLock::new(),
+            has_scrollbars: OnceLock::new(),
         }
     }
 
@@ -497,6 +503,7 @@ impl DisplayList {
         Self {
             items: Vec::with_capacity(capacity),
             pop_clip_jumps: OnceLock::new(),
+            has_scrollbars: OnceLock::new(),
         }
     }
 
@@ -505,6 +512,9 @@ impl DisplayList {
         self.items.push(item);
         if self.pop_clip_jumps.get().is_some() {
             self.pop_clip_jumps = OnceLock::new();
+        }
+        if self.has_scrollbars.get().is_some() {
+            self.has_scrollbars = OnceLock::new();
         }
     }
 
@@ -529,6 +539,9 @@ impl DisplayList {
         if self.pop_clip_jumps.get().is_some() {
             self.pop_clip_jumps = OnceLock::new();
         }
+        if self.has_scrollbars.get().is_some() {
+            self.has_scrollbars = OnceLock::new();
+        }
     }
 
     /// Move all items out of `other` and append them to this list.
@@ -542,6 +555,23 @@ impl DisplayList {
         if other.pop_clip_jumps.get().is_some() {
             other.pop_clip_jumps = OnceLock::new();
         }
+        if self.has_scrollbars.get().is_some() {
+            self.has_scrollbars = OnceLock::new();
+        }
+        if other.has_scrollbars.get().is_some() {
+            other.has_scrollbars = OnceLock::new();
+        }
+    }
+
+    /// Whether this list or any nested sub-list contains a scrollbar item.
+    pub fn has_scrollbar_items(&self) -> bool {
+        *self.has_scrollbars.get_or_init(|| {
+            self.items.iter().any(|item| match item {
+                DisplayItem::Scrollbar { .. } | DisplayItem::ViewportScrollbar { .. } => true,
+                DisplayItem::SubList(sub) => sub.has_scrollbar_items(),
+                _ => false,
+            })
+        })
     }
 
     /// Returns a jump table mapping each `PushClip` index to the index right
@@ -640,6 +670,45 @@ mod tests {
     }
 
     #[test]
+    fn scrollbar_metadata_cache_tracks_mutations_and_sub_lists() {
+        let scrollbar = || DisplayItem::Scrollbar {
+            axis: ScrollbarAxis::Vertical,
+            track: Rect::new(0.0, 0.0, 10.0, 10.0),
+            port: 10.0,
+            max_scroll: 20.0,
+            scroll: 0.0,
+        };
+        let mut list = DisplayList::new();
+        assert!(!list.has_scrollbar_items());
+        list.push(DisplayItem::FillRect {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            color: Color::BLACK,
+            border_radius: BorderRadii::ZERO,
+        });
+        assert!(!list.has_scrollbar_items());
+        list.push(scrollbar());
+        assert!(list.has_scrollbar_items());
+        list.clear();
+        assert!(!list.has_scrollbar_items());
+
+        let mut sub = DisplayList::new();
+        sub.push(scrollbar());
+        let mut outer = DisplayList::new();
+        outer.push(DisplayItem::SubList(Arc::new(sub)));
+        assert!(outer.has_scrollbar_items());
+        // Clone and serde roundtrip recompute metadata instead of carrying a
+        // stale cache.
+        assert!(outer.clone().has_scrollbar_items());
+        let json = serde_json::to_string(&outer).unwrap();
+        let decoded: DisplayList = serde_json::from_str(&json).unwrap();
+        assert!(decoded.has_scrollbar_items());
+        let mut appended = DisplayList::new();
+        appended.append(&mut outer);
+        assert!(appended.has_scrollbar_items());
+        assert!(!outer.has_scrollbar_items());
+    }
+
+    #[test]
     fn sticky_offset_clamps_top_bottom_and_horizontal_insets() {
         let viewport = Size::new(400.0, 300.0);
         let containing = Rect::new(0.0, 100.0, 400.0, 500.0);
@@ -719,6 +788,13 @@ mod tests {
             scroll: Point::new(5.0, 6.0),
         });
         list.push(DisplayItem::PopViewport);
+        let mut sub = DisplayList::new();
+        sub.push(DisplayItem::FillRect {
+            rect: Rect::new(7.0, 8.0, 9.0, 10.0),
+            color: Color::WHITE,
+            border_radius: BorderRadii::ZERO,
+        });
+        list.push(DisplayItem::SubList(Arc::new(sub)));
         let json = serde_json::to_string(&list).unwrap();
         let back: DisplayList = serde_json::from_str(&json).unwrap();
         assert_eq!(list, back);

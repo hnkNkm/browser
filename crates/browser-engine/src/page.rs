@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use browser_common::{
-    Color, CursorIcon, FrameId, ImageId, InnerScrollEntry, MemoryUsage, NodeId, Point,
+    Color, CursorIcon, FrameId, ImageId, InnerScrollEntry, MemoryUsage, NodeId, Point, Rect,
     RenderedFrame, SecurityState, Size, TabId, TabMemoryStats, Url,
 };
 use browser_css::{ComputedStyle, FontFace, MediaContext, Origin, StyleSheet, StyleTree};
@@ -29,7 +29,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::config::EngineConfig;
 use crate::forms;
-use crate::frames::{FrameBudget, FrameDocument, FrameLimits, FrameTree, HitTarget};
+use crate::frames::{
+    FrameBudget, FrameDocument, FrameLimits, FrameLoadState, FrameTree, HitTarget, MAX_FRAME_DEPTH,
+};
 use crate::js_host::{ImportMap, NavRequest, ScrollRequest};
 use crate::util::{about_blank_url, unix_now_ms};
 
@@ -496,38 +498,39 @@ impl ScrollTileCache {
         }
 
         // Horizontal tile runs are identical for every output row. Store
-        // byte offsets so the row loop only adds and copies.
-        let mut segments: Vec<(usize, usize, usize)> = Vec::with_capacity(cols + 1);
+        // source/destination byte offsets so the row loop only adds and copies.
+        let mut segments: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(cols + 1);
         let mut x = 0u32;
         while x < width {
             let content_x = shift_x + i64::from(x);
             let tx = content_x.div_euclid(tile_w) as i32;
             let lx = (content_x - i64::from(tx) * tile_w) as usize;
             let run = (tile_w_usize - lx).min((width - x) as usize);
-            segments.push(((tx - tx0) as usize, lx * 4, run * 4));
+            segments.push(((tx - tx0) as usize, lx * 4, x as usize * 4, run * 4));
             x += run as u32;
         }
 
-        let mut pixels: Vec<u8> = Vec::with_capacity(byte_len);
+        let row_bytes = (width as usize).checked_mul(4)?;
+        let mut pixels = vec![0u8; byte_len];
         let mut tile_row = (shift_y.div_euclid(tile_h) - i64::from(ty0)) as usize;
         let mut local_y = shift_y.rem_euclid(tile_h) as usize;
-        for _ in 0..height {
+        for dst_row in pixels.chunks_exact_mut(row_bytes) {
             let row_base = tile_row.checked_mul(cols)?;
             let row_offset = local_y.checked_mul(tile_row_bytes)?;
-            for &(col, lx_bytes, run_bytes) in &segments {
+            for &(col, lx_bytes, dst_offset, run_bytes) in &segments {
                 let frame = *tile_frames.get(row_base.checked_add(col)?)?;
                 let start = row_offset.checked_add(lx_bytes)?;
                 let end = start.checked_add(run_bytes)?;
-                pixels.extend_from_slice(frame.pixels.get(start..end)?);
+                let dst_end = dst_offset.checked_add(run_bytes)?;
+                dst_row
+                    .get_mut(dst_offset..dst_end)?
+                    .copy_from_slice(frame.pixels.get(start..end)?);
             }
             local_y += 1;
             if local_y == tile_h_usize {
                 local_y = 0;
                 tile_row += 1;
             }
-        }
-        if pixels.len() != byte_len {
-            return None;
         }
         Some(RenderedFrame::new(width, height, scale, pixels))
     }
@@ -647,6 +650,8 @@ pub struct PageEngine {
     pub(crate) swallow_pointer_up: bool,
     /// Active scrollbar thumb drag or track-click pointer capture.
     pub(crate) scrollbar_drag: Option<crate::scrollbar::ScrollbarDrag>,
+    /// Cached root-viewport scrollbar hits keyed by layout/scroll state.
+    pub(crate) scrollbar_hits_cache: Option<crate::scrollbar::ScrollbarHitsCache>,
     /// Current page text selection (mouse drag or JS Selection API).
     pub(crate) selection: Option<TextSelection>,
     /// True while a left-button drag is extending the page selection.
@@ -755,7 +760,8 @@ impl PageEngine {
             &browser_layout::NoImages,
         );
         let frame_budget = FrameBudget::from_limits(&FrameLimits::from_config(&cfg));
-        let mut engine = Self {
+        let dom_generation = dom.generation();
+        Self {
             tab_id,
             cfg,
             net,
@@ -824,6 +830,7 @@ impl PageEngine {
             pressed: None,
             swallow_pointer_up: false,
             scrollbar_drag: None,
+            scrollbar_hits_cache: None,
             selection: None,
             selection_drag: false,
             pending_file_input: None,
@@ -837,7 +844,7 @@ impl PageEngine {
             js: None,
             js_enabled: false,
             js_disabled_for_load: false,
-            last_built_generation: 0,
+            last_built_generation: dom_generation,
             timer_origin: None,
             local_storage: FxHashMap::default(),
             import_map: ImportMap::default(),
@@ -865,12 +872,7 @@ impl PageEngine {
             pending_events: Vec::new(),
             suspended: false,
             last_observer_key: None,
-        };
-        engine.last_built_generation = engine.dom.generation();
-        engine.rebuild_styles();
-        engine.rebuild_layout();
-        engine.rebuild_display_list();
-        engine
+        }
     }
 
     /// Tab identifier.
@@ -1103,6 +1105,20 @@ impl PageEngine {
     /// idle so the worker can block on `rx.recv()` with zero CPU usage.
     pub(crate) fn next_wake_deadline(&self) -> Option<Instant> {
         let now = Instant::now();
+        // Hover flag updates are coalesced by the worker's pointer-move merge
+        // and by `tick`; wake immediately (zero delay) so the hover style and
+        // repaint land without waiting for the periodic 50 ms tick. Hidden
+        // tabs keep the delayed wake and still defer layout/raster in `tick`.
+        let hover_pending = self
+            .pending_hover_generation
+            .is_some_and(|generation| generation == self.dom.generation())
+            || self
+                .frames
+                .iter()
+                .any(|doc| doc.pending_hover_generation.is_some());
+        if self.visible && !self.suspended && hover_pending {
+            return Some(now);
+        }
         if self.pending_hover_generation.is_some()
             || !self.pending_dynamic_scripts.is_empty()
             || !self.pending_dynamic_images.is_empty()
@@ -1590,6 +1606,8 @@ impl PageEngine {
         let mut x = self.scroll.x;
         let mut y = self.scroll.y;
         let mut inner_changed = false;
+        let mut element_inner_changed = false;
+        let mut root_inner_nodes: Vec<NodeId> = Vec::new();
         for request in requests {
             match request {
                 ScrollRequest::To { x: nx, y: ny } => {
@@ -1626,9 +1644,10 @@ impl PageEngine {
                     }
                     if next != old_layout {
                         self.layout.set_inner_scroll_offset(node, next);
-                        self.display_list_valid = false;
+                        root_inner_nodes.push(node);
                         self.queue_inner_scroll_event(FrameId::ROOT, node);
                         inner_changed = true;
+                        element_inner_changed = true;
                     }
                 }
                 ScrollRequest::IntoView {
@@ -1657,6 +1676,17 @@ impl PageEngine {
             self.scroll = next;
             self.update_history_scroll();
             self.queue_page_scroll_event(FrameId::ROOT);
+        }
+        if element_inner_changed {
+            let can_partial = !root_inner_nodes.is_empty()
+                && self.display_list_valid
+                && self.dom.generation() == self.last_built_generation
+                && !self.layout.has_transforms();
+            if can_partial {
+                self.rebuild_display_list_for_scroll_changes(&root_inner_nodes, &[], false);
+            } else {
+                self.display_list_valid = false;
+            }
         }
         page_changed || inner_changed
     }
@@ -2078,6 +2108,48 @@ impl PageEngine {
     }
 
     pub(crate) fn rebuild_display_list(&mut self) {
+        self.rebuild_display_list_impl(None);
+    }
+
+    /// Rebuild the composed display list after localized scroll changes while
+    /// keeping unaffected scroll tiles cached.
+    ///
+    /// `invalid_rects` are unzoomed root content-space rectangles whose pixels
+    /// changed. Falls back to a full tile reset when partial invalidation is
+    /// unsafe: the root list is already invalid, the layout has CSS transforms,
+    /// rects are invalid, or loaded child display lists outside
+    /// `allowed_invalid_frames` are stale.
+    pub(crate) fn rebuild_display_list_after_scroll(
+        &mut self,
+        invalid_rects: &[Rect],
+        allowed_invalid_frames: &[FrameId],
+    ) {
+        let rects_valid = !invalid_rects.is_empty()
+            && invalid_rects.iter().all(|rect| {
+                rect.x.is_finite()
+                    && rect.y.is_finite()
+                    && rect.width.is_finite()
+                    && rect.height.is_finite()
+                    && rect.width > 0.0
+                    && rect.height > 0.0
+            });
+        let other_child_invalid = self.frames.iter().any(|doc| {
+            doc.load == FrameLoadState::Loaded
+                && !doc.display_list_valid
+                && !allowed_invalid_frames.contains(&doc.id)
+        });
+        let partial = self.display_list_valid
+            && rects_valid
+            && !self.layout.has_transforms()
+            && !other_child_invalid;
+        if partial {
+            self.rebuild_display_list_impl(Some(invalid_rects));
+        } else {
+            self.rebuild_display_list();
+        }
+    }
+
+    fn rebuild_display_list_impl(&mut self, partial_rects: Option<&[Rect]>) {
         self.ensure_child_display_lists();
         let highlight = self.find_highlight();
         let selection = self.selection_highlight();
@@ -2089,14 +2161,110 @@ impl PageEngine {
         );
         self.append_select_overlay(&mut list);
         let budget = FrameLimits::from_config(&self.cfg).max_total_display_items;
-        let expanded = crate::frames::expand_root_frames(&self.frames, &list, budget);
+        let expanded = crate::frames::expand_root_frames(&self.frames, list, budget);
         self.overlay_display_list = build_overlay_display_list(&expanded);
         self.display_list = expanded;
         self.display_list_valid = true;
-        self.display_list_generation = self.display_list_generation.wrapping_add(1);
-        self.scroll_tiles.reset();
         self.overlay_layer = None;
         self.overlay_layer_key = None;
+        if let Some(rects) = partial_rects {
+            for rect in rects {
+                self.scroll_tiles
+                    .invalidate_content_rect(*rect, self.zoom, self.scale_factor);
+            }
+        } else {
+            self.display_list_generation = self.display_list_generation.wrapping_add(1);
+            self.scroll_tiles.reset();
+        }
+    }
+
+    /// Visual root-content rect of an inner scroll container's border box
+    /// (subtracts ancestor inner-scroll shifts; excludes its own offset).
+    pub(crate) fn root_inner_scroll_rect(&self, node: NodeId) -> Option<Rect> {
+        let out = self.layout.node_visual_rect(node)?;
+        (out.x.is_finite()
+            && out.y.is_finite()
+            && out.width.is_finite()
+            && out.height.is_finite()
+            && out.width > 0.0
+            && out.height > 0.0)
+            .then_some(out)
+    }
+
+    /// Root visual-content rect of the top-level frame viewport containing
+    /// `frame_id`. All pixels of a child frame (including nested frames) are
+    /// clipped to this rect, so invalidating it is conservative and safe.
+    pub(crate) fn root_frame_viewport_rect(&self, frame_id: FrameId) -> Option<Rect> {
+        if frame_id == FrameId::ROOT {
+            return None;
+        }
+        let mut current = frame_id;
+        let mut guard = 0usize;
+        loop {
+            guard += 1;
+            if guard > MAX_FRAME_DEPTH + 4 {
+                return None;
+            }
+            let doc = self.frames.get(current)?;
+            match doc.parent {
+                None | Some(FrameId::ROOT) => {
+                    let owner = doc.owner_node?;
+                    let out = self.layout.frame_content_visual_rect(owner)?;
+                    return (out.x.is_finite()
+                        && out.y.is_finite()
+                        && out.width.is_finite()
+                        && out.height.is_finite()
+                        && out.width > 0.0
+                        && out.height > 0.0)
+                        .then_some(out);
+                }
+                Some(parent) => current = parent,
+            }
+        }
+    }
+
+    /// Rebuild the composed display list after root inner-container and/or
+    /// child-frame scroll changes, preserving tiles outside the affected
+    /// container/frame rectangles when safe.
+    pub(crate) fn rebuild_display_list_for_scroll_changes(
+        &mut self,
+        root_inner_nodes: &[NodeId],
+        child_frames: &[FrameId],
+        force_full: bool,
+    ) {
+        if force_full {
+            self.rebuild_display_list();
+            return;
+        }
+        let mut rects = Vec::new();
+        for &node in root_inner_nodes {
+            match self.root_inner_scroll_rect(node) {
+                Some(rect) => rects.push(rect),
+                None => {
+                    self.rebuild_display_list();
+                    return;
+                }
+            }
+        }
+        for &frame in child_frames {
+            if frame == FrameId::ROOT {
+                continue;
+            }
+            match self.root_frame_viewport_rect(frame) {
+                Some(rect) => rects.push(rect),
+                None => {
+                    self.rebuild_display_list();
+                    return;
+                }
+            }
+        }
+        let mut allowed: Vec<FrameId> = Vec::new();
+        for &frame in child_frames {
+            if frame != FrameId::ROOT && !allowed.contains(&frame) {
+                allowed.push(frame);
+            }
+        }
+        self.rebuild_display_list_after_scroll(&rects, &allowed);
     }
 
     pub(crate) fn ensure_display_list(&mut self) {
@@ -2111,6 +2279,17 @@ impl PageEngine {
     /// from fully covered tiles so the first scroll reuses the painted frame.
     pub(crate) fn paint_frame(&mut self) -> RenderedFrame {
         self.paint_frame_with_seed(true)
+    }
+
+    /// Paint the load/state frame when configured; headless engines skip
+    /// load-time rasterization so dumps never paint and `--headless-render`
+    /// rasterizes exactly once on demand.
+    pub(crate) fn paint_frame_on_load(&mut self) -> Option<RenderedFrame> {
+        if self.cfg.paint_on_load {
+            Some(self.paint_frame())
+        } else {
+            None
+        }
     }
 
     /// Like [`PageEngine::paint_frame`], optionally skipping scroll tile
@@ -2746,18 +2925,51 @@ impl PageEngine {
 /// the enclosing transform/clip/opacity context items needed to render them
 /// identically to the full display list.
 pub(crate) fn build_overlay_display_list(list: &DisplayList) -> Option<DisplayList> {
+    if !display_list_has_overlay_scope(list) {
+        return None;
+    }
     let mut out = DisplayList::with_capacity(list.len());
     let mut overlay_depth = 0u32;
     let mut has_scope = false;
+    filter_overlay_items(list, &mut out, &mut overlay_depth, &mut has_scope);
+    if has_scope { Some(out) } else { None }
+}
+
+fn display_list_has_overlay_scope(list: &DisplayList) -> bool {
+    list.items().iter().any(|item| match item {
+        DisplayItem::PushSticky { .. } | DisplayItem::PushFixed => true,
+        DisplayItem::SubList(sub) => display_list_has_overlay_scope(sub),
+        _ => false,
+    })
+}
+
+fn filter_overlay_items(
+    list: &DisplayList,
+    out: &mut DisplayList,
+    overlay_depth: &mut u32,
+    has_scope: &mut bool,
+) {
     for item in list.items() {
         match item {
+            DisplayItem::SubList(sub) => {
+                let mut sub_out = DisplayList::with_capacity(sub.len());
+                let mut sub_depth = *overlay_depth;
+                let mut sub_scope = false;
+                filter_overlay_items(sub, &mut sub_out, &mut sub_depth, &mut sub_scope);
+                if sub_scope {
+                    *has_scope = true;
+                }
+                if sub_scope || (*overlay_depth > 0 && !sub_out.is_empty()) {
+                    out.push(DisplayItem::SubList(Arc::new(sub_out)));
+                }
+            }
             DisplayItem::PushSticky { .. } | DisplayItem::PushFixed => {
-                overlay_depth = overlay_depth.saturating_add(1);
-                has_scope = true;
+                *overlay_depth = overlay_depth.saturating_add(1);
+                *has_scope = true;
                 out.push(item.clone());
             }
             DisplayItem::PopSticky | DisplayItem::PopFixed => {
-                overlay_depth = overlay_depth.saturating_sub(1);
+                *overlay_depth = overlay_depth.saturating_sub(1);
                 out.push(item.clone());
             }
             DisplayItem::PushTransform { .. }
@@ -2769,11 +2981,10 @@ pub(crate) fn build_overlay_display_list(list: &DisplayList) -> Option<DisplayLi
             | DisplayItem::PushViewport { .. }
             | DisplayItem::PopViewport => out.push(item.clone()),
             DisplayItem::Scrollbar { .. } | DisplayItem::ViewportScrollbar { .. } => {}
-            _ if overlay_depth > 0 => out.push(item.clone()),
+            _ if *overlay_depth > 0 => out.push(item.clone()),
             _ => {}
         }
     }
-    if has_scope { Some(out) } else { None }
 }
 
 fn snap_physical_scroll(scroll: Point, scale: f32) -> Point {
@@ -2990,5 +3201,164 @@ mod tests {
         let budget_8k = scroll_tile_budget_for_physical(7680, 4320);
         assert!(budget_8k >= 1020 * SCROLL_TILE_BYTES);
         assert!(budget_8k > 128 * 1024 * 1024);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    fn next_wake_deadline_wakes_immediately_for_visible_hover() {
+        use browser_common::{EngineToUi, Size, TabId, UiToEngine};
+
+        let config = browser_storage::Config::default();
+        let net = browser_net::NetClient::new(
+            browser_net::NetConfig::from_config(&config).with_caches_disabled(),
+        )
+        .unwrap();
+        let cfg = EngineConfig::from_config(config).with_viewport(Size::new(240.0, 180.0));
+        let mut engine = PageEngine::new(TabId(1), cfg, net, None);
+        engine.dom = browser_html::parse_document(
+            "<!doctype html><style>body{margin:0}#x{width:120px;height:80px;background:#eee}\
+             #x:hover{background:#f00}</style><div id=\"x\">hover</div>",
+        );
+        engine.rebuild_styles();
+        engine.rebuild_layout();
+        engine.rebuild_display_list();
+        let node = engine.dom.get_element_by_id("x").unwrap();
+        let rect = engine.layout.node_rect(node).unwrap();
+        let events = engine.handle_command(UiToEngine::PointerMove {
+            tab_id: TabId(1),
+            x: rect.x + rect.width / 2.0,
+            y: rect.y + rect.height / 2.0,
+        });
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, EngineToUi::FrameReady { .. })),
+            "pointer move still coalesces hover into tick"
+        );
+        assert!(engine.pending_hover_generation.is_some());
+        let now = Instant::now();
+        let deadline = engine.next_wake_deadline().expect("hover wake deadline");
+        assert!(
+            deadline.saturating_duration_since(now) <= std::time::Duration::from_millis(1),
+            "visible hover must wake immediately, got {:?}",
+            deadline.saturating_duration_since(now)
+        );
+
+        // Hidden tabs keep the delayed wake and defer layout/raster in tick.
+        engine.visible = false;
+        let now = Instant::now();
+        let deadline = engine.next_wake_deadline().expect("hidden hover deadline");
+        assert!(
+            deadline.saturating_duration_since(now) >= std::time::Duration::from_millis(50),
+            "hidden hover must not spin the worker"
+        );
+        let hidden_tick = engine.tick(1_000);
+        assert!(
+            !hidden_tick
+                .iter()
+                .any(|event| matches!(event, EngineToUi::FrameReady { .. })),
+            "hidden tab must not rasterize hover"
+        );
+        assert!(engine.pending_hover_generation.is_some());
+
+        engine.visible = true;
+        let tick = engine.tick(2_000);
+        assert!(
+            tick.iter()
+                .any(|event| matches!(event, EngineToUi::FrameReady { .. })),
+            "visible hover tick must repaint"
+        );
+        assert!(engine.pending_hover_generation.is_none());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    fn overlay_display_list_extracts_sticky_through_sublist() {
+        let sticky = |insets_top: f32| DisplayItem::PushSticky {
+            normal_rect: Rect::new(0.0, 0.0, 100.0, 20.0),
+            containing_rect: Rect::new(0.0, 0.0, 100.0, 200.0),
+            insets: browser_gfx::StickyInsets {
+                top: Some(insets_top),
+                right: None,
+                bottom: None,
+                left: None,
+            },
+            viewport: Size::new(100.0, 100.0),
+        };
+        let fill = |color: Color| DisplayItem::FillRect {
+            rect: Rect::new(0.0, 0.0, 100.0, 20.0),
+            color,
+            border_radius: browser_common::BorderRadii::ZERO,
+        };
+
+        let mut child = DisplayList::new();
+        child.push(sticky(0.0));
+        child.push(fill(Color::rgb(255, 0, 0)));
+        child.push(DisplayItem::PopSticky);
+        child.push(fill(Color::rgb(0, 255, 0)));
+
+        let mut root = DisplayList::new();
+        root.push(fill(Color::BLACK));
+        root.push(DisplayItem::SubList(Arc::new(child)));
+        root.push(DisplayItem::Scrollbar {
+            axis: browser_gfx::ScrollbarAxis::Vertical,
+            track: Rect::new(0.0, 0.0, 8.0, 100.0),
+            port: 100.0,
+            max_scroll: 200.0,
+            scroll: 10.0,
+        });
+        let overlay = build_overlay_display_list(&root).expect("overlay list");
+        assert!(
+            !overlay
+                .items()
+                .iter()
+                .any(|item| matches!(item, DisplayItem::FillRect { .. }))
+        );
+        assert!(
+            !overlay
+                .items()
+                .iter()
+                .any(|item| matches!(item, DisplayItem::Scrollbar { .. }))
+        );
+        let sub = overlay
+            .items()
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::SubList(sub) => Some(sub.clone()),
+                _ => None,
+            })
+            .expect("sublist with sticky scope kept");
+        assert!(
+            sub.items()
+                .iter()
+                .any(|item| matches!(item, DisplayItem::PushSticky { .. }))
+        );
+        assert!(
+            sub.items()
+                .iter()
+                .any(|item| matches!(item, DisplayItem::FillRect { color, .. } if *color == Color::rgb(255, 0, 0)))
+        );
+        assert!(
+            !sub.items()
+                .iter()
+                .any(|item| matches!(item, DisplayItem::FillRect { color, .. } if *color == Color::rgb(0, 255, 0))),
+            "content outside the sticky scope must be dropped"
+        );
+
+        // A SubList nested inside an overlay scope keeps its content.
+        let mut inner = DisplayList::new();
+        inner.push(fill(Color::rgb(0, 0, 255)));
+        let mut nested = DisplayList::new();
+        nested.push(sticky(0.0));
+        nested.push(DisplayItem::SubList(Arc::new(inner)));
+        nested.push(DisplayItem::PopSticky);
+        let overlay = build_overlay_display_list(&nested).expect("nested overlay list");
+        assert!(overlay.items().iter().any(|item| match item {
+            DisplayItem::SubList(sub) => sub
+                .items()
+                .iter()
+                .any(|inner| matches!(inner, DisplayItem::FillRect { color, .. } if *color == Color::rgb(0, 0, 255))),
+            _ => false,
+        }));
     }
 }

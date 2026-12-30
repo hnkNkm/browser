@@ -16,9 +16,16 @@ pub fn rgba_to_u32(r: u8, g: u8, b: u8) -> u32 {
 
 /// Convert one opaque straight RGBA8 pixel to softbuffer's `0RGB` `u32`.
 #[inline]
-fn opaque_rgba_to_u32(src: &[u8]) -> u32 {
-    let packed = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
-    ((packed & 0xff) << 16) | (packed & 0xff00) | ((packed >> 16) & 0xff)
+fn opaque_rgba_to_u32(src: &[u8; 4]) -> u32 {
+    (u32::from(src[0]) << 16) | (u32::from(src[1]) << 8) | u32::from(src[2])
+}
+
+/// Convert an opaque RGBA8 span into `0RGB` `u32` pixels.
+#[inline]
+fn convert_opaque_row(dst: &mut [u32], src: &[[u8; 4]]) {
+    for (dst_px, px) in dst.iter_mut().zip(src.iter()) {
+        *dst_px = opaque_rgba_to_u32(px);
+    }
 }
 
 /// A rendered chrome overlay region in physical pixels.
@@ -39,9 +46,25 @@ pub struct OverlayRegion {
     pub height: u32,
     /// Straight RGBA8 pixels, row-major.
     pub pixels: Vec<u8>,
+    /// Alpha classification cached at construction so composition never
+    /// rescans the region's pixels on every frame.
+    opacity: RegionOpacity,
 }
 
 impl OverlayRegion {
+    /// Build a region and classify its pixels once.
+    pub fn new(x: u32, y: u32, width: u32, height: u32, pixels: Vec<u8>) -> Self {
+        let opacity = classify_region_opacity(&pixels);
+        Self {
+            x,
+            y,
+            width,
+            height,
+            pixels,
+            opacity,
+        }
+    }
+
     /// Number of bytes a valid region of `width * height` pixels requires.
     pub fn byte_len(width: u32, height: u32) -> usize {
         (width as usize)
@@ -258,10 +281,7 @@ fn compose_into_u32_inner(
                         .iter()
                         .all(|pixel| pixel[3] == 255)
                 {
-                    for (dst_px, src) in dst_row.iter_mut().zip(src_span.as_chunks::<4>().0.iter())
-                    {
-                        *dst_px = opaque_rgba_to_u32(src);
-                    }
+                    convert_opaque_row(dst_row, src_span.as_chunks::<4>().0);
                 } else {
                     for (dst_px, src) in dst_row.iter_mut().zip(src_span.as_chunks::<4>().0.iter())
                     {
@@ -329,10 +349,10 @@ enum RegionOpacity {
     Mixed,
 }
 
-fn overlay_region_opacity(region: &OverlayRegion) -> RegionOpacity {
+fn classify_region_opacity(pixels: &[u8]) -> RegionOpacity {
     let mut all_zero = true;
     let mut all_opaque = true;
-    for pixel in region.pixels.as_chunks::<4>().0 {
+    for pixel in pixels.as_chunks::<4>().0 {
         match pixel[3] {
             0 => all_opaque = false,
             255 => all_zero = false,
@@ -362,7 +382,7 @@ fn blend_overlay_region(out: &mut [u32], width: u32, height: u32, region: &Overl
     if x0 >= dst_w || y0 >= dst_h {
         return;
     }
-    let opacity = overlay_region_opacity(region);
+    let opacity = region.opacity;
     if opacity == RegionOpacity::Empty {
         return;
     }
@@ -375,9 +395,7 @@ fn blend_overlay_region(out: &mut [u32], width: u32, height: u32, region: &Overl
         let src_row = &region.pixels[src_start..src_start + copy_w * 4];
         let dst_row = &mut out[dst_start..dst_start + copy_w];
         if opacity == RegionOpacity::Opaque {
-            for (dst_px, src) in dst_row.iter_mut().zip(src_row.as_chunks::<4>().0.iter()) {
-                *dst_px = opaque_rgba_to_u32(src);
-            }
+            convert_opaque_row(dst_row, src_row.as_chunks::<4>().0);
         } else {
             for (dst_px, src) in dst_row.iter_mut().zip(src_row.as_chunks::<4>().0.iter()) {
                 match src[3] {
@@ -499,13 +517,7 @@ mod tests {
     }
 
     fn overlay_region_from_frame(frame: &RenderedFrame) -> OverlayRegion {
-        OverlayRegion {
-            x: 0,
-            y: 0,
-            width: frame.width,
-            height: frame.height,
-            pixels: frame.pixels.clone(),
-        }
+        OverlayRegion::new(0, 0, frame.width, frame.height, frame.pixels.clone())
     }
 
     #[test]
@@ -562,13 +574,7 @@ mod tests {
     #[test]
     fn compose_into_u32_handles_overlay_regions_and_offsets() {
         let page = solid_frame(2, 2, Color::rgb(10, 20, 30));
-        let patch = OverlayRegion {
-            x: 2,
-            y: 1,
-            width: 2,
-            height: 1,
-            pixels: vec![0, 0, 0, 0, 255, 0, 0, 255],
-        };
+        let patch = OverlayRegion::new(2, 1, 2, 1, vec![0, 0, 0, 0, 255, 0, 0, 255]);
         let mut out = vec![0u32; 4 * 4];
         assert!(compose_into_u32(
             &mut out,
@@ -776,13 +782,7 @@ mod tests {
 
         // Fully opaque overlay region (fast path).
         let opaque_overlay = solid_frame(5, 4, Color::rgb(200, 100, 50));
-        let opaque_region = OverlayRegion {
-            x: 3,
-            y: 2,
-            width: 5,
-            height: 4,
-            pixels: opaque_overlay.pixels.clone(),
-        };
+        let opaque_region = OverlayRegion::new(3, 2, 5, 4, opaque_overlay.pixels.clone());
         let opaque_ref = compose_frame(
             logical,
             1.0,
@@ -814,13 +814,7 @@ mod tests {
         mixed_overlay.pixels[0..4].copy_from_slice(&[0, 0, 0, 128]);
         mixed_overlay.pixels[4..8].copy_from_slice(&[255, 255, 255, 255]);
         mixed_overlay.pixels[20..24].copy_from_slice(&[10, 200, 30, 64]);
-        let mixed_region = OverlayRegion {
-            x: 1,
-            y: 1,
-            width: 4,
-            height: 3,
-            pixels: mixed_overlay.pixels.clone(),
-        };
+        let mixed_region = OverlayRegion::new(1, 1, 4, 3, mixed_overlay.pixels.clone());
         let mixed_ref = compose_frame(
             logical,
             1.0,
@@ -894,29 +888,41 @@ mod tests {
 
     #[test]
     fn overlay_region_opacity_classifies_regions() {
-        let region = |pixels: Vec<u8>| OverlayRegion {
-            x: 0,
-            y: 0,
-            width: 2,
-            height: 1,
-            pixels,
-        };
+        let region = |pixels: Vec<u8>| OverlayRegion::new(0, 0, 2, 1, pixels);
+        assert_eq!(region(vec![0; 8]).opacity, RegionOpacity::Empty);
         assert_eq!(
-            overlay_region_opacity(&region(vec![0; 8])),
-            RegionOpacity::Empty
-        );
-        assert_eq!(
-            overlay_region_opacity(&region(vec![1, 2, 3, 255, 4, 5, 6, 255])),
+            region(vec![1, 2, 3, 255, 4, 5, 6, 255]).opacity,
             RegionOpacity::Opaque
         );
         assert_eq!(
-            overlay_region_opacity(&region(vec![1, 2, 3, 255, 4, 5, 6, 0])),
+            region(vec![1, 2, 3, 255, 4, 5, 6, 0]).opacity,
             RegionOpacity::Mixed
         );
         assert_eq!(
-            overlay_region_opacity(&region(vec![1, 2, 3, 128, 4, 5, 6, 255])),
+            region(vec![1, 2, 3, 128, 4, 5, 6, 255]).opacity,
             RegionOpacity::Mixed
         );
+    }
+
+    #[test]
+    fn overlay_region_uses_cached_opacity_during_blend() {
+        // Build an opaque region, then mutate its pixels to transparent: the
+        // cached classification is what composition uses (no per-frame scan).
+        let mut region = OverlayRegion::new(0, 0, 2, 1, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+        assert_eq!(region.opacity, RegionOpacity::Opaque);
+        region.pixels.copy_from_slice(&[0; 8]);
+        let mut out = vec![rgba_to_u32(1, 2, 3); 2];
+        blend_overlay_region(&mut out, 2, 1, &region);
+        assert_eq!(out[0], opaque_rgba_to_u32(&[0, 0, 0, 0]));
+        assert_eq!(out[1], opaque_rgba_to_u32(&[0, 0, 0, 0]));
+
+        // A region created as empty stays skipped even if pixels change.
+        let mut empty = OverlayRegion::new(0, 0, 1, 1, vec![0; 4]);
+        assert_eq!(empty.opacity, RegionOpacity::Empty);
+        empty.pixels.copy_from_slice(&[255, 0, 0, 255]);
+        let mut out = vec![rgba_to_u32(1, 2, 3)];
+        blend_overlay_region(&mut out, 1, 1, &empty);
+        assert_eq!(out[0], rgba_to_u32(1, 2, 3));
     }
 
     #[test]

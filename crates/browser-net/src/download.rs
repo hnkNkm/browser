@@ -559,7 +559,7 @@ async fn run_download(
     });
 
     let storage_record_id =
-        record_storage_start(&inner, &final_url, &file_path, &mime_type, total_bytes);
+        record_storage_start(&inner, &final_url, &file_path, &mime_type, total_bytes).await;
 
     let mut body = response.into_body();
     let mut received: u64 = 0;
@@ -632,7 +632,7 @@ async fn run_download(
         if received.saturating_sub(last_storage_bytes) >= 512 * 1024
             && last_storage_update.elapsed().as_millis() >= 250
         {
-            update_storage_progress(&inner, storage_record_id, received, total_bytes);
+            update_storage_progress(&inner, storage_record_id, received, total_bytes).await;
             last_storage_bytes = received;
             last_storage_update = Instant::now();
         }
@@ -652,7 +652,8 @@ async fn run_download(
             message.as_deref(),
             received,
             total_bytes,
-        );
+        )
+        .await;
         return if matches!(error, NetError::Cancelled) {
             DownloadOutcome::Cancelled
         } else {
@@ -671,7 +672,8 @@ async fn run_download(
             Some(&error.to_string()),
             received,
             total_bytes,
-        );
+        )
+        .await;
         return DownloadOutcome::Failed(error);
     }
     drop(file);
@@ -689,7 +691,8 @@ async fn run_download(
             Some(&error.to_string()),
             received,
             total_bytes,
-        );
+        )
+        .await;
         return DownloadOutcome::Failed(error);
     }
     lease.finish(keep_alive);
@@ -700,7 +703,8 @@ async fn run_download(
         None,
         received,
         Some(received),
-    );
+    )
+    .await;
     DownloadOutcome::Completed {
         file_path,
         total_bytes: received,
@@ -758,22 +762,28 @@ fn filename_from_url(url: &Url) -> Option<String> {
     }
 }
 
-fn record_storage_start(
+async fn record_storage_start(
     inner: &ManagerInner,
     url: &Url,
     file_path: &Path,
     mime_type: &str,
     total_bytes: Option<u64>,
 ) -> Option<i64> {
-    let storage = inner.storage.as_ref()?;
-    let storage = storage.lock().unwrap_or_else(|poison| poison.into_inner());
-    match storage.insert_download(
-        url.as_str(),
-        &file_path.to_string_lossy(),
-        mime_type,
-        total_bytes,
-    ) {
-        Ok(id) => Some(id),
+    let storage = inner.storage.as_ref().cloned()?;
+    let url = url.as_str().to_string();
+    let file_path = file_path.to_string_lossy().into_owned();
+    let mime_type = mime_type.to_string();
+    let result = tokio::task::spawn_blocking(move || {
+        let storage = storage.lock().unwrap_or_else(|poison| poison.into_inner());
+        storage.insert_download(&url, &file_path, &mime_type, total_bytes)
+    })
+    .await;
+    match result {
+        Ok(Ok(id)) => Some(id),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "failed to record download start in storage");
+            None
+        }
         Err(error) => {
             tracing::warn!(%error, "failed to record download start in storage");
             None
@@ -781,22 +791,34 @@ fn record_storage_start(
     }
 }
 
-fn update_storage_progress(
+async fn update_storage_progress(
     inner: &ManagerInner,
     record_id: Option<i64>,
     received: u64,
     total: Option<u64>,
 ) {
-    let (Some(storage), Some(record_id)) = (inner.storage.as_ref(), record_id) else {
+    let (Some(storage), Some(record_id)) = (inner.storage.as_ref().cloned(), record_id) else {
         return;
     };
-    let storage = storage.lock().unwrap_or_else(|poison| poison.into_inner());
-    if let Err(error) = storage.update_download_progress(record_id, received, total) {
-        tracing::warn!(%error, "failed to update download progress in storage");
+    let result = tokio::task::spawn_blocking(move || {
+        let storage = storage.lock().unwrap_or_else(|poison| poison.into_inner());
+        storage
+            .update_download_progress(record_id, received, total)
+            .map(|_| ())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "failed to update download progress in storage");
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to update download progress in storage");
+        }
     }
 }
 
-fn finish_storage(
+async fn finish_storage(
     inner: &ManagerInner,
     record_id: Option<i64>,
     status: StorageDownloadStatus,
@@ -804,13 +826,26 @@ fn finish_storage(
     received: u64,
     total: Option<u64>,
 ) {
-    let (Some(storage), Some(record_id)) = (inner.storage.as_ref(), record_id) else {
+    let (Some(storage), Some(record_id)) = (inner.storage.as_ref().cloned(), record_id) else {
         return;
     };
-    let storage = storage.lock().unwrap_or_else(|poison| poison.into_inner());
-    let _ = storage.update_download_progress(record_id, received, total);
-    if let Err(error) = storage.finish_download(record_id, status, error_message) {
-        tracing::warn!(%error, "failed to finish download record in storage");
+    let error_message = error_message.map(str::to_string);
+    let result = tokio::task::spawn_blocking(move || {
+        let storage = storage.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _ = storage.update_download_progress(record_id, received, total);
+        storage
+            .finish_download(record_id, status, error_message.as_deref())
+            .map(|_| ())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "failed to finish download record in storage");
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to finish download record in storage");
+        }
     }
 }
 

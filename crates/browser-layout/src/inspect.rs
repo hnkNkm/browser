@@ -1014,6 +1014,174 @@ pub(crate) fn text_position_at(
     text_position_at_content(tree, content)
 }
 
+/// Spatial index over visible text fragments for nearest-caret lookups.
+///
+/// Entries are sorted by visual top (`rect.y - inner_scroll_shift.y`) with a
+/// prefix maximum of visual bottoms so a query scans outward from the pointer
+/// and stops once the vertical distance alone cannot beat the best hit.
+/// Tie-breaking matches the original linear scan: smallest squared distance,
+/// then lowest fragment index.
+#[derive(Clone, Debug)]
+pub(crate) struct TextHitIndex {
+    revision: u64,
+    entries: Vec<TextHitEntry>,
+    prefix_max_bottom: Vec<f32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TextHitEntry {
+    fragment: usize,
+    rect: Rect,
+    shift: Point,
+}
+
+impl TextHitIndex {
+    fn build(tree: &LayoutTree) -> Self {
+        let mut entries: Vec<TextHitEntry> = Vec::new();
+        for (fragment, f) in tree.fragments.iter().enumerate() {
+            if !f.visible || f.text.is_empty() {
+                continue;
+            }
+            let rect = f.rect;
+            if !rect.x.is_finite()
+                || !rect.y.is_finite()
+                || !rect.width.is_finite()
+                || !rect.height.is_finite()
+                || rect.width <= 0.0
+                || rect.height <= 0.0
+            {
+                continue;
+            }
+            let shift = tree
+                .fragment_scroll_shifts
+                .get(fragment)
+                .copied()
+                .unwrap_or(Point::ZERO);
+            entries.push(TextHitEntry {
+                fragment,
+                rect,
+                shift,
+            });
+        }
+        entries.sort_by(|a, b| {
+            let ay = a.rect.y - a.shift.y;
+            let by = b.rect.y - b.shift.y;
+            ay.total_cmp(&by).then_with(|| a.fragment.cmp(&b.fragment))
+        });
+        let mut prefix_max_bottom = Vec::with_capacity(entries.len());
+        let mut max_bottom = f32::NEG_INFINITY;
+        for entry in &entries {
+            let bottom = entry.rect.bottom() - entry.shift.y;
+            if bottom > max_bottom {
+                max_bottom = bottom;
+            }
+            prefix_max_bottom.push(max_bottom);
+        }
+        Self {
+            revision: tree.scroll_revision,
+            entries,
+            prefix_max_bottom,
+        }
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<TextHitEntry>()
+            + self.prefix_max_bottom.capacity() * std::mem::size_of::<f32>()
+    }
+
+    fn nearest(&self, tree: &LayoutTree, content_point: Point) -> Option<TextPosition> {
+        let x = content_point.x;
+        let y = content_point.y;
+        let mut lo = 0usize;
+        let mut hi = self.entries.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let entry = self.entries[mid];
+            let top = entry.rect.y - entry.shift.y;
+            if top <= y {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let split = lo;
+        let mut best: Option<(f32, usize, Point)> = None;
+        let consider = |entry: &TextHitEntry, best: &mut Option<(f32, usize, Point)>| {
+            let local = Point::new(x + entry.shift.x, y + entry.shift.y);
+            let rect = entry.rect;
+            let dx = if local.x < rect.x {
+                rect.x - local.x
+            } else if local.x > rect.right() {
+                local.x - rect.right()
+            } else {
+                0.0
+            };
+            let dy = if local.y < rect.y {
+                rect.y - local.y
+            } else if local.y > rect.bottom() {
+                local.y - rect.bottom()
+            } else {
+                0.0
+            };
+            let distance = dx * dx + dy * dy;
+            let replace = match *best {
+                None => true,
+                Some((best_distance, best_fragment, _)) => {
+                    distance < best_distance
+                        || (distance == best_distance && entry.fragment < best_fragment)
+                }
+            };
+            if replace {
+                *best = Some((distance, entry.fragment, local));
+            }
+        };
+        // Conservative relative epsilon so floating-point rounding in the
+        // visual-rect bounds can never prune a candidate that the exact
+        // distance calculation below would have preferred.
+        let prune_limit = |distance: f32| distance.sqrt() * (1.0 + 1.0e-5) + 1.0e-3;
+        let mut j = split;
+        while j > 0 {
+            j -= 1;
+            if let Some((best_distance, _, _)) = best {
+                let limit = prune_limit(best_distance);
+                if limit.is_finite() && y - self.prefix_max_bottom[j] > limit {
+                    break;
+                }
+            }
+            consider(&self.entries[j], &mut best);
+        }
+        for entry in self.entries.iter().skip(split) {
+            if let Some((best_distance, _, _)) = best {
+                let limit = prune_limit(best_distance);
+                let top = entry.rect.y - entry.shift.y;
+                if limit.is_finite() && top - y > limit {
+                    break;
+                }
+            }
+            consider(entry, &mut best);
+        }
+        let (_, index, local) = best?;
+        let fragment = tree.fragments.get(index)?;
+        let count = fragment.text.chars().count();
+        if count == 0 {
+            return None;
+        }
+        let rect = fragment.rect;
+        let offset = if local.x <= rect.x {
+            0
+        } else if local.x >= rect.right() {
+            count
+        } else {
+            let fraction = (local.x - rect.x) / rect.width;
+            ((fraction * count as f32).round() as usize).min(count)
+        };
+        Some(TextPosition {
+            fragment: index,
+            offset,
+        })
+    }
+}
+
 pub(crate) fn text_position_at_content(
     tree: &LayoutTree,
     content_point: Point,
@@ -1021,6 +1189,31 @@ pub(crate) fn text_position_at_content(
     if !content_point.x.is_finite() || !content_point.y.is_finite() {
         return None;
     }
+    let indexed = match tree.text_hit_index.try_borrow_mut() {
+        Ok(mut slot) => {
+            if slot
+                .as_ref()
+                .is_none_or(|index| index.revision != tree.scroll_revision)
+            {
+                *slot = Some(TextHitIndex::build(tree));
+            }
+            true
+        }
+        Err(_) => false,
+    };
+    if indexed
+        && let Ok(slot) = tree.text_hit_index.try_borrow()
+        && let Some(index) = slot.as_ref()
+    {
+        return index.nearest(tree, content_point);
+    }
+    text_position_at_content_linear(tree, content_point)
+}
+
+fn text_position_at_content_linear(
+    tree: &LayoutTree,
+    content_point: Point,
+) -> Option<TextPosition> {
     let mut best: Option<(usize, f32, Point)> = None;
     for (index, fragment) in tree.fragments.iter().enumerate() {
         if !fragment.visible || fragment.text.is_empty() {
@@ -1275,3 +1468,99 @@ fn dump_text_box(tree: &LayoutTree, id: BoxId, depth: usize, out: &mut String) {
 /// Retained for future diagnostics.
 #[allow(dead_code)]
 pub(crate) fn _layout_state_marker(_s: &LayoutState<'_>) {}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::{LayoutContext, NoImages};
+    use browser_common::Size;
+    use browser_css::{MediaContext, Origin, build_document_stylesheets, compute_styles};
+    use browser_dom::DomTree;
+    use browser_gfx::TextEngine;
+    use browser_html::parse_document;
+
+    fn layout_for(html: &str, w: f32, h: f32) -> (DomTree, LayoutTree) {
+        let dom = parse_document(html);
+        let media = MediaContext {
+            viewport_width: w,
+            viewport_height: h,
+            prefers_dark: false,
+            prefers_reduced_motion: false,
+        };
+        let sheets =
+            build_document_stylesheets(&dom, &[(String::new(), Origin::Author)], "", &media);
+        let styles = compute_styles(&dom, &sheets, &media);
+        let mut text = TextEngine::new();
+        let layout = LayoutTree::layout(
+            &dom,
+            &styles,
+            &LayoutContext {
+                viewport: Size::new(w, h),
+                zoom: 1.0,
+                media,
+            },
+            &mut text,
+            &NoImages,
+        );
+        (dom, layout)
+    }
+
+    fn assert_matches_linear(tree: &LayoutTree, label: &str) {
+        let mut points: Vec<Point> = Vec::new();
+        for yi in -4..=32 {
+            let y = yi as f32 * 7.0;
+            for xi in -4..=40 {
+                points.push(Point::new(xi as f32 * 9.0, y));
+            }
+        }
+        for fragment in tree.text_fragments() {
+            let r = fragment.rect;
+            for x in [r.x, r.x + r.width * 0.5, r.right()] {
+                for y in [r.y, r.y + r.height * 0.5, r.bottom()] {
+                    points.push(Point::new(x, y));
+                }
+            }
+        }
+        for point in points {
+            let indexed = text_position_at_content(tree, point);
+            let linear = text_position_at_content_linear(tree, point);
+            assert_eq!(indexed, linear, "{label}: mismatch at {point:?}");
+        }
+    }
+
+    #[test]
+    fn text_hit_index_matches_linear_scan_and_rebuilds_on_inner_scroll() {
+        let html = r#"<!doctype html><style>
+            html, body { margin: 0; padding: 0; }
+            body { font-size: 16px; line-height: 22px; }
+            #s { width: 220px; height: 90px; overflow: auto; }
+            #tall { height: 300px; }
+        </style><body>
+            <div id="s">
+                <p style="margin:0">Alpha beta gamma delta epsilon</p>
+                <p style="margin:0">Second line with words that wrap around the container</p>
+                <p style="margin:0">Third line</p>
+            </div>
+            <p style="margin:0">Below scroller text</p>
+            <div id="tall"></div>
+        </body>"#;
+        let (dom, mut tree) = layout_for(html, 320.0, 200.0);
+        assert_matches_linear(&tree, "initial");
+
+        let scroller = dom.get_element_by_id("s").unwrap();
+        let before = tree.scroll_state_revision();
+        tree.set_inner_scroll_offset(scroller, Point::new(0.0, 37.5));
+        assert!(tree.scroll_state_revision() > before);
+        assert_matches_linear(&tree, "after inner scroll");
+        {
+            let slot = tree.text_hit_index.borrow();
+            let index = slot.as_ref().expect("index built");
+            assert_eq!(index.revision, tree.scroll_revision);
+        }
+
+        let (_, tree2) = layout_for(html, 200.0, 200.0);
+        assert_ne!(tree2.layout_epoch(), tree.layout_epoch());
+        assert_matches_linear(&tree2, "narrow layout");
+    }
+}

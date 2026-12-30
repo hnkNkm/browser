@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -119,12 +120,17 @@ pub(crate) struct HttpCache {
     memory_budget: usize,
     disk_budget: usize,
     disk_dir: Option<PathBuf>,
+    /// Set once the disk index has been scanned. Construction stays cheap;
+    /// the first cache access triggers the scan.
+    disk_index_loaded: AtomicBool,
+    /// Serializes the one-time disk index scan.
+    load_lock: Mutex<()>,
     state: Mutex<CacheState>,
 }
 
 impl HttpCache {
-    /// Create a cache. An existing disk cache directory is indexed (metadata
-    /// only) at startup.
+    /// Create a cache. An existing disk cache directory is indexed lazily on
+    /// the first cache access so startup never scans the disk.
     pub(crate) fn new(memory_budget: usize, disk_budget: usize, disk_dir: Option<PathBuf>) -> Self {
         let disk_dir = disk_dir.filter(|_| disk_budget > 0);
         if let Some(dir) = &disk_dir
@@ -132,14 +138,40 @@ impl HttpCache {
         {
             tracing::warn!(?error, path = %dir.display(), "failed to create HTTP cache directory");
         }
-        let cache = Self {
+        Self {
             memory_budget,
             disk_budget,
             disk_dir,
+            disk_index_loaded: AtomicBool::new(false),
+            load_lock: Mutex::new(()),
             state: Mutex::new(CacheState::default()),
-        };
-        cache.load_disk_index();
-        cache
+        }
+    }
+
+    /// Whether this cache reads and writes the disk tier.
+    pub(crate) fn uses_disk(&self) -> bool {
+        self.disk_dir.is_some()
+    }
+
+    /// Whether the lazy disk index scan has completed.
+    #[cfg(test)]
+    pub(crate) fn disk_index_loaded(&self) -> bool {
+        self.disk_index_loaded.load(Ordering::Acquire)
+    }
+
+    fn ensure_disk_index(&self) {
+        if self.disk_dir.is_none() || self.disk_index_loaded.load(Ordering::Acquire) {
+            return;
+        }
+        let _guard = self
+            .load_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if self.disk_index_loaded.load(Ordering::Acquire) {
+            return;
+        }
+        self.load_disk_index();
+        self.disk_index_loaded.store(true, Ordering::Release);
     }
 
     fn load_disk_index(&self) {
@@ -199,6 +231,7 @@ impl HttpCache {
 
     /// Look up `key` at time `now` (Unix epoch seconds).
     pub(crate) fn get(&self, key: &str, now: u64) -> CacheLookup {
+        self.ensure_disk_index();
         let (dir, stem, meta, access) = {
             let mut state = self
                 .state
@@ -284,6 +317,7 @@ impl HttpCache {
 
     /// Insert or replace an entry in L1 and (when available) L2.
     pub(crate) fn put(&self, key: &str, mut entry: CacheEntry) {
+        self.ensure_disk_index();
         entry.url = key.to_string();
         let size = entry.size();
         if size == 0 {
@@ -380,6 +414,7 @@ impl HttpCache {
 
     /// Remove all L1 and L2 entries (and their files).
     pub(crate) fn clear(&self) {
+        self.ensure_disk_index();
         let mut state = self
             .state
             .lock()
@@ -406,6 +441,7 @@ impl HttpCache {
 
     /// Current cache usage snapshot.
     pub(crate) fn stats(&self) -> CacheStats {
+        self.ensure_disk_index();
         let state = self
             .state
             .lock()
@@ -723,6 +759,41 @@ mod tests {
             let cache = HttpCache::new(0, 1024 * 1024, Some(dir.clone()));
             assert_eq!(cache.stats().disk_entries, 0);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_index_loads_lazily_on_first_access() {
+        let dir = temp_dir("lazy");
+        let key = "https://example.com/lazy.css";
+        {
+            let cache = HttpCache::new(0, 1024 * 1024, Some(dir.clone()));
+            cache.put(key, entry(key, b"lazy{}", 100, 500));
+        }
+        // Corrupt metadata is normally pruned by the index scan.
+        let bad_meta = dir.join("ffffffffffffffff.meta");
+        std::fs::write(&bad_meta, b"{not json").unwrap();
+
+        let cache = HttpCache::new(1024 * 1024, 1024 * 1024, Some(dir.clone()));
+        assert!(
+            !cache.disk_index_loaded(),
+            "construction must not scan disk"
+        );
+        assert!(
+            bad_meta.is_file(),
+            "construction must not touch cache directory entries"
+        );
+
+        match cache.get(key, 150) {
+            CacheLookup::Fresh(hit) => assert_eq!(hit.body.as_ref(), b"lazy{}"),
+            _ => panic!("expected disk cache hit after lazy index load"),
+        }
+        assert!(cache.disk_index_loaded());
+        assert!(
+            !bad_meta.exists(),
+            "first cache access must index and prune corrupt metadata"
+        );
+        cache.clear();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

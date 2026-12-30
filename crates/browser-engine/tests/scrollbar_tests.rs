@@ -2,8 +2,8 @@
 
 mod support;
 
-use browser_common::{Modifiers, MouseButton, Point, Rect, TabId, UiToEngine};
-use browser_gfx::ScrollbarAxis;
+use browser_common::{Color, Modifiers, MouseButton, Point, Rect, TabId, UiToEngine};
+use browser_gfx::{Rasterizer, ScrollbarAxis};
 use browser_layout::{LayoutTree, ScrollbarGeometry, ScrollbarOwner};
 use browser_storage::Config;
 use support::{TestResponse, TestServer, last_frame, make_engine, pixel};
@@ -524,4 +524,324 @@ document.addEventListener('scroll', function (e) {
     );
     assert!(engine.scroll().y > 0.0);
     let _ = pointer_up(&mut engine, px, py + 80.0);
+}
+
+#[test]
+fn scrollbar_snapshot_fast_path_for_plain_page() {
+    let server = serve_html(
+        "<!doctype html><style>html,body{margin:0}</style><body><p>plain page</p></body>"
+            .to_string(),
+    );
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(server.url("/page"), None);
+    assert!(
+        !engine.layout().has_scroll_snapshot(),
+        "plain fitting page needs no scrollbar snapshot walk"
+    );
+    let snapshot = engine.layout().scrollbar_snapshot(engine.scroll());
+    assert!(snapshot.scrollbars.is_empty());
+    assert!(snapshot.frames.is_empty());
+    let events = pointer_move(&mut engine, 10.0, 10.0);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, browser_common::EngineToUi::FrameReady { .. }))
+    );
+}
+
+#[test]
+fn scrollbar_hits_cache_refreshes_after_inner_and_page_scroll() {
+    let server = serve_html(inner_scroll_html());
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(server.url("/page"), None);
+    let scroller = engine.dom().get_element_by_id("scroller").unwrap();
+
+    // Inner scrollbar drag: build the hit cache at the initial thumb position.
+    let inner = find_geometry(
+        engine.layout(),
+        engine.scroll(),
+        ScrollbarOwner::Container(scroller),
+        ScrollbarAxis::Vertical,
+    )
+    .expect("inner scrollbar");
+    let (gx, gy) = rect_center(inner.thumb);
+    let _ = pointer_down(&mut engine, gx, gy);
+    let events = pointer_move(&mut engine, gx, gy + 30.0);
+    assert!(last_frame(&events).is_some());
+    let first_offset = engine.inner_scroll(scroller);
+    assert!(first_offset.y > 0.0);
+    let _ = pointer_up(&mut engine, gx, gy + 30.0);
+
+    // Fresh thumb center after the inner scroll changed must still be a drag
+    // target (a stale cache would see the old thumb and page the track).
+    let moved = find_geometry(
+        engine.layout(),
+        engine.scroll(),
+        ScrollbarOwner::Container(scroller),
+        ScrollbarAxis::Vertical,
+    )
+    .unwrap();
+    assert!(moved.thumb.y > inner.thumb.y + 10.0);
+    let (nx, ny) = rect_center(moved.thumb);
+    assert!(
+        !inner.thumb.contains(Point::new(nx, ny)),
+        "test setup: new thumb center must leave the old thumb"
+    );
+    let down = pointer_down(&mut engine, nx, ny);
+    assert!(
+        last_frame(&down).is_none(),
+        "new thumb center must start a drag, not a track click: {down:?}"
+    );
+    let events = pointer_move(&mut engine, nx, ny + 10.0);
+    assert!(last_frame(&events).is_some());
+    let second_offset = engine.inner_scroll(scroller);
+    let delta = second_offset.y - first_offset.y;
+    assert!(
+        (delta - 40.0).abs() < 1.5,
+        "inner drag delta {delta} should be thumb-relative, not a 150px track page"
+    );
+    let _ = pointer_up(&mut engine, nx, ny + 10.0);
+
+    // Scroll the page far enough that the root thumb center leaves its old
+    // rect; the cached hit geometry must refresh for the new page scroll.
+    let page = find_geometry(
+        engine.layout(),
+        engine.scroll(),
+        ScrollbarOwner::Page,
+        ScrollbarAxis::Vertical,
+    )
+    .expect("page scrollbar");
+    let _ = pointer_move(&mut engine, 900.0, 700.0);
+    let scrolled = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 600.0,
+    });
+    assert!(last_frame(&scrolled).is_some());
+    assert!(engine.scroll().y > 500.0);
+    let page_after = find_geometry(
+        engine.layout(),
+        engine.scroll(),
+        ScrollbarOwner::Page,
+        ScrollbarAxis::Vertical,
+    )
+    .unwrap();
+    assert!(page_after.thumb.y > page.thumb.y + 100.0);
+    let (px, py) = rect_center(page_after.thumb);
+    assert!(
+        !page.thumb.contains(Point::new(px, py)),
+        "test setup: new page thumb center must leave the old thumb"
+    );
+    let down = pointer_down(&mut engine, px, py);
+    assert!(
+        last_frame(&down).is_none(),
+        "new page thumb center must start a drag, not page the track: {down:?}"
+    );
+    let before_drag = engine.scroll().y;
+    let events = pointer_move(&mut engine, px, py + 10.0);
+    assert!(last_frame(&events).is_some());
+    let page_delta = engine.scroll().y - before_drag;
+    assert!(
+        page_delta > 0.0 && page_delta < 100.0,
+        "page drag delta {page_delta} should be thumb-relative, not a 728px page jump"
+    );
+    let _ = pointer_up(&mut engine, px, py + 10.0);
+}
+
+#[test]
+fn scrollbar_hits_cache_refreshes_for_child_frame_scrolls() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             #spacer{height:80px}iframe{display:block;width:220px;height:160px;border:0}\
+             #tall{height:1200px}</style>\
+             <div id=\"spacer\"></div><iframe name=\"child\" src=\"/child\"></iframe>\
+             <div id=\"tall\"></div>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             #scroller{width:180px;height:100px;overflow:auto;background:#fff}\
+             #content{height:400px}#tall{height:900px}</style>\
+             <div id=\"scroller\"><div id=\"content\"></div></div><div id=\"tall\"></div>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(server.url("/page"), None);
+    let child_id = engine
+        .frames()
+        .document_order()
+        .into_iter()
+        .find(|id| engine.frame_document(*id).unwrap().name == "child")
+        .expect("child frame");
+    let scroller = engine
+        .frame_document(child_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("scroller")
+        .unwrap();
+    let owner = engine.frame_document(child_id).unwrap().owner_node.unwrap();
+
+    let child_inner_thumb = |engine: &browser_engine::PageEngine| -> Rect {
+        let doc = engine.frame_document(child_id).expect("child doc");
+        let geometry = find_geometry(
+            &doc.layout,
+            doc.scroll,
+            ScrollbarOwner::Container(scroller),
+            ScrollbarAxis::Vertical,
+        )
+        .expect("child inner scrollbar");
+        let frame_rect = engine
+            .layout()
+            .frame_content_rect(owner)
+            .expect("frame rect");
+        let zoom = engine.zoom();
+        let page_scroll = engine.scroll();
+        Rect::new(
+            (frame_rect.x + geometry.thumb.x - page_scroll.x) * zoom,
+            (frame_rect.y + geometry.thumb.y - page_scroll.y) * zoom,
+            geometry.thumb.width * zoom,
+            geometry.thumb.height * zoom,
+        )
+    };
+    let child_inner_offset = |engine: &browser_engine::PageEngine| -> f32 {
+        engine
+            .frame_document(child_id)
+            .and_then(|doc| doc.inner_scroll.get(&scroller).copied())
+            .map_or(0.0, |point| point.y)
+    };
+
+    // 1. Drag the child inner thumb; this populates the hit cache.
+    let thumb = child_inner_thumb(&engine);
+    let (tx, ty) = rect_center(thumb);
+    let _ = pointer_down(&mut engine, tx, ty);
+    let events = pointer_move(&mut engine, tx, ty + 30.0);
+    assert!(last_frame(&events).is_some());
+    let offset_first = child_inner_offset(&engine);
+    assert!(offset_first > 0.0);
+    let _ = pointer_up(&mut engine, tx, ty + 30.0);
+
+    // 2. Child inner scroll changed: the fresh thumb center must drag.
+    let moved_thumb = child_inner_thumb(&engine);
+    assert!(moved_thumb.y > thumb.y + 10.0);
+    let (mx, my) = rect_center(moved_thumb);
+    let down = pointer_down(&mut engine, mx, my);
+    assert!(
+        last_frame(&down).is_none(),
+        "child thumb must start a drag after inner scroll: {down:?}"
+    );
+    let events = pointer_move(&mut engine, mx, my + 10.0);
+    assert!(last_frame(&events).is_some());
+    let offset_second = child_inner_offset(&engine);
+    let delta = offset_second - offset_first;
+    assert!(
+        (delta - 40.0).abs() < 1.5,
+        "child inner drag delta {delta} should be thumb-relative"
+    );
+    let _ = pointer_up(&mut engine, mx, my + 10.0);
+
+    // 3. Root page scroll moves the child frame up; cached child hits must be
+    // remapped into the new root coordinates.
+    let _ = pointer_move(&mut engine, 200.0, 500.0);
+    let scrolled = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 60.0,
+    });
+    assert!(last_frame(&scrolled).is_some());
+    assert!(engine.scroll().y > 0.0);
+    let moved_again = child_inner_thumb(&engine);
+    assert!(
+        moved_again.y < moved_thumb.y - 30.0,
+        "child frame moved up with root page scroll"
+    );
+    let (nx, ny) = rect_center(moved_again);
+    let down = pointer_down(&mut engine, nx, ny);
+    assert!(
+        last_frame(&down).is_none(),
+        "child thumb after root scroll must drag: {down:?}"
+    );
+    let events = pointer_move(&mut engine, nx, ny + 10.0);
+    assert!(last_frame(&events).is_some());
+    assert!(child_inner_offset(&engine) > offset_second);
+    let _ = pointer_up(&mut engine, nx, ny + 10.0);
+}
+
+#[test]
+fn inner_scrollbar_drag_preserves_unaffected_tiles() {
+    let html = r##"<!doctype html><title>InnerDragTiles</title><style>
+html,body{margin:0;padding:0;background:#fff}
+#spacer{height:220px}
+#scroller{width:160px;height:90px;overflow:auto;background:#fff}
+#content{height:600px;background:#eef3f8}
+#tall{height:1600px;background:#fff}
+</style><body><div id="spacer"></div>
+<div id="scroller"><div id="content"></div></div><div id="tall"></div></body>"##
+        .to_string();
+    let server = serve_html(html);
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(server.url("/page"), None);
+    let scroller = engine.dom().get_element_by_id("scroller").unwrap();
+
+    let _ = pointer_move(&mut engine, 900.0, 600.0);
+    let _ = engine.tick(1_000);
+    let scrolled = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 200.0,
+    });
+    assert!(last_frame(&scrolled).is_some());
+    let before = engine.scroll_tile_stats();
+    assert!(
+        before.tile_frames > 0,
+        "page scroll should use the tile cache: {before:?}"
+    );
+
+    let geometry = find_geometry(
+        engine.layout(),
+        engine.scroll(),
+        ScrollbarOwner::Container(scroller),
+        ScrollbarAxis::Vertical,
+    )
+    .expect("inner scrollbar");
+    let (gx, gy) = rect_center(geometry.thumb);
+    let _ = pointer_down(&mut engine, gx, gy);
+    let events = pointer_move(&mut engine, gx, gy + 30.0);
+    let frame = last_frame(&events).expect("inner drag frame");
+    assert!(engine.inner_scroll(scroller).y > 0.0);
+    let reference = full_render(&engine);
+    assert_eq!(
+        frame.pixels, reference.pixels,
+        "inner scrollbar drag frame must match full render"
+    );
+    let after = engine.scroll_tile_stats();
+    assert_eq!(after.fallback_frames, before.fallback_frames);
+    assert_eq!(after.tile_frames, before.tile_frames + 1);
+    assert!(
+        after.tile_hits > before.tile_hits,
+        "unaffected tiles must stay cached after inner drag: before {before:?} after {after:?}"
+    );
+    let rendered = after.tiles_rendered - before.tiles_rendered;
+    assert!(
+        (1..=3).contains(&rendered),
+        "inner drag should only re-render the scroller tiles, got {rendered}"
+    );
+    let _ = pointer_up(&mut engine, gx, gy + 30.0);
+}
+
+fn full_render(engine: &browser_engine::PageEngine) -> browser_common::RenderedFrame {
+    let scale = engine.scale_factor();
+    let zoom = engine.zoom();
+    let scroll = engine.scroll();
+    let phys_x = (scroll.x * zoom * scale).round();
+    let phys_y = (scroll.y * zoom * scale).round();
+    let snapped = Point::new(phys_x / scale, phys_y / scale);
+    let mut raster = Rasterizer::new();
+    raster.render(
+        engine.display_list(),
+        engine.viewport(),
+        snapped,
+        scale,
+        Color::WHITE,
+    )
 }

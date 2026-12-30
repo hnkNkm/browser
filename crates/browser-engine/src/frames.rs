@@ -286,7 +286,7 @@ pub struct FrameDocument {
     pub style_index: Option<StyleIndex>,
     pub container_sizes: ContainerSizeMap,
     pub layout: LayoutTree,
-    pub display_list: DisplayList,
+    pub display_list: Arc<DisplayList>,
     pub display_list_valid: bool,
     pub generation: u64,
     pub images: FxHashMap<NodeId, (ImageId, Size)>,
@@ -1081,7 +1081,7 @@ fn placeholder_document(
         style_index: None,
         container_sizes: ContainerSizeMap::default(),
         layout,
-        display_list: DisplayList::new(),
+        display_list: Arc::new(DisplayList::new()),
         display_list_valid: false,
         generation,
         images: FxHashMap::default(),
@@ -1447,9 +1447,12 @@ fn rebuild_frame_display_list_with(
     highlight: Option<&FindHighlight>,
     selection: Option<&SelectionHighlight>,
 ) {
-    doc.display_list =
-        doc.layout
-            .build_display_list_with_selection(&doc.dom, &doc.styles, highlight, selection);
+    doc.display_list = Arc::new(doc.layout.build_display_list_with_selection(
+        &doc.dom,
+        &doc.styles,
+        highlight,
+        selection,
+    ));
     doc.display_list_valid = true;
 }
 
@@ -2151,7 +2154,7 @@ fn build_frame_document(
         style_index: Some(style_index),
         container_sizes,
         layout,
-        display_list,
+        display_list: Arc::new(display_list),
         display_list_valid: true,
         generation,
         images,
@@ -2971,23 +2974,36 @@ fn expand_frame_draw(
         matrix: Affine2D::translate(content_rect.x, content_rect.y),
     });
     *remaining = remaining.saturating_sub(3);
-    expand_frame_items(tree, child_id, doc, out, remaining, depth + 1, memo);
+    if display_list_has_draw_frame(&doc.display_list) {
+        let child_list = expand_child_frame_items(tree, child_id, doc, remaining, depth + 1, memo);
+        out.push(DisplayItem::SubList(Arc::new(child_list)));
+    } else {
+        // Leaf child frame: reference its display list without cloning items.
+        out.push(DisplayItem::SubList(Arc::clone(&doc.display_list)));
+        *remaining = remaining.saturating_sub(doc.display_list.len());
+    }
     out.push(DisplayItem::PopTransform);
     out.push(DisplayItem::PopViewport);
     out.push(DisplayItem::PopClip);
     *remaining = remaining.saturating_sub(3);
 }
 
+fn display_list_has_draw_frame(list: &DisplayList) -> bool {
+    list.items()
+        .iter()
+        .any(|item| matches!(item, DisplayItem::DrawFrame { .. }))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn expand_frame_items(
+fn expand_child_frame_items(
     tree: &FrameTree,
     frame_id: FrameId,
     doc: &FrameDocument,
-    out: &mut DisplayList,
     remaining: &mut usize,
     depth: usize,
     memo: &mut FxHashMap<FrameId, usize>,
-) {
+) -> DisplayList {
+    let mut out = DisplayList::with_capacity(doc.display_list.len().min(*remaining));
     for item in doc.display_list.items() {
         match item {
             DisplayItem::DrawFrame { node, content_rect } => {
@@ -2996,7 +3012,7 @@ fn expand_frame_items(
                     frame_id,
                     *node,
                     *content_rect,
-                    out,
+                    &mut out,
                     remaining,
                     depth,
                     memo,
@@ -3011,24 +3027,30 @@ fn expand_frame_items(
             }
         }
     }
+    out
 }
 
 pub(crate) fn expand_root_frames(
     tree: &FrameTree,
-    root_items: &DisplayList,
+    mut root_items: DisplayList,
     budget: usize,
 ) -> DisplayList {
+    // Fast path: no embedded frames, so the freshly built root display list can
+    // be used directly without cloning every item.
+    if !display_list_has_draw_frame(&root_items) {
+        return root_items;
+    }
     let mut out = DisplayList::with_capacity(root_items.len().min(budget));
     let mut remaining = budget;
     let mut memo: FxHashMap<FrameId, usize> = FxHashMap::default();
-    for item in root_items.items() {
+    for item in std::mem::take(&mut root_items.items) {
         match item {
             DisplayItem::DrawFrame { node, content_rect } => {
                 expand_frame_draw(
                     tree,
                     FrameId::ROOT,
-                    *node,
-                    *content_rect,
+                    node,
+                    content_rect,
                     &mut out,
                     &mut remaining,
                     1,
@@ -3036,7 +3058,7 @@ pub(crate) fn expand_root_frames(
                 );
             }
             other => {
-                out.push(other.clone());
+                out.push(other);
                 remaining = remaining.saturating_sub(1);
             }
         }
@@ -4363,9 +4385,46 @@ impl crate::page::PageEngine {
         }
         if root_inner || root_page {
             self.js_inner_scrolled_during_load = true;
-            self.display_list_valid = false;
         }
-        self.invalidate_frame_composition();
+        let mut root_nodes: Vec<NodeId> = Vec::new();
+        let mut child_inner_frames: Vec<FrameId> = Vec::new();
+        let mut child_frames: Vec<FrameId> = Vec::new();
+        for &(frame, node) in &changes.inner {
+            if frame == FrameId::ROOT {
+                root_nodes.push(node);
+            } else {
+                if !child_inner_frames.contains(&frame) {
+                    child_inner_frames.push(frame);
+                }
+                if !child_frames.contains(&frame) {
+                    child_frames.push(frame);
+                }
+            }
+        }
+        for &frame in &changes.pages {
+            if frame != FrameId::ROOT && !child_frames.contains(&frame) {
+                child_frames.push(frame);
+            }
+        }
+        if !child_inner_frames.is_empty() {
+            let mut tree = std::mem::take(&mut self.frames);
+            for &frame in &child_inner_frames {
+                if let Some(doc) = tree.get_mut(frame) {
+                    doc.display_list_valid = false;
+                }
+            }
+            self.frames = tree;
+        }
+        if !root_nodes.is_empty() || !child_frames.is_empty() {
+            if self.display_list_valid
+                && self.dom.generation() == self.last_built_generation
+                && !self.layout.has_transforms()
+            {
+                self.rebuild_display_list_for_scroll_changes(&root_nodes, &child_frames, false);
+            } else {
+                self.display_list_valid = false;
+            }
+        }
         for (frame, node) in changes.inner {
             self.queue_inner_scroll_event(frame, node);
         }
@@ -4573,7 +4632,7 @@ impl crate::page::PageEngine {
                         && doc.display_list_valid
                         && doc.load == FrameLoadState::Loaded
                     {
-                        doc.display_list = DisplayList::new();
+                        doc.display_list = Arc::new(DisplayList::new());
                         doc.display_list_valid = false;
                         trimmed = true;
                     }
@@ -5011,6 +5070,18 @@ impl crate::page::PageEngine {
             effects.dirty_root = effects.dirty_root || dirty_root;
             effects.dirty_frames = dirty_frames;
             for (frame, node) in inner_scroll_events {
+                if frame == FrameId::ROOT {
+                    effects.dirty_root = true;
+                } else {
+                    if frame == frame_id {
+                        *display_list_valid = false;
+                    } else if let Some(doc) = tree.get_mut(frame) {
+                        doc.display_list_valid = false;
+                    }
+                    if !effects.dirty_frames.contains(&frame) {
+                        effects.dirty_frames.push(frame);
+                    }
+                }
                 self.queue_inner_scroll_event(frame, node);
             }
             for (frame, node, block, inline) in scroll_into_view_requests {
@@ -6057,5 +6128,34 @@ impl crate::page::PageEngine {
             }
         }
         events
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use browser_common::Color;
+
+    #[test]
+    fn expand_root_frames_reuses_list_without_frames() {
+        let tree = FrameTree::new(FrameBudget::default());
+        let mut list = DisplayList::new();
+        for _ in 0..4 {
+            list.push(DisplayItem::FillRect {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                color: Color::WHITE,
+                border_radius: BorderRadii::ZERO,
+            });
+        }
+        let ptr = list.items().as_ptr();
+        let len = list.len();
+        let expanded = expand_root_frames(&tree, list, 100);
+        assert_eq!(expanded.len(), len);
+        assert_eq!(
+            expanded.items().as_ptr(),
+            ptr,
+            "no-frame expansion must move the root list without cloning items"
+        );
     }
 }

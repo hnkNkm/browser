@@ -77,6 +77,57 @@ struct ClipEntry {
     scroll: Option<Point>,
 }
 
+#[derive(Clone, Copy)]
+enum ChildBucket {
+    Negative(i32),
+    Positioned(i32),
+    Float,
+    Inline,
+    Block,
+}
+
+/// Classify a laid-out child box into the same paint-order bucket the full
+/// painter uses. Returns `None` for unlaid-out or missing boxes.
+fn classify_child(tree: &LayoutTree, id: BoxId, parent_flex_grid: bool) -> Option<ChildBucket> {
+    let cb = tree.boxes.get(id as usize)?;
+    if !cb.laid_out {
+        return None;
+    }
+    let pos = cb.style.position();
+    let z = cb.style.z_index();
+    let opacity = cb.style.opacity();
+    let is_positioned = !matches!(pos, Position::Static);
+    let z_applies = z.is_some() && (is_positioned || parent_flex_grid);
+    let has_transform = cb.style.has_transform();
+    let creates_sc = z_applies || has_transform || opacity < 1.0;
+    if is_positioned || creates_sc {
+        let zz = z.unwrap_or(0);
+        return Some(if zz < 0 {
+            ChildBucket::Negative(zz)
+        } else {
+            ChildBucket::Positioned(zz)
+        });
+    }
+    if matches!(
+        cb.style.float(),
+        browser_css::Float::Left | browser_css::Float::Right
+    ) {
+        return Some(ChildBucket::Float);
+    }
+    if matches!(
+        cb.display,
+        Display::Inline
+            | Display::InlineBlock
+            | Display::InlineFlex
+            | Display::InlineGrid
+            | Display::InlineTable
+    ) || cb.is_text()
+    {
+        return Some(ChildBucket::Inline);
+    }
+    Some(ChildBucket::Block)
+}
+
 struct Walker<'a> {
     tree: &'a LayoutTree,
     page_scroll: Point,
@@ -280,49 +331,16 @@ impl Walker<'_> {
             b.display,
             Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
         );
+        // Only stacking-context boxes need sorting; plain blocks/floats/inline
+        // children are visited by re-scanning `children` so the common case
+        // allocates no per-container bucket Vecs.
         let mut neg: Vec<(i32, usize, BoxId)> = Vec::new();
-        let mut blocks: Vec<BoxId> = Vec::new();
-        let mut floats: Vec<BoxId> = Vec::new();
-        let mut inline: Vec<BoxId> = Vec::new();
         let mut positioned: Vec<(i32, usize, BoxId)> = Vec::new();
         for (idx, &c) in b.children.iter().enumerate() {
-            let Some(cb) = self.tree.boxes.get(c as usize) else {
-                continue;
-            };
-            if !cb.laid_out {
-                continue;
-            }
-            let pos = cb.style.position();
-            let z = cb.style.z_index();
-            let opacity = cb.style.opacity();
-            let is_positioned = !matches!(pos, Position::Static);
-            let z_applies = z.is_some() && (is_positioned || parent_flex_grid);
-            let has_transform = cb.style.has_transform();
-            let creates_sc = z_applies || has_transform || opacity < 1.0;
-            if is_positioned || creates_sc {
-                let zz = z.unwrap_or(0);
-                if zz < 0 {
-                    neg.push((zz, idx, c));
-                } else {
-                    positioned.push((zz, idx, c));
-                }
-            } else if matches!(
-                cb.style.float(),
-                browser_css::Float::Left | browser_css::Float::Right
-            ) {
-                floats.push(c);
-            } else if matches!(
-                cb.display,
-                Display::Inline
-                    | Display::InlineBlock
-                    | Display::InlineFlex
-                    | Display::InlineGrid
-                    | Display::InlineTable
-            ) || cb.is_text()
-            {
-                inline.push(c);
-            } else {
-                blocks.push(c);
+            match classify_child(self.tree, c, parent_flex_grid) {
+                Some(ChildBucket::Negative(z)) => neg.push((z, idx, c)),
+                Some(ChildBucket::Positioned(z)) => positioned.push((z, idx, c)),
+                _ => {}
             }
         }
         neg.sort_by_key(|(z, i, _)| (*z, *i));
@@ -330,14 +348,29 @@ impl Walker<'_> {
         for (_, _, c) in neg {
             self.visit(c, clips, child_acc, depth + 1);
         }
-        for c in blocks {
-            self.visit(c, clips, child_acc, depth + 1);
+        for &c in &b.children {
+            if matches!(
+                classify_child(self.tree, c, parent_flex_grid),
+                Some(ChildBucket::Block)
+            ) {
+                self.visit(c, clips, child_acc, depth + 1);
+            }
         }
-        for c in floats {
-            self.visit(c, clips, child_acc, depth + 1);
+        for &c in &b.children {
+            if matches!(
+                classify_child(self.tree, c, parent_flex_grid),
+                Some(ChildBucket::Float)
+            ) {
+                self.visit(c, clips, child_acc, depth + 1);
+            }
         }
-        for c in inline {
-            self.visit(c, clips, child_acc, depth + 1);
+        for &c in &b.children {
+            if matches!(
+                classify_child(self.tree, c, parent_flex_grid),
+                Some(ChildBucket::Inline)
+            ) {
+                self.visit(c, clips, child_acc, depth + 1);
+            }
         }
         for (_, _, c) in positioned {
             self.visit(c, clips, child_acc, depth + 1);
@@ -356,6 +389,9 @@ impl LayoutTree {
     /// Resolve all visible page and inner-container scrollbars plus embedded
     /// frame viewport transforms for `page_scroll` (unzoomed CSS px).
     pub fn scrollbar_snapshot(&self, page_scroll: Point) -> ScrollbarSnapshot {
+        if !self.has_scroll_snapshot {
+            return ScrollbarSnapshot::default();
+        }
         let zoom = if self.zoom.is_finite() && self.zoom > 0.0 {
             self.zoom
         } else {

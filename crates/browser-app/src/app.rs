@@ -14,10 +14,11 @@ use browser_blocker::BlockerEngine;
 use browser_common::app_info::APP_NAME;
 use browser_common::url::{looks_like_local_path, normalize_user_input, site_key};
 use browser_common::{
-    Color, CursorIcon, EngineToUi, ImageId, KeyEvent, LoadError, MemoryTrimLevel, Modifiers,
-    MouseButton, Point, Rect, RenderedFrame, SecurityState, Size, TabId, UiToEngine, Url,
+    Affine2D, BorderRadii, Color, CornerRadii, CursorIcon, EdgeSizes, EngineToUi, ImageId,
+    KeyEvent, LoadError, MemoryTrimLevel, Modifiers, MouseButton, Point, Rect, RenderedFrame,
+    SecurityState, Size, TabId, UiToEngine, Url,
 };
-use browser_gfx::{DisplayList, ImageData, Rasterizer};
+use browser_gfx::{DisplayItem, DisplayList, ImageData, Rasterizer};
 use browser_net::{DownloadId, DownloadManager, NetClient, NetConfig};
 use browser_platform::dirs;
 use browser_platform::file_dialog::{self, FileDialogOptions};
@@ -226,6 +227,520 @@ fn subtract_rect(piece: PhysicalRect, cut: PhysicalRect) -> Vec<PhysicalRect> {
         }
     }
     out
+}
+
+fn hash_f32(hasher: &mut impl Hasher, value: f32) {
+    hasher.write_u32(value.to_bits());
+}
+
+fn hash_point(hasher: &mut impl Hasher, point: Point) {
+    hash_f32(hasher, point.x);
+    hash_f32(hasher, point.y);
+}
+
+fn hash_rect(hasher: &mut impl Hasher, rect: Rect) {
+    hash_f32(hasher, rect.x);
+    hash_f32(hasher, rect.y);
+    hash_f32(hasher, rect.width);
+    hash_f32(hasher, rect.height);
+}
+
+fn hash_color(hasher: &mut impl Hasher, color: Color) {
+    hasher.write_u8(color.r);
+    hasher.write_u8(color.g);
+    hasher.write_u8(color.b);
+    hasher.write_u8(color.a);
+}
+
+fn hash_corner(hasher: &mut impl Hasher, corner: CornerRadii) {
+    hash_f32(hasher, corner.x);
+    hash_f32(hasher, corner.y);
+}
+
+fn hash_radii(hasher: &mut impl Hasher, radii: BorderRadii) {
+    hash_corner(hasher, radii.top_left);
+    hash_corner(hasher, radii.top_right);
+    hash_corner(hasher, radii.bottom_right);
+    hash_corner(hasher, radii.bottom_left);
+}
+
+fn hash_edges(hasher: &mut impl Hasher, edges: EdgeSizes) {
+    hash_f32(hasher, edges.top);
+    hash_f32(hasher, edges.right);
+    hash_f32(hasher, edges.bottom);
+    hash_f32(hasher, edges.left);
+}
+
+fn hash_affine(hasher: &mut impl Hasher, matrix: Affine2D) {
+    hash_f32(hasher, matrix.a);
+    hash_f32(hasher, matrix.b);
+    hash_f32(hasher, matrix.c);
+    hash_f32(hasher, matrix.d);
+    hash_f32(hasher, matrix.e);
+    hash_f32(hasher, matrix.f);
+}
+
+fn rect_is_finite(rect: Rect) -> bool {
+    rect.x.is_finite() && rect.y.is_finite() && rect.width.is_finite() && rect.height.is_finite()
+}
+
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.width > 0.0
+        && a.height > 0.0
+        && b.width > 0.0
+        && b.height > 0.0
+        && a.x < b.right()
+        && a.right() > b.x
+        && a.y < b.bottom()
+        && a.bottom() > b.y
+}
+
+/// Conservative local-space bounds of a drawable chrome item. Returns `None`
+/// for items whose paint bounds are unknown; those are included in every
+/// region signature.
+fn chrome_item_bounds(item: &DisplayItem) -> Option<Rect> {
+    match item {
+        DisplayItem::FillRect { rect, .. } | DisplayItem::FillGradient { rect, .. } => Some(*rect),
+        DisplayItem::StrokeBorder { rect, widths, .. } => {
+            let pad = widths
+                .top
+                .abs()
+                .max(widths.right.abs())
+                .max(widths.bottom.abs())
+                .max(widths.left.abs());
+            let pad = if pad.is_finite() { pad } else { 4.0 };
+            Some(expand_rect(*rect, pad + 1.0))
+        }
+        DisplayItem::BoxShadow {
+            rect,
+            offset,
+            blur,
+            spread,
+            ..
+        }
+        | DisplayItem::BoxShadowRounded {
+            rect,
+            offset,
+            blur,
+            spread,
+            ..
+        } => {
+            let blur = if blur.is_finite() { blur.abs() } else { 0.0 };
+            let spread = if spread.is_finite() {
+                spread.abs()
+            } else {
+                0.0
+            };
+            let offset_x = if offset.x.is_finite() { offset.x } else { 0.0 };
+            let offset_y = if offset.y.is_finite() { offset.y } else { 0.0 };
+            let pad = blur + spread + 2.0;
+            Some(Rect::new(
+                rect.x + offset_x - pad,
+                rect.y + offset_y - pad,
+                rect.width + pad * 2.0,
+                rect.height + pad * 2.0,
+            ))
+        }
+        DisplayItem::DrawText {
+            origin,
+            text,
+            style,
+        } => {
+            let font_size = if style.font_size.is_finite() && style.font_size > 0.0 {
+                style.font_size
+            } else {
+                16.0
+            };
+            let count = text.chars().count() as f32;
+            let spacing = if style.letter_spacing.is_finite() {
+                style.letter_spacing.abs()
+            } else {
+                0.0
+            };
+            let width = count * (font_size * 1.5 + spacing) + font_size * 2.0 + 16.0;
+            Some(Rect::new(
+                origin.x - font_size * 0.5,
+                origin.y - font_size * 1.15,
+                width,
+                font_size * 1.9,
+            ))
+        }
+        DisplayItem::DrawImage { dest, .. } => Some(*dest),
+        _ => None,
+    }
+}
+
+fn hash_display_item(hasher: &mut impl Hasher, item: &DisplayItem) {
+    match item {
+        DisplayItem::FillRect {
+            rect,
+            color,
+            border_radius,
+        } => {
+            hasher.write_u8(1);
+            hash_rect(hasher, *rect);
+            hash_color(hasher, *color);
+            hash_radii(hasher, *border_radius);
+        }
+        DisplayItem::StrokeBorder {
+            rect,
+            widths,
+            colors,
+            styles,
+            radii,
+        } => {
+            hasher.write_u8(2);
+            hash_rect(hasher, *rect);
+            hash_edges(hasher, *widths);
+            for color in [colors.top, colors.right, colors.bottom, colors.left] {
+                hash_color(hasher, color);
+            }
+            for style in [styles.top, styles.right, styles.bottom, styles.left] {
+                style.hash(hasher);
+            }
+            hash_radii(hasher, *radii);
+        }
+        DisplayItem::BoxShadow {
+            rect,
+            offset,
+            blur,
+            spread,
+            color,
+            inset,
+        } => {
+            hasher.write_u8(3);
+            hash_rect(hasher, *rect);
+            hash_point(hasher, *offset);
+            hash_f32(hasher, *blur);
+            hash_f32(hasher, *spread);
+            hash_color(hasher, *color);
+            inset.hash(hasher);
+        }
+        DisplayItem::BoxShadowRounded {
+            rect,
+            offset,
+            blur,
+            spread,
+            color,
+            inset,
+            border_radius,
+        } => {
+            hasher.write_u8(4);
+            hash_rect(hasher, *rect);
+            hash_point(hasher, *offset);
+            hash_f32(hasher, *blur);
+            hash_f32(hasher, *spread);
+            hash_color(hasher, *color);
+            inset.hash(hasher);
+            hash_radii(hasher, *border_radius);
+        }
+        DisplayItem::DrawText {
+            origin,
+            text,
+            style,
+        } => {
+            hasher.write_u8(5);
+            hash_point(hasher, *origin);
+            hasher.write(text.as_bytes());
+            hasher.write_u8(0);
+            for family in style.font_family.iter() {
+                hasher.write(family.as_bytes());
+                hasher.write_u8(0);
+            }
+            hash_f32(hasher, style.font_size);
+            hasher.write_u16(style.font_weight);
+            style.italic.hash(hasher);
+            hash_color(hasher, style.color);
+            hash_f32(hasher, style.letter_spacing);
+            style.decoration.bits().hash(hasher);
+        }
+        DisplayItem::DrawImage {
+            dest,
+            image_id,
+            sampling,
+        } => {
+            hasher.write_u8(6);
+            hash_rect(hasher, *dest);
+            hasher.write_u64(image_id.0);
+            sampling.hash(hasher);
+        }
+        other => {
+            // Chrome currently paints only the item kinds above. Unknown
+            // items are hashed conservatively so any change invalidates the
+            // affected regions.
+            hasher.write_u8(255);
+            hasher.write(format!("{other:?}").as_bytes());
+        }
+    }
+}
+
+struct ChromePaintState {
+    transform: Affine2D,
+    transforms: Vec<Affine2D>,
+    opacity: f32,
+    opacities: Vec<f32>,
+    clips: Vec<(Rect, BorderRadii)>,
+    clip_effective: Option<Rect>,
+    clip_stack: Vec<Option<Rect>>,
+}
+
+impl ChromePaintState {
+    fn new() -> Self {
+        Self {
+            transform: Affine2D::IDENTITY,
+            transforms: Vec::new(),
+            opacity: 1.0,
+            opacities: Vec::new(),
+            clips: Vec::new(),
+            clip_effective: None,
+            clip_stack: Vec::new(),
+        }
+    }
+
+    fn hash_context(&self, hasher: &mut impl Hasher) {
+        hash_affine(hasher, self.transform);
+        hash_f32(hasher, self.opacity);
+        match self.clip_effective {
+            Some(clip) => {
+                hasher.write_u8(1);
+                hash_rect(hasher, clip);
+            }
+            None => hasher.write_u8(0),
+        }
+        hasher.write_usize(self.clips.len());
+        for (rect, radii) in &self.clips {
+            hash_rect(hasher, *rect);
+            hash_radii(hasher, *radii);
+        }
+    }
+}
+
+/// Signature of all chrome display-list content that can paint into `piece`
+/// (physical pixels), including clip/transform/opacity context and text,
+/// color, geometry and image-id inputs.
+fn chrome_region_signature(list: &DisplayList, piece: PhysicalRect, scale: f32) -> u64 {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let mut hasher = DefaultHasher::new();
+    hasher.write_u32(piece.x0);
+    hasher.write_u32(piece.y0);
+    hasher.write_u32(piece.x1);
+    hasher.write_u32(piece.y1);
+    hasher.write_u32(scale.to_bits());
+    let region_logical = Rect::new(
+        piece.x0 as f32 / scale,
+        piece.y0 as f32 / scale,
+        (piece.x1 - piece.x0) as f32 / scale,
+        (piece.y1 - piece.y0) as f32 / scale,
+    );
+    let region_check = region_logical;
+    let mut state = ChromePaintState::new();
+    let mut included = 0usize;
+    for item in list.items() {
+        match item {
+            DisplayItem::PushClip {
+                rect,
+                border_radius,
+            } => {
+                let transformed = state.transform.transform_rect(*rect);
+                let transformed = if rect_is_finite(transformed) {
+                    transformed
+                } else {
+                    Rect::ZERO
+                };
+                state.clip_stack.push(state.clip_effective);
+                state.clip_effective = Some(match state.clip_effective {
+                    Some(existing) => existing.intersect(transformed).unwrap_or(Rect::ZERO),
+                    None => transformed,
+                });
+                state.clips.push((transformed, *border_radius));
+            }
+            DisplayItem::PopClip => {
+                state.clip_effective = state.clip_stack.pop().flatten();
+                state.clips.pop();
+            }
+            DisplayItem::PushTransform { matrix } => {
+                state.transforms.push(state.transform);
+                if matrix.a.is_finite()
+                    && matrix.b.is_finite()
+                    && matrix.c.is_finite()
+                    && matrix.d.is_finite()
+                    && matrix.e.is_finite()
+                    && matrix.f.is_finite()
+                {
+                    state.transform = state.transform * *matrix;
+                }
+            }
+            DisplayItem::PopTransform => {
+                if let Some(previous) = state.transforms.pop() {
+                    state.transform = previous;
+                }
+            }
+            DisplayItem::PushOpacity { alpha } => {
+                state.opacities.push(state.opacity);
+                let factor = if alpha.is_finite() {
+                    alpha.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                state.opacity *= factor;
+            }
+            DisplayItem::PopOpacity => {
+                if let Some(previous) = state.opacities.pop() {
+                    state.opacity = previous;
+                }
+            }
+            _ => {
+                let visible = match chrome_item_bounds(item) {
+                    Some(bounds) => {
+                        let transformed = state.transform.transform_rect(bounds);
+                        if !rect_is_finite(transformed) {
+                            true
+                        } else {
+                            let clipped = match state.clip_effective {
+                                Some(clip) => clip.intersect(transformed),
+                                None => Some(transformed),
+                            };
+                            clipped.is_some_and(|visible| rects_overlap(visible, region_check))
+                        }
+                    }
+                    None => true,
+                };
+                if visible {
+                    hasher.write_u8(1);
+                    hash_display_item(&mut hasher, item);
+                    state.hash_context(&mut hasher);
+                    included = included.saturating_add(1);
+                }
+            }
+        }
+    }
+    hasher.write_usize(included);
+    hasher.finish()
+}
+
+fn chrome_region_pieces(
+    ui: &BrowserUi,
+    logical: Size,
+    scale: f32,
+    window_w: u32,
+    window_h: u32,
+) -> Vec<PhysicalRect> {
+    let mut out = Vec::new();
+    let mut covered: Vec<PhysicalRect> = Vec::new();
+    for candidate in chrome_candidate_rects(ui, logical) {
+        let Some(candidate) = physical_rect(candidate, scale, window_w, window_h) else {
+            continue;
+        };
+        let mut pieces = vec![candidate];
+        for cut in &covered {
+            let mut next = Vec::new();
+            for piece in pieces {
+                next.extend(subtract_rect(piece, *cut));
+            }
+            pieces = next;
+            if pieces.is_empty() {
+                break;
+            }
+        }
+        out.extend(pieces);
+        covered.push(candidate);
+    }
+    out
+}
+
+/// Refresh cached chrome regions, re-rasterizing only regions whose geometry
+/// or content signature changed. Logical size, scale and theme changes
+/// invalidate every cached region.
+#[allow(clippy::too_many_arguments)]
+fn update_chrome_cache(
+    cache: &mut ChromeOverlayCache,
+    ui: &BrowserUi,
+    dl: &DisplayList,
+    logical: Size,
+    scale: f32,
+    theme: Theme,
+    rasterizer: &mut Rasterizer,
+) {
+    let same_environment = cache.logical_size == logical
+        && (cache.scale_factor - scale).abs() <= 1.0e-6
+        && cache.theme == Some(theme);
+    if !cache.dirty
+        && same_environment
+        && cache.regions.len() == cache.keys.len()
+        && cache.regions.iter().all(OverlayRegion::is_valid)
+    {
+        return;
+    }
+    let Some((window_w, window_h)) = physical_size(logical, scale) else {
+        cache.regions.clear();
+        cache.keys.clear();
+        cache.dirty = false;
+        cache.logical_size = logical;
+        cache.scale_factor = scale;
+        cache.theme = Some(theme);
+        return;
+    };
+    if !same_environment || cache.regions.len() != cache.keys.len() {
+        cache.regions.clear();
+        cache.keys.clear();
+        cache.logical_size = logical;
+        cache.scale_factor = scale;
+        cache.theme = Some(theme);
+    }
+    let pieces = chrome_region_pieces(ui, logical, scale, window_w, window_h);
+    let mut old: Vec<(ChromeRegionKey, OverlayRegion)> =
+        cache.keys.drain(..).zip(cache.regions.drain(..)).collect();
+    let mut regions = Vec::with_capacity(pieces.len());
+    let mut keys = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        let signature = chrome_region_signature(dl, piece, scale);
+        let key = ChromeRegionKey {
+            rect: piece,
+            signature,
+        };
+        if let Some(index) = old
+            .iter()
+            .position(|(old_key, region)| *old_key == key && region.is_valid())
+        {
+            let (_, region) = old.swap_remove(index);
+            regions.push(region);
+            keys.push(key);
+            cache.reused_regions = cache.reused_regions.saturating_add(1);
+        } else {
+            let width = piece.x1 - piece.x0;
+            let height = piece.y1 - piece.y0;
+            let frame = rasterizer.render_region_pixels(
+                dl,
+                (piece.x0, piece.y0),
+                (width, height),
+                Point::ZERO,
+                scale,
+                Color::TRANSPARENT,
+            );
+            if frame.width == 0 || frame.height == 0 || !frame.is_valid() {
+                continue;
+            }
+            regions.push(OverlayRegion::new(
+                piece.x0,
+                piece.y0,
+                frame.width,
+                frame.height,
+                frame.pixels,
+            ));
+            keys.push(key);
+            cache.rasterized_regions = cache.rasterized_regions.saturating_add(1);
+        }
+    }
+    cache.regions = regions;
+    cache.keys = keys;
+    cache.dirty = false;
+    cache.logical_size = logical;
+    cache.scale_factor = scale;
+    cache.theme = Some(theme);
 }
 
 fn resolve_theme(config: &Config) -> Theme {
@@ -517,15 +1032,28 @@ struct PhysicalRect {
     y1: u32,
 }
 
+/// Identity of one cached chrome overlay region: its physical rect and a
+/// signature of the display-list content that can paint into it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChromeRegionKey {
+    rect: PhysicalRect,
+    signature: u64,
+}
+
 /// Cached rasterized chrome overlay split into disjoint physical-pixel
 /// regions covering the top bars, find bar, panels and status overlay.
 #[derive(Default)]
 struct ChromeOverlayCache {
     regions: Vec<OverlayRegion>,
+    keys: Vec<ChromeRegionKey>,
     dirty: bool,
     logical_size: Size,
     scale_factor: f32,
     theme: Option<Theme>,
+    /// Cumulative count of region rasterizations (diagnostics/tests).
+    rasterized_regions: u64,
+    /// Cumulative count of regions reused from the previous cache.
+    reused_regions: u64,
 }
 
 /// Accumulates wheel scroll deltas for the active tab so a burst of wheel
@@ -813,71 +1341,15 @@ impl App {
     /// size, scale or theme changed since the cached overlay was built.
     fn ensure_chrome_cache(&mut self, logical: Size, scale: f32) {
         let theme = self.ui.theme();
-        let cache = &self.chrome_cache;
-        if !cache.dirty
-            && cache.logical_size == logical
-            && (cache.scale_factor - scale).abs() <= 1.0e-6
-            && cache.theme == Some(theme)
-            && cache.regions.iter().all(OverlayRegion::is_valid)
-        {
-            return;
-        }
-        let Some((window_w, window_h)) = physical_size(logical, scale) else {
-            self.chrome_cache.regions.clear();
-            self.chrome_cache.dirty = false;
-            self.chrome_cache.logical_size = logical;
-            self.chrome_cache.scale_factor = scale;
-            self.chrome_cache.theme = Some(theme);
-            return;
-        };
-        let mut regions = Vec::new();
-        let mut covered: Vec<PhysicalRect> = Vec::new();
-        for candidate in chrome_candidate_rects(&self.ui, logical) {
-            let Some(candidate) = physical_rect(candidate, scale, window_w, window_h) else {
-                continue;
-            };
-            let mut pieces = vec![candidate];
-            for cut in &covered {
-                let mut next = Vec::new();
-                for piece in pieces {
-                    next.extend(subtract_rect(piece, *cut));
-                }
-                pieces = next;
-                if pieces.is_empty() {
-                    break;
-                }
-            }
-            for piece in pieces {
-                let width = piece.x1 - piece.x0;
-                let height = piece.y1 - piece.y0;
-                let frame = self.chrome_rasterizer.render_region_pixels(
-                    &self.chrome_dl,
-                    (piece.x0, piece.y0),
-                    (width, height),
-                    Point::ZERO,
-                    scale,
-                    Color::TRANSPARENT,
-                );
-                if frame.width == 0 || frame.height == 0 || !frame.is_valid() {
-                    continue;
-                }
-                regions.push(OverlayRegion {
-                    x: piece.x0,
-                    y: piece.y0,
-                    width: frame.width,
-                    height: frame.height,
-                    pixels: frame.pixels,
-                });
-            }
-            covered.push(candidate);
-        }
-        self.chrome_cache = ChromeOverlayCache {
-            regions,
-            dirty: false,
-            logical_size: logical,
-            scale_factor: scale,
-            theme: Some(theme),
-        };
+        update_chrome_cache(
+            &mut self.chrome_cache,
+            &self.ui,
+            &self.chrome_dl,
+            logical,
+            scale,
+            theme,
+            &mut self.chrome_rasterizer,
+        );
     }
 
     fn flush_pending_resize(&mut self) {
@@ -3340,5 +3812,568 @@ mod tests {
             y1: 30,
         };
         assert_eq!(subtract_rect(piece, outside), vec![piece]);
+    }
+
+    fn test_ui_state() -> UiState {
+        let mut state = UiState::new();
+        state.tabs = vec![
+            TabInfo::new(TabId(1), "Rust", "https://rust-lang.org/"),
+            TabInfo::new(TabId(2), "Example Domain", "https://example.com/"),
+        ];
+        state.active_tab = Some(TabId(1));
+        state.omnibox.text = "https://example.com/".to_string();
+        state.omnibox.cursor = state.omnibox.char_len();
+        state.security = SecurityState::Secure;
+        state
+    }
+
+    fn assert_regions_match_fresh(cache: &ChromeOverlayCache, dl: &DisplayList, scale: f32) {
+        let mut fresh = Rasterizer::new();
+        for region in &cache.regions {
+            let frame = fresh.render_region_pixels(
+                dl,
+                (region.x, region.y),
+                (region.width, region.height),
+                Point::ZERO,
+                scale,
+                Color::TRANSPARENT,
+            );
+            assert_eq!(
+                region.pixels, frame.pixels,
+                "region ({}, {}) pixels differ from a fresh render",
+                region.x, region.y
+            );
+        }
+    }
+
+    #[test]
+    fn chrome_cache_reuses_all_regions_when_content_unchanged() {
+        let logical = Size::new(1024.0, 768.0);
+        let mut ui = BrowserUi::new(Theme::Light);
+        let state = test_ui_state();
+        let mut text = browser_gfx::TextEngine::new();
+        let mut rasterizer = Rasterizer::new();
+        let mut cache = ChromeOverlayCache {
+            dirty: true,
+            ..ChromeOverlayCache::default()
+        };
+        let dl = ui.build_display_list(&state, logical, &mut text);
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        let initial_regions = cache.regions.len() as u64;
+        assert!(initial_regions > 0);
+        assert_eq!(cache.rasterized_regions, initial_regions);
+        assert_eq!(cache.reused_regions, 0);
+        let pointers: Vec<usize> = cache
+            .regions
+            .iter()
+            .map(|region| region.pixels.as_ptr() as usize)
+            .collect();
+        let pixels: Vec<Vec<u8>> = cache
+            .regions
+            .iter()
+            .map(|region| region.pixels.clone())
+            .collect();
+
+        // Rebuilding identical chrome content reuses every region (and its
+        // pixel allocation) without rasterizing anything.
+        let dl = ui.build_display_list(&state, logical, &mut text);
+        cache.dirty = true;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.rasterized_regions, initial_regions);
+        assert_eq!(cache.reused_regions, initial_regions);
+        assert_eq!(
+            cache
+                .regions
+                .iter()
+                .map(|region| region.pixels.as_ptr() as usize)
+                .collect::<Vec<_>>(),
+            pointers
+        );
+        assert_eq!(
+            cache
+                .regions
+                .iter()
+                .map(|region| region.pixels.clone())
+                .collect::<Vec<_>>(),
+            pixels
+        );
+        assert_regions_match_fresh(&cache, &dl, 1.0);
+
+        // A clean cache skips the signature scan entirely.
+        cache.dirty = false;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.reused_regions, initial_regions);
+        assert_eq!(cache.rasterized_regions, initial_regions);
+    }
+
+    #[test]
+    fn chrome_cache_status_hover_only_rerasterizes_affected_region() {
+        let logical = Size::new(1024.0, 768.0);
+        let mut ui = BrowserUi::new(Theme::Light);
+        let mut state = test_ui_state();
+        let mut text = browser_gfx::TextEngine::new();
+        let mut rasterizer = Rasterizer::new();
+        let mut cache = ChromeOverlayCache {
+            dirty: true,
+            ..ChromeOverlayCache::default()
+        };
+        let dl = ui.build_display_list(&state, logical, &mut text);
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        let base_regions = cache.regions.len();
+        assert_eq!(base_regions, 1, "only the top bars are occupied initially");
+        let top_ptr = cache.regions[0].pixels.as_ptr() as usize;
+        let top_rect = cache.regions[0].clone();
+        let rasterized = cache.rasterized_regions;
+        let reused = cache.reused_regions;
+
+        // Hover URL appears: only the new status region is rasterized; the
+        // top bars region is reused with its existing pixel buffer.
+        state.status_url = Some("https://example.com/some/hovered/link".to_string());
+        let dl = ui.build_display_list(&state, logical, &mut text);
+        cache.dirty = true;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.regions.len(), base_regions + 1);
+        assert_eq!(cache.rasterized_regions, rasterized + 1);
+        assert_eq!(cache.reused_regions, reused + base_regions as u64);
+        assert_eq!(cache.regions[0].pixels.as_ptr() as usize, top_ptr);
+        assert_eq!(cache.regions[0], top_rect);
+        assert_regions_match_fresh(&cache, &dl, 1.0);
+        let status_ptr = cache.regions[1].pixels.as_ptr() as usize;
+        let status_pixels = cache.regions[1].pixels.clone();
+
+        // Different status text with the same box size only re-rasterizes the
+        // status region.
+        state.status_url = Some("https://example.com/other/hovered/link".to_string());
+        let dl = ui.build_display_list(&state, logical, &mut text);
+        cache.dirty = true;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.regions.len(), base_regions + 1);
+        assert_eq!(cache.rasterized_regions, rasterized + 2);
+        assert_eq!(cache.reused_regions, reused + base_regions as u64 + 1);
+        assert_eq!(cache.regions[0].pixels.as_ptr() as usize, top_ptr);
+        assert_ne!(cache.regions[1].pixels.as_ptr() as usize, status_ptr);
+        assert_ne!(cache.regions[1].pixels, status_pixels);
+        assert_regions_match_fresh(&cache, &dl, 1.0);
+
+        // Editing the omnibox (top bars) leaves the status region cached.
+        let status_ptr = cache.regions[1].pixels.as_ptr() as usize;
+        state.omnibox.text = "https://other.example/".to_string();
+        state.omnibox.cursor = state.omnibox.char_len();
+        let dl = ui.build_display_list(&state, logical, &mut text);
+        cache.dirty = true;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.regions.len(), base_regions + 1);
+        assert_eq!(cache.rasterized_regions, rasterized + 3);
+        assert_eq!(cache.reused_regions, reused + base_regions as u64 + 2);
+        assert_ne!(
+            cache.regions[0].pixels.as_ptr() as usize,
+            top_ptr,
+            "top bars region should be re-rasterized after an omnibox edit"
+        );
+        assert_eq!(cache.regions[1].pixels.as_ptr() as usize, status_ptr);
+        assert_regions_match_fresh(&cache, &dl, 1.0);
+        let edited_top_ptr = cache.regions[0].pixels.as_ptr() as usize;
+
+        // Clearing the hover URL removes the status region and reuses the top
+        // bars without rasterizing anything.
+        state.status_url = None;
+        let dl = ui.build_display_list(&state, logical, &mut text);
+        cache.dirty = true;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.regions.len(), base_regions);
+        assert_eq!(cache.rasterized_regions, rasterized + 3);
+        assert_eq!(cache.reused_regions, reused + base_regions as u64 + 3);
+        assert_eq!(cache.regions[0].pixels.as_ptr() as usize, edited_top_ptr);
+        assert_regions_match_fresh(&cache, &dl, 1.0);
+    }
+
+    #[test]
+    fn chrome_cache_find_bar_only_rerasterizes_its_region() {
+        let logical = Size::new(1024.0, 768.0);
+        let mut ui = BrowserUi::new(Theme::Light);
+        let mut state = test_ui_state();
+        let mut text = browser_gfx::TextEngine::new();
+        let mut rasterizer = Rasterizer::new();
+        let mut cache = ChromeOverlayCache {
+            dirty: true,
+            ..ChromeOverlayCache::default()
+        };
+        let dl = ui.build_display_list(&state, logical, &mut text);
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.regions.len(), 1);
+        let top_ptr = cache.regions[0].pixels.as_ptr() as usize;
+        let rasterized = cache.rasterized_regions;
+        let reused = cache.reused_regions;
+
+        // Opening the find bar adds one full-width region below the top bars.
+        state.find = Some(browser_ui::FindUiState::new());
+        let dl = ui.build_display_list(&state, logical, &mut text);
+        cache.dirty = true;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.regions.len(), 2);
+        assert_eq!(cache.rasterized_regions, rasterized + 1);
+        assert_eq!(cache.reused_regions, reused + 1);
+        assert_eq!(cache.regions[0].pixels.as_ptr() as usize, top_ptr);
+        assert_regions_match_fresh(&cache, &dl, 1.0);
+        let find_ptr = cache.regions[1].pixels.as_ptr() as usize;
+
+        // Typing in the find query only re-rasterizes the find bar region.
+        if let Some(find) = state.find.as_mut() {
+            find.query = "example".to_string();
+            find.cursor = find.query.chars().count();
+            find.total = 3;
+            find.current = 1;
+        }
+        let dl = ui.build_display_list(&state, logical, &mut text);
+        cache.dirty = true;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.regions.len(), 2);
+        assert_eq!(cache.rasterized_regions, rasterized + 2);
+        assert_eq!(cache.reused_regions, reused + 2);
+        assert_eq!(cache.regions[0].pixels.as_ptr() as usize, top_ptr);
+        assert_ne!(cache.regions[1].pixels.as_ptr() as usize, find_ptr);
+        assert_regions_match_fresh(&cache, &dl, 1.0);
+
+        // Closing the find bar drops its region and keeps the top bars cached.
+        state.find = None;
+        let dl = ui.build_display_list(&state, logical, &mut text);
+        cache.dirty = true;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.regions.len(), 1);
+        assert_eq!(cache.rasterized_regions, rasterized + 2);
+        assert_eq!(cache.reused_regions, reused + 3);
+        assert_eq!(cache.regions[0].pixels.as_ptr() as usize, top_ptr);
+        assert_regions_match_fresh(&cache, &dl, 1.0);
+    }
+
+    #[test]
+    fn chrome_cache_theme_resize_and_scale_invalidate_all_regions() {
+        let logical = Size::new(1024.0, 768.0);
+        let mut ui = BrowserUi::new(Theme::Light);
+        let mut state = test_ui_state();
+        state.status_url = Some("https://example.com/hover".to_string());
+        let mut text = browser_gfx::TextEngine::new();
+        let mut rasterizer = Rasterizer::new();
+        let mut cache = ChromeOverlayCache {
+            dirty: true,
+            ..ChromeOverlayCache::default()
+        };
+        let dl = ui.build_display_list(&state, logical, &mut text);
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        let count = cache.regions.len() as u64;
+        assert!(count >= 2);
+        let rasterized = cache.rasterized_regions;
+        let reused = cache.reused_regions;
+
+        // Theme change invalidates every region.
+        ui.set_theme(Theme::Dark);
+        let dl = ui.build_display_list(&state, logical, &mut text);
+        cache.dirty = true;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.rasterized_regions, rasterized + count);
+        assert_eq!(cache.reused_regions, reused);
+        assert_regions_match_fresh(&cache, &dl, 1.0);
+
+        // Logical resize invalidates every region.
+        let resized = Size::new(800.0, 600.0);
+        let dl = ui.build_display_list(&state, resized, &mut text);
+        cache.dirty = true;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            resized,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        let resized_count = cache.regions.len() as u64;
+        assert_eq!(cache.rasterized_regions, rasterized + count + resized_count);
+        assert_eq!(cache.reused_regions, reused);
+        assert_regions_match_fresh(&cache, &dl, 1.0);
+
+        // DPI scale change invalidates every region and scales physical rects.
+        let dl = ui.build_display_list(&state, resized, &mut text);
+        cache.dirty = true;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            resized,
+            2.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(
+            cache.rasterized_regions,
+            rasterized + count + resized_count + resized_count
+        );
+        assert_eq!(cache.reused_regions, reused);
+        assert!(
+            cache.regions[0].height >= 140,
+            "2x scale should double the physical top bar height: {:?}",
+            cache.regions[0]
+        );
+        assert_regions_match_fresh(&cache, &dl, 2.0);
+
+        // Invalid geometry clears the cache rather than retaining stale pixels.
+        cache.dirty = true;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            Size::ZERO,
+            2.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert!(cache.regions.is_empty());
+        assert!(cache.keys.is_empty());
+    }
+
+    #[test]
+    fn chrome_region_signature_covers_paint_inputs_and_ignores_other_regions() {
+        let top = PhysicalRect {
+            x0: 0,
+            y0: 0,
+            x1: 100,
+            y1: 100,
+        };
+        let bottom = PhysicalRect {
+            x0: 0,
+            y0: 200,
+            x1: 100,
+            y1: 300,
+        };
+        let rect = Rect::new(10.0, 10.0, 40.0, 20.0);
+        let base_fill = DisplayItem::FillRect {
+            rect,
+            color: Color::rgb(10, 20, 30),
+            border_radius: BorderRadii::ZERO,
+        };
+        let mut list = DisplayList::new();
+        list.push(base_fill.clone());
+        let sig_top = chrome_region_signature(&list, top, 1.0);
+        let sig_bottom = chrome_region_signature(&list, bottom, 1.0);
+        assert_eq!(sig_top, chrome_region_signature(&list, top, 1.0));
+
+        // Unrelated item in another region does not affect the top signature.
+        list.push(DisplayItem::FillRect {
+            rect: Rect::new(10.0, 210.0, 20.0, 20.0),
+            color: Color::rgb(200, 100, 50),
+            border_radius: BorderRadii::ZERO,
+        });
+        assert_eq!(sig_top, chrome_region_signature(&list, top, 1.0));
+        assert_ne!(sig_bottom, chrome_region_signature(&list, bottom, 1.0));
+
+        // Color change.
+        let mut changed = DisplayList::new();
+        changed.push(DisplayItem::FillRect {
+            rect,
+            color: Color::rgb(11, 20, 30),
+            border_radius: BorderRadii::ZERO,
+        });
+        assert_ne!(sig_top, chrome_region_signature(&changed, top, 1.0));
+
+        // Text content and style change.
+        let style = browser_gfx::TextStyle::default();
+        let text_item = |value: &str, style: &browser_gfx::TextStyle| DisplayItem::DrawText {
+            origin: Point::new(12.0, 24.0),
+            text: Arc::from(value),
+            style: Arc::new(style.clone()),
+        };
+        let mut with_text = DisplayList::new();
+        with_text.push(text_item("hello", &style));
+        let text_sig = chrome_region_signature(&with_text, top, 1.0);
+        let mut other_text = DisplayList::new();
+        other_text.push(text_item("world", &style));
+        assert_ne!(text_sig, chrome_region_signature(&other_text, top, 1.0));
+        let mut colored_style = style.clone();
+        colored_style.color = Color::rgb(255, 0, 0);
+        let mut colored_text = DisplayList::new();
+        colored_text.push(text_item("hello", &colored_style));
+        assert_ne!(text_sig, chrome_region_signature(&colored_text, top, 1.0));
+
+        // Image id and sampling change.
+        let mut image = DisplayList::new();
+        image.push(DisplayItem::DrawImage {
+            dest: rect,
+            image_id: ImageId(1),
+            sampling: browser_gfx::ImageSampling::Linear,
+        });
+        let image_sig = chrome_region_signature(&image, top, 1.0);
+        let mut image2 = DisplayList::new();
+        image2.push(DisplayItem::DrawImage {
+            dest: rect,
+            image_id: ImageId(2),
+            sampling: browser_gfx::ImageSampling::Linear,
+        });
+        assert_ne!(image_sig, chrome_region_signature(&image2, top, 1.0));
+        let mut image3 = DisplayList::new();
+        image3.push(DisplayItem::DrawImage {
+            dest: rect,
+            image_id: ImageId(1),
+            sampling: browser_gfx::ImageSampling::Nearest,
+        });
+        assert_ne!(image_sig, chrome_region_signature(&image3, top, 1.0));
+
+        // Clip, transform and opacity context changes.
+        let mut clipped = DisplayList::new();
+        clipped.push(DisplayItem::PushClip {
+            rect: Rect::new(0.0, 0.0, 30.0, 30.0),
+            border_radius: BorderRadii::ZERO,
+        });
+        clipped.push(base_fill.clone());
+        clipped.push(DisplayItem::PopClip);
+        let clip_sig = chrome_region_signature(&clipped, top, 1.0);
+        let mut clipped2 = DisplayList::new();
+        clipped2.push(DisplayItem::PushClip {
+            rect: Rect::new(0.0, 0.0, 20.0, 30.0),
+            border_radius: BorderRadii::ZERO,
+        });
+        clipped2.push(base_fill.clone());
+        clipped2.push(DisplayItem::PopClip);
+        assert_ne!(clip_sig, chrome_region_signature(&clipped2, top, 1.0));
+
+        let mut transformed = DisplayList::new();
+        transformed.push(DisplayItem::PushTransform {
+            matrix: Affine2D::translate(5.0, 0.0),
+        });
+        transformed.push(base_fill.clone());
+        transformed.push(DisplayItem::PopTransform);
+        let transform_sig = chrome_region_signature(&transformed, top, 1.0);
+        let mut transformed2 = DisplayList::new();
+        transformed2.push(DisplayItem::PushTransform {
+            matrix: Affine2D::translate(6.0, 0.0),
+        });
+        transformed2.push(base_fill.clone());
+        transformed2.push(DisplayItem::PopTransform);
+        assert_ne!(
+            transform_sig,
+            chrome_region_signature(&transformed2, top, 1.0)
+        );
+
+        let mut faded = DisplayList::new();
+        faded.push(DisplayItem::PushOpacity { alpha: 0.5 });
+        faded.push(base_fill.clone());
+        faded.push(DisplayItem::PopOpacity);
+        let opacity_sig = chrome_region_signature(&faded, top, 1.0);
+        let mut faded2 = DisplayList::new();
+        faded2.push(DisplayItem::PushOpacity { alpha: 0.75 });
+        faded2.push(base_fill);
+        faded2.push(DisplayItem::PopOpacity);
+        assert_ne!(opacity_sig, chrome_region_signature(&faded2, top, 1.0));
     }
 }

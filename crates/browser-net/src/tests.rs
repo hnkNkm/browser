@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use browser_blocker::BlockerEngine;
 use browser_common::url::origin_of;
 use browser_common::{ResourceType, SecurityState, Url};
-use browser_storage::{DownloadStatus as StorageDownloadStatus, Storage};
+use browser_storage::{CookieRecord, DownloadStatus as StorageDownloadStatus, Storage};
 use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -436,6 +436,24 @@ fn fetch_basic_request_headers_and_local_security() {
 }
 
 #[test]
+fn transport_initializes_tls_lazily() {
+    let server = TestServer::start(handler_sync(|_| reply(200, &[], "plain")));
+    let client = NetClient::new(client_config(None)).unwrap();
+    assert!(
+        !client.tls_initialized(),
+        "constructing NetClient must not load the TLS root store"
+    );
+    let response = client
+        .fetch_blocking(FetchRequest::document(server.url("/plain")))
+        .unwrap();
+    assert_eq!(response.status, 200);
+    assert!(
+        !client.tls_initialized(),
+        "plain HTTP requests must not initialize TLS"
+    );
+}
+
+#[test]
 fn async_fetch_works_on_a_caller_runtime() {
     let server = TestServer::start(handler_sync(|_| reply(200, &[], "async-ok")));
     let client = NetClient::new(client_config(None)).unwrap();
@@ -797,6 +815,94 @@ fn persistent_cookies_roundtrip_through_storage() {
             .fetch_blocking(FetchRequest::get(server.url("/check")))
             .unwrap();
         assert_eq!(response.body, b"persist=yes");
+    }
+}
+
+#[test]
+fn concurrent_async_fetches_hydrate_and_persist_cookies() {
+    let server = TestServer::start(handler_sync(|req| match req.target.as_str() {
+        "/set/1" => reply(200, &[("Set-Cookie", "c1=v1; Path=/; Max-Age=3600")], "ok"),
+        "/set/2" => reply(200, &[("Set-Cookie", "c2=v2; Path=/; Max-Age=3600")], "ok"),
+        "/set/3" => reply(200, &[("Set-Cookie", "c3=v3; Path=/; Max-Age=3600")], "ok"),
+        _ => reply(
+            200,
+            &[],
+            req.header("cookie")
+                .unwrap_or("none")
+                .to_string()
+                .into_bytes(),
+        ),
+    }));
+    let temp = TempDir::new("cookie-concurrent");
+    let db_path = temp.path().join("browser.sqlite3");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    {
+        let storage = Storage::open(&db_path).unwrap();
+        storage
+            .upsert_cookie(&CookieRecord {
+                host: "127.0.0.1".to_string(),
+                path: "/".to_string(),
+                name: "pre".to_string(),
+                value: "loaded".to_string(),
+                expires_at: Some(i64::try_from(now + 3600).unwrap_or(i64::MAX)),
+                secure: false,
+                http_only: false,
+                same_site: "Lax".to_string(),
+            })
+            .unwrap();
+    }
+    let storage = Storage::open(&db_path).unwrap();
+    let client = NetClient::with_storage(client_config(None), storage).unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let results = runtime.block_on(async {
+        let mut tasks = Vec::new();
+        for index in 1..=3 {
+            let client = client.clone();
+            let url = server.url(&format!("/set/{index}"));
+            tasks.push(tokio::spawn(async move {
+                client
+                    .fetch(FetchRequest::get(url))
+                    .await
+                    .map(|response| response.body)
+            }));
+        }
+        for _ in 0..3 {
+            let client = client.clone();
+            let url = server.url("/echo");
+            tasks.push(tokio::spawn(async move {
+                client
+                    .fetch(FetchRequest::get(url))
+                    .await
+                    .map(|response| response.body)
+            }));
+        }
+        let mut results = Vec::new();
+        for task in tasks {
+            results.push(task.await.unwrap().unwrap());
+        }
+        results
+    });
+    drop(runtime);
+    drop(client);
+    assert_eq!(results.len(), 6);
+    assert!(results[3..].iter().all(|body| {
+        let text = String::from_utf8_lossy(body);
+        text.contains("pre=loaded")
+    }));
+    let storage = Storage::open(&db_path).unwrap();
+    let stored = storage.cookies_for_host("127.0.0.1").unwrap();
+    for name in ["c1", "c2", "c3", "pre"] {
+        assert!(
+            stored.iter().any(|cookie| cookie.name == name),
+            "missing persisted cookie {name}"
+        );
     }
 }
 
@@ -1596,6 +1702,57 @@ fn cache_freshness_revalidation_and_stats() {
     assert!(!after_clear.from_cache);
     assert_eq!(server.recorded_for("/fresh").len(), 3);
     assert!(counter.load(Ordering::SeqCst) >= 6);
+}
+
+#[test]
+fn client_construct_does_not_scan_disk_cache_but_first_fetch_hits() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_for_handler = Arc::clone(&counter);
+    let server = TestServer::start(handler_sync(move |_| {
+        counter_for_handler.fetch_add(1, Ordering::SeqCst);
+        reply(
+            200,
+            &[
+                ("Cache-Control", "max-age=60"),
+                ("Content-Type", "text/plain"),
+            ],
+            "lazy-disk",
+        )
+    }));
+    let temp = TempDir::new("lazy-disk-cache");
+    let cache_dir = temp.path().join("http");
+    let config = || NetConfig {
+        memory_cache_bytes: 0,
+        disk_cache_bytes: 4 * 1024 * 1024,
+        cache_dir: Some(cache_dir.clone()),
+        ..client_config(None)
+    };
+    {
+        let client = NetClient::new(config()).unwrap();
+        let response = client
+            .fetch_blocking(FetchRequest::get(server.url("/lazy")))
+            .unwrap();
+        assert!(!response.from_cache);
+    }
+    let corrupt_meta = cache_dir.join("ffffffffffffffff.meta");
+    std::fs::write(&corrupt_meta, b"{corrupt").unwrap();
+
+    let client = NetClient::new(config()).unwrap();
+    assert!(
+        corrupt_meta.is_file(),
+        "constructing NetClient must not scan the disk cache"
+    );
+    let response = client
+        .fetch_blocking(FetchRequest::get(server.url("/lazy")))
+        .unwrap();
+    assert!(response.from_cache);
+    assert_eq!(response.body, b"lazy-disk");
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+    assert!(
+        !corrupt_meta.exists(),
+        "first cache lookup must index and prune corrupt metadata"
+    );
+    assert_eq!(client.cache_stats().disk_entries, 1);
 }
 
 #[test]

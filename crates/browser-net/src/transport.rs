@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -147,7 +147,9 @@ impl H1Pool {
 type DnsCache = HashMap<(String, u16), (Vec<IpAddr>, Instant)>;
 
 pub(crate) struct Transport {
-    tls: TlsConnector,
+    /// Lazily built on the first TLS handshake so plain HTTP and `file:`/
+    /// `about:` startup never pays for loading the OS root store.
+    tls: OnceLock<Result<TlsConnector, NetError>>,
     h2_pool: Mutex<HashMap<PoolKey, http2::SendRequest<Full<Bytes>>>>,
     h1_pool: Mutex<H1Pool>,
     inflight_tls: Mutex<HashMap<PoolKey, Arc<tokio::sync::Mutex<()>>>>,
@@ -156,37 +158,33 @@ pub(crate) struct Transport {
 
 impl Transport {
     /// Build the transport. Certificate verification is never disabled; roots
-    /// come from the OS trust store plus bundled `webpki-roots`.
+    /// come from the OS trust store plus bundled `webpki-roots`, loaded on the
+    /// first TLS use.
     pub(crate) fn new() -> Result<Self, NetError> {
-        let mut roots = rustls::RootCertStore::empty();
-        let native = rustls_native_certs::load_native_certs();
-        let (added, _) = roots.add_parsable_certificates(native.certs);
-        for error in &native.errors {
-            tracing::debug!(%error, "rustls-native-certs warning");
-        }
-        roots
-            .roots
-            .extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        tracing::debug!(
-            native_roots = added,
-            total_roots = roots.roots.len(),
-            "TLS root store ready"
-        );
-
-        let provider = default_crypto_provider();
-        let builder = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|error| NetError::Security(format!("TLS configuration error: {error}")))?;
-        let mut config = builder.with_root_certificates(roots).with_no_client_auth();
-        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-
         Ok(Self {
-            tls: TlsConnector::from(Arc::new(config)),
+            tls: OnceLock::new(),
             h2_pool: Mutex::new(HashMap::new()),
             h1_pool: Mutex::new(H1Pool::default()),
             inflight_tls: Mutex::new(HashMap::new()),
             dns_cache: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Return the TLS connector, building it (and loading the native root
+    /// store) on first use. The result, including configuration errors, is
+    /// cached so concurrent and repeated TLS handshakes share one connector.
+    fn tls_connector(&self) -> Result<TlsConnector, NetError> {
+        self.tls
+            .get_or_init(build_tls_connector)
+            .as_ref()
+            .cloned()
+            .map_err(Clone::clone)
+    }
+
+    /// Whether the TLS root store / connector has been initialized yet.
+    #[cfg(test)]
+    pub(crate) fn tls_initialized(&self) -> bool {
+        self.tls.get().is_some()
     }
 
     /// Send a request to `url` and return the response together with a
@@ -563,9 +561,10 @@ impl Transport {
                 NetError::InvalidUrl(format!("invalid TLS server name {host}: {error}"))
             })?
         };
+        let tls = self.tls_connector()?;
         let tls_stream = cancellable(
             cancellation,
-            maybe_timeout(connect_timeout, self.tls.connect(server_name, stream)),
+            maybe_timeout(connect_timeout, tls.connect(server_name, stream)),
         )
         .await??
         .map_err(|error| {
@@ -601,6 +600,34 @@ impl Transport {
         }
         Ok(conn)
     }
+}
+
+/// Build the rustls connector. Certificate verification is never disabled;
+/// roots come from the OS trust store plus bundled `webpki-roots`.
+fn build_tls_connector() -> Result<TlsConnector, NetError> {
+    let mut roots = rustls::RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    let (added, _) = roots.add_parsable_certificates(native.certs);
+    for error in &native.errors {
+        tracing::debug!(%error, "rustls-native-certs warning");
+    }
+    roots
+        .roots
+        .extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    tracing::debug!(
+        native_roots = added,
+        total_roots = roots.roots.len(),
+        "TLS root store ready"
+    );
+
+    let provider = default_crypto_provider();
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| NetError::Security(format!("TLS configuration error: {error}")))?;
+    let mut config = builder.with_root_certificates(roots).with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
+    Ok(TlsConnector::from(Arc::new(config)))
 }
 
 #[allow(deprecated)]
@@ -702,4 +729,23 @@ fn build_request(
         }
     }
     Ok(request)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tls_connector_is_built_lazily() {
+        let transport = Transport::new().unwrap();
+        assert!(!transport.tls_initialized());
+        let first = transport.tls_connector().unwrap();
+        assert!(transport.tls_initialized());
+        // A second call reuses the cached connector rather than failing or
+        // reloading the root store.
+        let second = transport.tls_connector().unwrap();
+        assert!(transport.tls_initialized());
+        drop((first, second));
+    }
 }

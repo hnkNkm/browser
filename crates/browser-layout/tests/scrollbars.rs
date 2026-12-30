@@ -449,3 +449,257 @@ fn display_list_emits_inner_and_viewport_scrollbars() {
     );
     let _ = scroller;
 }
+
+#[test]
+fn snapshot_fast_path_is_empty_without_scrollbars_or_frames() {
+    let f = html_doc(
+        r#"<div style="width:100px;height:50px">plain text</div>"#,
+        "",
+        400.0,
+        300.0,
+    );
+    assert!(
+        !f.layout.has_scroll_snapshot(),
+        "plain fitting page needs no scrollbar walk"
+    );
+    let snapshot = f.layout.scrollbar_snapshot(Point::new(12.0, 34.0));
+    assert!(snapshot.scrollbars.is_empty());
+    assert!(snapshot.frames.is_empty());
+
+    // An overflow:auto box is a scroll container even when its content fits,
+    // but its snapshot still contains no visible scrollbars.
+    let fit = html_doc(
+        r#"<div id="fit"><div style="height:20px"></div></div>"#,
+        r#"#fit { width: 100px; height: 50px; overflow: auto; }"#,
+        400.0,
+        300.0,
+    );
+    assert!(fit.layout.has_scroll_snapshot());
+    let snapshot = fit.layout.scrollbar_snapshot(Point::ZERO);
+    assert!(snapshot.scrollbars.is_empty());
+    assert!(snapshot.frames.is_empty());
+}
+
+#[test]
+fn snapshot_keeps_frame_viewports_when_page_has_no_scrollbars() {
+    let f = html_doc(
+        r#"<iframe id="fr" style="display:block;width:120px;height:80px;border:0"></iframe>"#,
+        "",
+        400.0,
+        300.0,
+    );
+    let owner = f.dom.get_element_by_id("fr").unwrap();
+    assert!(
+        f.layout.has_scroll_snapshot(),
+        "frame viewports must disable the empty fast path"
+    );
+    let snapshot = f.layout.scrollbar_snapshot(Point::ZERO);
+    assert!(snapshot.scrollbars.is_empty());
+    let viewport = snapshot.frames.get(&owner).expect("frame viewport");
+    rect_approx(viewport.clip, 0.0, 0.0, 120.0, 80.0);
+}
+
+#[test]
+fn snapshot_walker_preserves_stacking_bucket_order() {
+    let f = html_doc(
+        r#"<div id="block" class="sc"><div style="height:200px"></div></div>\
+           <div id="pos" class="sc" style="position:relative;z-index:2"><div style="height:200px"></div></div>\
+           <div id="float" class="sc" style="float:left"><div style="height:200px"></div></div>\
+           <div id="inline" class="sc" style="display:inline-block"><div style="height:200px"></div></div>\
+           <div id="neg" class="sc" style="position:relative;z-index:-1"><div style="height:200px"></div></div>"#,
+        r#"
+        .sc { width: 80px; height: 50px; overflow: auto; }
+        "#,
+        600.0,
+        400.0,
+    );
+    let node = |id: &str| f.dom.get_element_by_id(id).unwrap();
+    let snapshot = f.layout.scrollbar_snapshot(Point::ZERO);
+    let owners: Vec<ScrollbarOwner> = snapshot
+        .scrollbars
+        .iter()
+        .filter(|geometry| geometry.axis == ScrollbarAxis::Vertical)
+        .map(|geometry| geometry.owner)
+        .collect();
+    assert_eq!(owners.len(), 5, "all five containers resolved: {owners:?}");
+    assert_eq!(
+        owners.first().copied(),
+        Some(ScrollbarOwner::Container(node("neg"))),
+        "negative z-index children paint first"
+    );
+    assert_eq!(
+        owners.last().copied(),
+        Some(ScrollbarOwner::Container(node("pos"))),
+        "positive z-index positioned children paint last"
+    );
+    for id in ["block", "float", "inline"] {
+        assert!(
+            owners.contains(&ScrollbarOwner::Container(node(id))),
+            "missing {id} scrollbar: {owners:?}"
+        );
+    }
+}
+
+#[test]
+fn scroll_state_revision_and_layout_epoch_track_changes() {
+    let f = html_doc(
+        r#"<div id="s"><div style="height:400px"></div></div>"#,
+        r#"#s { width: 200px; height: 100px; overflow: auto; }"#,
+        400.0,
+        300.0,
+    );
+    let scroller = f.dom.get_element_by_id("s").unwrap();
+    let epoch = f.layout.layout_epoch();
+    let revision = f.layout.scroll_state_revision();
+    let mut layout = f.layout;
+    layout.set_inner_scroll_offset(scroller, Point::new(0.0, 75.0));
+    assert!(
+        layout.scroll_state_revision() > revision,
+        "inner scroll changes must bump the scroll revision"
+    );
+    let snapshot = layout.scrollbar_snapshot(Point::ZERO);
+    let geometry = find_geometry(
+        &snapshot,
+        ScrollbarOwner::Container(scroller),
+        ScrollbarAxis::Vertical,
+    )
+    .expect("inner scrollbar");
+    approx(geometry.scroll, 75.0);
+
+    let rebuilt = html_doc(
+        r#"<div id="s"><div style="height:400px"></div></div>"#,
+        r#"#s { width: 200px; height: 100px; overflow: auto; }"#,
+        400.0,
+        300.0,
+    );
+    assert_ne!(
+        rebuilt.layout.layout_epoch(),
+        epoch,
+        "every layout pass gets a fresh epoch"
+    );
+}
+
+#[test]
+fn incremental_inner_scroll_matches_full_shift_recompute() {
+    let f = html_doc(
+        r#"<div id="outer">
+             <div id="spacer" style="height:200px"></div>
+             <div id="inner"><div id="inner-content" style="height:300px"></div>\
+               <p id="inner-text" style="margin:0">Inner text</p></div>
+             <p id="outer-text" style="margin:0">Outer text</p>
+             <div id="esc" style="position:absolute;left:260px;top:10px;width:20px;height:20px"></div>
+           </div><div style="height:600px"></div>"#,
+        r#"
+        html, body { margin: 0; padding: 0; }
+        #outer { width: 200px; height: 100px; overflow: auto; }
+        #inner { width: 150px; height: 60px; overflow: auto; }
+        "#,
+        400.0,
+        300.0,
+    );
+    let outer = f.dom.get_element_by_id("outer").unwrap();
+    let inner = f.dom.get_element_by_id("inner").unwrap();
+    let inner_text = f.dom.get_element_by_id("inner-text").unwrap();
+    let outer_text = f.dom.get_element_by_id("outer-text").unwrap();
+    let esc = f.dom.get_element_by_id("esc").unwrap();
+
+    let mut incremental = f.layout.clone();
+    let mut full = f.layout.clone();
+    let rev0 = incremental.scroll_state_revision();
+    incremental.set_inner_scroll_offset(outer, Point::new(0.0, 30.0));
+    assert!(incremental.scroll_state_revision() > rev0);
+    incremental.set_inner_scroll_offset(inner, Point::new(0.0, 20.0));
+
+    let mut offsets = rustc_hash::FxHashMap::default();
+    offsets.insert(outer, Point::new(0.0, 30.0));
+    offsets.insert(inner, Point::new(0.0, 20.0));
+    full.set_inner_scroll_offsets(&offsets);
+
+    for node in [outer, inner, inner_text, outer_text, esc] {
+        assert_eq!(
+            incremental.node_scroll_shift(node),
+            full.node_scroll_shift(node),
+            "node {node:?} shift mismatch"
+        );
+    }
+    let a_fragments: Vec<_> = (0..incremental.text_fragments().len())
+        .map(|index| incremental.text_fragment_rect(index))
+        .collect();
+    let b_fragments: Vec<_> = (0..full.text_fragments().len())
+        .map(|index| full.text_fragment_rect(index))
+        .collect();
+    assert_eq!(a_fragments, b_fragments);
+    assert_eq!(incremental.inner_scroll(outer), Point::new(0.0, 30.0));
+    assert_eq!(incremental.inner_scroll(inner), Point::new(0.0, 20.0));
+    // The container's own shift excludes its own offset.
+    assert_eq!(incremental.node_scroll_shift(outer), Point::ZERO);
+    assert_eq!(incremental.node_scroll_shift(inner), Point::new(0.0, 30.0));
+    assert_eq!(
+        incremental.node_scroll_shift(inner_text),
+        Point::new(0.0, 50.0)
+    );
+    assert_eq!(
+        incremental.node_scroll_shift(outer_text),
+        Point::new(0.0, 30.0)
+    );
+
+    // Scrolling back to zero restores every shift exactly.
+    incremental.set_inner_scroll_offset(outer, Point::ZERO);
+    incremental.set_inner_scroll_offset(inner, Point::ZERO);
+    let mut cleared = f.layout;
+    cleared.set_inner_scroll_offsets(&rustc_hash::FxHashMap::default());
+    for node in [outer, inner, inner_text, outer_text, esc] {
+        assert_eq!(
+            incremental.node_scroll_shift(node),
+            cleared.node_scroll_shift(node)
+        );
+    }
+    let restored: Vec<_> = (0..incremental.text_fragments().len())
+        .map(|index| incremental.text_fragment_rect(index))
+        .collect();
+    let base: Vec<_> = (0..cleared.text_fragments().len())
+        .map(|index| cleared.text_fragment_rect(index))
+        .collect();
+    assert_eq!(restored, base);
+}
+
+#[test]
+fn node_visual_rect_accounts_for_clip_escape_and_ancestor_scroll() {
+    let f = html_doc(
+        r#"<div id="outer">
+             <div style="height:200px"></div>
+             <div id="inner" style="width:80px;height:60px;overflow:auto">\
+               <div style="height:200px"></div></div>
+             <div id="abs" style="position:absolute;left:300px;top:10px;width:40px;height:20px;overflow:auto">\
+               <div style="height:200px"></div></div>
+           </div>"#,
+        r#"
+        html, body { margin: 0; padding: 0; }
+        #outer { width: 200px; height: 100px; overflow: auto; }
+        "#,
+        500.0,
+        400.0,
+    );
+    let outer = f.dom.get_element_by_id("outer").unwrap();
+    let inner = f.dom.get_element_by_id("inner").unwrap();
+    let abs = f.dom.get_element_by_id("abs").unwrap();
+    let mut layout = f.layout;
+    layout.set_inner_scroll_offset(outer, Point::new(0.0, 30.0));
+
+    let inner_rect = layout.node_rect(inner).unwrap();
+    let inner_visual = layout.node_visual_rect(inner).expect("inner visual rect");
+    approx(inner_visual.x, inner_rect.x);
+    approx(inner_visual.y, inner_rect.y - 30.0);
+
+    // The absolute box's containing block lies outside #outer, so paint
+    // compensates #outer's scroll translation for it.
+    let abs_rect = layout.node_rect(abs).unwrap();
+    let abs_visual = layout.node_visual_rect(abs).expect("abs visual rect");
+    approx(abs_visual.x, abs_rect.x);
+    approx(abs_visual.y, abs_rect.y);
+    assert_eq!(
+        layout.node_scroll_shift(abs),
+        Point::new(0.0, 30.0),
+        "box_scroll_shifts still reflects ancestor containers"
+    );
+}

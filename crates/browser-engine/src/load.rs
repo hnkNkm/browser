@@ -212,7 +212,7 @@ impl PageEngine {
             }
             self.restore_frame_history(&entry.frames);
             self.rebuild_display_list();
-            let frame = self.paint_frame();
+            let frame = self.paint_frame_on_load();
             self.last_built_generation = self.dom.generation();
             events.push(self.history_event());
             if let Some(find) = self.find_results_event() {
@@ -224,10 +224,12 @@ impl PageEngine {
                 security: self.security,
                 same_document: true,
             });
-            events.push(EngineToUi::FrameReady {
-                tab_id: self.tab_id,
-                frame,
-            });
+            if let Some(frame) = frame {
+                events.push(EngineToUi::FrameReady {
+                    tab_id: self.tab_id,
+                    frame,
+                });
+            }
             events.push(self.memory_event());
             return events;
         }
@@ -937,7 +939,7 @@ impl PageEngine {
         }
         self.rebuild_display_list();
 
-        let frame = self.paint_frame();
+        let frame = self.paint_frame_on_load();
         self.loading = false;
         self.set_cancellation(None);
         self.last_built_generation = self.dom.generation();
@@ -970,10 +972,12 @@ impl PageEngine {
             events.push(self.history_event());
         }
         events.push(self.memory_event());
-        events.push(EngineToUi::FrameReady {
-            tab_id: self.tab_id,
-            frame,
-        });
+        if let Some(frame) = frame {
+            events.push(EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            });
+        }
         events.extend(js_events);
         events.extend(pop_events);
         self.flush_scroll_events(&mut events);
@@ -1354,7 +1358,7 @@ impl PageEngine {
             self.history_index = self.history.len().saturating_sub(1);
         }
         self.rebuild_display_list();
-        let frame = self.paint_frame();
+        let frame = self.paint_frame_on_load();
         self.last_built_generation = self.dom.generation();
         events.push(self.history_event());
         if let Some(find) = self.find_results_event() {
@@ -1367,10 +1371,12 @@ impl PageEngine {
             same_document: true,
         });
         events.push(self.memory_event());
-        events.push(EngineToUi::FrameReady {
-            tab_id: self.tab_id,
-            frame,
-        });
+        if let Some(frame) = frame {
+            events.push(EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            });
+        }
         events
     }
 
@@ -1547,7 +1553,7 @@ impl PageEngine {
         self.rebuild_styles();
         self.rebuild_layout();
         self.rebuild_display_list();
-        let frame = self.paint_frame();
+        let frame = self.paint_frame_on_load();
         self.last_built_generation = self.dom.generation();
 
         events.push(EngineToUi::TitleChanged {
@@ -1570,10 +1576,12 @@ impl PageEngine {
             security: self.security,
         });
         events.push(self.memory_event());
-        events.push(EngineToUi::FrameReady {
-            tab_id: self.tab_id,
-            frame,
-        });
+        if let Some(frame) = frame {
+            events.push(EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            });
+        }
     }
 
     /// Render the tab crash fallback page after a caught panic in the worker.
@@ -1704,19 +1712,54 @@ impl PageEngine {
             self.pending_frame_messages.extend(messages);
             self.pending_frame_navs.extend(remote_navs);
             self.pending_frame_focus.extend(focus_requests);
+            let mut scroll_root_nodes: Vec<NodeId> = Vec::new();
+            let mut scroll_child_frames: Vec<FrameId> = Vec::new();
+            for (frame, node) in inner_scroll_events {
+                if frame == FrameId::ROOT {
+                    scroll_root_nodes.push(node);
+                } else if !scroll_child_frames.contains(&frame) {
+                    scroll_child_frames.push(frame);
+                }
+                self.queue_inner_scroll_event(frame, node);
+            }
+            let mut full_invalid = false;
             if !dirty_frames.is_empty() {
                 for frame in dirty_frames {
                     self.relayout_child_frame(frame);
                 }
                 self.dom.bump_generation();
+                self.display_list_valid = false;
                 self.invalidate_frame_composition();
+                full_invalid = true;
             }
             if dirty_root {
                 self.display_list_valid = false;
                 self.invalidate_frame_composition();
+                full_invalid = true;
             }
-            for (frame, node) in inner_scroll_events {
-                self.queue_inner_scroll_event(frame, node);
+            if !scroll_child_frames.is_empty() {
+                let mut tree = std::mem::take(&mut self.frames);
+                for &frame in &scroll_child_frames {
+                    if let Some(doc) = tree.get_mut(frame) {
+                        doc.display_list_valid = false;
+                    }
+                }
+                self.frames = tree;
+            }
+            if !scroll_root_nodes.is_empty() || !scroll_child_frames.is_empty() {
+                if !full_invalid
+                    && self.display_list_valid
+                    && self.dom.generation() == self.last_built_generation
+                    && !self.layout.has_transforms()
+                {
+                    self.rebuild_display_list_for_scroll_changes(
+                        &scroll_root_nodes,
+                        &scroll_child_frames,
+                        false,
+                    );
+                } else if !full_invalid {
+                    self.display_list_valid = false;
+                }
             }
             for (frame, node, block, inline) in scroll_into_view_requests {
                 self.scroll_into_view_node(frame, node, block, inline);

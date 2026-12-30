@@ -8,7 +8,7 @@ use std::time::Duration;
 use browser_blocker::{BlockDecision, BlockerEngine, RequestContext};
 use browser_common::url::{is_local_host, is_private_ipv4, origin_of};
 use browser_common::{ResourceType, SecurityState, Url};
-use browser_storage::{CookieRecord, Storage};
+use browser_storage::{CookieRecord, Storage, StorageError};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use http_body_util::BodyExt;
@@ -133,6 +133,12 @@ impl NetClient {
         &self.inner.config
     }
 
+    /// Whether the transport has initialized its TLS root store yet.
+    #[cfg(test)]
+    pub(crate) fn tls_initialized(&self) -> bool {
+        self.inner.transport.tls_initialized()
+    }
+
     /// Fetch a resource asynchronously.
     pub async fn fetch(&self, req: FetchRequest) -> Result<ResourceResponse, NetError> {
         if req
@@ -148,7 +154,7 @@ impl NetClient {
                     config: None,
                     stats: None,
                     rss_bytes: browser_platform::rss_bytes(),
-                    cache_stats: Some(self.cache_stats()),
+                    cache_stats: Some(self.cache_stats_async().await),
                     suffix: None,
                 };
                 about_page(&req.url, &context).ok_or_else(|| {
@@ -333,6 +339,37 @@ impl NetClient {
         self.inner.cache.stats()
     }
 
+    /// Cache stats without blocking a Tokio worker on the lazy disk index scan.
+    async fn cache_stats_async(&self) -> CacheStats {
+        let cache = Arc::clone(&self.inner.cache);
+        if !cache.uses_disk() {
+            return cache.stats();
+        }
+        match tokio::task::spawn_blocking(move || cache.stats()).await {
+            Ok(stats) => stats,
+            Err(error) => {
+                tracing::warn!(%error, "HTTP cache stats task failed");
+                CacheStats::default()
+            }
+        }
+    }
+
+    /// Cache lookup without blocking a Tokio worker on disk index/body I/O.
+    async fn cache_lookup(&self, key: &str, now: u64) -> CacheLookup {
+        let cache = Arc::clone(&self.inner.cache);
+        if !cache.uses_disk() {
+            return cache.get(key, now);
+        }
+        let key = key.to_string();
+        match tokio::task::spawn_blocking(move || cache.get(&key, now)).await {
+            Ok(lookup) => lookup,
+            Err(error) => {
+                tracing::warn!(%error, "HTTP cache lookup task failed");
+                CacheLookup::Miss
+            }
+        }
+    }
+
     /// Clear both cache tiers and delete disk cache files.
     pub fn clear_http_cache(&self) {
         self.inner.cache.clear();
@@ -462,7 +499,7 @@ impl NetClient {
         let cache_key = req.url.as_str().to_string();
         let mut stale_entry: Option<Arc<CacheEntry>> = None;
         if req.method == HttpMethod::Get && !bypass_cache {
-            match self.inner.cache.get(&cache_key, now) {
+            match self.cache_lookup(&cache_key, now).await {
                 CacheLookup::Fresh(entry) => {
                     return Ok(self.response_from_cache(&req, &entry, document_source.as_ref()));
                 }
@@ -784,7 +821,7 @@ impl NetClient {
             let headers = collect_headers(response.headers());
             for (name, value) in &headers {
                 if name.eq_ignore_ascii_case("set-cookie") {
-                    self.handle_set_cookie(value, &used_url, now);
+                    self.handle_set_cookie(value, &used_url, now).await;
                 }
             }
 
@@ -998,14 +1035,16 @@ impl NetClient {
         document_source: Option<&Url>,
         body: Option<&[u8]>,
     ) -> Result<(hyper::Response<Incoming>, ConnLease), NetError> {
-        let headers = self.build_request_headers(
-            url,
-            req,
-            method,
-            custom_headers,
-            conditional,
-            document_source,
-        );
+        let headers = self
+            .build_request_headers(
+                url,
+                req,
+                method,
+                custom_headers,
+                conditional,
+                document_source,
+            )
+            .await;
         let header_map = build_header_map(&headers);
         let bytes = if method.allows_body() {
             body.map(Bytes::copy_from_slice)
@@ -1025,7 +1064,7 @@ impl NetClient {
             .await
     }
 
-    fn build_request_headers(
+    async fn build_request_headers(
         &self,
         attempt_url: &Url,
         req: &FetchRequest,
@@ -1091,7 +1130,7 @@ impl NetClient {
                 .iter()
                 .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
         {
-            self.hydrate_cookies(attempt_url);
+            self.hydrate_cookies_async(attempt_url).await;
             let is_third_party = is_third_party_url(attempt_url, document_source);
             let cookie = {
                 let jar = self
@@ -1108,8 +1147,8 @@ impl NetClient {
         headers
     }
 
-    fn hydrate_cookies(&self, url: &Url) {
-        self.hydrate_cookies_at(url, now_epoch_secs());
+    async fn hydrate_cookies_async(&self, url: &Url) {
+        self.hydrate_cookies_at_async(url, now_epoch_secs()).await;
     }
 
     fn hydrate_cookies_at(&self, url: &Url, now: u64) {
@@ -1119,50 +1158,98 @@ impl NetClient {
         let Some(host) = url_host_for_cookies(url) else {
             return;
         };
-        let should_load = {
-            let mut loaded = self
-                .inner
-                .cookie_hosts
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            loaded.insert(host.clone())
-        };
-        if !should_load {
+        if self.cookie_host_loaded(&host) {
             return;
         }
         let records = {
             let storage = storage.lock().unwrap_or_else(|poison| poison.into_inner());
             storage.cookies_for_host(&host)
         };
+        self.apply_hydrated_cookies(&host, records, now);
+    }
+
+    async fn hydrate_cookies_at_async(&self, url: &Url, now: u64) {
+        let Some(storage) = self.inner.storage.clone() else {
+            return;
+        };
+        let Some(host) = url_host_for_cookies(url) else {
+            return;
+        };
+        if self.cookie_host_loaded(&host) {
+            return;
+        }
+        let host_for_task = host.clone();
+        let records = tokio::task::spawn_blocking(move || {
+            let storage = storage.lock().unwrap_or_else(|poison| poison.into_inner());
+            storage.cookies_for_host(&host_for_task)
+        })
+        .await;
         match records {
-            Ok(records) => {
-                let mut jar = self
-                    .inner
-                    .cookies
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                for record in records {
-                    if let Some(cookie) = cookie_from_record(record) {
-                        jar.store(cookie, now);
-                    }
-                }
-            }
+            Ok(records) => self.apply_hydrated_cookies(&host, records, now),
             Err(error) => {
                 tracing::warn!(%error, %host, "failed to load cookies from storage");
+                self.mark_cookie_host_loaded(&host);
             }
         }
     }
 
-    fn handle_set_cookie(&self, header: &str, request_url: &Url, now: u64) {
+    fn cookie_host_loaded(&self, host: &str) -> bool {
+        let loaded = self
+            .inner
+            .cookie_hosts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        loaded.contains(host)
+    }
+
+    fn mark_cookie_host_loaded(&self, host: &str) {
+        let mut loaded = self
+            .inner
+            .cookie_hosts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        loaded.insert(host.to_string());
+    }
+
+    fn apply_hydrated_cookies(
+        &self,
+        host: &str,
+        records: Result<Vec<CookieRecord>, StorageError>,
+        now: u64,
+    ) {
+        match records {
+            Ok(records) => {
+                {
+                    let mut jar = self
+                        .inner
+                        .cookies
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    for record in records {
+                        if let Some(cookie) = cookie_from_record(record) {
+                            jar.store(cookie, now);
+                        }
+                    }
+                }
+                // Mark loaded only after the jar is updated so concurrent
+                // requests never observe a loaded host with missing cookies.
+                self.mark_cookie_host_loaded(host);
+            }
+            Err(error) => {
+                tracing::warn!(%error, %host, "failed to load cookies from storage");
+                self.mark_cookie_host_loaded(host);
+            }
+        }
+    }
+
+    async fn handle_set_cookie(&self, header: &str, request_url: &Url, now: u64) {
         let Some(cookie) = CookieJar::parse_set_cookie_at(header, request_url, now) else {
             return;
         };
-        let _ = self.store_and_persist_cookie(cookie, now);
+        let _ = self.store_and_persist_cookie_async(cookie, now).await;
     }
 
-    /// Store a parsed cookie in the shared jar and persist non-session
-    /// cookies (including deletion directives) through SQLite storage.
-    fn store_and_persist_cookie(&self, cookie: Cookie, now: u64) -> bool {
+    fn store_cookie_in_jar(&self, cookie: Cookie, now: u64) -> (bool, Option<(Cookie, bool)>) {
         let expired = cookie.expires.is_some_and(|expires| expires <= now);
         let stored = {
             let mut jar = self
@@ -1173,62 +1260,64 @@ impl NetClient {
             jar.store(cookie.clone(), now)
         };
         if expired {
-            self.persist_cookie(&cookie, true);
-            return true;
+            (true, Some((cookie, true)))
+        } else if stored {
+            (stored, Some((cookie, false)))
+        } else {
+            (stored, None)
         }
-        if stored {
-            self.persist_cookie(&cookie, false);
+    }
+
+    /// Store a parsed cookie in the shared jar and persist non-session
+    /// cookies (including deletion directives) through SQLite storage.
+    fn store_and_persist_cookie(&self, cookie: Cookie, now: u64) -> bool {
+        let (result, persist) = self.store_cookie_in_jar(cookie, now);
+        if let Some((cookie, expired)) = persist {
+            self.persist_cookie(&cookie, expired);
         }
-        stored
+        result
+    }
+
+    async fn store_and_persist_cookie_async(&self, cookie: Cookie, now: u64) -> bool {
+        let (result, persist) = self.store_cookie_in_jar(cookie, now);
+        if let Some((cookie, expired)) = persist {
+            self.persist_cookie_async(&cookie, expired).await;
+        }
+        result
     }
 
     fn persist_cookie(&self, cookie: &Cookie, expired: bool) {
         let Some(storage) = &self.inner.storage else {
             return;
         };
-        // Session cookies stay in memory only.
-        let Some(expires) = cookie.expires else {
+        let Some(plan) = CookiePersistPlan::new(cookie, expired) else {
             return;
-        };
-        let bare_host = cookie.domain.clone();
-        let dotted_host = format!(".{}", cookie.domain);
-        let canonical_host = if cookie.host_only {
-            bare_host.clone()
-        } else {
-            dotted_host.clone()
-        };
-        let alternate_host = if cookie.host_only {
-            dotted_host
-        } else {
-            bare_host
-        };
-        let record = CookieRecord {
-            host: canonical_host.clone(),
-            path: cookie.path.clone(),
-            name: cookie.name.clone(),
-            value: cookie.value.clone(),
-            expires_at: Some(i64::try_from(expires).unwrap_or(i64::MAX)),
-            secure: cookie.secure,
-            http_only: cookie.http_only,
-            same_site: cookie.same_site.as_str().to_string(),
         };
         let result = {
             let storage = storage.lock().unwrap_or_else(|poison| poison.into_inner());
-            if expired {
-                let first = storage.delete_cookie(&canonical_host, &cookie.path, &cookie.name);
-                let second = storage.delete_cookie(&alternate_host, &cookie.path, &cookie.name);
-                first.and(second.map(|_| ()))
-            } else {
-                match storage.upsert_cookie(&record) {
-                    Ok(()) => storage
-                        .delete_cookie(&alternate_host, &cookie.path, &cookie.name)
-                        .map(|_| ()),
-                    Err(error) => Err(error),
-                }
-            }
+            plan.apply(&storage)
         };
         if let Err(error) = result {
             tracing::warn!(%error, "failed to persist cookie to storage");
+        }
+    }
+
+    async fn persist_cookie_async(&self, cookie: &Cookie, expired: bool) {
+        let Some(storage) = self.inner.storage.clone() else {
+            return;
+        };
+        let Some(plan) = CookiePersistPlan::new(cookie, expired) else {
+            return;
+        };
+        let result = tokio::task::spawn_blocking(move || {
+            let storage = storage.lock().unwrap_or_else(|poison| poison.into_inner());
+            plan.apply(&storage)
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "failed to persist cookie to storage"),
+            Err(error) => tracing::warn!(%error, "failed to persist cookie to storage"),
         }
     }
 
@@ -1478,6 +1567,66 @@ fn cookie_from_record(record: CookieRecord) -> Option<Cookie> {
         same_site: SameSite::parse(&record.same_site),
         host_only,
     })
+}
+
+/// Prepared SQLite write for one persistent cookie (or deletion directive).
+struct CookiePersistPlan {
+    canonical_host: String,
+    alternate_host: String,
+    record: CookieRecord,
+    expired: bool,
+}
+
+impl CookiePersistPlan {
+    fn new(cookie: &Cookie, expired: bool) -> Option<Self> {
+        // Session cookies stay in memory only.
+        let expires = cookie.expires?;
+        let bare_host = cookie.domain.clone();
+        let dotted_host = format!(".{}", cookie.domain);
+        let canonical_host = if cookie.host_only {
+            bare_host.clone()
+        } else {
+            dotted_host.clone()
+        };
+        let alternate_host = if cookie.host_only {
+            dotted_host
+        } else {
+            bare_host
+        };
+        let record = CookieRecord {
+            host: canonical_host.clone(),
+            path: cookie.path.clone(),
+            name: cookie.name.clone(),
+            value: cookie.value.clone(),
+            expires_at: Some(i64::try_from(expires).unwrap_or(i64::MAX)),
+            secure: cookie.secure,
+            http_only: cookie.http_only,
+            same_site: cookie.same_site.as_str().to_string(),
+        };
+        Some(Self {
+            canonical_host,
+            alternate_host,
+            record,
+            expired,
+        })
+    }
+
+    fn apply(&self, storage: &Storage) -> Result<(), StorageError> {
+        if self.expired {
+            let first =
+                storage.delete_cookie(&self.canonical_host, &self.record.path, &self.record.name);
+            let second =
+                storage.delete_cookie(&self.alternate_host, &self.record.path, &self.record.name);
+            first.and(second.map(|_| ()))
+        } else {
+            match storage.upsert_cookie(&self.record) {
+                Ok(()) => storage
+                    .delete_cookie(&self.alternate_host, &self.record.path, &self.record.name)
+                    .map(|_| ()),
+                Err(error) => Err(error),
+            }
+        }
+    }
 }
 
 fn merge_304_headers(

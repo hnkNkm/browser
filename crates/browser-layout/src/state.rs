@@ -893,6 +893,15 @@ impl<'a> LayoutState<'a> {
         let (max_x, max_y) = scrollable_bounds(&self.boxes, root);
         let scroll_extents = scroll_container_extents(&self.boxes, &self.fragments, root);
         let fragment_count = self.fragments.len();
+        let content_size = Size::new(max_x.max(0.0), max_y.max(0.0));
+        let has_page_scroll =
+            content_size.width > viewport.width || content_size.height > viewport.height;
+        let has_frame_boxes = self.boxes.iter().any(|b| {
+            b.laid_out
+                && b.kind == BoxKind::Element
+                && b.tag.as_deref().is_some_and(crate::util::is_frame_tag)
+        });
+        let has_scroll_snapshot = !scroll_extents.is_empty() || has_page_scroll || has_frame_boxes;
         let mut tree = LayoutTree {
             boxes: self.boxes,
             fragments: self.fragments,
@@ -900,10 +909,13 @@ impl<'a> LayoutState<'a> {
             viewport,
             logical_viewport: logical,
             zoom,
-            content_size: Size::new(max_x.max(0.0), max_y.max(0.0)),
+            content_size,
             capped: self.capped,
             has_overlay,
             has_transforms,
+            has_scroll_snapshot,
+            layout_epoch: NEXT_LAYOUT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            scroll_revision: 0,
             scroll_offsets: FxHashMap::default(),
             scroll_extents,
             box_scroll_shifts: vec![Point::ZERO; box_count],
@@ -911,11 +923,15 @@ impl<'a> LayoutState<'a> {
             node_to_primary_box,
             node_extra_boxes,
             selection_model: std::sync::OnceLock::new(),
+            text_hit_index: std::cell::RefCell::new(None),
         };
         tree.recompute_scroll_shifts();
         tree
     }
 }
+
+/// Monotonic identity allocator for layout passes (cache invalidation key).
+static NEXT_LAYOUT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Compute the root scrollable overflow bounds while respecting overflow
 /// clips. Descendants of an overflow hidden/clip/auto/scroll box are clipped

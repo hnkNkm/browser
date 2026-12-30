@@ -138,6 +138,7 @@ impl PageEngine {
         self.selection = None;
         self.selection_drag = false;
         self.scrollbar_drag = None;
+        self.scrollbar_hits_cache = None;
         self.loading_history_state = None;
         self.loading = false;
         self.suspended = true;

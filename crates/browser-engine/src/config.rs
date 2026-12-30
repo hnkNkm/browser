@@ -96,6 +96,10 @@ pub struct EngineConfig {
     pub frame_js_pool_bytes: usize,
     /// Maximum number of child frames with an active JavaScript realm.
     pub max_frame_js_frames: usize,
+    /// Whether navigation/state changes rasterize a frame and emit
+    /// `FrameReady`. Disabled for headless dumps/render so the caller can
+    /// rasterize at most once on demand.
+    pub paint_on_load: bool,
 }
 
 impl Default for EngineConfig {
@@ -127,6 +131,7 @@ impl Default for EngineConfig {
             frame_js_max_heap_bytes: DEFAULT_FRAME_JS_MAX_HEAP_BYTES,
             frame_js_pool_bytes: DEFAULT_FRAME_JS_POOL_BYTES,
             max_frame_js_frames: DEFAULT_MAX_FRAME_JS_FRAMES,
+            paint_on_load: true,
         }
     }
 }
@@ -159,6 +164,12 @@ impl EngineConfig {
     /// Builder-style override of the page zoom factor.
     pub fn with_zoom(mut self, zoom: f32) -> Self {
         self.zoom = zoom;
+        self
+    }
+
+    /// Builder-style override of load-time rasterization.
+    pub fn with_paint_on_load(mut self, paint_on_load: bool) -> Self {
+        self.paint_on_load = paint_on_load;
         self
     }
 

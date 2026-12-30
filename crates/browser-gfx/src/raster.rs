@@ -941,7 +941,7 @@ impl Rasterizer {
         scroll: Point,
         scale_factor: f32,
     ) -> bool {
-        if !has_scrollbar_items(list) {
+        if !list.has_scrollbar_items() {
             return true;
         }
         let scale = sanitize_scale(scale_factor);
@@ -1007,7 +1007,7 @@ impl Rasterizer {
         scroll: Point,
         scale_factor: f32,
     ) -> Option<Vec<(u32, u32, u32, u32)>> {
-        if !has_scrollbar_items(list) {
+        if !list.has_scrollbar_items() {
             return Some(Vec::new());
         }
         let scale = sanitize_scale(scale_factor);
@@ -1618,7 +1618,7 @@ impl Rasterizer {
             scale,
             pass,
         );
-        if pass == RenderPass::All && has_scrollbar_items(list) {
+        if pass == RenderPass::All && list.has_scrollbar_items() {
             self.draw_region_items(
                 list,
                 &mut pixmap,
@@ -3890,14 +3890,6 @@ fn draw_scrollbar_rects(
         opacity,
         clip,
     );
-}
-
-fn has_scrollbar_items(list: &DisplayList) -> bool {
-    list.items().iter().any(|item| match item {
-        DisplayItem::Scrollbar { .. } | DisplayItem::ViewportScrollbar { .. } => true,
-        DisplayItem::SubList(sub) => has_scrollbar_items(sub),
-        _ => false,
-    })
 }
 
 fn add_scrollbar_bounds(

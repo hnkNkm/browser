@@ -88,8 +88,11 @@ pub fn resolve_input(input: &str) -> Result<Url, String> {
     ))
 }
 
-/// Build a headless engine and synchronously load `input`.
-pub fn load_page(input: &str, opts: &HeadlessOptions) -> Result<PageEngine, String> {
+fn load_page_with_paint(
+    input: &str,
+    opts: &HeadlessOptions,
+    paint_on_load: bool,
+) -> Result<PageEngine, String> {
     let url = resolve_input(input)?;
     let mut net_cfg = NetConfig::from_config(&opts.config);
     if !opts.use_disk_cache {
@@ -99,27 +102,99 @@ pub fn load_page(input: &str, opts: &HeadlessOptions) -> Result<PageEngine, Stri
     let engine_cfg = EngineConfig::from_config(opts.config.clone())
         .with_viewport(opts.viewport)
         .with_scale_factor(opts.scale_factor)
-        .with_zoom(opts.zoom);
+        .with_zoom(opts.zoom)
+        .with_paint_on_load(paint_on_load);
     let mut engine = PageEngine::new(TabId(1), engine_cfg, net, None);
     let _events = engine.navigate(url, None);
     engine.settle_js(HEADLESS_SETTLE_MS);
     Ok(engine)
 }
 
+/// Build a headless engine and synchronously load `input` (paints the first
+/// frame like a normal tab).
+pub fn load_page(input: &str, opts: &HeadlessOptions) -> Result<PageEngine, String> {
+    load_page_with_paint(input, opts, true)
+}
+
 /// Load `input` and return serialized HTML (`--dump-dom`).
 pub fn dump_dom(input: &str, opts: &HeadlessOptions) -> Result<String, String> {
-    let engine = load_page(input, opts)?;
+    let engine = load_page_with_paint(input, opts, false)?;
     Ok(engine.dump_dom())
 }
 
 /// Load `input` and return the layout JSON dump (`--dump-layout`).
 pub fn dump_layout(input: &str, opts: &HeadlessOptions) -> Result<String, String> {
-    let engine = load_page(input, opts)?;
+    let engine = load_page_with_paint(input, opts, false)?;
     Ok(engine.dump_layout())
 }
 
 /// Load `input` and render it to PNG bytes (`--headless-render`).
 pub fn render_png(input: &str, opts: &HeadlessOptions) -> Result<Vec<u8>, String> {
-    let mut engine = load_page(input, opts)?;
+    let mut engine = load_page_with_paint(input, opts, false)?;
     engine.render_png()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_html(label: &str, html: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "browser-headless-{label}-{}-{nanos}.html",
+            std::process::id()
+        ));
+        std::fs::write(&path, html).unwrap();
+        path
+    }
+
+    #[test]
+    fn headless_dumps_do_not_paint_and_render_paints_once() {
+        let path = temp_html(
+            "paint",
+            "<!doctype html><title>Paint</title><body style=\"margin:0\">\
+             <div style=\"height:4000px;background:#336699\">content</div></body>",
+        );
+        let input = path.to_string_lossy().into_owned();
+        let opts = HeadlessOptions {
+            viewport: Size::new(320.0, 240.0),
+            ..HeadlessOptions::default()
+        };
+
+        let dump_engine = load_page_with_paint(&input, &opts, false).unwrap();
+        assert_eq!(
+            dump_engine.rasterizer.stats().frames_rendered,
+            0,
+            "headless dump load must not rasterize"
+        );
+        assert_eq!(dump_engine.scroll_tile_stats().tiles_seeded, 0);
+
+        let painted = load_page_with_paint(&input, &opts, true).unwrap();
+        assert!(
+            painted.rasterizer.stats().frames_rendered >= 1,
+            "default load still paints"
+        );
+        assert_eq!(painted.dump_dom(), dump_engine.dump_dom());
+        assert_eq!(painted.dump_layout(), dump_engine.dump_layout());
+
+        let mut render_engine = load_page_with_paint(&input, &opts, false).unwrap();
+        let png = render_engine.render_png().unwrap();
+        assert_eq!(
+            render_engine.rasterizer.stats().frames_rendered,
+            1,
+            "headless render must rasterize exactly once"
+        );
+        assert_eq!(png, render_png(&input, &opts).unwrap());
+        assert_eq!(dump_dom(&input, &opts).unwrap(), dump_engine.dump_dom());
+        assert_eq!(
+            dump_layout(&input, &opts).unwrap(),
+            dump_engine.dump_layout()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 }

@@ -116,6 +116,7 @@ impl PageEngine {
                 self.scrollbar_drag = None;
                 self.find_match_frames.clear();
                 self.scroll_tiles.reset();
+                self.scrollbar_hits_cache = None;
                 Vec::new()
             }
             UiToEngine::CaptureSnapshot { .. } => Vec::new(),
@@ -193,7 +194,7 @@ impl PageEngine {
                 self.pending_hover_generation = None;
                 if child_hover_changed || lazy_changed {
                     self.rebuild_display_list();
-                    let frame = self.paint_frame_with_seed(true);
+                    let frame = self.paint_frame_with_seed(false);
                     events.push(EngineToUi::FrameReady {
                         tab_id: self.tab_id,
                         frame,
@@ -209,10 +210,10 @@ impl PageEngine {
             self.rebuild_layout();
             self.rebuild_display_list();
             self.settle_js_observers(2);
-            // Seed scroll tiles after hover repaints too: rebuild_layout resets
-            // the tile cache, and skipping seeding made the first scroll after
-            // a hover pay a full viewport rasterization.
-            let frame = self.paint_frame_with_seed(true);
+            // Hover/child-hover/lazy repaints skip scroll-tile seeding: copying
+            // a 4K frame into tiles allocates/copies ~16 MB per hover change.
+            // The next scroll populates tiles on demand via the strip path.
+            let frame = self.paint_frame_with_seed(false);
             events.push(EngineToUi::FrameReady {
                 tab_id: self.tab_id,
                 frame,
@@ -226,7 +227,7 @@ impl PageEngine {
                 self.invalidate_child_display_lists();
             }
             self.rebuild_display_list();
-            let frame = self.paint_frame_with_seed(true);
+            let frame = self.paint_frame_with_seed(false);
             events.push(EngineToUi::FrameReady {
                 tab_id: self.tab_id,
                 frame,
@@ -341,7 +342,6 @@ impl PageEngine {
                             let next = Point::new(nx, ny);
                             doc.inner_scroll.insert(node, next);
                             doc.layout.set_inner_scroll_offset(node, next);
-                            doc.display_list_valid = false;
                             changed_inner.push((frame, node));
                             child_inner_changed = true;
                         }
@@ -391,16 +391,44 @@ impl PageEngine {
             return Vec::new();
         }
         if child_changed {
-            self.invalidate_frame_composition();
             self.sync_current_history_frames();
         }
         self.notify_js_observers();
         let lazy_changed = self.check_lazy_frames_and_trim();
+        if child_inner_changed {
+            let mut tree = std::mem::take(&mut self.frames);
+            for &(frame, _) in &changed_inner {
+                if frame != FrameId::ROOT
+                    && let Some(doc) = tree.get_mut(frame)
+                {
+                    doc.display_list_valid = false;
+                }
+            }
+            self.frames = tree;
+        }
         let rebuild = root_inner_changed || child_changed || lazy_changed;
         let frame = if self.dom.generation() != self.last_built_generation {
             self.relayout_and_paint()
         } else if rebuild {
-            self.rebuild_display_list();
+            if lazy_changed {
+                self.rebuild_display_list();
+            } else {
+                let root_nodes: Vec<NodeId> = changed_inner
+                    .iter()
+                    .filter_map(|&(frame, node)| (frame == FrameId::ROOT).then_some(node))
+                    .collect();
+                let mut child_frames: Vec<FrameId> = changed_pages
+                    .iter()
+                    .copied()
+                    .filter(|frame| *frame != FrameId::ROOT)
+                    .collect();
+                for &(frame, _) in &changed_inner {
+                    if frame != FrameId::ROOT && !child_frames.contains(&frame) {
+                        child_frames.push(frame);
+                    }
+                }
+                self.rebuild_display_list_for_scroll_changes(&root_nodes, &child_frames, false);
+            }
             self.paint_scroll_frame()
         } else {
             self.paint_scroll_frame()
@@ -756,7 +784,7 @@ impl PageEngine {
                     if let Some(js) = doc.js.as_mut() {
                         js.trigger_gc();
                     }
-                    doc.display_list = browser_gfx::DisplayList::new();
+                    doc.display_list = std::sync::Arc::new(browser_gfx::DisplayList::new());
                     doc.display_list_valid = false;
                     doc.sheets = None;
                     doc.style_index = None;
@@ -772,7 +800,7 @@ impl PageEngine {
     fn drop_child_display_lists(&mut self) {
         let mut tree = std::mem::take(&mut self.frames);
         for doc in tree.iter_mut() {
-            doc.display_list = browser_gfx::DisplayList::new();
+            doc.display_list = std::sync::Arc::new(browser_gfx::DisplayList::new());
             doc.display_list_valid = false;
             doc.pending_hover_generation = None;
         }
@@ -977,7 +1005,7 @@ impl PageEngine {
                 self.append_select_overlay(&mut list);
                 let budget =
                     crate::frames::FrameLimits::from_config(&self.cfg).max_total_display_items;
-                let expanded = crate::frames::expand_root_frames(&self.frames, &list, budget);
+                let expanded = crate::frames::expand_root_frames(&self.frames, list, budget);
                 self.overlay_display_list = crate::page::build_overlay_display_list(&expanded);
                 self.display_list = expanded;
                 self.display_list_valid = true;
@@ -3183,10 +3211,12 @@ impl PageEngine {
         if !changed {
             return Vec::new();
         }
-        self.invalidate_frame_composition();
         self.sync_current_history_frames();
-        if self.check_lazy_frames_and_trim() {
+        let lazy_changed = self.check_lazy_frames_and_trim();
+        if lazy_changed {
             self.rebuild_display_list();
+        } else {
+            self.rebuild_display_list_for_scroll_changes(&[], &[frame_id], false);
         }
         let frame = self.paint_scroll_frame();
         vec![EngineToUi::FrameReady {

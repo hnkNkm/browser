@@ -39,6 +39,26 @@ pub(crate) struct ScrollbarHit {
     pub scroll: f32,
 }
 
+/// One frame's inputs that determine its resolved scrollbar geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameScrollKey {
+    frame: FrameId,
+    layout_epoch: u64,
+    scroll_x_bits: u32,
+    scroll_y_bits: u32,
+    scroll_revision: u64,
+    loaded: bool,
+    owner: Option<NodeId>,
+}
+
+/// Cached root-viewport scrollbar hits plus the inputs that produced them.
+#[derive(Clone, Debug)]
+pub(crate) struct ScrollbarHitsCache {
+    root: FrameScrollKey,
+    children: Vec<FrameScrollKey>,
+    hits: Vec<ScrollbarHit>,
+}
+
 /// Active scrollbar pointer interaction.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ScrollbarDrag {
@@ -211,16 +231,128 @@ impl PageEngine {
         }
     }
 
+    fn scrollbar_root_key(&self) -> FrameScrollKey {
+        FrameScrollKey {
+            frame: FrameId::ROOT,
+            layout_epoch: self.layout.layout_epoch(),
+            scroll_x_bits: self.scroll.x.to_bits(),
+            scroll_y_bits: self.scroll.y.to_bits(),
+            scroll_revision: self.layout.scroll_state_revision(),
+            loaded: true,
+            owner: None,
+        }
+    }
+
+    fn scrollbar_child_key(
+        &self,
+        frame: FrameId,
+        doc: &crate::frames::FrameDocument,
+    ) -> FrameScrollKey {
+        FrameScrollKey {
+            frame,
+            layout_epoch: doc.layout.layout_epoch(),
+            scroll_x_bits: doc.scroll.x.to_bits(),
+            scroll_y_bits: doc.scroll.y.to_bits(),
+            scroll_revision: doc.layout.scroll_state_revision(),
+            loaded: doc.load == FrameLoadState::Loaded,
+            owner: doc.owner_node,
+        }
+    }
+
+    fn push_scrollbar_frame_keys(&self, frame: FrameId, out: &mut Vec<FrameScrollKey>) {
+        let children: &[FrameId] = if frame == FrameId::ROOT {
+            self.frames.root_children()
+        } else {
+            self.frames
+                .get(frame)
+                .map(|doc| doc.child_order.as_slice())
+                .unwrap_or(&[])
+        };
+        for &child_id in children {
+            let Some(doc) = self.frames.get(child_id) else {
+                continue;
+            };
+            out.push(self.scrollbar_child_key(child_id, doc));
+            self.push_scrollbar_frame_keys(child_id, out);
+        }
+    }
+
+    /// Compare the cached per-frame keys with the current frame tree without
+    /// allocating; returns false as soon as any layout/scroll/load input
+    /// differs or the tree shape changed.
+    fn scrollbar_children_match(
+        &self,
+        frame: FrameId,
+        cache: &ScrollbarHitsCache,
+        index: &mut usize,
+    ) -> bool {
+        let children: &[FrameId] = if frame == FrameId::ROOT {
+            self.frames.root_children()
+        } else {
+            match self.frames.get(frame) {
+                Some(doc) => doc.child_order.as_slice(),
+                None => return false,
+            }
+        };
+        for &child_id in children {
+            let Some(doc) = self.frames.get(child_id) else {
+                continue;
+            };
+            let Some(cached) = cache.children.get(*index) else {
+                return false;
+            };
+            if *cached != self.scrollbar_child_key(child_id, doc) {
+                return false;
+            }
+            *index += 1;
+            if !self.scrollbar_children_match(child_id, cache, index) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn scrollbar_cache_matches(&self, cache: &ScrollbarHitsCache) -> bool {
+        if cache.root != self.scrollbar_root_key() {
+            return false;
+        }
+        let mut index = 0usize;
+        self.scrollbar_children_match(FrameId::ROOT, cache, &mut index)
+            && index == cache.children.len()
+    }
+
+    fn ensure_scrollbar_hits_cache(&mut self) {
+        if let Some(cache) = self.scrollbar_hits_cache.as_ref()
+            && self.scrollbar_cache_matches(cache)
+        {
+            return;
+        }
+        let root = self.scrollbar_root_key();
+        let mut children = Vec::new();
+        self.push_scrollbar_frame_keys(FrameId::ROOT, &mut children);
+        let hits = self.scrollbar_hits();
+        self.scrollbar_hits_cache = Some(ScrollbarHitsCache {
+            root,
+            children,
+            hits,
+        });
+    }
+
     /// Topmost scrollbar under root viewport logical point `(x, y)`.
-    pub(crate) fn scrollbar_hit_at(&self, x: f32, y: f32) -> Option<ScrollbarHit> {
+    pub(crate) fn scrollbar_hit_at(&mut self, x: f32, y: f32) -> Option<ScrollbarHit> {
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
+        self.ensure_scrollbar_hits_cache();
         let point = Point::new(x, y);
-        self.scrollbar_hits()
-            .into_iter()
-            .rev()
-            .find(|hit| hit.clip.contains(point) && hit.track.contains(point))
+        self.scrollbar_hits_cache.as_ref().and_then(|cache| {
+            cache
+                .hits
+                .iter()
+                .rev()
+                .find(|hit| hit.clip.contains(point) && hit.track.contains(point))
+                .copied()
+        })
     }
 
     /// Directly set one scrollbar-controlled offset and repaint.
@@ -292,7 +424,6 @@ impl PageEngine {
                     if next != old {
                         doc.inner_scroll.insert(node, next);
                         doc.layout.set_inner_scroll_offset(node, next);
-                        doc.display_list_valid = false;
                         child_changed = true;
                         changed_inner = Some((frame, node));
                     }
@@ -303,16 +434,39 @@ impl PageEngine {
             return Vec::new();
         }
         if child_changed {
-            self.invalidate_frame_composition();
             self.sync_current_history_frames();
         }
         self.notify_js_observers();
         let lazy_changed = self.check_lazy_frames_and_trim();
+        if let Some((frame, _)) = changed_inner
+            && frame != FrameId::ROOT
+            && let Some(doc) = self.frames.get_mut(frame)
+        {
+            doc.display_list_valid = false;
+        }
         let rebuild = root_inner_changed || child_changed || lazy_changed;
         let frame = if self.dom.generation() != self.last_built_generation {
             self.relayout_and_paint()
         } else if rebuild {
-            self.rebuild_display_list();
+            if lazy_changed {
+                self.rebuild_display_list();
+            } else {
+                let mut root_nodes: Vec<NodeId> = Vec::new();
+                let mut child_frames: Vec<FrameId> = Vec::new();
+                if let Some((frame, node)) = changed_inner {
+                    if frame == FrameId::ROOT {
+                        root_nodes.push(node);
+                    } else {
+                        child_frames.push(frame);
+                    }
+                }
+                if let Some(frame) = changed_page
+                    && frame != FrameId::ROOT
+                {
+                    child_frames.push(frame);
+                }
+                self.rebuild_display_list_for_scroll_changes(&root_nodes, &child_frames, false);
+            }
             self.paint_scroll_frame()
         } else {
             self.paint_scroll_frame()
