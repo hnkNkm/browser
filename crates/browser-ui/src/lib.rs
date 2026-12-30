@@ -13,6 +13,7 @@
 //! - [`ui`]: stateful [`BrowserUi`] input handling.
 //! - [`render`]: display-list generation.
 
+mod cache;
 mod layout;
 mod render;
 mod state;
@@ -20,6 +21,7 @@ mod text_util;
 mod theme;
 mod ui;
 
+pub use cache::ChromeBuildStats;
 pub use layout::{
     ChromeLayout, FindLayout, PanelLayout, PanelRowLayout, SuggestionRowLayout, SuggestionsLayout,
     TabLayout,

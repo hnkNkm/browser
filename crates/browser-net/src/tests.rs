@@ -907,6 +907,59 @@ fn concurrent_async_fetches_hydrate_and_persist_cookies() {
 }
 
 #[test]
+fn background_cookie_persistence_preserves_fifo_order_and_flushes_on_drop() {
+    let server = TestServer::start(handler_sync(|req| {
+        let index = req.target.trim_start_matches("/set/").to_string();
+        let headers = [
+            (
+                "Set-Cookie",
+                format!("c{index}=v{index}; Path=/; Max-Age=3600"),
+            ),
+            ("Set-Cookie", format!("last={index}; Path=/; Max-Age=3600")),
+        ];
+        let header_refs: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        reply(200, &header_refs, "ok")
+    }));
+    let temp = TempDir::new("cookie-order");
+    let db_path = temp.path().join("browser.sqlite3");
+    {
+        let storage = Storage::open(&db_path).unwrap();
+        let client = NetClient::with_storage(client_config(None), storage).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for index in 1..=8 {
+                let response = client
+                    .fetch(FetchRequest::get(server.url(&format!("/set/{index}"))))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status, 200);
+            }
+        });
+        // Dropping the client joins the background writer before returning.
+    }
+    let storage = Storage::open(&db_path).unwrap();
+    let stored = storage.cookies_for_host("127.0.0.1").unwrap();
+    for index in 1..=8 {
+        let name = format!("c{index}");
+        assert!(
+            stored.iter().any(|cookie| cookie.name == name),
+            "missing persisted cookie {name}"
+        );
+    }
+    let last = stored
+        .iter()
+        .find(|cookie| cookie.name == "last")
+        .expect("last cookie");
+    assert_eq!(last.value, "8", "FIFO ordering must preserve last write");
+}
+
+#[test]
 fn document_cookie_api_shares_jar_with_network_and_storage() {
     let server = TestServer::start(handler_sync(|req| match req.target.as_str() {
         "/set" => reply(

@@ -14,12 +14,41 @@ use rustc_hash::FxHashMap;
 use crate::forms;
 use crate::frames::{FrameLoadState, HitTarget, MAX_FRAME_DEPTH};
 use crate::load::web_to_local_blocked;
-use crate::page::{PageEngine, PostRequest};
+use crate::page::{HoverStyleChange, PageEngine, PostRequest};
 use crate::scrollbar::{ScrollbarDrag, ScrollbarTarget, track_click_scroll};
 
 enum ScrollTarget {
     Container { frame: FrameId, node: NodeId },
     Page(FrameId),
+}
+
+#[derive(Default)]
+struct FindScrollChanges {
+    root_inner_nodes: Vec<NodeId>,
+    child_frames: Vec<FrameId>,
+}
+
+impl FindScrollChanges {
+    fn add_root_inner(&mut self, node: NodeId) {
+        if !self.root_inner_nodes.contains(&node) {
+            self.root_inner_nodes.push(node);
+        }
+    }
+
+    fn add_child_frame(&mut self, frame: FrameId) {
+        if frame != FrameId::ROOT && !self.child_frames.contains(&frame) {
+            self.child_frames.push(frame);
+        }
+    }
+
+    fn merge_reveal(&mut self, reveal: crate::frames::FrameRevealChanges) {
+        for node in reveal.root_inner_nodes {
+            self.add_root_inner(node);
+        }
+        for frame in reveal.child_frames {
+            self.add_child_frame(frame);
+        }
+    }
 }
 
 fn has_navigation(events: &[EngineToUi]) -> bool {
@@ -175,12 +204,17 @@ impl PageEngine {
         let mut message_events = self.deliver_pending_frame_messages();
         events.append(&mut message_events);
         self.process_pending_frame_focus();
-        let child_hover_changed = if self.visible {
+        // Check lazy-frame loading/trimming before child hover marks a child
+        // display list invalid for partial recomposition; otherwise the
+        // visible-invalid-child scan would mistake that expected invalidation
+        // for a stale frame and reset the whole composition.
+        let lazy_changed = self.check_lazy_frames_and_trim();
+        let child_hover = if self.visible {
             self.process_child_pending_hover()
         } else {
-            false
+            crate::frames::ChildHoverChanges::default()
         };
-        let lazy_changed = self.check_lazy_frames_and_trim();
+        let child_hover_changed = child_hover.changed();
         if self.dom.generation() != self.last_built_generation {
             // Hidden tabs keep JS/DOM state current but defer layout and
             // rasterization until they become visible again.
@@ -188,19 +222,82 @@ impl PageEngine {
                 return events;
             }
             let pending_hover = self.pending_hover_generation == Some(self.dom.generation());
-            if pending_hover && !self.recompute_hover_styles() {
-                // Hover flags changed without affecting any computed style.
-                self.last_built_generation = self.dom.generation();
-                self.pending_hover_generation = None;
-                if child_hover_changed || lazy_changed {
-                    self.rebuild_display_list();
-                    let frame = self.paint_frame_with_seed(false);
+            let hover_change = if pending_hover {
+                Some(self.recompute_hover_styles())
+            } else {
+                None
+            };
+            match hover_change {
+                Some(HoverStyleChange::Unchanged) => {
+                    // Hover flags changed without affecting any computed style.
+                    self.last_built_generation = self.dom.generation();
+                    self.pending_hover_generation = None;
+                    if child_hover_changed || lazy_changed {
+                        if !lazy_changed
+                            && !child_hover.layout_changed
+                            && !child_hover.paint_only_frames.is_empty()
+                            && self.find_query.is_empty()
+                        {
+                            self.apply_child_scroll_composition(
+                                &child_hover.paint_only_frames,
+                                &mut events,
+                            );
+                        } else {
+                            self.rebuild_display_list();
+                            let frame = self.paint_frame_with_seed(false);
+                            events.push(EngineToUi::FrameReady {
+                                tab_id: self.tab_id,
+                                frame,
+                            });
+                        }
+                        if let Some(find) = self.find_results_event() {
+                            events.push(find);
+                        }
+                    }
+                    return events;
+                }
+                Some(HoverStyleChange::PaintOnly {
+                    old,
+                    new,
+                    full_reset,
+                }) => {
+                    // Paint-only hover: box styles were updated in place, so
+                    // skip layout entirely and only rebuild/paint the display
+                    // list, invalidating tiles intersecting the changed bounds.
+                    self.last_built_generation = self.dom.generation();
+                    self.pending_hover_generation = None;
+                    if !self.find_query.is_empty() {
+                        self.refresh_find_matches();
+                        self.invalidate_child_display_lists();
+                    }
+                    let mut rects = Vec::new();
+                    if let Some(rect) = old {
+                        rects.push(rect);
+                    }
+                    if let Some(rect) = new {
+                        rects.push(rect);
+                    }
+                    let partial = if full_reset {
+                        self.rebuild_display_list();
+                        false
+                    } else {
+                        self.rebuild_display_list_after_scroll(&rects, &[])
+                    };
+                    let frame = if partial {
+                        self.paint_scroll_frame()
+                    } else {
+                        self.paint_frame_with_seed(false)
+                    };
                     events.push(EngineToUi::FrameReady {
                         tab_id: self.tab_id,
                         frame,
                     });
+                    if let Some(find) = self.find_results_event() {
+                        events.push(find);
+                    }
+                    return events;
                 }
-                return events;
+                Some(HoverStyleChange::Layout) | None => {}
             }
             self.pending_hover_generation = None;
             forms::ensure_form_states(&mut self.dom);
@@ -226,12 +323,20 @@ impl PageEngine {
                 self.refresh_find_matches();
                 self.invalidate_child_display_lists();
             }
-            self.rebuild_display_list();
-            let frame = self.paint_frame_with_seed(false);
-            events.push(EngineToUi::FrameReady {
-                tab_id: self.tab_id,
-                frame,
-            });
+            if !lazy_changed
+                && !child_hover.layout_changed
+                && !child_hover.paint_only_frames.is_empty()
+                && self.find_query.is_empty()
+            {
+                self.apply_child_scroll_composition(&child_hover.paint_only_frames, &mut events);
+            } else {
+                self.rebuild_display_list();
+                let frame = self.paint_frame_with_seed(false);
+                events.push(EngineToUi::FrameReady {
+                    tab_id: self.tab_id,
+                    frame,
+                });
+            }
             if let Some(find) = self.find_results_event() {
                 events.push(find);
             }
@@ -581,16 +686,92 @@ impl PageEngine {
         } else {
             (current + len - 1) % len
         };
+        let old_current = self.find_current;
         self.find_current = Some(next);
-        self.invalidate_child_display_lists();
-        self.scroll_current_match_into_view();
+        // Only child frames containing the old or new current match change
+        // their highlight; other child display lists stay valid so the
+        // partial invalidation path can preserve unaffected tiles.
+        let mut highlight_frames: Vec<FrameId> = Vec::new();
+        for index in [old_current, Some(next)].into_iter().flatten() {
+            if let Some(frame) = self.find_match_frames.get(index).copied()
+                && frame != FrameId::ROOT
+                && !highlight_frames.contains(&frame)
+            {
+                highlight_frames.push(frame);
+            }
+        }
+        for &frame in &highlight_frames {
+            if let Some(doc) = self.frames.get_mut(frame) {
+                doc.display_list_valid = false;
+            }
+        }
+        let changes = self.scroll_current_match_into_view();
         if self.dom.generation() != self.last_built_generation {
             self.rebuild_styles();
             self.rebuild_layout();
+            self.invalidate_child_display_lists();
+            self.rebuild_display_list();
+            let frame = self.paint_frame();
+            let (current, total) = self.find_counts();
+            return vec![
+                EngineToUi::FindResults {
+                    tab_id: self.tab_id,
+                    current,
+                    total,
+                },
+                EngineToUi::FrameReady {
+                    tab_id: self.tab_id,
+                    frame,
+                },
+            ];
         }
-        self.invalidate_child_display_lists();
-        self.rebuild_display_list();
-        let frame = self.paint_frame();
+        let mut rects: Vec<Rect> = Vec::new();
+        let mut allowed: Vec<FrameId> = Vec::new();
+        let mut full = false;
+        for &node in &changes.root_inner_nodes {
+            match self.root_inner_scroll_rect(node) {
+                Some(rect) => rects.push(rect),
+                None => full = true,
+            }
+        }
+        for &frame in highlight_frames.iter().chain(changes.child_frames.iter()) {
+            if frame != FrameId::ROOT && !allowed.contains(&frame) {
+                allowed.push(frame);
+            }
+        }
+        for &frame in &allowed {
+            match self.root_frame_viewport_rect(frame) {
+                Some(rect) => rects.push(rect),
+                None => full = true,
+            }
+        }
+        for index in [old_current, Some(next)].into_iter().flatten() {
+            let owner = self
+                .find_match_frames
+                .get(index)
+                .copied()
+                .unwrap_or(FrameId::ROOT);
+            if owner != FrameId::ROOT {
+                continue;
+            }
+            let Some(found) = self.find_matches.get(index) else {
+                continue;
+            };
+            for rect in &found.rects {
+                rects.push(self.layout.visual_rect_for_node_rect(found.node, *rect));
+            }
+        }
+        let partial = if full {
+            self.rebuild_display_list();
+            false
+        } else {
+            self.rebuild_display_list_after_scroll(&rects, &allowed)
+        };
+        let frame = if partial {
+            self.paint_scroll_frame()
+        } else {
+            self.paint_frame()
+        };
         let (current, total) = self.find_counts();
         vec![
             EngineToUi::FindResults {
@@ -627,12 +808,13 @@ impl PageEngine {
         ]
     }
 
-    fn scroll_current_match_into_view(&mut self) {
+    fn scroll_current_match_into_view(&mut self) -> FindScrollChanges {
+        let mut changes = FindScrollChanges::default();
         let Some(index) = self.find_current else {
-            return;
+            return changes;
         };
         let Some(found) = self.find_matches.get(index) else {
-            return;
+            return changes;
         };
         let mut bbox: Option<Rect> = None;
         for rect in &found.rects {
@@ -642,7 +824,7 @@ impl PageEngine {
             });
         }
         let Some(bbox) = bbox else {
-            return;
+            return changes;
         };
         let frame = self
             .find_match_frames
@@ -651,23 +833,21 @@ impl PageEngine {
             .unwrap_or(FrameId::ROOT);
         if frame == FrameId::ROOT {
             let (updates, visual) = self.layout.scroll_offsets_to_reveal(found.node, bbox);
-            if !updates.is_empty() {
-                for (node, offset) in updates {
-                    if offset.x == 0.0 && offset.y == 0.0 {
-                        self.inner_scroll.remove(&node);
-                    } else {
-                        self.inner_scroll.insert(node, offset);
-                    }
-                    self.layout.set_inner_scroll_offset(node, offset);
-                    self.queue_inner_scroll_event(FrameId::ROOT, node);
+            for (node, offset) in updates {
+                if offset.x == 0.0 && offset.y == 0.0 {
+                    self.inner_scroll.remove(&node);
+                } else {
+                    self.inner_scroll.insert(node, offset);
                 }
-                self.display_list_valid = false;
+                self.layout.set_inner_scroll_offset(node, offset);
+                self.queue_inner_scroll_event(FrameId::ROOT, node);
+                changes.add_root_inner(node);
             }
             let vp = self.layout.viewport();
             let x = visual.x + visual.width / 2.0 - vp.width / 2.0;
             let y = visual.y + visual.height / 2.0 - vp.height / 2.0;
             self.scroll_to(x, y);
-            return;
+            return changes;
         }
         let mut changed = false;
         let mut changed_inner: Vec<NodeId> = Vec::new();
@@ -705,10 +885,12 @@ impl PageEngine {
             self.queue_page_scroll_event(frame);
         }
         if changed {
-            self.invalidate_frame_composition();
+            changes.add_child_frame(frame);
         }
-        self.scroll_frame_into_view(frame);
+        let reveal = self.scroll_frame_into_view(frame);
+        changes.merge_reveal(reveal);
         self.sync_current_history_frames();
+        changes
     }
 
     pub(crate) fn set_visibility(&mut self, visible: bool) -> Vec<EngineToUi> {
@@ -850,20 +1032,25 @@ impl PageEngine {
         false
     }
 
-    fn clear_child_selections(&mut self) -> bool {
+    fn clear_child_selections(&mut self) -> Vec<FrameId> {
         let mut tree = std::mem::take(&mut self.frames);
-        let mut changed = false;
+        let mut cleared = Vec::new();
         for doc in tree.iter_mut() {
             if doc.selection.take().is_some() {
                 doc.display_list_valid = false;
-                changed = true;
+                cleared.push(doc.id);
             }
         }
         self.frames = tree;
-        if changed {
-            self.invalidate_frame_composition();
-        }
-        changed
+        cleared
+    }
+
+    fn invalid_child_frames(&self) -> Vec<FrameId> {
+        self.frames
+            .iter()
+            .filter(|doc| doc.load == FrameLoadState::Loaded && !doc.display_list_valid)
+            .map(|doc| doc.id)
+            .collect()
     }
 
     fn clear_other_frame_hover(&mut self, new_frame: FrameId) {
@@ -970,6 +1157,82 @@ impl PageEngine {
         });
     }
 
+    /// Visual invalidation rectangles for a root-document selection. `None`
+    /// means the bounds could not be resolved and callers must fall back to a
+    /// full tile reset.
+    fn root_selection_visual_rects(&self, selection: Option<TextSelection>) -> Option<Vec<Rect>> {
+        let Some(selection) = selection else {
+            return Some(Vec::new());
+        };
+        let Some(highlight) = self.layout.selection_highlight(selection) else {
+            return Some(Vec::new());
+        };
+        self.layout.selection_visual_rects(&highlight)
+    }
+
+    /// Rebuild the display list and repaint after a root selection change,
+    /// invalidating only tiles intersecting the old/new selection bounds.
+    fn repaint_selection_change(
+        &mut self,
+        old: Option<Vec<Rect>>,
+        new: Option<Vec<Rect>>,
+        events: &mut Vec<EngineToUi>,
+    ) {
+        if !self.visible || has_navigation(events) {
+            return;
+        }
+        if self.dom.generation() != self.last_built_generation {
+            let frame = self.relayout_and_paint();
+            events.push(EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            });
+            return;
+        }
+        let (Some(old), Some(new)) = (old, new) else {
+            self.rebuild_display_list();
+            let frame = self.paint_frame_with_seed(false);
+            events.push(EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            });
+            return;
+        };
+        let mut rects = old;
+        rects.extend(new);
+        if rects.is_empty() {
+            return;
+        }
+        let partial = self.rebuild_display_list_after_scroll(&rects, &[]);
+        let frame = if partial {
+            self.paint_scroll_frame()
+        } else {
+            self.paint_frame_with_seed(false)
+        };
+        events.push(EngineToUi::FrameReady {
+            tab_id: self.tab_id,
+            frame,
+        });
+    }
+
+    /// Repaint a child-frame selection change through the partial child
+    /// display-list/tile invalidation path (root tiles outside the child frame
+    /// stay cached).
+    fn repaint_child_selection_partial(&mut self, frame: FrameId, events: &mut Vec<EngineToUi>) {
+        if !self.visible || has_navigation(events) {
+            return;
+        }
+        if self.dom.generation() != self.last_built_generation {
+            let frame_img = self.relayout_and_paint();
+            events.push(EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame: frame_img,
+            });
+            return;
+        }
+        self.apply_child_scroll_composition(&[frame], events);
+    }
+
     fn set_selection(
         &mut self,
         next: Option<TextSelection>,
@@ -980,54 +1243,17 @@ impl PageEngine {
             return false;
         }
         let prev = self.selection;
+        let old_rects = if repaint && self.dom.generation() == self.last_built_generation {
+            self.root_selection_visual_rects(prev)
+        } else {
+            None
+        };
         self.selection = next;
         self.notify_selection_changed(events);
         if repaint {
             if self.dom.generation() == self.last_built_generation {
-                let mut dirty: Option<Rect> = None;
-                for sel in [prev, next].into_iter().flatten() {
-                    for r in self.layout.selection_rects(sel.anchor, sel.focus) {
-                        dirty = Some(match dirty {
-                            Some(acc) => acc.union(r),
-                            None => r,
-                        });
-                    }
-                }
-                self.ensure_child_display_lists();
-                let highlight = self.find_highlight();
-                let selection = self.selection_highlight();
-                let mut list = self.layout.build_display_list_with_selection(
-                    &self.dom,
-                    &self.styles,
-                    highlight.as_ref(),
-                    selection.as_ref(),
-                );
-                self.append_select_overlay(&mut list);
-                let budget =
-                    crate::frames::FrameLimits::from_config(&self.cfg).max_total_display_items;
-                let expanded = crate::frames::expand_root_frames(&self.frames, list, budget);
-                self.overlay_display_list = crate::page::build_overlay_display_list(&expanded);
-                self.display_list = expanded;
-                self.display_list_valid = true;
-                self.display_list_generation = self.display_list_generation.wrapping_add(1);
-                self.clear_overlay_layer();
-                if self.inner_scroll.is_empty()
-                    && !self.layout.has_overlay()
-                    && !self.layout.has_transforms()
-                    && let Some(rect) = dirty
-                {
-                    self.scroll_tiles
-                        .invalidate_content_rect(rect, self.zoom, self.scale_factor);
-                } else {
-                    self.scroll_tiles.reset();
-                }
-                if self.visible && !has_navigation(events) {
-                    let frame = self.paint_frame_with_seed(false);
-                    events.push(EngineToUi::FrameReady {
-                        tab_id: self.tab_id,
-                        frame,
-                    });
-                }
+                let new_rects = self.root_selection_visual_rects(next);
+                self.repaint_selection_change(old_rects, new_rects, events);
             } else {
                 self.repaint_selection(events);
             }
@@ -1160,6 +1386,7 @@ impl PageEngine {
                     self.selection_drag = false;
                     return events;
                 }
+                let previous = self.selection;
                 let mut changed = false;
                 if let Some(position) = self.layout.text_position_at(Point::new(x, y), self.scroll)
                     && let Some(selection) = self.selection.as_mut()
@@ -1169,8 +1396,10 @@ impl PageEngine {
                     changed = true;
                 }
                 if changed {
+                    let old_rects = self.root_selection_visual_rects(previous);
                     self.notify_selection_changed(&mut events);
-                    self.repaint_selection(&mut events);
+                    let new_rects = self.root_selection_visual_rects(self.selection);
+                    self.repaint_selection_change(old_rects, new_rects, &mut events);
                 }
                 return events;
             }
@@ -1198,7 +1427,7 @@ impl PageEngine {
                 }
             }
             if changed {
-                self.repaint_composed(&mut events);
+                self.repaint_child_selection_partial(frame, &mut events);
             }
             return events;
         }
@@ -1386,7 +1615,7 @@ impl PageEngine {
                 if self.selection.is_some() {
                     self.clear_selection_without_repaint(&mut events);
                 }
-                if self.clear_child_selections() {
+                if !self.clear_child_selections().is_empty() {
                     changed = true;
                 }
                 let focus_target = self.frames.get(frame).and_then(|doc| {
@@ -1424,7 +1653,12 @@ impl PageEngine {
                     frame: frame_img,
                 });
             } else if changed {
-                self.repaint_composed(&mut events);
+                let invalid = self.invalid_child_frames();
+                if invalid.is_empty() {
+                    self.repaint_composed(&mut events);
+                } else {
+                    self.apply_child_scroll_composition(&invalid, &mut events);
+                }
             }
             return events;
         }
@@ -1439,7 +1673,20 @@ impl PageEngine {
                     self.set_focus_in_frame(frame, None)
                 };
                 if changed {
-                    self.repaint_composed(&mut events);
+                    if self.dom.generation() != self.last_built_generation {
+                        let frame_img = self.relayout_and_paint();
+                        events.push(EngineToUi::FrameReady {
+                            tab_id: self.tab_id,
+                            frame: frame_img,
+                        });
+                    } else {
+                        let invalid = self.invalid_child_frames();
+                        if invalid.is_empty() {
+                            self.repaint_composed(&mut events);
+                        } else {
+                            self.apply_child_scroll_composition(&invalid, &mut events);
+                        }
+                    }
                 }
             }
             return events;
@@ -1468,7 +1715,7 @@ impl PageEngine {
                     self.set_focus_in_frame(FrameId::ROOT, None);
                 }
                 self.selection_frame = FrameId::ROOT;
-                if self.clear_child_selections() {
+                if !self.clear_child_selections().is_empty() {
                     cleared_child = true;
                 }
                 let focus_target = hit.and_then(|node| {
@@ -1530,12 +1777,17 @@ impl PageEngine {
                 frame,
             });
         } else if cleared_child {
-            self.rebuild_display_list();
-            let frame = self.paint_frame_with_seed(false);
-            events.push(EngineToUi::FrameReady {
-                tab_id: self.tab_id,
-                frame,
-            });
+            let invalid = self.invalid_child_frames();
+            if invalid.is_empty() {
+                self.rebuild_display_list();
+                let frame = self.paint_frame_with_seed(false);
+                events.push(EngineToUi::FrameReady {
+                    tab_id: self.tab_id,
+                    frame,
+                });
+            } else {
+                self.apply_child_scroll_composition(&invalid, &mut events);
+            }
         }
         events
     }
@@ -1562,6 +1814,7 @@ impl PageEngine {
         let pressed = self.pressed.take();
         let pressed_target = self.pressed_target.take();
         let mut selection_cleared = false;
+        let mut cleared_child_frame: Option<FrameId> = None;
         if self.selection_drag && self.selection_frame != FrameId::ROOT {
             let frame = self.selection_frame;
             self.selection_drag = false;
@@ -1574,11 +1827,10 @@ impl PageEngine {
                 selection.focus = position;
             }
             let current = self.frames.get(frame).and_then(|doc| doc.selection);
-            if current != previous {
-                if let Some(doc) = self.frames.get_mut(frame) {
-                    doc.display_list_valid = false;
-                }
-                self.invalidate_frame_composition();
+            if current != previous
+                && let Some(doc) = self.frames.get_mut(frame)
+            {
+                doc.display_list_valid = false;
             }
             let collapsed = match current {
                 None => true,
@@ -1592,7 +1844,7 @@ impl PageEngine {
                 }
             };
             if !collapsed {
-                self.repaint_composed(&mut events);
+                self.repaint_child_selection_partial(frame, &mut events);
                 return events;
             }
             if current.is_some() {
@@ -1600,13 +1852,14 @@ impl PageEngine {
                     doc.selection = None;
                     doc.display_list_valid = false;
                 }
-                self.invalidate_frame_composition();
                 selection_cleared = true;
+                cleared_child_frame = Some(frame);
             }
         }
         if self.selection_drag {
             self.selection_drag = false;
             let previous = self.selection;
+            let old_rects = self.root_selection_visual_rects(previous);
             if let Some(position) = self.layout.text_position_at(Point::new(x, y), self.scroll)
                 && let Some(selection) = self.selection.as_mut()
             {
@@ -1626,7 +1879,8 @@ impl PageEngine {
                 }
             };
             if !collapsed {
-                self.repaint_selection(&mut events);
+                let new_rects = self.root_selection_visual_rects(self.selection);
+                self.repaint_selection_change(old_rects, new_rects, &mut events);
                 return events;
             }
             if self.selection.is_some() {
@@ -1640,7 +1894,9 @@ impl PageEngine {
         {
             Some(target) => target,
             None => {
-                if selection_cleared {
+                if let Some(frame) = cleared_child_frame {
+                    self.repaint_child_selection_partial(frame, &mut events);
+                } else if selection_cleared {
                     self.repaint_composed(&mut events);
                 }
                 return events;
@@ -1683,6 +1939,8 @@ impl PageEngine {
                         tab_id: self.tab_id,
                         frame: frame_img,
                     });
+                } else if let Some(cleared) = cleared_child_frame {
+                    self.repaint_child_selection_partial(cleared, &mut events);
                 } else {
                     self.repaint_composed(&mut events);
                 }
@@ -1692,7 +1950,9 @@ impl PageEngine {
         if let HitTarget::Frame(frame, _) = target
             && frame != FrameId::ROOT
         {
-            if selection_cleared {
+            if let Some(cleared) = cleared_child_frame {
+                self.repaint_child_selection_partial(cleared, &mut events);
+            } else if selection_cleared {
                 self.repaint_composed(&mut events);
             }
             return events;
@@ -1719,7 +1979,11 @@ impl PageEngine {
                 frame,
             });
         } else if !has_navigation(&events) && selection_cleared {
-            self.repaint_composed(&mut events);
+            if let Some(cleared) = cleared_child_frame {
+                self.repaint_child_selection_partial(cleared, &mut events);
+            } else {
+                self.repaint_composed(&mut events);
+            }
         }
         events
     }

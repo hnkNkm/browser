@@ -2,11 +2,14 @@
 
 mod support;
 
+use std::sync::Arc;
+
 use browser_common::{
     EngineToUi, FrameId, KeyEvent, MemoryTrimLevel, MemoryUsage, Modifiers, MouseButton, NodeId,
     Size, TabId, UiToEngine,
 };
 use browser_engine::{EngineConfig, PageEngine};
+use browser_gfx::{DisplayItem, DisplayList};
 use browser_net::NetClient;
 use browser_storage::Config;
 use support::{TestResponse, TestServer, has_event, last_frame, make_engine, pixel};
@@ -2806,6 +2809,157 @@ fn child_input_dispatches_input_events() {
         doc.dom
             .text_content(doc.dom.get_element_by_id("out").unwrap()),
         "abc"
+    );
+}
+
+fn display_list_contains_arc(list: &DisplayList, target: &Arc<DisplayList>) -> bool {
+    list.items().iter().any(|item| match item {
+        DisplayItem::SubList(sub) => {
+            Arc::ptr_eq(sub, target) || display_list_contains_arc(sub, target)
+        }
+        _ => false,
+    })
+}
+
+fn display_list_has_sticky(list: &DisplayList) -> bool {
+    list.items().iter().any(|item| match item {
+        DisplayItem::PushSticky { .. } => true,
+        DisplayItem::SubList(sub) => display_list_has_sticky(sub),
+        _ => false,
+    })
+}
+
+#[test]
+fn nested_frames_compress_display_lists_render_hit_and_compose_sticky_overlay() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             iframe{display:block;width:300px;height:220px;border:0}</style>\
+             <iframe name=\"mid\" src=\"/mid\"></iframe>",
+        ),
+        "/mid" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#eeeeee}\
+             iframe{display:block;margin-left:40px;margin-top:30px;width:200px;height:120px;border:0}\
+             #midsticky{position:sticky;top:0;height:20px;background:#cc00cc}\
+             #midtall{height:500px}</style>\
+             <div id=\"midsticky\"></div>\
+             <iframe name=\"leaf\" src=\"/leaf\"></iframe><div id=\"midtall\"></div>",
+        ),
+        "/leaf" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#ffffff}\
+             #header{position:sticky;top:0;height:24px;background:#cc0000}\
+             #link{display:block;height:60px;background:#00ff00;color:#ffffff}\
+             #tall{height:400px;background:#00ff00}</style>\
+             <div id=\"header\"></div><a id=\"link\" href=\"/next\">leaf link</a>\
+             <div id=\"tall\"></div>",
+        ),
+        "/next" => TestResponse::html("<!doctype html><p id=\"next\">next</p>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let load = engine.navigate(server.url("/page"), None);
+    let initial = last_frame(&load).expect("load frame");
+    let mid_id = frame_id_by_name(&engine, "mid");
+    let leaf_id = frame_id_by_name(&engine, "leaf");
+    assert_eq!(engine.frames().parent_of(leaf_id), Some(mid_id));
+
+    // Non-leaf frame own items are compressed into SubList segments and the
+    // composed root list embeds those segments via Arc without item cloning.
+    let mid_doc = engine.frame_document(mid_id).unwrap();
+    let mid_segments: Vec<Arc<DisplayList>> = mid_doc
+        .display_list
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::SubList(sub) => Some(sub.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        mid_doc
+            .display_list
+            .items()
+            .iter()
+            .any(|item| matches!(item, DisplayItem::DrawFrame { .. })),
+        "mid frame owns a nested DrawFrame"
+    );
+    assert!(
+        !mid_segments.is_empty(),
+        "non-leaf frame own items must be compressed into SubList segments"
+    );
+    assert!(
+        mid_segments
+            .iter()
+            .any(|segment| display_list_contains_arc(engine.display_list(), segment)),
+        "root composition must reuse non-leaf frame segments via Arc"
+    );
+    assert!(
+        display_list_has_sticky(engine.display_list()),
+        "nested sticky overlay must remain reachable through compressed SubLists"
+    );
+
+    // Nested rendering: mid sticky header purple, leaf sticky header red, leaf
+    // link green.
+    assert_eq!(pixel(&initial, 10, 10), [0xcc, 0, 0xcc, 255]);
+    assert_eq!(pixel(&initial, 50, 60), [0xcc, 0, 0, 255]);
+    assert_eq!(pixel(&initial, 50, 100), [0, 255, 0, 255]);
+
+    // Nested hit testing maps root coordinates into the leaf frame.
+    let moved = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 90.0,
+        y: 80.0,
+    });
+    let hover_url = has_event(&moved, |event| match event {
+        EngineToUi::HoverUrlChanged { url, .. } => Some(url.clone()),
+        _ => None,
+    });
+    assert_eq!(hover_url, Some(Some(server.url("/next"))));
+
+    // Wheel over the leaf scrolls the leaf; its sticky header stays pinned
+    // through the nested overlay composition.
+    let scrolled = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 60.0,
+    });
+    let frame = last_frame(&scrolled).expect("nested scroll frame");
+    let leaf_scroll = engine.frame_document(leaf_id).unwrap().scroll.y;
+    assert!(leaf_scroll > 0.0, "leaf frame should scroll: {leaf_scroll}");
+    assert_eq!(
+        pixel(&frame, 50, 60),
+        [0xcc, 0, 0, 255],
+        "nested sticky header must stay pinned after leaf scroll"
+    );
+    assert_eq!(
+        pixel(&frame, 50, 100),
+        [0, 255, 0, 255],
+        "leaf content below the sticky header stays green"
+    );
+
+    // Wheel over the non-leaf mid frame scrolls it; the mid sticky header is
+    // painted from a compressed SubList segment and must stay pinned.
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 270.0,
+        y: 100.0,
+    });
+    let _ = engine.tick(2_000);
+    let mid_scroll = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 60.0,
+    });
+    let mid_frame = last_frame(&mid_scroll).expect("mid scroll frame");
+    let mid_scrolled = engine.frame_document(mid_id).unwrap().scroll.y;
+    assert!(
+        mid_scrolled > 0.0,
+        "mid frame should scroll: {mid_scrolled}"
+    );
+    assert_eq!(
+        pixel(&mid_frame, 10, 10),
+        [0xcc, 0, 0xcc, 255],
+        "sticky header inside a compressed non-leaf frame segment must stay pinned"
     );
 }
 

@@ -1206,15 +1206,102 @@ pub enum StyleDiff {
     LayoutAffecting,
 }
 
+/// Whether two computed styles are structurally equal, using pointer identity
+/// fast paths for the shared style groups.
+pub fn computed_style_eq(a: &ComputedStyle, b: &ComputedStyle) -> bool {
+    a.pseudo == b.pseudo
+        && (Arc::ptr_eq(&a.inherited, &b.inherited) || a.inherited == b.inherited)
+        && (Arc::ptr_eq(&a.box_model, &b.box_model) || a.box_model == b.box_model)
+        && (Arc::ptr_eq(&a.flex, &b.flex) || a.flex == b.flex)
+        && (Arc::ptr_eq(&a.grid, &b.grid) || a.grid == b.grid)
+}
+
+/// Classification of differences between two whole style trees.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum StyleTreeDiff {
+    /// No layout- or paint-affecting property changed.
+    Unchanged,
+    /// Only paint-time properties changed.
+    PaintOnly,
+    /// Layout-affecting properties (or the set of styled nodes/pseudos) changed.
+    LayoutAffecting,
+}
+
+/// Classify the difference between two style trees for incremental
+/// layout/paint invalidation.
+pub fn diff_style_trees(old: &StyleTree, new: &StyleTree) -> StyleTreeDiff {
+    diff_style_trees_with_nodes(old, new).0
+}
+
+/// Like [`diff_style_trees`], also returning the DOM nodes whose computed
+/// style changed (paint-only changes only; empty for other outcomes).
+pub fn diff_style_trees_with_nodes(
+    old: &StyleTree,
+    new: &StyleTree,
+) -> (StyleTreeDiff, Vec<NodeId>) {
+    if old.len() != new.len() || old.pseudo_len() != new.pseudo_len() {
+        return (StyleTreeDiff::LayoutAffecting, Vec::new());
+    }
+    let mut result = StyleTreeDiff::Unchanged;
+    let mut changed_nodes: Vec<NodeId> = Vec::new();
+    let mut new_nodes = new.iter();
+    for (node_a, style_a) in old.iter() {
+        let Some((node_b, style_b)) = new_nodes.next() else {
+            return (StyleTreeDiff::LayoutAffecting, Vec::new());
+        };
+        if node_a != node_b || style_a.pseudo != style_b.pseudo {
+            return (StyleTreeDiff::LayoutAffecting, Vec::new());
+        }
+        match style_a.diff(style_b) {
+            StyleDiff::Unchanged => {}
+            StyleDiff::PaintOnly => {
+                result = StyleTreeDiff::PaintOnly;
+                changed_nodes.push(node_a);
+            }
+            StyleDiff::LayoutAffecting => {
+                return (StyleTreeDiff::LayoutAffecting, Vec::new());
+            }
+        }
+    }
+    if new_nodes.next().is_some() {
+        return (StyleTreeDiff::LayoutAffecting, Vec::new());
+    }
+    for ((node, pe), style_a) in old.iter_pseudo() {
+        let Some(style_b) = new.get_pseudo(node, pe) else {
+            return (StyleTreeDiff::LayoutAffecting, Vec::new());
+        };
+        if style_a.pseudo != style_b.pseudo {
+            return (StyleTreeDiff::LayoutAffecting, Vec::new());
+        }
+        match style_a.diff(style_b) {
+            StyleDiff::Unchanged => {}
+            StyleDiff::PaintOnly => {
+                result = StyleTreeDiff::PaintOnly;
+                if !changed_nodes.contains(&node) {
+                    changed_nodes.push(node);
+                }
+            }
+            StyleDiff::LayoutAffecting => {
+                return (StyleTreeDiff::LayoutAffecting, Vec::new());
+            }
+        }
+    }
+    (result, changed_nodes)
+}
+
 impl ComputedStyle {
     /// Compare two computed styles to determine whether layout must run again.
     pub fn diff(&self, other: &Self) -> StyleDiff {
-        if Arc::ptr_eq(&self.inherited, &other.inherited)
+        if self.pseudo == other.pseudo
+            && Arc::ptr_eq(&self.inherited, &other.inherited)
             && Arc::ptr_eq(&self.box_model, &other.box_model)
             && Arc::ptr_eq(&self.flex, &other.flex)
             && Arc::ptr_eq(&self.grid, &other.grid)
         {
             return StyleDiff::Unchanged;
+        }
+        if self.pseudo != other.pseudo {
+            return StyleDiff::LayoutAffecting;
         }
         let inh_a = &self.inherited;
         let inh_b = &other.inherited;
@@ -1281,6 +1368,7 @@ impl ComputedStyle {
                     || box_a.z_index != box_b.z_index
                     || box_a.opacity != box_b.opacity
                     || box_a.background_color != box_b.background_color
+                    || box_a.background_image != box_b.background_image
                     || box_a.background_layers != box_b.background_layers
                     || box_a.background_repeat != box_b.background_repeat
                     || box_a.background_size != box_b.background_size
@@ -2918,7 +3006,22 @@ pub fn compute_styles_with_index_and_container_sizes(
     index: &StyleIndex,
     container_sizes: Option<&ContainerSizeMap>,
 ) -> StyleTree {
-    compute_styles_inner(dom, sheets, media, index, container_sizes)
+    compute_styles_inner(dom, sheets, media, index, container_sizes, None)
+}
+
+/// Like [`compute_styles_with_index_and_container_sizes`], reusing equal
+/// `Arc<ComputedStyle>` allocations from `previous`. Hover-only restyles keep
+/// the vast majority of computed styles unchanged, so sharing them avoids both
+/// per-node allocations and downstream comparison work.
+pub fn compute_styles_reusing(
+    dom: &DomTree,
+    sheets: &[StyleSheet],
+    media: &MediaContext,
+    index: &StyleIndex,
+    container_sizes: Option<&ContainerSizeMap>,
+    previous: &StyleTree,
+) -> StyleTree {
+    compute_styles_inner(dom, sheets, media, index, container_sizes, Some(previous))
 }
 
 fn compute_styles_inner<'a>(
@@ -2927,6 +3030,7 @@ fn compute_styles_inner<'a>(
     media: &MediaContext,
     index: &'a StyleIndex,
     container_sizes: Option<&ContainerSizeMap>,
+    previous: Option<&StyleTree>,
 ) -> StyleTree {
     let rule_media_active: Vec<Vec<bool>> = sheets
         .iter()
@@ -2979,12 +3083,12 @@ fn compute_styles_inner<'a>(
             match_state,
             candidates_buf,
         );
-        let style = Arc::new(compute_style_from_decls(
-            &prop_map,
-            &env,
-            &registrations,
-            None,
-        ));
+        let computed = compute_style_from_decls(&prop_map, &env, &registrations, None);
+        let style = previous
+            .and_then(|prev| prev.get(node))
+            .filter(|prev| computed_style_eq(prev, &computed))
+            .cloned()
+            .unwrap_or_else(|| Arc::new(computed));
         if is_root {
             *root_font_size = style.inherited.font_size;
         }
@@ -3014,12 +3118,12 @@ fn compute_styles_inner<'a>(
             if pmap.is_empty() {
                 continue;
             }
-            let pstyle = Arc::new(compute_style_from_decls(
-                pmap,
-                &env_pseudo,
-                &registrations,
-                Some(*pe),
-            ));
+            let computed = compute_style_from_decls(pmap, &env_pseudo, &registrations, Some(*pe));
+            let pstyle = previous
+                .and_then(|prev| prev.get_pseudo(node, *pe))
+                .filter(|prev| computed_style_eq(prev, &computed))
+                .cloned()
+                .unwrap_or_else(|| Arc::new(computed));
             tree.set_pseudo(node, *pe, pstyle);
         }
         if !self_containers.is_empty() {

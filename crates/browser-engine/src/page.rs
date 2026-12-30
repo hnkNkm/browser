@@ -536,6 +536,23 @@ impl ScrollTileCache {
     }
 }
 
+/// Result of recomputing hover styles from cached stylesheets.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum HoverStyleChange {
+    /// No layout- or paint-affecting computed property changed.
+    Unchanged,
+    /// Only paint properties changed; box styles were updated in place.
+    /// `old`/`new` are visual invalidation bounds (unzoomed content CSS px);
+    /// `full_reset` requests a conservative tile cache reset.
+    PaintOnly {
+        old: Option<Rect>,
+        new: Option<Rect>,
+        full_reset: bool,
+    },
+    /// Layout-affecting properties changed; a full relayout is required.
+    Layout,
+}
+
 /// Per-tab page lifecycle orchestrator.
 pub struct PageEngine {
     pub(crate) tab_id: TabId,
@@ -1692,23 +1709,24 @@ impl PageEngine {
     }
 
     /// Recompute styles from the cached parsed stylesheets (no CSS parsing or
-    /// DOM style-element walk). Returns whether the computed style tree changed.
+    /// DOM style-element walk), reusing equal `Arc<ComputedStyle>` allocations
+    /// from the previous tree.
     ///
     /// Used for hover-only DOM flag updates, which never change stylesheet
     /// sources. Falls back to a full rebuild when no cached sheets exist.
-    pub(crate) fn recompute_hover_styles(&mut self) -> bool {
+    pub(crate) fn recompute_hover_styles(&mut self) -> HoverStyleChange {
         if self
             .cached_style_index
             .as_ref()
             .is_some_and(|index| !index.uses_hover())
         {
             self.pending_hover_generation = None;
-            return false;
+            return HoverStyleChange::Unchanged;
         }
         let media = self.media_context();
         let Some(sheets) = self.cached_sheets.take() else {
             self.rebuild_styles();
-            return true;
+            return HoverStyleChange::Layout;
         };
         let container_sizes = if self.container_sizes.is_empty() {
             None
@@ -1716,12 +1734,13 @@ impl PageEngine {
             Some(&self.container_sizes)
         };
         let styles = if let Some(index) = self.cached_style_index.as_ref() {
-            browser_css::compute_styles_with_index_and_container_sizes(
+            browser_css::compute_styles_reusing(
                 &self.dom,
                 &sheets,
                 &media,
                 index,
                 container_sizes,
+                &self.styles,
             )
         } else {
             browser_css::compute_styles_with_container_sizes(
@@ -1733,10 +1752,33 @@ impl PageEngine {
         };
         self.cached_sheets = Some(sheets);
         if style_trees_equal(&self.styles, &styles) {
-            false
-        } else {
-            self.styles = styles;
-            true
+            return HoverStyleChange::Unchanged;
+        }
+        let (diff, changed_nodes) = browser_css::diff_style_trees_with_nodes(&self.styles, &styles);
+        self.styles = styles;
+        match diff {
+            browser_css::StyleTreeDiff::Unchanged => HoverStyleChange::Unchanged,
+            browser_css::StyleTreeDiff::LayoutAffecting => HoverStyleChange::Layout,
+            browser_css::StyleTreeDiff::PaintOnly => {
+                match self
+                    .layout
+                    .update_styles_paint_only(&self.dom, &self.styles, &changed_nodes)
+                {
+                    browser_layout::PaintOnlyUpdate::Unsupported => HoverStyleChange::Layout,
+                    browser_layout::PaintOnlyUpdate::Full => HoverStyleChange::PaintOnly {
+                        old: None,
+                        new: None,
+                        full_reset: true,
+                    },
+                    browser_layout::PaintOnlyUpdate::Partial { old, new } => {
+                        HoverStyleChange::PaintOnly {
+                            old,
+                            new,
+                            full_reset: false,
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2123,7 +2165,7 @@ impl PageEngine {
         &mut self,
         invalid_rects: &[Rect],
         allowed_invalid_frames: &[FrameId],
-    ) {
+    ) -> bool {
         let rects_valid = !invalid_rects.is_empty()
             && invalid_rects.iter().all(|rect| {
                 rect.x.is_finite()
@@ -2147,6 +2189,7 @@ impl PageEngine {
         } else {
             self.rebuild_display_list();
         }
+        partial
     }
 
     fn rebuild_display_list_impl(&mut self, partial_rects: Option<&[Rect]>) {
@@ -2264,7 +2307,7 @@ impl PageEngine {
                 allowed.push(frame);
             }
         }
-        self.rebuild_display_list_after_scroll(&rects, &allowed);
+        let _ = self.rebuild_display_list_after_scroll(&rects, &allowed);
     }
 
     pub(crate) fn ensure_display_list(&mut self) {
@@ -2912,9 +2955,31 @@ impl PageEngine {
         if !matches!(url.scheme(), "http" | "https" | "file") {
             return;
         }
-        if let Some(storage) = &self.storage {
+        let Some(storage) = self.storage.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let url = url.as_str().to_owned();
+        let title = title.to_owned();
+        // Never block the tab worker (or winit) on SQLite busy_timeout: hand
+        // the write to a detached background thread holding a cloned storage
+        // handle. SQLite's mutex serializes concurrent visit writes.
+        let writer_storage = Arc::clone(&storage);
+        let writer_url = url.clone();
+        let writer_title = title.clone();
+        let spawned = std::thread::Builder::new()
+            .name("history-visit".to_string())
+            .spawn(move || {
+                let guard = writer_storage
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                if let Err(error) = guard.record_visit(&writer_url, &writer_title) {
+                    tracing::warn!(%error, "failed to record history visit");
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "failed to spawn history writer; recording synchronously");
             let guard = storage.lock().unwrap_or_else(|poison| poison.into_inner());
-            if let Err(error) = guard.record_visit(url.as_str(), title) {
+            if let Err(error) = guard.record_visit(&url, &title) {
                 tracing::warn!(%error, "failed to record history visit");
             }
         }
@@ -3095,11 +3160,7 @@ fn copy_tile_from_frame(
 }
 
 fn computed_style_equal(a: &ComputedStyle, b: &ComputedStyle) -> bool {
-    a.pseudo == b.pseudo
-        && (Arc::ptr_eq(&a.inherited, &b.inherited) || a.inherited == b.inherited)
-        && (Arc::ptr_eq(&a.box_model, &b.box_model) || a.box_model == b.box_model)
-        && (Arc::ptr_eq(&a.flex, &b.flex) || a.flex == b.flex)
-        && (Arc::ptr_eq(&a.grid, &b.grid) || a.grid == b.grid)
+    browser_css::computed_style_eq(a, b)
 }
 
 pub(crate) fn style_trees_equal(a: &StyleTree, b: &StyleTree) -> bool {

@@ -384,7 +384,7 @@ impl Storage {
 
     /// List all bookmarks, most recently updated first.
     pub fn list_bookmarks(&self) -> Result<Vec<Bookmark>, StorageError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, url, title, folder, tags, created_at, updated_at
              FROM bookmarks
              ORDER BY updated_at DESC, id DESC",
@@ -395,7 +395,7 @@ impl Storage {
 
     /// List bookmarks in `folder`, most recently updated first.
     pub fn list_bookmarks_in_folder(&self, folder: &str) -> Result<Vec<Bookmark>, StorageError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, url, title, folder, tags, created_at, updated_at
              FROM bookmarks
              WHERE folder = ?1
@@ -419,7 +419,7 @@ impl Storage {
             return Ok(bookmarks);
         }
         let pattern = contains_pattern(query);
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, url, title, folder, tags, created_at, updated_at
              FROM bookmarks
              WHERE url LIKE ?1 ESCAPE '\\'
@@ -439,7 +439,7 @@ impl Storage {
     pub fn all_tags(&self) -> Result<Vec<String>, StorageError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT tags FROM bookmarks WHERE tags <> ''")?;
+            .prepare_cached("SELECT tags FROM bookmarks WHERE tags <> ''")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut tags = BTreeSet::new();
         for raw in rows {
@@ -481,7 +481,7 @@ impl Storage {
         let Some(fts) = fts_query(query) else {
             return self.list_recent_history(limit);
         };
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT h.id, h.url, h.title, h.visit_count, h.last_visited_at
              FROM history_fts
              JOIN history h ON h.id = history_fts.rowid
@@ -495,7 +495,7 @@ impl Storage {
 
     /// Most recently visited history entries first.
     pub fn list_recent_history(&self, limit: usize) -> Result<Vec<HistoryEntry>, StorageError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, url, title, visit_count, last_visited_at
              FROM history
              ORDER BY last_visited_at DESC, id DESC
@@ -720,7 +720,7 @@ impl Storage {
 
     /// List downloads, newest first.
     pub fn list_downloads(&self, limit: usize) -> Result<Vec<DownloadRecord>, StorageError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, url, file_path, mime_type, total_bytes, received_bytes,
                     status, error_message, started_at, finished_at
              FROM downloads
@@ -981,7 +981,7 @@ impl Storage {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM session_tabs", [])?;
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "INSERT INTO session_tabs
                     (position, url, title, pinned, is_active, scroll_x, scroll_y,
                      zoom_level, history_json, form_drafts_json, updated_at)
@@ -1019,7 +1019,7 @@ impl Storage {
 
     /// Load stored session tabs ordered by position.
     pub fn load_session(&self) -> Result<Vec<SessionTabRecord>, StorageError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT position, url, title, pinned, is_active, scroll_x, scroll_y,
                     zoom_level, history_json, form_drafts_json, updated_at
              FROM session_tabs

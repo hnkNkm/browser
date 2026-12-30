@@ -1637,11 +1637,23 @@ fn file_visits_are_recorded_in_history_and_suggestions() {
     let mut engine = PageEngine::new(TabId(1), cfg, net, Some(Arc::clone(&storage)));
     let url = fixture_url("basic.html");
     let _ = engine.navigate(url.clone(), None);
-    let guard = storage.lock().unwrap();
-    let entries = guard.list_recent_history(10).unwrap();
-    assert!(entries.iter().any(|entry| entry.url == url.as_str()));
-    let suggestions = guard.suggest("basic", 10).unwrap();
-    assert!(suggestions.iter().any(|item| item.url == url.as_str()));
+    // Visits are persisted on a background writer thread; poll briefly.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let guard = storage.lock().unwrap();
+        let entries = guard.list_recent_history(10).unwrap();
+        if entries.iter().any(|entry| entry.url == url.as_str()) {
+            let suggestions = guard.suggest("basic", 10).unwrap();
+            assert!(suggestions.iter().any(|item| item.url == url.as_str()));
+            break;
+        }
+        drop(guard);
+        assert!(
+            Instant::now() < deadline,
+            "history visit was not recorded asynchronously"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]

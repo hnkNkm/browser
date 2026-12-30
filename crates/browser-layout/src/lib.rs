@@ -67,7 +67,7 @@ use browser_common::{ImageId, MemoryUsage, NodeId, Point, Rect, Size};
 use browser_css::{MediaContext, StyleTree};
 use browser_dom::DomTree;
 use browser_gfx::{DisplayList, StickyInsets, TextEngine, TextStyle};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::boxtree::BoxId;
 use crate::state::LayoutState;
@@ -277,6 +277,22 @@ pub struct StickyBox {
     pub insets: StickyInsets,
     /// `z-index` when specified.
     pub z_index: Option<i32>,
+}
+
+/// Result of applying a paint-only style update to a [`LayoutTree`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PaintOnlyUpdate {
+    /// Styles were updated in place; tile invalidation can be limited to the
+    /// old/new visual bounds (unzoomed content CSS px).
+    Partial {
+        old: Option<Rect>,
+        new: Option<Rect>,
+    },
+    /// Styles were updated in place, but changed pixels cannot be bounded
+    /// safely; the caller should reset cached tiles.
+    Full,
+    /// The update could not be applied safely; the caller must relayout.
+    Unsupported,
 }
 
 /// Result of a full layout pass: box arena, text fragments and geometry.
@@ -921,6 +937,241 @@ impl LayoutTree {
         Point::new(sx.clamp(0.0, max_x.max(0.0)), sy.clamp(0.0, max_y.max(0.0)))
     }
 
+    /// Update laid-out box/text/marker styles from `styles` after a paint-only
+    /// style change without re-running layout.
+    ///
+    /// `changed_nodes` lists DOM nodes whose computed style changed; their
+    /// visual bounds (plus affected text fragments and shadow/outline extents)
+    /// are accumulated into old/new invalidation rectangles. Returns
+    /// [`PaintOnlyUpdate::Unsupported`] (without modifying the tree) when the
+    /// update cannot be applied safely: a styled box has no matching style, or
+    /// a background image URL layer changed. Returns
+    /// [`PaintOnlyUpdate::Full`] when the styles were updated but changed
+    /// pixels cannot be bounded safely (transforms, opacity/z-index changes,
+    /// html/body canvas backgrounds, or invalid geometry).
+    pub fn update_styles_paint_only(
+        &mut self,
+        dom: &DomTree,
+        styles: &StyleTree,
+        changed_nodes: &[NodeId],
+    ) -> PaintOnlyUpdate {
+        // Validate first so a rejected update leaves the tree untouched.
+        for b in &self.boxes {
+            if !b.laid_out {
+                continue;
+            }
+            let new_style = match b.kind {
+                boxtree::BoxKind::Element => styles.get(b.node),
+                boxtree::BoxKind::Pseudo(pe) => styles.get_pseudo(b.node, pe),
+                boxtree::BoxKind::Text | boxtree::BoxKind::Anonymous => continue,
+            };
+            let Some(new_style) = new_style else {
+                return PaintOnlyUpdate::Unsupported;
+            };
+            if b.style.box_model.background_layers != new_style.box_model.background_layers
+                && (b
+                    .style
+                    .box_model
+                    .background_layers
+                    .iter()
+                    .chain(new_style.box_model.background_layers.iter())
+                    .any(|layer| matches!(layer, browser_css::BackgroundImage::Url { .. })))
+            {
+                return PaintOnlyUpdate::Unsupported;
+            }
+        }
+        let changed: FxHashSet<NodeId> = changed_nodes.iter().copied().collect();
+        let mut full_bounds = self.has_transforms;
+        let mut old_union: Option<Rect> = None;
+        let mut new_union: Option<Rect> = None;
+        // Accumulate old/new paint bounds before mutating box styles.
+        for (idx, b) in self.boxes.iter().enumerate() {
+            if !b.laid_out || !changed.contains(&b.node) {
+                continue;
+            }
+            let new_style = match b.kind {
+                boxtree::BoxKind::Element => styles.get(b.node),
+                boxtree::BoxKind::Pseudo(pe) => styles.get_pseudo(b.node, pe),
+                boxtree::BoxKind::Text | boxtree::BoxKind::Anonymous => continue,
+            };
+            let Some(new_style) = new_style else {
+                continue;
+            };
+            if Arc::ptr_eq(&b.style, new_style) {
+                continue;
+            }
+            if b.tag.as_deref().is_some_and(|tag| {
+                tag.eq_ignore_ascii_case("html") || tag.eq_ignore_ascii_case("body")
+            }) || b.style.opacity() != new_style.opacity()
+                || b.style.z_index() != new_style.z_index()
+                || b.style.has_transform()
+                || new_style.has_transform()
+            {
+                full_bounds = true;
+            }
+            let shift = self.box_visual_scroll_shift(idx as BoxId);
+            let fragments: &[Rect] = if !b.inline_fragments.is_empty() {
+                &b.inline_fragments
+            } else {
+                std::slice::from_ref(&b.rect)
+            };
+            for rect in fragments {
+                if rect.width <= 0.0 || rect.height <= 0.0 {
+                    continue;
+                }
+                let visual = Rect::new(rect.x - shift.x, rect.y - shift.y, rect.width, rect.height);
+                let old_bounds = box_paint_bounds(visual, &b.style);
+                let new_bounds = box_paint_bounds(visual, new_style);
+                if !rect_is_usable(old_bounds) || !rect_is_usable(new_bounds) {
+                    full_bounds = true;
+                    continue;
+                }
+                old_union = Some(union_rect(old_union, old_bounds));
+                new_union = Some(union_rect(new_union, new_bounds));
+            }
+        }
+        let mut changed_boxes: Vec<usize> = Vec::new();
+        for (idx, b) in self.boxes.iter_mut().enumerate() {
+            let new_style = match b.kind {
+                boxtree::BoxKind::Element => styles.get(b.node).cloned(),
+                boxtree::BoxKind::Pseudo(pe) => styles.get_pseudo(b.node, pe).cloned(),
+                boxtree::BoxKind::Text | boxtree::BoxKind::Anonymous => None,
+            };
+            let Some(new_style) = new_style else {
+                continue;
+            };
+            if Arc::ptr_eq(&b.style, &new_style) {
+                continue;
+            }
+            b.style = new_style;
+            if b.marker.is_some()
+                && let Some(marker) = b.marker.as_mut()
+            {
+                marker.style = Arc::new(crate::util::gfx_text_style(&b.style));
+            }
+            changed_boxes.push(idx);
+        }
+        // Text boxes inherit paint properties (color, text-decoration,
+        // visibility) from the nearest element/pseudo ancestor box; refresh
+        // their computed style and text fragments after element styles update.
+        let mut text_updates: Vec<(usize, Arc<browser_css::ComputedStyle>)> = Vec::new();
+        for (idx, b) in self.boxes.iter().enumerate() {
+            if !b.laid_out || b.kind != boxtree::BoxKind::Text {
+                continue;
+            }
+            let mut current = b.parent;
+            let mut guard = 0usize;
+            let mut inherited = None;
+            let mut pseudo_parent = false;
+            while let Some(parent_id) = current {
+                guard += 1;
+                if guard > 2048 {
+                    break;
+                }
+                let Some(parent) = self.boxes.get(parent_id as usize) else {
+                    break;
+                };
+                if let boxtree::BoxKind::Pseudo(_) = parent.kind {
+                    inherited = Some(Arc::clone(&parent.style.inherited));
+                    pseudo_parent = true;
+                    break;
+                }
+                if parent.kind == boxtree::BoxKind::Element {
+                    inherited = Some(Arc::clone(&parent.style.inherited));
+                    break;
+                }
+                current = parent.parent;
+            }
+            // Prefer the DOM parent element's computed style: it also covers
+            // `display: contents` wrappers, which have no box of their own.
+            if !pseudo_parent {
+                let mut node = b.node;
+                for _ in 0..64 {
+                    let Some(parent) = dom.parent(node) else {
+                        break;
+                    };
+                    if parent == NodeId::ROOT {
+                        break;
+                    }
+                    if let Some(style) = styles.get(parent) {
+                        inherited = Some(Arc::clone(&style.inherited));
+                        break;
+                    }
+                    node = parent;
+                }
+            }
+            let Some(inherited) = inherited else {
+                continue;
+            };
+            if Arc::ptr_eq(&b.style.inherited, &inherited) {
+                continue;
+            }
+            let style = Arc::new(browser_css::ComputedStyle {
+                inherited,
+                box_model: Arc::clone(&b.style.box_model),
+                flex: Arc::clone(&b.style.flex),
+                grid: Arc::clone(&b.style.grid),
+                pseudo: b.style.pseudo,
+            });
+            let shift = self.box_visual_scroll_shift(idx as BoxId);
+            for &fi in &b.frag_indices {
+                let Some(fragment) = self.fragments.get(fi) else {
+                    full_bounds = true;
+                    continue;
+                };
+                if fragment.rect.width <= 0.0 || fragment.rect.height <= 0.0 {
+                    continue;
+                }
+                let visual = Rect::new(
+                    fragment.rect.x - shift.x,
+                    fragment.rect.y - shift.y,
+                    fragment.rect.width,
+                    fragment.rect.height,
+                );
+                let bounds = expand_rect(visual, 2.0);
+                if !rect_is_usable(bounds) {
+                    full_bounds = true;
+                    continue;
+                }
+                old_union = Some(union_rect(old_union, bounds));
+                new_union = Some(union_rect(new_union, bounds));
+            }
+            text_updates.push((idx, style));
+        }
+        for (idx, style) in text_updates {
+            let Some(b) = self.boxes.get_mut(idx) else {
+                continue;
+            };
+            b.style = style;
+            let gfx_style = Arc::new(crate::util::gfx_text_style(&b.style));
+            let visible = matches!(b.style.visibility(), browser_css::Visibility::Visible);
+            for &fi in &b.frag_indices {
+                if let Some(fragment) = self.fragments.get_mut(fi) {
+                    fragment.style = Arc::clone(&gfx_style);
+                    fragment.visible = visible;
+                }
+            }
+            changed_boxes.push(idx);
+        }
+        if !changed_boxes.is_empty() {
+            self.has_transforms = self
+                .boxes
+                .iter()
+                .any(|b| b.laid_out && b.style.has_transform());
+        }
+        if self.has_transforms {
+            full_bounds = true;
+        }
+        if full_bounds {
+            PaintOnlyUpdate::Full
+        } else {
+            PaintOnlyUpdate::Partial {
+                old: old_union,
+                new: new_union,
+            }
+        }
+    }
+
     /// Build a display list in CSS 2.1 stacking order for this layout.
     pub fn build_display_list(
         &self,
@@ -1181,6 +1432,60 @@ impl LayoutTree {
         fallback
     }
 
+    /// Visual (inner-scroll-adjusted, clip-escape aware) rectangles for every
+    /// range in a selection highlight, in unzoomed content CSS px.
+    ///
+    /// Returns `None` when any range cannot be resolved to a finite positive
+    /// rectangle; callers should fall back to a full tile reset in that case.
+    pub fn selection_visual_rects(&self, highlight: &SelectionHighlight) -> Option<Vec<Rect>> {
+        if highlight.ranges.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut wanted: FxHashSet<usize> = FxHashSet::default();
+        for range in &highlight.ranges {
+            wanted.insert(range.fragment);
+        }
+        let mut shifts: FxHashMap<usize, Point> = FxHashMap::default();
+        for (idx, b) in self.boxes.iter().enumerate() {
+            if !b.laid_out || b.frag_indices.is_empty() {
+                continue;
+            }
+            if !b.frag_indices.iter().any(|fi| wanted.contains(fi)) {
+                continue;
+            }
+            let shift = self.box_visual_scroll_shift(idx as BoxId);
+            for &fi in &b.frag_indices {
+                if wanted.contains(&fi) {
+                    shifts.insert(fi, shift);
+                }
+            }
+        }
+        let mut rects = Vec::with_capacity(highlight.ranges.len());
+        for range in &highlight.ranges {
+            let fragment = self.fragments.get(range.fragment)?;
+            let rect = crate::inspect::fragment_range_rect(fragment, range.start, range.end)?;
+            let shift = shifts.get(&range.fragment).copied().unwrap_or(Point::ZERO);
+            let visual = Rect::new(rect.x - shift.x, rect.y - shift.y, rect.width, rect.height);
+            let bounds = expand_rect(visual, 2.0);
+            if !rect_is_usable(bounds) {
+                return None;
+            }
+            rects.push(bounds);
+        }
+        Some(rects)
+    }
+
+    /// Visual (inner-scroll-adjusted) rectangle of an arbitrary content-space
+    /// rectangle belonging to `node` (for example a find-match highlight box).
+    pub fn visual_rect_for_node_rect(&self, node: NodeId, rect: Rect) -> Rect {
+        let mut shift = Point::ZERO;
+        for (_, _, offset) in self.scroll_chain_with_nodes(node) {
+            shift.x += offset.x;
+            shift.y += offset.y;
+        }
+        Rect::new(rect.x - shift.x, rect.y - shift.y, rect.width, rect.height)
+    }
+
     /// Inner-scroll translation that paint applies to `box_id` in root content
     /// coordinates. Positioned boxes that escape an ancestor overflow clip have
     /// that clip's scroll translation compensated (see `paint_box`), so only
@@ -1270,7 +1575,7 @@ impl LayoutTree {
             .collect()
     }
 
-    fn scroll_chain_with_nodes(&self, node: NodeId) -> Vec<(NodeId, Rect, Point)> {
+    pub(crate) fn scroll_chain_with_nodes(&self, node: NodeId) -> Vec<(NodeId, Rect, Point)> {
         let Some(start) = self.primary_box_for_node(node) else {
             return Vec::new();
         };
@@ -1422,6 +1727,58 @@ impl MemoryUsage for LayoutTree {
     fn estimated_bytes(&self) -> usize {
         LayoutTree::estimated_bytes(self)
     }
+}
+
+fn rect_is_usable(rect: Rect) -> bool {
+    rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.width.is_finite()
+        && rect.height.is_finite()
+        && rect.width > 0.0
+        && rect.height > 0.0
+}
+
+fn expand_rect(rect: Rect, pad: f32) -> Rect {
+    Rect::new(
+        rect.x - pad,
+        rect.y - pad,
+        rect.width + pad * 2.0,
+        rect.height + pad * 2.0,
+    )
+}
+
+fn union_rect(acc: Option<Rect>, rect: Rect) -> Rect {
+    match acc {
+        Some(existing) => existing.union(rect),
+        None => rect,
+    }
+}
+
+/// Expand a box border rect by any outward-painted box-shadow/outline extents.
+fn box_paint_bounds(rect: Rect, style: &browser_css::ComputedStyle) -> Rect {
+    let mut out = rect;
+    for shadow in &style.box_model.box_shadows {
+        if shadow.inset {
+            continue;
+        }
+        let pad = shadow.blur.abs() + shadow.spread.abs() + 1.0;
+        let shadow_rect = Rect::new(
+            rect.x + shadow.offset_x - pad,
+            rect.y + shadow.offset_y - pad,
+            rect.width + pad * 2.0,
+            rect.height + pad * 2.0,
+        );
+        out = out.union(shadow_rect);
+    }
+    let outline = style.box_model.outline;
+    if !matches!(
+        outline.style,
+        browser_css::BorderStyle::None | browser_css::BorderStyle::Hidden
+    ) {
+        let pad = outline.width.abs() + outline.offset.abs();
+        out = expand_rect(out, pad);
+    }
+    out
 }
 
 fn sanitize_scroll_point(point: Point) -> Point {

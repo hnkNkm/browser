@@ -671,7 +671,7 @@ impl FrameTree {
     pub fn used_display_items(&self) -> usize {
         self.frames
             .values()
-            .map(|doc| doc.display_list.len())
+            .map(|doc| display_list_item_count(&doc.display_list))
             .fold(0usize, usize::saturating_add)
     }
 
@@ -1407,38 +1407,60 @@ pub(crate) fn relayout_frame_document(
     doc.pending_hover_generation = None;
 }
 
-/// Recompute child hover styles using cached sheets; returns whether computed
-/// styles changed.
-pub(crate) fn recompute_frame_hover_styles(doc: &mut FrameDocument, cfg: &EngineConfig) -> bool {
+/// Recompute child hover styles using cached sheets, reusing equal computed
+/// styles; classifies the change so paint-only hovers can skip relayout.
+pub(crate) fn recompute_frame_hover_styles(
+    doc: &mut FrameDocument,
+    cfg: &EngineConfig,
+) -> crate::page::HoverStyleChange {
+    use crate::page::HoverStyleChange;
     if doc
         .style_index
         .as_ref()
         .is_some_and(|index| !index.uses_hover())
     {
         doc.pending_hover_generation = None;
-        return false;
+        return HoverStyleChange::Unchanged;
     }
     let media = media_context_for(doc.viewport, cfg.prefers_dark);
     let (Some(sheets), Some(index)) = (doc.sheets.as_ref(), doc.style_index.as_ref()) else {
-        return true;
+        return HoverStyleChange::Layout;
     };
     let container_sizes = if doc.container_sizes.is_empty() {
         None
     } else {
         Some(&doc.container_sizes)
     };
-    let styles = browser_css::compute_styles_with_index_and_container_sizes(
+    let styles = browser_css::compute_styles_reusing(
         &doc.dom,
         sheets,
         &media,
         index,
         container_sizes,
+        &doc.styles,
     );
     if crate::page::style_trees_equal(&doc.styles, &styles) {
-        false
-    } else {
-        doc.styles = styles;
-        true
+        return HoverStyleChange::Unchanged;
+    }
+    let (diff, changed_nodes) = browser_css::diff_style_trees_with_nodes(&doc.styles, &styles);
+    doc.styles = styles;
+    match diff {
+        browser_css::StyleTreeDiff::Unchanged => HoverStyleChange::Unchanged,
+        browser_css::StyleTreeDiff::LayoutAffecting => HoverStyleChange::Layout,
+        browser_css::StyleTreeDiff::PaintOnly => {
+            match doc
+                .layout
+                .update_styles_paint_only(&doc.dom, &doc.styles, &changed_nodes)
+            {
+                browser_layout::PaintOnlyUpdate::Unsupported => HoverStyleChange::Layout,
+                browser_layout::PaintOnlyUpdate::Full
+                | browser_layout::PaintOnlyUpdate::Partial { .. } => HoverStyleChange::PaintOnly {
+                    old: None,
+                    new: None,
+                    full_reset: true,
+                },
+            }
+        }
     }
 }
 
@@ -1447,13 +1469,87 @@ fn rebuild_frame_display_list_with(
     highlight: Option<&FindHighlight>,
     selection: Option<&SelectionHighlight>,
 ) {
-    doc.display_list = Arc::new(doc.layout.build_display_list_with_selection(
+    doc.display_list = compress_frame_display_list(doc.layout.build_display_list_with_selection(
         &doc.dom,
         &doc.styles,
         highlight,
         selection,
     ));
     doc.display_list_valid = true;
+}
+
+/// Split a frame's own display list at balanced `DrawFrame` boundaries into
+/// `SubList` segments so nested-frame composition can embed the frame's own
+/// items via `Arc` clones instead of cloning every item.
+///
+/// Only lists whose `DrawFrame` items sit at a balanced clip/transform/
+/// opacity/viewport/sticky scope boundary are compressed; otherwise the list
+/// is kept verbatim so expansion falls back to item-wise copying (segments
+/// must remain independently well-formed for the rasterizer's per-list clip
+/// jump table).
+fn compress_frame_display_list(mut list: DisplayList) -> Arc<DisplayList> {
+    if !display_list_has_draw_frame(&list) {
+        return Arc::new(list);
+    }
+    let mut depth: i64 = 0;
+    for item in list.items() {
+        match item {
+            DisplayItem::PushClip { .. }
+            | DisplayItem::PushTransform { .. }
+            | DisplayItem::PushOpacity { .. }
+            | DisplayItem::PushViewport { .. }
+            | DisplayItem::PushSticky { .. }
+            | DisplayItem::PushFixed => {
+                depth += 1;
+            }
+            DisplayItem::PopClip
+            | DisplayItem::PopTransform
+            | DisplayItem::PopOpacity
+            | DisplayItem::PopViewport
+            | DisplayItem::PopSticky
+            | DisplayItem::PopFixed => {
+                depth -= 1;
+                if depth < 0 {
+                    return Arc::new(list);
+                }
+            }
+            DisplayItem::DrawFrame { .. } if depth != 0 => return Arc::new(list),
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Arc::new(list);
+    }
+    let mut items = std::mem::take(&mut list.items);
+    let mut out = DisplayList::with_capacity(8);
+    let mut segment = DisplayList::new();
+    for item in items.drain(..) {
+        if matches!(item, DisplayItem::DrawFrame { .. }) {
+            if !segment.is_empty() {
+                out.push(DisplayItem::SubList(Arc::new(std::mem::take(&mut segment))));
+            }
+            out.push(item);
+        } else {
+            segment.push(item);
+        }
+    }
+    if !segment.is_empty() {
+        out.push(DisplayItem::SubList(Arc::new(segment)));
+    }
+    Arc::new(out)
+}
+
+fn display_list_item_count(list: &DisplayList) -> usize {
+    fn count(list: &DisplayList, depth: usize) -> usize {
+        if depth > 64 {
+            return list.len();
+        }
+        list.items().iter().fold(0usize, |acc, item| match item {
+            DisplayItem::SubList(sub) => acc.saturating_add(count(sub, depth + 1)),
+            _ => acc.saturating_add(1),
+        })
+    }
+    count(list, 0)
 }
 
 fn child_selection_highlight(doc: &FrameDocument) -> Option<SelectionHighlight> {
@@ -2154,7 +2250,7 @@ fn build_frame_document(
         style_index: Some(style_index),
         container_sizes,
         layout,
-        display_list: Arc::new(display_list),
+        display_list: compress_frame_display_list(display_list),
         display_list_valid: true,
         generation,
         images,
@@ -2861,6 +2957,8 @@ fn expanded_frame_estimate(
             } else {
                 total = total.saturating_add(FRAME_EXPAND_PLACEHOLDER_ITEMS);
             }
+        } else if let DisplayItem::SubList(sub) = item {
+            total = total.saturating_add(display_list_item_count(sub));
         } else {
             total = total.saturating_add(1);
         }
@@ -2975,8 +3073,7 @@ fn expand_frame_draw(
     });
     *remaining = remaining.saturating_sub(3);
     if display_list_has_draw_frame(&doc.display_list) {
-        let child_list = expand_child_frame_items(tree, child_id, doc, remaining, depth + 1, memo);
-        out.push(DisplayItem::SubList(Arc::new(child_list)));
+        expand_child_frame_items_into(tree, child_id, doc, out, remaining, depth + 1, memo);
     } else {
         // Leaf child frame: reference its display list without cloning items.
         out.push(DisplayItem::SubList(Arc::clone(&doc.display_list)));
@@ -2994,16 +3091,47 @@ fn display_list_has_draw_frame(list: &DisplayList) -> bool {
         .any(|item| matches!(item, DisplayItem::DrawFrame { .. }))
 }
 
+fn push_items_within_budget(
+    items: &[DisplayItem],
+    out: &mut DisplayList,
+    remaining: &mut usize,
+    depth: usize,
+) {
+    if depth > 64 {
+        return;
+    }
+    for item in items {
+        if *remaining == 0 {
+            return;
+        }
+        match item {
+            DisplayItem::SubList(sub) => {
+                let count = display_list_item_count(sub);
+                if count <= *remaining {
+                    out.push(DisplayItem::SubList(Arc::clone(sub)));
+                    *remaining = remaining.saturating_sub(count);
+                } else {
+                    push_items_within_budget(sub.items(), out, remaining, depth + 1);
+                }
+            }
+            other => {
+                out.push(other.clone());
+                *remaining = remaining.saturating_sub(1);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn expand_child_frame_items(
+fn expand_child_frame_items_into(
     tree: &FrameTree,
     frame_id: FrameId,
     doc: &FrameDocument,
+    out: &mut DisplayList,
     remaining: &mut usize,
     depth: usize,
     memo: &mut FxHashMap<FrameId, usize>,
-) -> DisplayList {
-    let mut out = DisplayList::with_capacity(doc.display_list.len().min(*remaining));
+) {
     for item in doc.display_list.items() {
         match item {
             DisplayItem::DrawFrame { node, content_rect } => {
@@ -3012,11 +3140,20 @@ fn expand_child_frame_items(
                     frame_id,
                     *node,
                     *content_rect,
-                    &mut out,
+                    out,
                     remaining,
                     depth,
                     memo,
                 );
+            }
+            DisplayItem::SubList(sub) => {
+                let count = display_list_item_count(sub);
+                if count <= *remaining {
+                    out.push(DisplayItem::SubList(Arc::clone(sub)));
+                    *remaining = remaining.saturating_sub(count);
+                } else {
+                    push_items_within_budget(sub.items(), out, remaining, 0);
+                }
             }
             other => {
                 if *remaining == 0 {
@@ -3027,7 +3164,6 @@ fn expand_child_frame_items(
             }
         }
     }
-    out
 }
 
 pub(crate) fn expand_root_frames(
@@ -3122,6 +3258,51 @@ impl crate::page::PageEngine {
         self.overlay_display_list = None;
         self.clear_overlay_layer();
         self.scroll_tiles.reset();
+    }
+
+    /// Apply partial display-list/tile invalidation for child-frame scroll
+    /// changes (no DOM/layout mutation) and paint when visible.
+    ///
+    /// Falls back to a full display-list rebuild/tile reset when the root list
+    /// is invalid, a CSS transform is present, another child display list is
+    /// stale, or a child frame viewport rect cannot be resolved.
+    pub(crate) fn apply_child_scroll_composition(
+        &mut self,
+        frames: &[FrameId],
+        events: &mut Vec<EngineToUi>,
+    ) {
+        let changed: Vec<FrameId> = frames
+            .iter()
+            .copied()
+            .filter(|frame| *frame != FrameId::ROOT && self.frames.get(*frame).is_some())
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        let mut tree = std::mem::take(&mut self.frames);
+        for &frame in &changed {
+            if let Some(doc) = tree.get_mut(frame) {
+                doc.display_list_valid = false;
+            }
+        }
+        self.frames = tree;
+        if self.dom.generation() != self.last_built_generation
+            || events
+                .iter()
+                .any(|event| matches!(event, EngineToUi::LoadStarted { .. }))
+        {
+            self.display_list_valid = false;
+            return;
+        }
+        self.rebuild_display_list_for_scroll_changes(&[], &changed, false);
+        if !self.visible {
+            return;
+        }
+        let frame = self.paint_scroll_frame();
+        events.push(EngineToUi::FrameReady {
+            tab_id: self.tab_id,
+            frame,
+        });
     }
 
     /// Update the current top-level history entry's recorded frame map.
@@ -3377,6 +3558,29 @@ fn align_scroll_target(
 pub(crate) struct ScrollIntoViewChanges {
     pub inner: Vec<(FrameId, NodeId)>,
     pub pages: Vec<FrameId>,
+}
+
+/// Coalesced child hover style changes processed on tick.
+#[derive(Default)]
+pub(crate) struct ChildHoverChanges {
+    /// At least one child needed a full relayout (full composition reset done).
+    pub layout_changed: bool,
+    /// Child frames whose hover update was paint-only (partial composition).
+    pub paint_only_frames: Vec<FrameId>,
+}
+
+impl ChildHoverChanges {
+    pub fn changed(&self) -> bool {
+        self.layout_changed || !self.paint_only_frames.is_empty()
+    }
+}
+
+/// Scroll changes produced while revealing a child frame's owner in its
+/// ancestor chain, without invalidating the composed display list yet.
+#[derive(Default)]
+pub(crate) struct FrameRevealChanges {
+    pub root_inner_nodes: Vec<NodeId>,
+    pub child_frames: Vec<FrameId>,
 }
 
 /// Per-axis `scrollIntoView` alignment options.
@@ -3874,11 +4078,10 @@ impl crate::page::PageEngine {
         }
     }
 
-    /// Process coalesced child hover style updates on tick. Returns whether any
-    /// child restyled/relaid out and the root composition must be rebuilt.
-    pub(crate) fn process_child_pending_hover(&mut self) -> bool {
+    /// Process coalesced child hover style updates on tick.
+    pub(crate) fn process_child_pending_hover(&mut self) -> ChildHoverChanges {
         let mut tree = std::mem::take(&mut self.frames);
-        let mut changed = false;
+        let mut changes = ChildHoverChanges::default();
         for doc in tree.frames.values_mut() {
             if doc.pending_hover_generation.is_none() {
                 continue;
@@ -3888,19 +4091,27 @@ impl crate::page::PageEngine {
             if doc.load != FrameLoadState::Loaded || pending != Some(doc.dom.generation()) {
                 continue;
             }
-            if recompute_frame_hover_styles(doc, &self.cfg) {
-                relayout_frame_document(doc, self.rasterizer.text_engine_mut(), &self.cfg);
-                doc.display_list_valid = false;
-                changed = true;
-            } else {
-                doc.generation = doc.dom.generation();
+            match recompute_frame_hover_styles(doc, &self.cfg) {
+                crate::page::HoverStyleChange::Layout => {
+                    relayout_frame_document(doc, self.rasterizer.text_engine_mut(), &self.cfg);
+                    doc.display_list_valid = false;
+                    changes.layout_changed = true;
+                }
+                crate::page::HoverStyleChange::PaintOnly { .. } => {
+                    doc.generation = doc.dom.generation();
+                    doc.display_list_valid = false;
+                    changes.paint_only_frames.push(doc.id);
+                }
+                crate::page::HoverStyleChange::Unchanged => {
+                    doc.generation = doc.dom.generation();
+                }
             }
         }
         self.frames = tree;
-        if changed {
+        if changes.layout_changed {
             self.invalidate_frame_composition();
         }
-        changed
+        changes
     }
 
     /// Recompute style/layout/display-list for one child (viewport or focus
@@ -4437,22 +4648,27 @@ impl crate::page::PageEngine {
 
     /// Scroll a child frame's ancestors so the frame's content box is visible
     /// in each parent viewport.
-    pub(crate) fn scroll_frame_into_view(&mut self, frame: FrameId) {
+    ///
+    /// Returns the root inner containers and child frames whose scroll state
+    /// changed so callers can apply partial display-list/tile invalidation
+    /// instead of resetting the whole composition.
+    pub(crate) fn scroll_frame_into_view(&mut self, frame: FrameId) -> FrameRevealChanges {
+        let mut changes = FrameRevealChanges::default();
         if frame == FrameId::ROOT {
-            return;
+            return changes;
         }
         let mut chain = Vec::new();
         let mut current = Some(frame);
         let mut guard = 0usize;
         while let Some(id) = current {
             let Some(doc) = self.frames.get(id) else {
-                return;
+                return changes;
             };
             chain.push(id);
             current = doc.parent;
             guard += 1;
             if guard > MAX_FRAME_DEPTH + 4 {
-                return;
+                return changes;
             }
         }
         chain.reverse();
@@ -4471,7 +4687,6 @@ impl crate::page::PageEngine {
                     continue;
                 };
                 let (updates, visual) = self.layout.scroll_offsets_to_reveal(owner, rect);
-                let mut inner_changed = false;
                 for (node, offset) in updates {
                     if offset.x == 0.0 && offset.y == 0.0 {
                         self.inner_scroll.remove(&node);
@@ -4480,23 +4695,18 @@ impl crate::page::PageEngine {
                     }
                     self.layout.set_inner_scroll_offset(node, offset);
                     changed_inner.push((FrameId::ROOT, node));
-                    inner_changed = true;
+                    if !changes.root_inner_nodes.contains(&node) {
+                        changes.root_inner_nodes.push(node);
+                    }
                 }
                 let vp = self.layout.viewport();
                 let max = self.max_scroll();
                 let scroll = self.scroll;
                 let next = frame_scroll_target(visual, vp, max, scroll);
-                let page_changed = next != scroll;
-                if page_changed {
+                if next != scroll {
                     self.scroll = next;
                     self.update_history_scroll();
                     changed_pages.push(FrameId::ROOT);
-                }
-                if inner_changed || page_changed {
-                    if inner_changed {
-                        self.display_list_valid = false;
-                    }
-                    self.invalidate_frame_composition();
                 }
             } else {
                 let mut inner_changed = false;
@@ -4531,8 +4741,8 @@ impl crate::page::PageEngine {
                 } else {
                     continue;
                 }
-                if inner_changed || page_changed {
-                    self.invalidate_frame_composition();
+                if (inner_changed || page_changed) && !changes.child_frames.contains(&parent) {
+                    changes.child_frames.push(parent);
                 }
             }
         }
@@ -4543,6 +4753,7 @@ impl crate::page::PageEngine {
             self.queue_page_scroll_event(frame);
         }
         self.sync_current_history_frames();
+        changes
     }
 
     /// Load near-viewport lazy frames and trim long-offscreen child display
@@ -4657,6 +4868,9 @@ struct ChildHostEffects {
     canvas_commits: Vec<(NodeId, u32, u32, Vec<u8>)>,
     dirty_root: bool,
     dirty_frames: Vec<FrameId>,
+    /// Frames whose own scroll offsets changed (no DOM/layout mutation);
+    /// eligible for partial display-list/tile invalidation.
+    scrolled_frames: Vec<FrameId>,
     scrolled: bool,
 }
 
@@ -4775,6 +4989,7 @@ struct ChildJsState {
     navs: Vec<NavRequest>,
     dirty_root: bool,
     dirty_frames: Vec<FrameId>,
+    scrolled_frames: Vec<FrameId>,
     dom_mutated: bool,
     scrolled: bool,
 }
@@ -4952,6 +5167,7 @@ impl crate::page::PageEngine {
         // current layout.
         let mut scrolled = false;
         let mut root_scrolled = false;
+        let mut scrolled_frames: Vec<FrameId> = Vec::new();
         let mut changed_inner: Vec<NodeId> = Vec::new();
         if !scroll_requests.is_empty() {
             let vp = layout.viewport();
@@ -5001,6 +5217,9 @@ impl crate::page::PageEngine {
                             *display_list_valid = false;
                             changed_inner.push(node);
                             scrolled = true;
+                            if !scrolled_frames.contains(&frame_id) {
+                                scrolled_frames.push(frame_id);
+                            }
                         }
                     }
                     ScrollRequest::IntoView {
@@ -5033,6 +5252,9 @@ impl crate::page::PageEngine {
                         let (changed, root_changed) = self.apply_child_scroll_changes(changes);
                         if changed {
                             scrolled = true;
+                            if !root_changed && !scrolled_frames.contains(&frame_id) {
+                                scrolled_frames.push(frame_id);
+                            }
                         }
                         if root_changed {
                             root_scrolled = true;
@@ -5042,6 +5264,9 @@ impl crate::page::PageEngine {
             }
             if page_changed {
                 self.queue_page_scroll_event(frame_id);
+                if !scrolled_frames.contains(&frame_id) {
+                    scrolled_frames.push(frame_id);
+                }
             }
         }
         for node in changed_inner {
@@ -5052,6 +5277,7 @@ impl crate::page::PageEngine {
             canvas_commits,
             dirty_root: root_scrolled,
             dirty_frames: Vec::new(),
+            scrolled_frames,
             scrolled,
         };
         if let Some((
@@ -5078,9 +5304,10 @@ impl crate::page::PageEngine {
                     } else if let Some(doc) = tree.get_mut(frame) {
                         doc.display_list_valid = false;
                     }
-                    if !effects.dirty_frames.contains(&frame) {
-                        effects.dirty_frames.push(frame);
+                    if !effects.scrolled_frames.contains(&frame) {
+                        effects.scrolled_frames.push(frame);
                     }
+                    effects.scrolled = true;
                 }
                 self.queue_inner_scroll_event(frame, node);
             }
@@ -5110,6 +5337,9 @@ impl crate::page::PageEngine {
                 let (changed, root_changed) = self.apply_child_scroll_changes(changes);
                 if changed {
                     effects.scrolled = true;
+                    if !root_changed && !effects.scrolled_frames.contains(&frame) {
+                        effects.scrolled_frames.push(frame);
+                    }
                 }
                 if root_changed {
                     effects.dirty_root = true;
@@ -5135,6 +5365,11 @@ impl crate::page::PageEngine {
         for frame in effects.dirty_frames {
             if !state.dirty_frames.contains(&frame) {
                 state.dirty_frames.push(frame);
+            }
+        }
+        for frame in effects.scrolled_frames {
+            if !state.scrolled_frames.contains(&frame) {
+                state.scrolled_frames.push(frame);
             }
         }
         if !effects.canvas_commits.is_empty() {
@@ -5839,7 +6074,15 @@ impl crate::page::PageEngine {
         let navs = std::mem::take(&mut state.navs);
         let dirty_root = state.dirty_root;
         let dirty_frames = std::mem::take(&mut state.dirty_frames);
+        let scrolled_frames = std::mem::take(&mut state.scrolled_frames);
         let dropped = doc.js.is_none() || doc.js_disabled_for_load;
+        let scroll_only = state.scrolled
+            && !mutated
+            && !dirty_root
+            && dirty_frames.is_empty()
+            && navs.is_empty()
+            && doc.dom.generation() == doc.generation
+            && self.dom.generation() == self.last_built_generation;
         if state.scrolled || !dirty_frames.is_empty() || dirty_root {
             mutated = true;
         }
@@ -5857,6 +6100,8 @@ impl crate::page::PageEngine {
             self.dom.bump_generation();
             self.display_list_valid = false;
             self.invalidate_frame_composition();
+        } else if scroll_only {
+            self.apply_child_scroll_composition(&scrolled_frames, events);
         }
         if !navs.is_empty() {
             let mut produced = self.process_child_js_navs(vec![(target, source_url, navs)]);
@@ -5949,8 +6194,16 @@ impl crate::page::PageEngine {
         let navs = std::mem::take(&mut state.navs);
         let dirty_root = state.dirty_root;
         let dirty_frames = std::mem::take(&mut state.dirty_frames);
+        let scrolled_frames = std::mem::take(&mut state.scrolled_frames);
         let dropped = doc.js.is_none() || doc.js_disabled_for_load;
-        if state.scrolled {
+        let scroll_only = state.scrolled
+            && !mutated
+            && !dirty_root
+            && dirty_frames.is_empty()
+            && navs.is_empty()
+            && doc.dom.generation() == doc.generation
+            && self.dom.generation() == self.last_built_generation;
+        if state.scrolled && !scroll_only {
             mutated = true;
         }
         tree.frames.insert(frame, doc);
@@ -5982,6 +6235,9 @@ impl crate::page::PageEngine {
         let mut messages = self.deliver_pending_frame_messages();
         events.append(&mut messages);
         self.process_pending_frame_focus();
+        if scroll_only && !mutated {
+            self.apply_child_scroll_composition(&scrolled_frames, &mut events);
+        }
         if self.title != title_before {
             events.push(EngineToUi::TitleChanged {
                 tab_id: self.tab_id,
@@ -6005,6 +6261,7 @@ impl crate::page::PageEngine {
         let mut pending_navs: Vec<(FrameId, Url, Vec<NavRequest>)> = Vec::new();
         let mut dirty_root = false;
         let mut dirty_frames: Vec<FrameId> = Vec::new();
+        let mut scrolled_frames: Vec<FrameId> = Vec::new();
         let mut any_mutated = false;
         let mut realm_dropped = false;
         let tick_start = Instant::now();
@@ -6074,8 +6331,13 @@ impl crate::page::PageEngine {
             if state.dirty_root {
                 dirty_root = true;
             }
-            if state.scrolled {
+            if state.dom_mutated {
                 any_mutated = true;
+            }
+            for frame in state.scrolled_frames {
+                if !scrolled_frames.contains(&frame) {
+                    scrolled_frames.push(frame);
+                }
             }
             for frame in state.dirty_frames {
                 if !dirty_frames.contains(&frame) {
@@ -6102,7 +6364,8 @@ impl crate::page::PageEngine {
             self.invalidate_frame_composition();
             any_mutated = true;
         }
-        if !pending_navs.is_empty() {
+        let had_navs = !pending_navs.is_empty();
+        if had_navs {
             let mut produced = self.process_child_js_navs(pending_navs);
             events.append(&mut produced);
         }
@@ -6117,6 +6380,8 @@ impl crate::page::PageEngine {
             self.dom.bump_generation();
             self.display_list_valid = false;
             self.invalidate_frame_composition();
+        } else if !had_navs && !scrolled_frames.is_empty() {
+            self.apply_child_scroll_composition(&scrolled_frames, &mut events);
         }
         if self.title != title_before {
             events.push(EngineToUi::TitleChanged {
@@ -6157,5 +6422,88 @@ mod tests {
             ptr,
             "no-frame expansion must move the root list without cloning items"
         );
+    }
+
+    #[test]
+    fn compress_frame_display_list_splits_at_balanced_draw_frame() {
+        let mut list = DisplayList::new();
+        list.push(DisplayItem::FillRect {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            color: Color::WHITE,
+            border_radius: BorderRadii::ZERO,
+        });
+        list.push(DisplayItem::DrawFrame {
+            node: NodeId(1),
+            content_rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+        });
+        list.push(DisplayItem::FillRect {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            color: Color::BLACK,
+            border_radius: BorderRadii::ZERO,
+        });
+        let compressed = compress_frame_display_list(list);
+        assert_eq!(compressed.len(), 3);
+        assert!(matches!(compressed.items()[0], DisplayItem::SubList(_)));
+        assert!(matches!(
+            compressed.items()[1],
+            DisplayItem::DrawFrame { .. }
+        ));
+        assert!(matches!(compressed.items()[2], DisplayItem::SubList(_)));
+        assert_eq!(display_list_item_count(&compressed), 3);
+    }
+
+    #[test]
+    fn compress_frame_display_list_keeps_unbalanced_scopes_verbatim() {
+        let mut list = DisplayList::new();
+        list.push(DisplayItem::PushClip {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            border_radius: BorderRadii::ZERO,
+        });
+        list.push(DisplayItem::DrawFrame {
+            node: NodeId(1),
+            content_rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+        });
+        list.push(DisplayItem::PopClip);
+        let compressed = compress_frame_display_list(list);
+        assert!(matches!(
+            compressed.items()[0],
+            DisplayItem::PushClip { .. }
+        ));
+        assert!(matches!(
+            compressed.items()[1],
+            DisplayItem::DrawFrame { .. }
+        ));
+        assert!(matches!(compressed.items()[2], DisplayItem::PopClip));
+        assert_eq!(display_list_item_count(&compressed), 3);
+    }
+
+    #[test]
+    fn nested_sublist_budget_and_empty_compression_are_safe() {
+        let empty = compress_frame_display_list(DisplayList::new());
+        assert!(empty.is_empty());
+        assert_eq!(display_list_item_count(&empty), 0);
+
+        let mut inner = DisplayList::new();
+        for _ in 0..3 {
+            inner.push(DisplayItem::FillRect {
+                rect: Rect::new(0.0, 0.0, 4.0, 4.0),
+                color: Color::WHITE,
+                border_radius: BorderRadii::ZERO,
+            });
+        }
+        let mut outer = DisplayList::new();
+        outer.push(DisplayItem::SubList(Arc::new(inner)));
+        outer.push(DisplayItem::FillRect {
+            rect: Rect::new(0.0, 0.0, 4.0, 4.0),
+            color: Color::BLACK,
+            border_radius: BorderRadii::ZERO,
+        });
+        assert_eq!(display_list_item_count(&outer), 4);
+
+        let mut budgeted = DisplayList::new();
+        let mut remaining = 2usize;
+        push_items_within_budget(outer.items(), &mut budgeted, &mut remaining, 0);
+        assert_eq!(remaining, 0);
+        assert_eq!(display_list_item_count(&budgeted), 2);
     }
 }

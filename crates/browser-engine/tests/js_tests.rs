@@ -12,6 +12,8 @@ use browser_common::{
 };
 use browser_engine::headless::{HeadlessOptions, dump_dom};
 use browser_engine::{EngineConfig, PageEngine};
+use browser_gfx::ScrollbarAxis;
+use browser_layout::ScrollbarOwner;
 use browser_storage::{Config, JsMode};
 use support::{
     TestResponse, TestServer, fixture_path, fixture_text, has_event, last_frame, make_engine,
@@ -3709,6 +3711,163 @@ setTimeout(function () { scrollTo(0, 260); }, 500);
         after_scroll_to.tiles_rendered, before_scroll_to.tiles_rendered,
         "window scrollTo should reuse cached tiles: {after_scroll_to:?}"
     );
+}
+
+#[test]
+fn js_child_local_element_scroll_preserves_unaffected_tiles_and_scrollbar_cache() {
+    let server = TestServer::start(|request| match request.path() {
+        "/" => TestResponse::html(
+            "<!doctype html><title>ChildLocalScroll</title><style>\
+             html,body{margin:0;padding:0;background:#fff}\
+             #spacer{height:160px}\
+             iframe{display:block;width:260px;height:170px;border:0}\
+             #tall{height:1800px;background:#fff}</style>\
+             <div id=\"spacer\"></div><iframe name=\"child\" src=\"/child\"></iframe>\
+             <div id=\"tall\"></div>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><title>Child</title><style>\
+             html,body{margin:0;padding:0;background:#fff}\
+             #scroller{width:200px;height:90px;overflow:auto;background:#fff}\
+             #content{height:500px;background:#ddeeff}</style>\
+             <div id=\"scroller\"><div id=\"content\"></div></div>\
+             <script type=\"module\">\
+             setTimeout(function(){ document.getElementById('scroller').scrollTop = 120; }, 10);\
+             </script>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let load = engine.navigate(server.url("/"), None);
+    assert!(last_frame(&load).is_some());
+    let child_id = engine
+        .frames()
+        .document_order()
+        .into_iter()
+        .find(|id| engine.frame_document(*id).unwrap().name == "child")
+        .expect("child frame");
+    let scroller = engine
+        .frame_document(child_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("scroller")
+        .unwrap();
+
+    // Populate the root tile cache at a non-zero page scroll.
+    let scrolled = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 120.0,
+    });
+    assert!(last_frame(&scrolled).is_some());
+    let before = engine.scroll_tile_stats();
+    assert!(
+        before.tile_frames > 0,
+        "page scroll should use tiles: {before:?}"
+    );
+    let epoch_before = engine.layout().layout_epoch();
+
+    let base = now_ms();
+    let tick = engine.tick(base.saturating_add(50));
+    let frame = last_frame(&tick).expect("child local JS scroll frame");
+    let offset = engine
+        .frame_document(child_id)
+        .unwrap()
+        .inner_scroll
+        .get(&scroller)
+        .copied()
+        .unwrap_or(browser_common::Point::ZERO)
+        .y;
+    assert_eq!(offset, 120.0);
+    assert_eq!(
+        engine.layout().layout_epoch(),
+        epoch_before,
+        "child local element scroll must not relayout root"
+    );
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "child local scroll frame must match full render"
+    );
+    let after = engine.scroll_tile_stats();
+    assert_eq!(
+        after.tiles_seeded, before.tiles_seeded,
+        "partial child scroll must not seed tiles"
+    );
+    assert_eq!(after.fallback_frames, before.fallback_frames);
+    let rendered = after.tiles_rendered - before.tiles_rendered;
+    assert!(
+        (1..=8).contains(&rendered),
+        "child local scroll should only re-render child frame tiles, got {rendered}"
+    );
+
+    // Unaffected root tiles remain cached for the next scroll.
+    let events = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1.0,
+    });
+    let scroll_frame = last_frame(&events).expect("root scroll after child JS scroll");
+    assert_eq!(scroll_frame.pixels, full_render(&engine).pixels);
+    let after_scroll = engine.scroll_tile_stats();
+    assert!(
+        after_scroll.tile_hits > after.tile_hits,
+        "child local JS scroll must preserve unaffected root tiles: after {after:?} scroll {after_scroll:?}"
+    );
+
+    // Scrollbar hit cache must reflect the child's new inner offset: the
+    // moved thumb center must start a drag.
+    let owner = engine.frame_document(child_id).unwrap().owner_node.unwrap();
+    let doc = engine.frame_document(child_id).unwrap();
+    let geometry = doc
+        .layout
+        .scrollbar_snapshot(doc.scroll)
+        .scrollbars
+        .into_iter()
+        .find(|geometry| {
+            geometry.owner == ScrollbarOwner::Container(scroller)
+                && geometry.axis == ScrollbarAxis::Vertical
+        })
+        .expect("child inner scrollbar");
+    let frame_rect = engine.layout().frame_content_rect(owner).unwrap();
+    let zoom = engine.zoom();
+    let page_scroll = engine.scroll();
+    let thumb_x = (frame_rect.x + geometry.thumb.x - page_scroll.x) * zoom;
+    let thumb_y = (frame_rect.y + geometry.thumb.y - page_scroll.y) * zoom;
+    let cx = thumb_x + geometry.thumb.width * zoom / 2.0;
+    let cy = thumb_y + geometry.thumb.height * zoom / 2.0;
+    let _ = engine.handle_command(UiToEngine::PointerDown {
+        tab_id: tab(),
+        x: cx,
+        y: cy,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    let drag = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: cx,
+        y: cy + 10.0,
+    });
+    assert!(last_frame(&drag).is_some());
+    let new_offset = engine
+        .frame_document(child_id)
+        .unwrap()
+        .inner_scroll
+        .get(&scroller)
+        .copied()
+        .unwrap_or(browser_common::Point::ZERO)
+        .y;
+    assert!(
+        new_offset > offset,
+        "child scrollbar cache should be fresh after JS scroll: {offset} -> {new_offset}"
+    );
+    let _ = engine.handle_command(UiToEngine::PointerUp {
+        tab_id: tab(),
+        x: cx,
+        y: cy + 10.0,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
 }
 
 fn full_render(engine: &PageEngine) -> browser_common::RenderedFrame {

@@ -2,6 +2,7 @@
 //! HTTPS-First -> hyper/rustls -> decompress -> cache/cookie storage).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{Receiver, SendError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -41,6 +42,8 @@ pub(crate) struct Inner {
     cache: Arc<HttpCache>,
     cookies: Mutex<CookieJar>,
     storage: Option<Arc<Mutex<Storage>>>,
+    /// Bounded background writer for persistent cookie SQLite writes.
+    cookie_writer: Option<CookieWriter>,
     transport: Arc<Transport>,
     cookie_hosts: Mutex<HashSet<String>>,
     preflight_cache: Mutex<HashMap<PreflightKey, u64>>,
@@ -112,13 +115,18 @@ impl NetClient {
         ));
         let mut jar = CookieJar::new();
         jar.block_third_party_cookies = config.block_third_party_cookies;
+        let storage = storage.map(|storage| Arc::new(Mutex::new(storage)));
+        let cookie_writer = storage
+            .as_ref()
+            .and_then(|storage| CookieWriter::spawn(Arc::clone(storage)));
         let inner = Inner {
             config,
             runtime: Some(runtime),
             blocker: RwLock::new(blocker),
             cache,
             cookies: Mutex::new(jar),
-            storage: storage.map(|storage| Arc::new(Mutex::new(storage))),
+            storage,
+            cookie_writer,
             transport,
             cookie_hosts: Mutex::new(HashSet::new()),
             preflight_cache: Mutex::new(HashMap::new()),
@@ -821,7 +829,7 @@ impl NetClient {
             let headers = collect_headers(response.headers());
             for (name, value) in &headers {
                 if name.eq_ignore_ascii_case("set-cookie") {
-                    self.handle_set_cookie(value, &used_url, now).await;
+                    self.handle_set_cookie(value, &used_url, now);
                 }
             }
 
@@ -1242,11 +1250,14 @@ impl NetClient {
         }
     }
 
-    async fn handle_set_cookie(&self, header: &str, request_url: &Url, now: u64) {
+    fn handle_set_cookie(&self, header: &str, request_url: &Url, now: u64) {
         let Some(cookie) = CookieJar::parse_set_cookie_at(header, request_url, now) else {
             return;
         };
-        let _ = self.store_and_persist_cookie_async(cookie, now).await;
+        let (_, persist) = self.store_cookie_in_jar(cookie, now);
+        if let Some((cookie, expired)) = persist {
+            self.persist_cookie_queued(&cookie, expired);
+        }
     }
 
     fn store_cookie_in_jar(&self, cookie: Cookie, now: u64) -> (bool, Option<(Cookie, bool)>) {
@@ -1278,14 +1289,27 @@ impl NetClient {
         result
     }
 
-    async fn store_and_persist_cookie_async(&self, cookie: Cookie, now: u64) -> bool {
-        let (result, persist) = self.store_cookie_in_jar(cookie, now);
-        if let Some((cookie, expired)) = persist {
-            self.persist_cookie_async(&cookie, expired).await;
+    /// Persist a cookie without blocking the response path: enqueue it on the
+    /// bounded writer (FIFO ordering preserved per client) and fall back to a
+    /// synchronous apply only when the queue/worker is unavailable.
+    fn persist_cookie_queued(&self, cookie: &Cookie, expired: bool) {
+        let Some(storage) = &self.inner.storage else {
+            return;
+        };
+        let Some(plan) = CookiePersistPlan::new(cookie, expired) else {
+            return;
+        };
+        if let Some(writer) = &self.inner.cookie_writer {
+            if let Some(plan) = writer.enqueue(plan) {
+                apply_cookie_plan(storage, &plan);
+            }
+        } else {
+            apply_cookie_plan(storage, &plan);
         }
-        result
     }
 
+    /// Synchronous `document.cookie` write path: enqueue then flush so the
+    /// write is durable and ordered before the call returns.
     fn persist_cookie(&self, cookie: &Cookie, expired: bool) {
         let Some(storage) = &self.inner.storage else {
             return;
@@ -1293,31 +1317,13 @@ impl NetClient {
         let Some(plan) = CookiePersistPlan::new(cookie, expired) else {
             return;
         };
-        let result = {
-            let storage = storage.lock().unwrap_or_else(|poison| poison.into_inner());
-            plan.apply(&storage)
-        };
-        if let Err(error) = result {
-            tracing::warn!(%error, "failed to persist cookie to storage");
-        }
-    }
-
-    async fn persist_cookie_async(&self, cookie: &Cookie, expired: bool) {
-        let Some(storage) = self.inner.storage.clone() else {
-            return;
-        };
-        let Some(plan) = CookiePersistPlan::new(cookie, expired) else {
-            return;
-        };
-        let result = tokio::task::spawn_blocking(move || {
-            let storage = storage.lock().unwrap_or_else(|poison| poison.into_inner());
-            plan.apply(&storage)
-        })
-        .await;
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "failed to persist cookie to storage"),
-            Err(error) => tracing::warn!(%error, "failed to persist cookie to storage"),
+        if let Some(writer) = &self.inner.cookie_writer {
+            match writer.enqueue(plan) {
+                Some(plan) => apply_cookie_plan(storage, &plan),
+                None => writer.flush(),
+            }
+        } else {
+            apply_cookie_plan(storage, &plan);
         }
     }
 
@@ -1567,6 +1573,95 @@ fn cookie_from_record(record: CookieRecord) -> Option<Cookie> {
         same_site: SameSite::parse(&record.same_site),
         host_only,
     })
+}
+
+const COOKIE_QUEUE_CAPACITY: usize = 256;
+
+enum CookieCommand {
+    Persist(CookiePersistPlan),
+    Flush(SyncSender<()>),
+    Shutdown,
+}
+
+/// Bounded FIFO background writer for persistent cookie SQLite updates.
+struct CookieWriter {
+    tx: SyncSender<CookieCommand>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CookieWriter {
+    fn spawn(storage: Arc<Mutex<Storage>>) -> Option<Self> {
+        let (tx, rx) = sync_channel::<CookieCommand>(COOKIE_QUEUE_CAPACITY);
+        let handle = std::thread::Builder::new()
+            .name("browser-net-cookie".to_string())
+            .spawn(move || run_cookie_writer(storage, rx));
+        match handle {
+            Ok(handle) => Some(Self {
+                tx,
+                handle: Some(handle),
+            }),
+            Err(error) => {
+                tracing::warn!(?error, "failed to start cookie writer thread");
+                None
+            }
+        }
+    }
+
+    /// Enqueue a write; returns the plan back when the worker is gone so the
+    /// caller can apply it synchronously.
+    fn enqueue(&self, plan: CookiePersistPlan) -> Option<CookiePersistPlan> {
+        match self.tx.try_send(CookieCommand::Persist(plan)) {
+            Ok(()) => None,
+            Err(TrySendError::Full(command)) => match self.tx.send(command) {
+                Ok(()) => None,
+                Err(SendError(CookieCommand::Persist(plan))) => Some(plan),
+                Err(_) => None,
+            },
+            Err(TrySendError::Disconnected(CookieCommand::Persist(plan))) => Some(plan),
+            Err(TrySendError::Disconnected(_)) => None,
+        }
+    }
+
+    /// Block until every previously enqueued write has been applied.
+    fn flush(&self) {
+        let (ack_tx, ack_rx) = sync_channel::<()>(1);
+        if self.tx.send(CookieCommand::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+}
+
+impl Drop for CookieWriter {
+    fn drop(&mut self) {
+        // FIFO: Shutdown arrives after every queued write, so joining drains
+        // pending persistence before storage is released.
+        let _ = self.tx.send(CookieCommand::Shutdown);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_cookie_writer(storage: Arc<Mutex<Storage>>, rx: Receiver<CookieCommand>) {
+    while let Ok(command) = rx.recv() {
+        match command {
+            CookieCommand::Persist(plan) => apply_cookie_plan(&storage, &plan),
+            CookieCommand::Flush(ack) => {
+                let _ = ack.send(());
+            }
+            CookieCommand::Shutdown => break,
+        }
+    }
+}
+
+fn apply_cookie_plan(storage: &Mutex<Storage>, plan: &CookiePersistPlan) {
+    let result = {
+        let storage = storage.lock().unwrap_or_else(|poison| poison.into_inner());
+        plan.apply(&storage)
+    };
+    if let Err(error) = result {
+        tracing::warn!(%error, "failed to persist cookie to storage");
+    }
 }
 
 /// Prepared SQLite write for one persistent cookie (or deletion directive).

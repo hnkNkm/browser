@@ -2,10 +2,28 @@
 
 mod support;
 
-use browser_common::{FrameId, NodeId, Point, TabId, UiToEngine};
+use browser_common::{Color, FrameId, NodeId, Point, TabId, UiToEngine};
 use browser_engine::HitTarget;
+use browser_gfx::Rasterizer;
 use browser_storage::Config;
 use support::{TestResponse, TestServer, last_frame, make_engine, pixel};
+
+fn reference_frame(engine: &browser_engine::PageEngine) -> browser_common::RenderedFrame {
+    let scale = engine.scale_factor();
+    let zoom = engine.zoom();
+    let scroll = engine.scroll();
+    let phys_x = (scroll.x * zoom * scale).round();
+    let phys_y = (scroll.y * zoom * scale).round();
+    let snapped = Point::new(phys_x / scale, phys_y / scale);
+    let mut raster = Rasterizer::new();
+    raster.render(
+        engine.display_list(),
+        engine.viewport(),
+        snapped,
+        scale,
+        Color::WHITE,
+    )
+}
 
 fn tab() -> TabId {
     TabId(1)
@@ -516,6 +534,135 @@ fn find_scrolls_parent_and_child_frame_inner_containers() {
     let marker_rect = match_bbox(&doc.layout, "childneedle", 0);
     assert!(marker_rect.y - child_offset >= scroller_rect.y - 0.5);
     assert!(marker_rect.bottom() - child_offset <= scroller_rect.bottom() + 0.5);
+}
+
+#[test]
+fn find_next_auto_scroll_preserves_unaffected_root_tiles() {
+    let html = r##"<!doctype html><title>FindTiles</title><style>
+html,body{margin:0;padding:0;background:#ffffff}
+.s{display:inline-block;vertical-align:top;width:180px;height:80px;overflow:auto;background:#eeeeee}
+.c{height:420px}
+.sp{height:150px}
+.m{height:30px;background:#ffff00}
+#tall{height:1600px;background:#ffffff}
+</style><body>
+<div class="s"><div class="c"><div class="sp"></div><div class="m">needle one</div><div style="height:240px"></div></div></div>
+<div class="s"><div class="c"><div class="sp"></div><div class="m">needle two</div><div style="height:240px"></div></div></div>
+<div id="tall"></div>
+</body>"##;
+    let server = page_server(html.to_string());
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(server.url("/page"), None);
+    let find = engine.handle_command(UiToEngine::FindInPage {
+        tab_id: tab(),
+        query: "needle".to_string(),
+        case_sensitive: false,
+    });
+    let find_frame = last_frame(&find).expect("find frame");
+    assert_eq!(find_frame.pixels, reference_frame(&engine).pixels);
+    let before = engine.scroll_tile_stats();
+    let epoch_before = engine.layout().layout_epoch();
+
+    let next = engine.handle_command(UiToEngine::FindNext { forward: true });
+    let frame = last_frame(&next).expect("find next frame");
+    assert_eq!(
+        engine.layout().layout_epoch(),
+        epoch_before,
+        "find auto-scroll must not relayout"
+    );
+    assert_eq!(
+        frame.pixels,
+        reference_frame(&engine).pixels,
+        "find next frame must match full render"
+    );
+    let after = engine.scroll_tile_stats();
+    assert_eq!(
+        after.tiles_seeded, before.tiles_seeded,
+        "partial find auto-scroll must not seed tiles"
+    );
+    assert_eq!(after.fallback_frames, before.fallback_frames);
+
+    // Unaffected root tiles stay cached for the next page scroll.
+    let events = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 40.0,
+    });
+    let scroll_frame = last_frame(&events).expect("scroll after find");
+    assert_eq!(
+        scroll_frame.pixels,
+        reference_frame(&engine).pixels,
+        "scroll after find must match full render"
+    );
+    let after_scroll = engine.scroll_tile_stats();
+    assert!(
+        after_scroll.tile_hits > after.tile_hits,
+        "find auto-scroll must preserve unaffected root tiles: after {after:?} scroll {after_scroll:?}"
+    );
+}
+
+#[test]
+fn find_next_into_child_frame_preserves_unaffected_root_tiles() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             iframe{display:block;width:260px;height:160px;border:0}\
+             #tall{height:1600px;background:#fff}</style>\
+             <div id=\"rootneedle\">needle root</div>\
+             <iframe name=\"child\" src=\"/child\"></iframe><div id=\"tall\"></div>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             #scroller{width:200px;height:90px;overflow:auto;background:#fff}\
+             #content{height:500px}#sp{height:200px}#mark{height:30px;background:#ffff00}</style>\
+             <div id=\"scroller\"><div id=\"content\"><div id=\"sp\"></div>\
+             <div id=\"mark\">needle child</div><div style=\"height:240px\"></div></div></div>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let _ = engine.navigate(server.url("/page"), None);
+    let find = engine.handle_command(UiToEngine::FindInPage {
+        tab_id: tab(),
+        query: "needle".to_string(),
+        case_sensitive: false,
+    });
+    assert!(last_frame(&find).is_some());
+    let before = engine.scroll_tile_stats();
+    let epoch_before = engine.layout().layout_epoch();
+
+    let next = engine.handle_command(UiToEngine::FindNext { forward: true });
+    let frame = last_frame(&next).expect("child find next frame");
+    assert_eq!(
+        engine.layout().layout_epoch(),
+        epoch_before,
+        "child find auto-scroll must not relayout root"
+    );
+    assert_eq!(
+        frame.pixels,
+        reference_frame(&engine).pixels,
+        "child find next frame must match full render"
+    );
+    let after = engine.scroll_tile_stats();
+    assert_eq!(after.tiles_seeded, before.tiles_seeded);
+    assert_eq!(after.fallback_frames, before.fallback_frames);
+
+    let events = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 40.0,
+    });
+    let scroll_frame = last_frame(&events).expect("scroll after child find");
+    assert_eq!(
+        scroll_frame.pixels,
+        reference_frame(&engine).pixels,
+        "scroll after child find must match full render"
+    );
+    let after_scroll = engine.scroll_tile_stats();
+    assert!(
+        after_scroll.tile_hits > after.tile_hits,
+        "child find auto-scroll must preserve unaffected root tiles: after {after:?} scroll {after_scroll:?}"
+    );
 }
 
 #[test]

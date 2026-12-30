@@ -8,7 +8,7 @@ use browser_common::{
 use browser_engine::{EngineConfig, PageEngine};
 use browser_gfx::{DisplayItem, ImageData, Rasterizer};
 use browser_storage::Config;
-use support::{TestResponse, TestServer, last_frame, make_engine, make_net};
+use support::{TestResponse, TestServer, last_frame, make_engine, make_net, pixel};
 
 fn tab() -> TabId {
     TabId(1)
@@ -476,4 +476,48 @@ fn scroll_tile_cache_uses_adaptive_budget_and_strip_path_at_4k() {
         "warm scroll should render only newly exposed strips: {}",
         warm.tiles_rendered - cold.tiles_rendered
     );
+}
+
+#[test]
+fn hover_at_4k_does_not_relayout_or_seed_tiles() {
+    let server = TestServer::start(|request| match request.path() {
+        "/hover" => TestResponse::html(
+            "<!doctype html><title>Hover4K</title><style>\
+             html,body{margin:0;padding:0;background:#ffffff}\
+             #x{width:300px;height:200px;background:#eeeeee}\
+             #x:hover{background:#ff0000}\
+             #tall{height:4000px;background:#ffffff}\
+             </style><body><div id=\"x\"></div><div id=\"tall\"></div></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine_with_viewport(Size::new(3840.0, 2160.0), 1.0);
+    let load = engine.navigate(server.url("/hover"), None);
+    let initial = last_frame(&load).expect("4K load frame");
+    let seeded = engine.scroll_tile_stats();
+    assert!(
+        seeded.tiles_seeded > 0,
+        "4K load should seed tiles: {seeded:?}"
+    );
+    let epoch_before = engine.layout().layout_epoch();
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 150.0,
+        y: 100.0,
+    });
+    let tick = engine.tick(1_000);
+    let frame = last_frame(&tick).expect("4K hover frame");
+    assert_eq!(
+        engine.layout().layout_epoch(),
+        epoch_before,
+        "paint-only 4K hover must not relayout"
+    );
+    assert_eq!(pixel(&frame, 150, 100), [255, 0, 0, 255]);
+    assert_matches_reference(&engine, &frame, "4K hover");
+    let after = engine.scroll_tile_stats();
+    assert_eq!(
+        after.tiles_seeded, seeded.tiles_seeded,
+        "4K hover repaint must not seed scroll tiles"
+    );
+    assert_eq!(pixel(&initial, 150, 100), [0xee, 0xee, 0xee, 255]);
 }

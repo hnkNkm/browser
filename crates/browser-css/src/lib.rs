@@ -50,10 +50,12 @@ pub use style::{
     Float, FontStyle, GradientKind, GradientSpec, GradientStop, GridAutoFlow, GridLine, GridStyle,
     GridTrack, InheritedStyle, JustifyContent, LineHeight, ListStyleType, ObjectFit, Outline,
     Overflow, PointerEvents, Position, PropertyRegistry, PseudoElement, RadialShape, RadialSize,
-    RepeatCount, StyleDiff, StyleIndex, StyleTree, TableLayout, TextAlign, TextDecoration,
-    TextOverflow, TextTransform, TransformFunction, TransformOrigin, VerticalAlign, Visibility,
-    WhiteSpace, compute_styles, compute_styles_with_container_sizes, compute_styles_with_index,
-    compute_styles_with_index_and_container_sizes, supports_declaration,
+    RepeatCount, StyleDiff, StyleIndex, StyleTree, StyleTreeDiff, TableLayout, TextAlign,
+    TextDecoration, TextOverflow, TextTransform, TransformFunction, TransformOrigin, VerticalAlign,
+    Visibility, WhiteSpace, compute_styles, compute_styles_reusing,
+    compute_styles_with_container_sizes, compute_styles_with_index,
+    compute_styles_with_index_and_container_sizes, computed_style_eq, diff_style_trees,
+    diff_style_trees_with_nodes, supports_declaration,
 };
 pub use tokenizer::{MAX_INPUT_BYTES, Token, tokenize};
 pub use values::{

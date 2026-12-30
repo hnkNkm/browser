@@ -3,6 +3,7 @@
 use browser_common::{KeyEvent, Modifiers, MouseButton, Point, TabId};
 use browser_platform::theme::{self, Theme};
 
+use crate::cache::{ChromeBuildStats, ChromeLayerCache};
 use crate::layout::ChromeLayout;
 use crate::state::{Panel, UiAction, UiState};
 use crate::text_util::clamp_f32;
@@ -29,7 +30,7 @@ pub fn primary_modifiers() -> Modifiers {
 }
 
 /// Interactive widget under the pointer.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum Hover {
     #[default]
     None,
@@ -85,6 +86,7 @@ pub struct BrowserUi {
     pub(crate) panel_scroll: f32,
     pub(crate) scroll_panel: Panel,
     pub(crate) tab_drag: Option<TabDrag>,
+    pub(crate) layers: ChromeLayerCache,
 }
 
 impl BrowserUi {
@@ -98,7 +100,13 @@ impl BrowserUi {
             panel_scroll: 0.0,
             scroll_panel: Panel::None,
             tab_drag: None,
+            layers: ChromeLayerCache::default(),
         }
+    }
+
+    /// Cumulative chrome layer cache statistics (diagnostics/tests).
+    pub fn build_stats(&self) -> ChromeBuildStats {
+        self.layers.stats
     }
 
     /// Switch the active theme.

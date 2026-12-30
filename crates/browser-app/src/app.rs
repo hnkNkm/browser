@@ -1328,11 +1328,17 @@ impl App {
 
     fn rebuild_chrome(&mut self) {
         let size = self.logical_size;
-        let display_list = self.ui.build_display_list(
+        // `browser-ui` caches chrome layers by state signature; only layers
+        // whose render inputs changed are re-rendered, and when nothing
+        // changed the previous display list (and rasterized regions) stay
+        // valid without marking the overlay cache dirty.
+        let Some(display_list) = self.ui.build_display_list_if_changed(
             &self.ui_state,
             size,
             self.chrome_rasterizer.text_engine_mut(),
-        );
+        ) else {
+            return;
+        };
         self.chrome_dl = display_list;
         self.chrome_cache.dirty = true;
     }
@@ -4241,6 +4247,240 @@ mod tests {
         );
         assert!(cache.regions.is_empty());
         assert!(cache.keys.is_empty());
+    }
+
+    #[test]
+    fn chrome_incremental_rebuild_skips_unchanged_state_and_reuses_regions() {
+        let logical = Size::new(1024.0, 768.0);
+        let mut ui = BrowserUi::new(Theme::Light);
+        let mut state = test_ui_state();
+        let mut text = browser_gfx::TextEngine::new();
+        let mut rasterizer = Rasterizer::new();
+        let mut cache = ChromeOverlayCache {
+            dirty: true,
+            ..ChromeOverlayCache::default()
+        };
+
+        let dl = ui
+            .build_display_list_if_changed(&state, logical, &mut text)
+            .expect("first build must produce a display list");
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        let initial_regions = cache.regions.len() as u64;
+        assert!(initial_regions > 0);
+        let initial_rasterized = cache.rasterized_regions;
+        let initial_reused = cache.reused_regions;
+        let top_ptr = cache.regions[0].pixels.as_ptr() as usize;
+
+        // Unchanged state: no display-list rebuild, no layer rebuild, cache
+        // stays clean and performs no signature scan or rasterization.
+        let layers = ui.build_stats().layer_rebuilds;
+        assert!(
+            ui.build_display_list_if_changed(&state, logical, &mut text)
+                .is_none()
+        );
+        assert_eq!(ui.build_stats().layer_rebuilds, layers);
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.rasterized_regions, initial_rasterized);
+        assert_eq!(cache.reused_regions, initial_reused);
+
+        // Repeated identical hover-URL event is also a no-op.
+        state.status_url = Some("https://example.com/hovered".to_string());
+        let dl = ui
+            .build_display_list_if_changed(&state, logical, &mut text)
+            .expect("status change rebuilds the status layer");
+        assert_eq!(ui.build_stats().layer_rebuilds, layers + 1);
+        cache.dirty = true;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.regions.len() as u64, initial_regions + 1);
+        assert_eq!(cache.rasterized_regions, initial_rasterized + 1);
+        assert_eq!(cache.reused_regions, initial_reused + initial_regions);
+        assert_eq!(cache.regions[0].pixels.as_ptr() as usize, top_ptr);
+        assert_regions_match_fresh(&cache, &dl, 1.0);
+
+        let status_layers = ui.build_stats().layer_rebuilds;
+        let status_rasterized = cache.rasterized_regions;
+        let status_reused = cache.reused_regions;
+        state.status_url = Some("https://example.com/hovered".to_string());
+        assert!(
+            ui.build_display_list_if_changed(&state, logical, &mut text)
+                .is_none()
+        );
+        assert_eq!(ui.build_stats().layer_rebuilds, status_layers);
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.rasterized_regions, status_rasterized);
+        assert_eq!(cache.reused_regions, status_reused);
+
+        // A different hover URL rebuilds only the status layer and
+        // re-rasterizes only the status region.
+        state.status_url = Some("https://example.com/other".to_string());
+        let dl = ui
+            .build_display_list_if_changed(&state, logical, &mut text)
+            .expect("status text change rebuilds the status layer");
+        assert_eq!(ui.build_stats().layer_rebuilds, status_layers + 1);
+        cache.dirty = true;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.rasterized_regions, status_rasterized + 1);
+        assert_eq!(cache.reused_regions, status_reused + initial_regions);
+        assert_eq!(cache.regions[0].pixels.as_ptr() as usize, top_ptr);
+        assert_regions_match_fresh(&cache, &dl, 1.0);
+
+        // Tab title change rebuilds only the tab strip layer; the top bars
+        // region is re-rasterized once while the status region is reused.
+        let before_tabs = ui.build_stats().layer_rebuilds;
+        let before_rasterized = cache.rasterized_regions;
+        let before_reused = cache.reused_regions;
+        state.tabs[0].title = "Rust Language".to_string();
+        let dl = ui
+            .build_display_list_if_changed(&state, logical, &mut text)
+            .expect("tab title change rebuilds the tab strip layer");
+        assert_eq!(ui.build_stats().layer_rebuilds, before_tabs + 1);
+        cache.dirty = true;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.rasterized_regions, before_rasterized + 1);
+        assert_eq!(cache.reused_regions, before_reused + 1);
+        assert_regions_match_fresh(&cache, &dl, 1.0);
+
+        // Find bar opens: only the find layer rebuilds and only the new find
+        // region is rasterized.
+        let before_find = ui.build_stats().layer_rebuilds;
+        let before_rasterized = cache.rasterized_regions;
+        let before_reused = cache.reused_regions;
+        state.find = Some(FindUiState::new());
+        let dl = ui
+            .build_display_list_if_changed(&state, logical, &mut text)
+            .expect("opening the find bar rebuilds the find layer");
+        assert_eq!(ui.build_stats().layer_rebuilds, before_find + 1);
+        cache.dirty = true;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.regions.len() as u64, initial_regions + 2);
+        assert_eq!(cache.rasterized_regions, before_rasterized + 1);
+        assert_eq!(cache.reused_regions, before_reused + 2);
+        assert_regions_match_fresh(&cache, &dl, 1.0);
+
+        // The cached display list equals a fresh rebuild for the same state.
+        let mut fresh = BrowserUi::new(Theme::Light);
+        let mut fresh_text = browser_gfx::TextEngine::new();
+        let fresh_dl = fresh.build_display_list(&state, logical, &mut fresh_text);
+        assert_eq!(dl, fresh_dl);
+        assert_eq!(ui.layout(), fresh.layout());
+
+        // Theme change rebuilds every layer and invalidates all regions.
+        let all_layers = ui.build_stats().layer_rebuilds;
+        let region_count = cache.regions.len() as u64;
+        let rasterized = cache.rasterized_regions;
+        ui.set_theme(Theme::Dark);
+        let dl = ui
+            .build_display_list_if_changed(&state, logical, &mut text)
+            .expect("theme change rebuilds all layers");
+        assert_eq!(ui.build_stats().layer_rebuilds, all_layers + 7);
+        cache.dirty = true;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.rasterized_regions, rasterized + region_count);
+        assert_regions_match_fresh(&cache, &dl, 1.0);
+
+        // Logical resize rebuilds every layer and invalidates all regions.
+        let resized = Size::new(800.0, 600.0);
+        let all_layers = ui.build_stats().layer_rebuilds;
+        let rasterized = cache.rasterized_regions;
+        let dl = ui
+            .build_display_list_if_changed(&state, resized, &mut text)
+            .expect("resize rebuilds all layers");
+        assert_eq!(ui.build_stats().layer_rebuilds, all_layers + 7);
+        cache.dirty = true;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            resized,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        let resized_regions = cache.regions.len() as u64;
+        assert_eq!(cache.rasterized_regions, rasterized + resized_regions);
+        assert_regions_match_fresh(&cache, &dl, 1.0);
+
+        // Scale change invalidates all regions (display list is scale-free).
+        let rasterized = cache.rasterized_regions;
+        cache.dirty = true;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            resized,
+            2.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(
+            cache.rasterized_regions,
+            rasterized + cache.regions.len() as u64
+        );
+        assert_regions_match_fresh(&cache, &dl, 2.0);
     }
 
     #[test]
