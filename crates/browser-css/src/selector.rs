@@ -170,6 +170,8 @@ pub enum PseudoClass {
     Defined,
     /// `:host` / `:host(<selector-list>)` (shadow host matching).
     Host(Option<SelectorList>),
+    /// `:host-context(<selector-list>)` (shadow host or outer-tree ancestor matching).
+    HostContext(SelectorList),
     Unknown(String),
 }
 
@@ -580,6 +582,15 @@ impl<'a> SelParser<'a> {
                 } + list.max_specificity();
                 Some((PseudoClass::Host(Some(list)), spec))
             }
+            "host-context" => {
+                let list = parse_selector_list_tokens(args).ok()?;
+                let spec = Specificity {
+                    id: 0,
+                    class: 1,
+                    tag: 0,
+                } + list.max_specificity();
+                Some((PseudoClass::HostContext(list), spec))
+            }
             "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
                 // Strip an optional `of <selector>` (unsupported for matching; reject).
                 let nth = parse_nth(args)?;
@@ -751,6 +762,13 @@ fn pseudo_specificity(pc: &PseudoClass) -> Specificity {
                 None => base,
             }
         }
+        PseudoClass::HostContext(list) => {
+            Specificity {
+                id: 0,
+                class: 1,
+                tag: 0,
+            } + list.max_specificity()
+        }
         PseudoClass::Unknown(_) => Specificity::ZERO,
         _ => Specificity {
             id: 0,
@@ -805,7 +823,9 @@ fn pseudo_uses_has(pc: &PseudoClass) -> bool {
         PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
             selector_list_uses_has(list)
         }
-        PseudoClass::Host(Some(list)) => selector_list_uses_has(list),
+        PseudoClass::Host(Some(list)) | PseudoClass::HostContext(list) => {
+            selector_list_uses_has(list)
+        }
         _ => false,
     }
 }
@@ -831,7 +851,9 @@ fn pseudo_uses_hover(pc: &PseudoClass) -> bool {
         PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
             selector_list_uses_hover(list)
         }
-        PseudoClass::Host(Some(list)) => selector_list_uses_hover(list),
+        PseudoClass::Host(Some(list)) | PseudoClass::HostContext(list) => {
+            selector_list_uses_hover(list)
+        }
         _ => false,
     }
 }
@@ -1063,7 +1085,7 @@ fn compound_uses_host(compound: &CompoundSelector) -> bool {
 
 fn pseudo_uses_host(pc: &PseudoClass) -> bool {
     match pc {
-        PseudoClass::Host(_) => true,
+        PseudoClass::Host(_) | PseudoClass::HostContext(_) => true,
         PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
             selector_list_uses_host(list)
         }
@@ -1786,6 +1808,26 @@ fn matches_pseudo_state(
                 }
             }
         }
+        PseudoClass::HostContext(list) => {
+            let Some(root) = state.scope else {
+                return false;
+            };
+            if dom.shadow_host(root) != Some(node) {
+                return false;
+            }
+            let outer_scope = dom.tree_root(node).filter(|r| dom.is_shadow_root(*r));
+            let mut outer_state = MatchState::with_scope(outer_scope);
+            let mut cur = Some(node);
+            while let Some(candidate) = cur {
+                if dom.is_element(candidate)
+                    && matches_selector_list_state(dom, candidate, list, &mut outer_state)
+                {
+                    return true;
+                }
+                cur = dom.parent(candidate);
+            }
+            false
+        }
         PseudoClass::Unknown(_) => false,
     }
 }
@@ -1940,6 +1982,51 @@ mod tests {
         assert_eq!(l.selectors.len(), 2);
         assert!(parse_selector_list("").is_err());
         assert!(parse_selector_list(",,,").is_err());
+    }
+
+    #[test]
+    fn host_context_parsing_and_specificity() {
+        let l = list(":host-context(.dark)");
+        assert_eq!(
+            l.selectors[0].specificity,
+            Specificity {
+                id: 0,
+                class: 2,
+                tag: 0
+            }
+        );
+        assert!(matches!(
+            l.selectors[0].compounds[0].pseudos.as_slice(),
+            [PseudoClass::HostContext(inner)] if inner.selectors.len() == 1
+        ));
+
+        // Pseudo-class + max argument specificity, mirroring `:host(...)`.
+        let l = list(":host-context(article.dark)");
+        assert_eq!(
+            l.selectors[0].specificity,
+            Specificity {
+                id: 0,
+                class: 2,
+                tag: 1
+            }
+        );
+        let l = list(":host-context(.a, #b)");
+        assert_eq!(
+            l.selectors[0].specificity,
+            Specificity {
+                id: 1,
+                class: 1,
+                tag: 0
+            }
+        );
+
+        // Invalid arguments drop the selector like `:host(...)` does; the
+        // forgiving list still keeps valid parts.
+        assert!(parse_selector_list(":host-context()").is_err());
+        assert!(parse_selector_list(":host-context(,)").is_err());
+        assert!(parse_selector_list(":host-context(.a, )").is_ok());
+        let l = list(":host-context(), .ok");
+        assert_eq!(l.selectors.len(), 1);
     }
 
     #[test]

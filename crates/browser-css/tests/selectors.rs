@@ -732,6 +732,112 @@ fn shadow_host_slotted_and_scope_isolation_selectors() {
 }
 
 #[test]
+fn host_context_matches_host_or_outer_ancestor_in_shadow_scope() {
+    use browser_dom::ShadowRootMode;
+    let mut dom = DomTree::new();
+    let body = dom.create_element("body");
+    dom.append_child(NodeId::ROOT, body);
+    let article = dom.create_element("article");
+    dom.set_attribute(article, "class", "dark");
+    dom.append_child(body, article);
+    let host = dom.create_element("div");
+    dom.set_attribute(host, "class", "host");
+    dom.append_child(article, host);
+    let root = dom.attach_shadow(host, ShadowRootMode::Open).unwrap();
+    let inner = dom.create_element("div");
+    dom.set_attribute(inner, "class", "inner");
+    dom.append_child(root, inner);
+    let other_article = dom.create_element("article");
+    dom.append_child(body, other_article);
+    let other_host = dom.create_element("div");
+    dom.set_attribute(other_host, "class", "host");
+    dom.append_child(other_article, other_host);
+    let other_root = dom.attach_shadow(other_host, ShadowRootMode::Open).unwrap();
+
+    // Host itself matches.
+    assert!(matches_selector_scoped(
+        &dom,
+        host,
+        ":host-context(.host)",
+        Some(root)
+    ));
+    // Ancestor in the outer tree matches.
+    assert!(matches_selector_scoped(
+        &dom,
+        host,
+        ":host-context(.dark)",
+        Some(root)
+    ));
+    assert!(matches_selector_scoped(
+        &dom,
+        host,
+        ":host-context(article.dark)",
+        Some(root)
+    ));
+    assert!(matches_selector_scoped(
+        &dom,
+        host,
+        ":host-context(.a, .dark)",
+        Some(root)
+    ));
+    // Descendants of the host work through the shadow root boundary.
+    assert!(matches_selector_scoped(
+        &dom,
+        inner,
+        ":host-context(.dark) .inner",
+        Some(root)
+    ));
+    assert!(matches_selector_scoped(
+        &dom,
+        inner,
+        ":host-context(.dark) > .inner",
+        Some(root)
+    ));
+
+    // No matching host/ancestor.
+    assert!(!matches_selector_scoped(
+        &dom,
+        other_host,
+        ":host-context(.dark)",
+        Some(other_root)
+    ));
+    assert!(!matches_selector_scoped(
+        &dom,
+        host,
+        ":host-context(.missing)",
+        Some(root)
+    ));
+    // Non-host elements never match, even with a matching ancestor.
+    assert!(!matches_selector_scoped(
+        &dom,
+        inner,
+        ":host-context(.dark)",
+        Some(root)
+    ));
+    assert!(!matches_selector_scoped(
+        &dom,
+        article,
+        ":host-context(.dark)",
+        Some(root)
+    ));
+    // Outer document scope cannot use :host-context.
+    assert!(!matches_selector(&dom, host, ":host-context(.dark)"));
+    assert!(!matches_selector_scoped(
+        &dom,
+        host,
+        ":host-context(.dark)",
+        None
+    ));
+    // Wrong shadow scope cannot match another host.
+    assert!(!matches_selector_scoped(
+        &dom,
+        host,
+        ":host-context(.dark)",
+        Some(other_root)
+    ));
+}
+
+#[test]
 fn defined_pseudo_class_and_scoped_queries() {
     let mut dom = DomTree::new();
     let div = dom.create_element("div");

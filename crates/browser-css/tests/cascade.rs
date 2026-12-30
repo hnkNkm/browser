@@ -135,6 +135,50 @@ fn shadow_host_slotted_cascade_inheritance_and_scope_isolation() {
 }
 
 #[test]
+fn shadow_host_context_cascade_and_specificity() {
+    use browser_dom::ShadowRootMode;
+    let (mut dom, _html, body) = make_dom();
+    let article = add(&mut dom, body, "article", &[("class", "dark")]);
+    let host = add(&mut dom, article, "div", &[("class", "host")]);
+    let root = dom.attach_shadow(host, ShadowRootMode::Open).unwrap();
+    let inner = add(&mut dom, root, "div", &[("class", "inner")]);
+    let light_article = add(&mut dom, body, "article", &[]);
+    let light_host = add(&mut dom, light_article, "div", &[("class", "host")]);
+    let light_root = dom.attach_shadow(light_host, ShadowRootMode::Open).unwrap();
+
+    let media = MediaContext::default();
+    // Outer document rules (including :host-context) never match the shadow host.
+    let doc_sheet = parse_stylesheet(
+        ":host-context(.dark) { color: rgb(9, 9, 9); } .inner { color: rgb(8, 8, 8); }",
+        Origin::Author,
+    );
+    // :host-context(article.dark) has specificity (0,2,1), beating the later
+    // :host(.host) at (0,2,0), matching `:host(...)` scoring.
+    let mut shadow_sheet = parse_stylesheet(
+        ":host-context(article.dark) { color: rgb(10, 20, 30); } :host(.host) { color: rgb(40, 50, 60); } :host { color: rgb(1, 2, 3); } :host-context(.dark) { background-color: rgb(7, 8, 9); } .inner { color: rgb(0, 128, 0); }",
+        Origin::Author,
+    );
+    shadow_sheet.scope = Some(root);
+    let mut light_shadow_sheet = parse_stylesheet(
+        ":host-context(article.dark) { color: rgb(10, 20, 30); } :host(.host) { color: rgb(40, 50, 60); } :host { color: rgb(1, 2, 3); }",
+        Origin::Author,
+    );
+    light_shadow_sheet.scope = Some(light_root);
+    let styles = compute_styles(&dom, &[doc_sheet, shadow_sheet, light_shadow_sheet], &media);
+
+    let host_style = styles.get(host).unwrap();
+    assert_eq!(host_style.color(), Color::rgb(10, 20, 30));
+    assert_eq!(host_style.background_color(), Color::rgb(7, 8, 9));
+    // Document :host-context / .inner rules do not leak into the shadow host or tree.
+    let inner_style = styles.get(inner).unwrap();
+    assert_eq!(inner_style.color(), Color::rgb(0, 128, 0));
+
+    // Host without a matching outer ancestor falls back to :host(.host).
+    let light_host_style = styles.get(light_host).unwrap();
+    assert_eq!(light_host_style.color(), Color::rgb(40, 50, 60));
+}
+
+#[test]
 fn ua_defaults_for_common_elements() {
     let (mut dom, html, body) = make_dom();
     let h1 = add(&mut dom, body, "h1", &[]);
