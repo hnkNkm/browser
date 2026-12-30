@@ -565,6 +565,7 @@ async fn run_download(
     let mut received: u64 = 0;
     let mut last_storage_bytes: u64 = 0;
     let started = Instant::now();
+    let mut last_storage_update = started;
     let mut failure: Option<NetError> = None;
 
     loop {
@@ -628,9 +629,12 @@ async fn run_download(
             total: total_bytes,
             speed_bps,
         });
-        if received.saturating_sub(last_storage_bytes) >= 512 * 1024 {
+        if received.saturating_sub(last_storage_bytes) >= 512 * 1024
+            && last_storage_update.elapsed().as_millis() >= 250
+        {
             update_storage_progress(&inner, storage_record_id, received, total_bytes);
             last_storage_bytes = received;
+            last_storage_update = Instant::now();
         }
     }
 

@@ -54,7 +54,7 @@ fn layout_text(engine: &PageEngine) -> String {
         .text_fragments()
         .iter()
         .filter(|fragment| fragment.visible)
-        .map(|fragment| fragment.text.as_str())
+        .map(|fragment| &*fragment.text)
         .collect::<Vec<_>>()
         .join(" ")
 }

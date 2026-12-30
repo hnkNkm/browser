@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::util::{fnv1a64, header_joined, header_value, parse_http_date};
@@ -33,8 +34,8 @@ pub(crate) struct CacheEntry {
     pub(crate) status: u16,
     /// Response headers without `Set-Cookie` or decoded-transfer headers.
     pub(crate) headers: Vec<(String, String)>,
-    /// Decoded body bytes.
-    pub(crate) body: Vec<u8>,
+    /// Decoded body bytes (cheaply cloneable via `Bytes`).
+    pub(crate) body: Bytes,
     /// Storage time (Unix epoch seconds).
     pub(crate) stored_at: u64,
     /// Freshness deadline (Unix epoch seconds).
@@ -108,6 +109,7 @@ struct CacheState {
     l1: HashMap<String, L1Slot>,
     l1_bytes: usize,
     l2: HashMap<String, DiskSlot>,
+    stem_to_key: HashMap<String, String>,
     l2_bytes: usize,
     access: u64,
 }
@@ -182,49 +184,71 @@ impl HttpCache {
             };
             if let Some(previous) = state.l2.remove(&slot.meta.url) {
                 state.l2_bytes = state.l2_bytes.saturating_sub(previous_size(&previous));
+                state.stem_to_key.remove(&previous.stem);
             }
             state.l2_bytes = state.l2_bytes.saturating_add(size);
+            state
+                .stem_to_key
+                .insert(slot.stem.clone(), slot.meta.url.clone());
             state.l2.insert(slot.meta.url.clone(), slot);
         }
-        evict_l2_locked(&mut state, self.disk_budget, &dir);
+        let evicted = collect_evicted_l2_locked(&mut state, self.disk_budget);
+        drop(state);
+        remove_disk_stems(&dir, &evicted);
     }
 
     /// Look up `key` at time `now` (Unix epoch seconds).
     pub(crate) fn get(&self, key: &str, now: u64) -> CacheLookup {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        state.access = state.access.wrapping_add(1);
-        let access = state.access;
-        if let Some(slot) = state.l1.get_mut(key) {
-            slot.last_access = access;
-            let entry = Arc::clone(&slot.entry);
-            return if entry.expires_at > now {
-                CacheLookup::Fresh(entry)
-            } else {
-                CacheLookup::Stale(entry)
-            };
-        }
+        let (dir, stem, meta, access) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            state.access = state.access.wrapping_add(1);
+            let access = state.access;
+            if let Some(slot) = state.l1.get_mut(key) {
+                slot.last_access = access;
+                let entry = Arc::clone(&slot.entry);
+                return if entry.expires_at > now {
+                    CacheLookup::Fresh(entry)
+                } else {
+                    CacheLookup::Stale(entry)
+                };
+            }
 
-        // L2 lookup.
-        let Some(dir) = self.disk_dir.clone() else {
-            return CacheLookup::Miss;
+            // L2 metadata lookup under lock; read body file outside lock.
+            let Some(dir) = self.disk_dir.clone() else {
+                return CacheLookup::Miss;
+            };
+            let Some((stem, meta)) = state
+                .l2
+                .get(key)
+                .map(|slot| (slot.stem.clone(), slot.meta.clone()))
+            else {
+                return CacheLookup::Miss;
+            };
+            (dir, stem, meta, access)
         };
-        let Some((stem, meta)) = state
-            .l2
-            .get(key)
-            .map(|slot| (slot.stem.clone(), slot.meta.clone()))
-        else {
-            return CacheLookup::Miss;
-        };
+
         let body_path = dir.join(format!("{stem}.body"));
         let body = match std::fs::read(&body_path) {
-            Ok(body) if body.len() as u64 == meta.body_len => body,
+            Ok(body) if body.len() as u64 == meta.body_len => Bytes::from(body),
             _ => {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
                 if let Some(removed) = state.l2.remove(key) {
                     state.l2_bytes = state.l2_bytes.saturating_sub(previous_size(&removed));
+                    if state
+                        .stem_to_key
+                        .get(&removed.stem)
+                        .is_some_and(|k| k == key)
+                    {
+                        state.stem_to_key.remove(&removed.stem);
+                    }
                 }
+                drop(state);
                 let _ = std::fs::remove_file(&body_path);
                 let _ = std::fs::remove_file(dir.join(format!("{stem}.meta")));
                 return CacheLookup::Miss;
@@ -241,11 +265,16 @@ impl HttpCache {
             etag: meta.etag,
             last_modified: meta.last_modified,
         });
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         if let Some(slot) = state.l2.get_mut(key) {
             slot.meta.last_access = access;
         }
         insert_l1_locked(&mut state, key, Arc::clone(&entry), self.memory_budget);
         evict_l1_locked(&mut state, self.memory_budget);
+        drop(state);
         if entry.expires_at > now {
             CacheLookup::Fresh(entry)
         } else {
@@ -261,67 +290,83 @@ impl HttpCache {
             return;
         }
         let entry = Arc::new(entry);
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let (dir, stem, meta, collided_stem) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
 
-        if self.memory_budget > 0 && size <= self.memory_budget {
+            if self.memory_budget > 0 && size <= self.memory_budget {
+                state.access = state.access.wrapping_add(1);
+                let access = state.access;
+                insert_l1_locked(&mut state, key, Arc::clone(&entry), self.memory_budget);
+                if let Some(slot) = state.l1.get_mut(key) {
+                    slot.last_access = access;
+                }
+                evict_l1_locked(&mut state, self.memory_budget);
+            }
+
+            let Some(dir) = self.disk_dir.clone() else {
+                return;
+            };
+            if self.disk_budget == 0 || size > self.disk_budget {
+                return;
+            }
             state.access = state.access.wrapping_add(1);
             let access = state.access;
-            insert_l1_locked(&mut state, key, Arc::clone(&entry), self.memory_budget);
-            if let Some(slot) = state.l1.get_mut(key) {
-                slot.last_access = access;
-            }
-            evict_l1_locked(&mut state, self.memory_budget);
-        }
-
-        let Some(dir) = self.disk_dir.clone() else {
-            return;
+            let stem = format!("{:016x}", fnv1a64(key.as_bytes()));
+            // O(1) collision detection with a different key.
+            let collided = if let Some(old_key) = state.stem_to_key.get(&stem)
+                && old_key != key
+            {
+                let old_key = old_key.clone();
+                if let Some(removed) = state.l2.remove(&old_key) {
+                    state.l2_bytes = state.l2_bytes.saturating_sub(previous_size(&removed));
+                }
+                state.stem_to_key.remove(&stem);
+                Some(stem.clone())
+            } else {
+                None
+            };
+            let meta = DiskMeta {
+                url: entry.url.clone(),
+                final_url: entry.final_url.clone(),
+                status: entry.status,
+                headers: entry.headers.clone(),
+                stored_at: entry.stored_at,
+                expires_at: entry.expires_at,
+                etag: entry.etag.clone(),
+                last_modified: entry.last_modified.clone(),
+                body_len: entry.body.len() as u64,
+                size: size as u64,
+                last_access: access,
+            };
+            (dir, stem, meta, collided)
         };
-        if self.disk_budget == 0 || size > self.disk_budget {
-            return;
-        }
-        state.access = state.access.wrapping_add(1);
-        let access = state.access;
-        let stem = format!("{:016x}", fnv1a64(key.as_bytes()));
-        // Handle a (very unlikely) hash collision with a different key.
-        let colliding_key = state
-            .l2
-            .iter()
-            .find(|(stored_key, slot)| slot.stem == stem && stored_key.as_str() != key)
-            .map(|(stored_key, _)| stored_key.clone());
-        if let Some(old_key) = colliding_key {
-            if let Some(removed) = state.l2.remove(&old_key) {
-                state.l2_bytes = state.l2_bytes.saturating_sub(previous_size(&removed));
-            }
-            let _ = std::fs::remove_file(dir.join(format!("{stem}.meta")));
-            let _ = std::fs::remove_file(dir.join(format!("{stem}.body")));
-        }
 
-        let meta = DiskMeta {
-            url: entry.url.clone(),
-            final_url: entry.final_url.clone(),
-            status: entry.status,
-            headers: entry.headers.clone(),
-            stored_at: entry.stored_at,
-            expires_at: entry.expires_at,
-            etag: entry.etag.clone(),
-            last_modified: entry.last_modified.clone(),
-            body_len: entry.body.len() as u64,
-            size: size as u64,
-            last_access: access,
-        };
+        if let Some(old_stem) = collided_stem {
+            let _ = std::fs::remove_file(dir.join(format!("{old_stem}.meta")));
+            let _ = std::fs::remove_file(dir.join(format!("{old_stem}.body")));
+        }
         if let Err(error) = write_disk_entry(&dir, &stem, &meta, &entry.body) {
             tracing::debug!(?error, "failed to write HTTP disk cache entry");
             return;
         }
-        if let Some(previous) = state.l2.remove(key) {
-            state.l2_bytes = state.l2_bytes.saturating_sub(previous_size(&previous));
-        }
-        state.l2_bytes = state.l2_bytes.saturating_add(size);
-        state.l2.insert(key.to_string(), DiskSlot { stem, meta });
-        evict_l2_locked(&mut state, self.disk_budget, &dir);
+        let evicted = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(previous) = state.l2.remove(key) {
+                state.l2_bytes = state.l2_bytes.saturating_sub(previous_size(&previous));
+                state.stem_to_key.remove(&previous.stem);
+            }
+            state.l2_bytes = state.l2_bytes.saturating_add(size);
+            state.stem_to_key.insert(stem.clone(), key.to_string());
+            state.l2.insert(key.to_string(), DiskSlot { stem, meta });
+            collect_evicted_l2_locked(&mut state, self.disk_budget)
+        };
+        remove_disk_stems(&dir, &evicted);
     }
 
     /// Drop L1 entries until the memory cache is within budget.
@@ -342,6 +387,7 @@ impl HttpCache {
         state.l1.clear();
         state.l1_bytes = 0;
         state.l2.clear();
+        state.stem_to_key.clear();
         state.l2_bytes = 0;
         drop(state);
         if let Some(dir) = &self.disk_dir {
@@ -411,7 +457,8 @@ fn evict_l1_locked(state: &mut CacheState, budget: usize) {
     }
 }
 
-fn evict_l2_locked(state: &mut CacheState, budget: usize, dir: &Path) {
+fn collect_evicted_l2_locked(state: &mut CacheState, budget: usize) -> Vec<String> {
+    let mut evicted = Vec::new();
     while state.l2_bytes > budget && !state.l2.is_empty() {
         let oldest = state
             .l2
@@ -423,9 +470,17 @@ fn evict_l2_locked(state: &mut CacheState, budget: usize, dir: &Path) {
         };
         if let Some(removed) = state.l2.remove(&key) {
             state.l2_bytes = state.l2_bytes.saturating_sub(previous_size(&removed));
-            let _ = std::fs::remove_file(dir.join(format!("{}.meta", removed.stem)));
-            let _ = std::fs::remove_file(dir.join(format!("{}.body", removed.stem)));
+            state.stem_to_key.remove(&removed.stem);
+            evicted.push(removed.stem);
         }
+    }
+    evicted
+}
+
+fn remove_disk_stems(dir: &Path, stems: &[String]) {
+    for stem in stems {
+        let _ = std::fs::remove_file(dir.join(format!("{stem}.meta")));
+        let _ = std::fs::remove_file(dir.join(format!("{stem}.body")));
     }
 }
 
@@ -595,7 +650,7 @@ mod tests {
             final_url: key.to_string(),
             status: 200,
             headers: vec![("content-type".into(), "text/plain".into())],
-            body: body.to_vec(),
+            body: Bytes::copy_from_slice(body),
             stored_at,
             expires_at,
             etag: Some("\"v1\"".into()),
@@ -652,7 +707,7 @@ mod tests {
             assert_eq!(stats.disk_entries, 1);
             match cache.get(key, 150) {
                 CacheLookup::Fresh(hit) => {
-                    assert_eq!(hit.body, b"body{}");
+                    assert_eq!(hit.body.as_ref(), b"body{}");
                     assert_eq!(hit.final_url, key);
                 }
                 _ => panic!("expected disk cache hit"),

@@ -1,5 +1,7 @@
 //! Display list construction in CSS 2.1 stacking order.
 
+use std::sync::Arc;
+
 use browser_common::{
     Affine2D, BorderRadii, Color, CornerRadii, EdgeSizes, NodeId, Point, Rect, Size,
 };
@@ -123,6 +125,45 @@ pub(crate) fn build_display_list(
     painter.list
 }
 
+pub(crate) fn build_selection_overlay_display_list(
+    tree: &LayoutTree,
+    selection: &SelectionHighlight,
+) -> DisplayList {
+    let mut list = DisplayList::with_capacity(selection.ranges.len().saturating_mul(2) + 4);
+    if tree.zoom != 1.0 {
+        list.push(DisplayItem::PushTransform {
+            matrix: Affine2D::scale(tree.zoom, tree.zoom),
+        });
+    }
+    let color = Color::rgba(51, 132, 255, 110);
+    for range in &selection.ranges {
+        let Some(f) = tree.fragments.get(range.fragment) else {
+            continue;
+        };
+        if !f.visible {
+            continue;
+        }
+        let Some(rect) = crate::inspect::fragment_range_rect(f, range.start, range.end) else {
+            continue;
+        };
+        let shift = tree
+            .fragment_scroll_shifts
+            .get(range.fragment)
+            .copied()
+            .unwrap_or(Point::ZERO);
+        let shifted = Rect::new(rect.x - shift.x, rect.y - shift.y, rect.width, rect.height);
+        list.push(DisplayItem::FillRect {
+            rect: shifted,
+            color,
+            border_radius: BorderRadii::ZERO,
+        });
+    }
+    if tree.zoom != 1.0 {
+        list.push(DisplayItem::PopTransform);
+    }
+    list
+}
+
 #[derive(Clone, Copy)]
 struct ClipFrame {
     owner: BoxId,
@@ -206,73 +247,130 @@ impl<'a> Painter<'a> {
             self.push_box_clip(id, b);
         }
 
-        // Categorize children by paint phase.
-        let parent_flex_grid = matches!(
-            b.display,
-            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
-        );
-        let mut neg: Vec<(i32, usize, BoxId)> = Vec::new();
-        let mut blocks: Vec<BoxId> = Vec::new();
-        let mut floats: Vec<BoxId> = Vec::new();
-        let mut inline: Vec<BoxId> = Vec::new();
-        let mut positioned: Vec<(i32, usize, BoxId)> = Vec::new();
-        for (idx, &c) in b.children.iter().enumerate() {
-            let Some(cb) = self.tree.boxes.get(c as usize) else {
-                continue;
+        // Categorize children by paint phase; fast-path 0/1 child and
+        // uniform non-positioned runs to avoid 5 Vec allocations per box.
+        if !b.children.is_empty() {
+            let parent_flex_grid = matches!(
+                b.display,
+                Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+            );
+            let is_stacking_child = |cb: &LayoutBox| -> bool {
+                let pos = cb.style.position();
+                let z = cb.style.z_index();
+                let op = cb.style.opacity();
+                let is_positioned = !matches!(pos, Position::Static);
+                let z_applies = z.is_some() && (is_positioned || parent_flex_grid);
+                is_positioned
+                    || z_applies
+                    || cb.style.has_transform()
+                    || (op.is_finite() && op < 1.0)
             };
-            if !cb.laid_out {
-                continue;
-            }
-            let pos = cb.style.position();
-            let z = cb.style.z_index();
-            let op = cb.style.opacity();
-            let is_positioned = !matches!(pos, Position::Static);
-            let z_applies = z.is_some() && (is_positioned || parent_flex_grid);
-            let has_transform = cb.style.has_transform();
-            let creates_sc = z_applies || has_transform || (op.is_finite() && op < 1.0);
-            if is_positioned || creates_sc {
-                let zz = z.unwrap_or(0);
-                if zz < 0 {
-                    neg.push((zz, idx, c));
-                } else {
-                    positioned.push((zz, idx, c));
+            let is_inline_child = |cb: &LayoutBox| -> bool {
+                matches!(
+                    cb.display,
+                    Display::Inline
+                        | Display::InlineBlock
+                        | Display::InlineFlex
+                        | Display::InlineGrid
+                        | Display::InlineTable
+                ) || cb.is_text()
+            };
+            let is_float_child = |cb: &LayoutBox| -> bool {
+                matches!(
+                    cb.style.float(),
+                    browser_css::Float::Left | browser_css::Float::Right
+                )
+            };
+            if b.children.len() == 1 {
+                let c = b.children[0];
+                if self
+                    .tree
+                    .boxes
+                    .get(c as usize)
+                    .is_some_and(|cb| cb.laid_out)
+                {
+                    self.paint_box(c, depth + 1);
                 }
-            } else if matches!(
-                cb.style.float(),
-                browser_css::Float::Left | browser_css::Float::Right
-            ) {
-                floats.push(c);
-            } else if matches!(
-                cb.display,
-                Display::Inline
-                    | Display::InlineBlock
-                    | Display::InlineFlex
-                    | Display::InlineGrid
-                    | Display::InlineTable
-            ) || cb.is_text()
-            {
-                inline.push(c);
             } else {
-                blocks.push(c);
-            }
-        }
-        neg.sort_by_key(|(z, i, _)| (*z, *i));
-        positioned.sort_by_key(|(z, i, _)| (*z, *i));
+                let mut all_block = true;
+                let mut all_inline = true;
+                for &c in &b.children {
+                    let Some(cb) = self.tree.boxes.get(c as usize) else {
+                        continue;
+                    };
+                    if !cb.laid_out {
+                        continue;
+                    }
+                    if is_stacking_child(cb) || is_float_child(cb) {
+                        all_block = false;
+                        all_inline = false;
+                        break;
+                    }
+                    if is_inline_child(cb) {
+                        all_block = false;
+                    } else {
+                        all_inline = false;
+                    }
+                }
+                if all_block || all_inline {
+                    for &c in &b.children {
+                        if self
+                            .tree
+                            .boxes
+                            .get(c as usize)
+                            .is_some_and(|cb| cb.laid_out)
+                        {
+                            self.paint_box(c, depth + 1);
+                        }
+                    }
+                } else {
+                    let mut neg: Vec<(i32, usize, BoxId)> = Vec::new();
+                    let mut blocks: Vec<BoxId> = Vec::new();
+                    let mut floats: Vec<BoxId> = Vec::new();
+                    let mut inline: Vec<BoxId> = Vec::new();
+                    let mut positioned: Vec<(i32, usize, BoxId)> = Vec::new();
+                    for (idx, &c) in b.children.iter().enumerate() {
+                        let Some(cb) = self.tree.boxes.get(c as usize) else {
+                            continue;
+                        };
+                        if !cb.laid_out {
+                            continue;
+                        }
+                        if is_stacking_child(cb) {
+                            let zz = cb.style.z_index().unwrap_or(0);
+                            if zz < 0 {
+                                neg.push((zz, idx, c));
+                            } else {
+                                positioned.push((zz, idx, c));
+                            }
+                        } else if is_float_child(cb) {
+                            floats.push(c);
+                        } else if is_inline_child(cb) {
+                            inline.push(c);
+                        } else {
+                            blocks.push(c);
+                        }
+                    }
+                    neg.sort_by_key(|(z, i, _)| (*z, *i));
+                    positioned.sort_by_key(|(z, i, _)| (*z, *i));
 
-        for (_, _, c) in neg {
-            self.paint_box(c, depth + 1);
-        }
-        for c in blocks {
-            self.paint_box(c, depth + 1);
-        }
-        for c in floats {
-            self.paint_box(c, depth + 1);
-        }
-        for c in inline {
-            self.paint_box(c, depth + 1);
-        }
-        for (_, _, c) in positioned {
-            self.paint_box(c, depth + 1);
+                    for (_, _, c) in neg {
+                        self.paint_box(c, depth + 1);
+                    }
+                    for c in blocks {
+                        self.paint_box(c, depth + 1);
+                    }
+                    for c in floats {
+                        self.paint_box(c, depth + 1);
+                    }
+                    for c in inline {
+                        self.paint_box(c, depth + 1);
+                    }
+                    for (_, _, c) in positioned {
+                        self.paint_box(c, depth + 1);
+                    }
+                }
+            }
         }
 
         if clips {
@@ -455,8 +553,8 @@ impl<'a> Painter<'a> {
                     }
                     self.list.push(DisplayItem::DrawText {
                         origin: Point::new(f.rect.x, f.baseline),
-                        text: f.text.clone(),
-                        style: (*f.style).clone(),
+                        text: Arc::clone(&f.text),
+                        style: Arc::clone(&f.style),
                     });
                 }
             }
@@ -499,8 +597,8 @@ impl<'a> Painter<'a> {
                 if let Some(marker) = &b.marker {
                     self.list.push(DisplayItem::DrawText {
                         origin: Point::new(marker.rect.x, marker.baseline),
-                        text: marker.text.clone(),
-                        style: (*marker.style).clone(),
+                        text: Arc::clone(&marker.text),
+                        style: Arc::clone(&marker.style),
                     });
                 }
             }
@@ -677,8 +775,8 @@ impl<'a> Painter<'a> {
                 });
                 self.list.push(DisplayItem::DrawText {
                     origin: Point::new(x, y),
-                    text: label.clone(),
-                    style: ts,
+                    text: Arc::from(label.as_str()),
+                    style: Arc::new(ts),
                 });
                 self.list.push(DisplayItem::PopClip);
             }
@@ -691,8 +789,8 @@ impl<'a> Painter<'a> {
                 });
                 self.list.push(DisplayItem::DrawText {
                     origin: Point::new(content.x, line_baseline(content.y, content.height)),
-                    text: label.clone(),
-                    style: ts,
+                    text: Arc::from(label.as_str()),
+                    style: Arc::new(ts),
                 });
                 let mut arrow = base_text;
                 arrow.color = Color::rgb(0x44, 0x44, 0x44);
@@ -706,8 +804,8 @@ impl<'a> Painter<'a> {
                         content.right() - fs * 0.8,
                         line_baseline(content.y, content.height),
                     ),
-                    text: "▾".to_string(),
-                    style: arrow,
+                    text: Arc::from("▾"),
+                    style: Arc::new(arrow),
                 });
             }
             FormWidget::TextInput {
@@ -738,8 +836,8 @@ impl<'a> Painter<'a> {
                 if !text.is_empty() {
                     self.list.push(DisplayItem::DrawText {
                         origin: Point::new(content.x, line_baseline(content.y, content.height)),
-                        text,
-                        style: ts,
+                        text: Arc::from(text),
+                        style: Arc::new(ts),
                     });
                 }
                 self.list.push(DisplayItem::PopClip);
@@ -759,8 +857,8 @@ impl<'a> Painter<'a> {
                     ts.color = color;
                     self.list.push(DisplayItem::DrawText {
                         origin: Point::new(content.x, line_baseline(top, line_h)),
-                        text: line.to_string(),
-                        style: ts,
+                        text: Arc::from(line),
+                        style: Arc::new(ts),
                     });
                 }
                 self.list.push(DisplayItem::PopClip);

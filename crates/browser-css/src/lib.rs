@@ -31,8 +31,8 @@ pub use media::{
 pub use parser::{
     Declaration, FontFace, FontFaceSource, MAX_RULES, Origin, PropertyRegistration, PropertySyntax,
     StyleRule, StyleSheet, build_document_stylesheets, build_document_stylesheets_with_bases,
-    build_shadow_stylesheets, default_ua_css, eval_supports, is_supported_property,
-    parse_declaration_list, parse_stylesheet, parse_stylesheet_with_base,
+    build_shadow_stylesheets, default_ua_css, default_ua_stylesheet, eval_supports,
+    is_supported_property, parse_declaration_list, parse_stylesheet, parse_stylesheet_with_base,
 };
 pub use selector::{
     AttrOp, AttrSelector, Combinator, ComplexSelector, CompoundSelector, Nth, PseudoClass,
@@ -50,9 +50,9 @@ pub use style::{
     Float, FontStyle, GradientKind, GradientSpec, GradientStop, GridAutoFlow, GridLine, GridStyle,
     GridTrack, InheritedStyle, JustifyContent, LineHeight, ListStyleType, ObjectFit, Outline,
     Overflow, PointerEvents, Position, PropertyRegistry, PseudoElement, RadialShape, RadialSize,
-    RepeatCount, StyleIndex, StyleTree, TableLayout, TextAlign, TextDecoration, TextOverflow,
-    TextTransform, TransformFunction, TransformOrigin, VerticalAlign, Visibility, WhiteSpace,
-    compute_styles, compute_styles_with_container_sizes, compute_styles_with_index,
+    RepeatCount, StyleDiff, StyleIndex, StyleTree, TableLayout, TextAlign, TextDecoration,
+    TextOverflow, TextTransform, TransformFunction, TransformOrigin, VerticalAlign, Visibility,
+    WhiteSpace, compute_styles, compute_styles_with_container_sizes, compute_styles_with_index,
     compute_styles_with_index_and_container_sizes, supports_declaration,
 };
 pub use tokenizer::{MAX_INPUT_BYTES, Token, tokenize};

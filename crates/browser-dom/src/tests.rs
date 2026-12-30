@@ -30,14 +30,30 @@ fn interner_is_deterministic_and_seeded() {
     assert_eq!(a.resolve(STYLE_ATOM), "style");
     assert_eq!(a.resolve(ID_ATOM), "id");
     assert_eq!(a.resolve(CLASS_ATOM), "class");
-    let x1 = a.intern("div");
-    let x2 = b.intern("div");
+    assert_eq!(a.resolve(crate::BUTTON_ATOM), "button");
+    assert_eq!(a.resolve(crate::DISABLED_ATOM), "disabled");
+    assert_eq!(a.resolve(crate::HREF_ATOM), "href");
+    assert_eq!(a.resolve(crate::INPUT_ATOM), "input");
+    assert_eq!(a.resolve(crate::LINK_ATOM), "link");
+    assert_eq!(a.resolve(crate::MEDIA_ATOM), "media");
+    assert_eq!(a.resolve(crate::NAME_ATOM), "name");
+    assert_eq!(a.resolve(crate::OPTION_ATOM), "option");
+    assert_eq!(a.resolve(crate::REL_ATOM), "rel");
+    assert_eq!(a.resolve(crate::SELECT_ATOM), "select");
+    assert_eq!(a.resolve(crate::SLOT_ATOM), "slot");
+    assert_eq!(a.resolve(crate::TEMPLATE_ATOM), "template");
+    assert_eq!(a.resolve(crate::TEXTAREA_ATOM), "textarea");
+    let base_len = a.len();
+    let x1 = a.intern("custom-widget");
+    let x2 = b.intern("custom-widget");
     assert_eq!(x1, x2);
-    assert_eq!(a.intern("div"), x1);
-    assert_eq!(a.resolve(x1), "div");
-    assert_eq!(a.len(), 5);
+    assert_eq!(a.intern("custom-widget"), x1);
+    assert_eq!(a.resolve(x1), "custom-widget");
+    assert_eq!(a.len(), base_len + 1);
     assert_eq!(a.resolve(Atom(9999)), "");
-    assert_eq!(a.lookup("div"), Some(x1));
+    assert_eq!(a.lookup("custom-widget"), Some(x1));
+    assert_eq!(a.lookup("div"), b.lookup("div"));
+    assert!(a.lookup("div").is_some());
     assert_eq!(a.lookup("missing"), None);
 }
 

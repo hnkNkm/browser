@@ -154,12 +154,16 @@ impl PageEngine {
             if navigated {
                 return events;
             }
-            self.notify_js_observers();
-            let mut observer_side = Vec::new();
-            let navigated = self.process_js_side_effects(&mut observer_side);
-            events.append(&mut observer_side);
-            if navigated {
-                return events;
+            let key = self.observer_key();
+            if self.last_observer_key != Some(key) {
+                self.notify_js_observers();
+                self.last_observer_key = Some(self.observer_key());
+                let mut observer_side = Vec::new();
+                let navigated = self.process_js_side_effects(&mut observer_side);
+                events.append(&mut observer_side);
+                if navigated {
+                    return events;
+                }
             }
         }
         let mut child_js_events = self.run_child_js_tick(now_ms);
@@ -947,10 +951,58 @@ impl PageEngine {
         if self.selection == next {
             return false;
         }
+        let prev = self.selection;
         self.selection = next;
         self.notify_selection_changed(events);
         if repaint {
-            self.repaint_selection(events);
+            if self.dom.generation() == self.last_built_generation {
+                let mut dirty: Option<Rect> = None;
+                for sel in [prev, next].into_iter().flatten() {
+                    for r in self.layout.selection_rects(sel.anchor, sel.focus) {
+                        dirty = Some(match dirty {
+                            Some(acc) => acc.union(r),
+                            None => r,
+                        });
+                    }
+                }
+                self.ensure_child_display_lists();
+                let highlight = self.find_highlight();
+                let selection = self.selection_highlight();
+                let mut list = self.layout.build_display_list_with_selection(
+                    &self.dom,
+                    &self.styles,
+                    highlight.as_ref(),
+                    selection.as_ref(),
+                );
+                self.append_select_overlay(&mut list);
+                let budget =
+                    crate::frames::FrameLimits::from_config(&self.cfg).max_total_display_items;
+                let expanded = crate::frames::expand_root_frames(&self.frames, &list, budget);
+                self.overlay_display_list = crate::page::build_overlay_display_list(&expanded);
+                self.display_list = expanded;
+                self.display_list_valid = true;
+                self.display_list_generation = self.display_list_generation.wrapping_add(1);
+                self.clear_overlay_layer();
+                if self.inner_scroll.is_empty()
+                    && !self.layout.has_overlay()
+                    && !self.layout.has_transforms()
+                    && let Some(rect) = dirty
+                {
+                    self.scroll_tiles
+                        .invalidate_content_rect(rect, self.zoom, self.scale_factor);
+                } else {
+                    self.scroll_tiles.reset();
+                }
+                if self.visible && !has_navigation(events) {
+                    let frame = self.paint_frame_with_seed(false);
+                    events.push(EngineToUi::FrameReady {
+                        tab_id: self.tab_id,
+                        frame,
+                    });
+                }
+            } else {
+                self.repaint_selection(events);
+            }
         }
         true
     }

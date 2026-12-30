@@ -594,6 +594,7 @@ impl PageEngine {
         self.focused = None;
         self.pressed = None;
         self.selection = None;
+        self.last_observer_key = None;
         self.selection_drag = false;
         self.scrollbar_drag = None;
         self.loading_history_state = Some(match &mode {
@@ -705,7 +706,7 @@ impl PageEngine {
             entry.scroll_x = scroll.x;
             entry.scroll_y = scroll.y;
         }
-        self.rebuild_display_list();
+        self.display_list_valid = false;
 
         // Apply classic-script scroll requests against the initial layout so
         // deferred/module scripts observe the requested scroll offset.
@@ -736,7 +737,7 @@ impl PageEngine {
                     forms::ensure_form_states(&mut self.dom);
                     self.rebuild_styles();
                     self.rebuild_layout();
-                    self.rebuild_display_list();
+                    self.display_list_valid = false;
                 }
                 self.apply_pending_js_scroll();
             }
@@ -761,7 +762,7 @@ impl PageEngine {
                 forms::ensure_form_states(&mut self.dom);
                 self.rebuild_styles();
                 self.rebuild_layout();
-                self.rebuild_display_list();
+                self.display_list_valid = false;
             }
             self.apply_pending_js_scroll();
             if self.js.is_some() && !self.js_disabled_for_load {
@@ -789,7 +790,7 @@ impl PageEngine {
             forms::ensure_form_states(&mut self.dom);
             self.rebuild_styles();
             self.rebuild_layout();
-            self.rebuild_display_list();
+            self.display_list_valid = false;
         }
         self.apply_pending_js_scroll();
 
@@ -1071,7 +1072,7 @@ impl PageEngine {
         if commits.is_empty() {
             return;
         }
-        let mut changed = false;
+        let mut layout_changed = false;
         for (node, width, height, pixels) in commits {
             if self.dom.node(node).is_none() || !self.tag_is_node(node, "canvas") {
                 continue;
@@ -1079,7 +1080,7 @@ impl PageEngine {
             if width == 0 || height == 0 {
                 if let Some((id, _)) = self.images.remove(&node) {
                     self.rasterizer.image_cache_mut().remove(id);
-                    changed = true;
+                    layout_changed = true;
                 }
                 continue;
             }
@@ -1096,7 +1097,9 @@ impl PageEngine {
             {
                 continue;
             }
-            let id = if let Some((id, _)) = self.images.get(&node).copied() {
+            let new_size = Size::new(width as f32, height as f32);
+            let prev = self.images.get(&node).copied();
+            let id = if let Some((id, _)) = prev {
                 id
             } else {
                 let id = browser_common::ImageId(self.next_image_id.max(1));
@@ -1111,11 +1114,33 @@ impl PageEngine {
                     pixels,
                 },
             );
-            self.images
-                .insert(node, (id, Size::new(width as f32, height as f32)));
-            changed = true;
+            let same_size = prev.is_some_and(|(_, old)| {
+                (old.width - new_size.width).abs() < 0.01
+                    && (old.height - new_size.height).abs() < 0.01
+            });
+            self.images.insert(node, (id, new_size));
+            if same_size {
+                if let Some(rect) = self.layout.node_rect(node) {
+                    let shift = self.layout.node_scroll_shift(node);
+                    let shifted = browser_common::Rect::new(
+                        rect.x - shift.x,
+                        rect.y - shift.y,
+                        rect.width,
+                        rect.height,
+                    );
+                    self.scroll_tiles.invalidate_content_rect(
+                        shifted,
+                        self.zoom,
+                        self.scale_factor,
+                    );
+                } else {
+                    self.scroll_tiles.reset();
+                }
+            } else {
+                layout_changed = true;
+            }
         }
-        if changed {
+        if layout_changed {
             self.dom.bump_generation();
             self.display_list_valid = false;
         }
@@ -1437,6 +1462,7 @@ impl PageEngine {
         self.focused = None;
         self.pressed = None;
         self.selection = None;
+        self.last_observer_key = None;
         self.selection_drag = false;
         self.scrollbar_drag = None;
         self.loading_history_state = None;
@@ -2257,8 +2283,7 @@ pub(crate) fn load_document_stylesheets_into(input: StylesheetLoadInput<'_>) {
                 .is_some_and(|tag| tag.eq_ignore_ascii_case("link"))
         })
         .collect();
-    let mut visited = FxHashSet::default();
-    let mut total_bytes = 0usize;
+    let mut link_urls: Vec<Url> = Vec::new();
     for node in link_nodes {
         if token.is_cancelled() {
             break;
@@ -2291,6 +2316,44 @@ pub(crate) fn load_document_stylesheets_into(input: StylesheetLoadInput<'_>) {
         {
             continue;
         }
+        link_urls.push(abs);
+    }
+    // Prefetch all top-level external stylesheets concurrently while
+    // preserving cascade order when processing responses below.
+    let mut visited = FxHashSet::default();
+    let mut total_bytes = 0usize;
+    let mut prefetched: Vec<Option<Result<browser_net::ResourceResponse, NetError>>> =
+        if link_urls.len() > 1 && !token.is_cancelled() {
+            let mut batch_reqs = Vec::with_capacity(link_urls.len());
+            let mut seen_req = FxHashSet::default();
+            let mut idx_map: Vec<Option<usize>> = Vec::with_capacity(link_urls.len());
+            for abs in &link_urls {
+                if seen_req.insert(abs.as_str().to_string()) {
+                    idx_map.push(Some(batch_reqs.len()));
+                    batch_reqs.push(
+                        FetchRequest::document(abs.clone())
+                            .with_resource_type(ResourceType::Stylesheet)
+                            .with_source_url(doc_url.clone())
+                            .with_cancellation(token.clone()),
+                    );
+                } else {
+                    idx_map.push(None);
+                }
+            }
+            let responses = net.fetch_many_blocking(batch_reqs, 8);
+            let mut slots: Vec<Option<Result<browser_net::ResourceResponse, NetError>>> =
+                responses.into_iter().map(Some).collect();
+            idx_map
+                .into_iter()
+                .map(|m| m.and_then(|i| slots.get_mut(i).and_then(Option::take)))
+                .collect()
+        } else {
+            vec![None; link_urls.len()]
+        };
+    for (abs, pre) in link_urls.into_iter().zip(prefetched.drain(..)) {
+        if token.is_cancelled() {
+            break;
+        }
         if let Some(sheets) = load_stylesheet_recursive_into(
             net,
             csp,
@@ -2302,6 +2365,7 @@ pub(crate) fn load_document_stylesheets_into(input: StylesheetLoadInput<'_>) {
             &mut total_bytes,
             document_font_faces,
             blocked_count,
+            pre,
         ) {
             for (css, base) in sheets {
                 if !css.trim().is_empty() {
@@ -2353,6 +2417,7 @@ fn load_stylesheet_recursive_into(
     total_bytes: &mut usize,
     document_font_faces: &mut Vec<(FontFace, Url)>,
     blocked_count: &mut u32,
+    prefetched: Option<Result<browser_net::ResourceResponse, NetError>>,
 ) -> Option<Vec<(String, Url)>> {
     if depth > MAX_IMPORT_DEPTH {
         return None;
@@ -2365,11 +2430,17 @@ fn load_stylesheet_recursive_into(
     {
         return None;
     }
-    let request = FetchRequest::document(url.clone())
-        .with_resource_type(ResourceType::Stylesheet)
-        .with_source_url(doc_url.clone())
-        .with_cancellation(token.clone());
-    let response = match net.fetch_blocking(request) {
+    let fetched = match prefetched {
+        Some(res) => res,
+        None => {
+            let request = FetchRequest::document(url.clone())
+                .with_resource_type(ResourceType::Stylesheet)
+                .with_source_url(doc_url.clone())
+                .with_cancellation(token.clone());
+            net.fetch_blocking(request)
+        }
+    };
+    let response = match fetched {
         Ok(response) => response,
         Err(NetError::Blocked { .. }) => {
             *blocked_count = blocked_count.saturating_add(1);
@@ -2391,11 +2462,53 @@ fn load_stylesheet_recursive_into(
         document_font_faces.push((face.clone(), final_url.clone()));
     }
     let imports: Vec<(String, Option<browser_css::MediaQuery>)> = sheet.imports().to_vec();
-    let mut out: Vec<(String, Url)> = Vec::new();
-    for (import_url, media_query) in imports {
-        let Some(abs) = resolve_url(&final_url, &import_url) else {
-            continue;
+    let mut resolved_imports: Vec<(Url, Option<browser_css::MediaQuery>)> =
+        Vec::with_capacity(imports.len());
+    if depth < MAX_IMPORT_DEPTH {
+        for (import_url, media_query) in imports {
+            if let Some(abs) = resolve_url(&final_url, &import_url) {
+                if visited.contains(abs.as_str()) {
+                    continue;
+                }
+                if let Some(csp) = csp
+                    && !csp.allows(ResourceType::Stylesheet, &abs, doc_url)
+                {
+                    continue;
+                }
+                resolved_imports.push((abs, media_query));
+            }
+        }
+    }
+    let import_prefs: Vec<Option<Result<browser_net::ResourceResponse, NetError>>> =
+        if resolved_imports.len() > 1 && !token.is_cancelled() {
+            let mut reqs = Vec::with_capacity(resolved_imports.len());
+            let mut seen_batch = FxHashSet::default();
+            let mut idx_map: Vec<Option<usize>> = Vec::with_capacity(resolved_imports.len());
+            for (abs, _) in &resolved_imports {
+                if seen_batch.insert(abs.as_str().to_string()) {
+                    idx_map.push(Some(reqs.len()));
+                    reqs.push(
+                        FetchRequest::document(abs.clone())
+                            .with_resource_type(ResourceType::Stylesheet)
+                            .with_source_url(doc_url.clone())
+                            .with_cancellation(token.clone()),
+                    );
+                } else {
+                    idx_map.push(None);
+                }
+            }
+            let responses = net.fetch_many_blocking(reqs, 8);
+            let mut slots: Vec<Option<Result<browser_net::ResourceResponse, NetError>>> =
+                responses.into_iter().map(Some).collect();
+            idx_map
+                .into_iter()
+                .map(|m| m.and_then(|i| slots.get_mut(i).and_then(Option::take)))
+                .collect()
+        } else {
+            (0..resolved_imports.len()).map(|_| None).collect()
         };
+    let mut out: Vec<(String, Url)> = Vec::new();
+    for ((abs, media_query), pre) in resolved_imports.into_iter().zip(import_prefs) {
         let Some(imported) = load_stylesheet_recursive_into(
             net,
             csp,
@@ -2407,6 +2520,7 @@ fn load_stylesheet_recursive_into(
             total_bytes,
             document_font_faces,
             blocked_count,
+            pre,
         ) else {
             continue;
         };
@@ -2951,6 +3065,7 @@ impl DocumentImageLoader<'_> {
                 }
             }
         }
+        let mut eligible: Vec<(String, Url, FetchRequest)> = Vec::new();
         for (count, (key, abs)) in pending.into_iter().enumerate() {
             if count >= MAX_BACKGROUND_IMAGES
                 || self.token.is_some_and(CancellationToken::is_cancelled)
@@ -2969,7 +3084,22 @@ impl DocumentImageLoader<'_> {
             if let Some(token) = self.token {
                 request = request.with_cancellation(token.clone());
             }
-            match self.net.fetch_blocking(request) {
+            eligible.push((key, abs, request));
+        }
+        let responses = if eligible.len() > 1 {
+            let reqs: Vec<FetchRequest> = eligible.iter().map(|(_, _, r)| r.clone()).collect();
+            self.net.fetch_many_blocking(reqs, 8)
+        } else {
+            eligible
+                .iter()
+                .map(|(_, _, r)| self.net.fetch_blocking(r.clone()))
+                .collect()
+        };
+        for ((key, abs, _), result) in eligible.into_iter().zip(responses) {
+            if self.token.is_some_and(CancellationToken::is_cancelled) {
+                break;
+            }
+            match result {
                 Ok(response) => {
                     let mime = response.mime().to_ascii_lowercase();
                     let is_svg =

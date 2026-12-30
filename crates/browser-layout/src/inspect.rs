@@ -15,11 +15,8 @@ use crate::{
 struct HitEntry {
     node: NodeId,
     box_id: BoxId,
-    rects: Vec<Rect>,
     clip: Option<Rect>,
     inverse: Option<Affine2D>,
-    pointer_none: bool,
-    visible: bool,
 }
 
 fn invert_affine(m: Affine2D) -> Option<Affine2D> {
@@ -61,7 +58,7 @@ fn active_clip(clips: &[HitClip]) -> Option<Rect> {
     out
 }
 
-/// Reverse paint-order hit testing.
+/// Reverse paint-order hit testing with early return and clip-subtree pruning.
 pub(crate) fn hit_test(tree: &LayoutTree, viewport_point: Point, scroll: Point) -> Option<NodeId> {
     let zoom = tree.zoom;
     if !viewport_point.x.is_finite() || !viewport_point.y.is_finite() {
@@ -70,39 +67,299 @@ pub(crate) fn hit_test(tree: &LayoutTree, viewport_point: Point, scroll: Point) 
     let scx = if scroll.x.is_finite() { scroll.x } else { 0.0 };
     let scy = if scroll.y.is_finite() { scroll.y } else { 0.0 };
     let point = Point::new(viewport_point.x / zoom + scx, viewport_point.y / zoom + scy);
-    let mut entries: Vec<HitEntry> = Vec::new();
     let mut clips: Vec<HitClip> = Vec::new();
-    collect_hit_entries(
+    match hit_test_box(
         tree,
         tree.root,
         &mut clips,
         Affine2D::IDENTITY,
         Point::new(scx, scy),
-        &mut entries,
+        point,
         0,
-    );
-    for e in entries.iter().rev() {
-        if e.pointer_none || !e.visible {
-            continue;
-        }
-        if let Some(c) = e.clip
-            && !c.contains(point)
-        {
-            continue;
-        }
-        let Some(inverse) = e.inverse else {
-            continue;
-        };
-        let local_point = inverse.transform_point(point);
-        if !e.rects.iter().any(|r| r.contains(local_point)) {
-            continue;
-        }
-        if e.node == NodeId::ROOT {
-            return None;
-        }
-        return Some(e.node);
+    ) {
+        Some(NodeId::ROOT) | None => None,
+        Some(node) => Some(node),
     }
-    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hit_test_box(
+    tree: &LayoutTree,
+    id: BoxId,
+    clips: &mut Vec<HitClip>,
+    mut acc: Affine2D,
+    scroll: Point,
+    point: Point,
+    depth: u32,
+) -> Option<NodeId> {
+    if depth > 1024 {
+        return None;
+    }
+    let b = tree.boxes.get(id as usize)?;
+    let style = &b.style;
+    let visible = matches!(style.visibility(), Visibility::Visible);
+    let pointer_none = matches!(style.pointer_events(), PointerEvents::None);
+
+    let mut popped_clips: Vec<HitClip> = Vec::new();
+    let mut escape_shift = Point::ZERO;
+    if matches!(style.position(), Position::Absolute | Position::Fixed) {
+        while let Some(top) = clips.last().copied() {
+            if !tree.box_escapes_clip(top.owner, id) {
+                break;
+            }
+            clips.pop();
+            if let Some(offset) = top.scroll {
+                escape_shift.x += offset.x;
+                escape_shift.y += offset.y;
+            }
+            popped_clips.push(top);
+        }
+        if escape_shift.x != 0.0 || escape_shift.y != 0.0 {
+            acc = acc * Affine2D::translate(escape_shift.x, escape_shift.y);
+        }
+    }
+
+    if let Some(info) = &b.sticky {
+        let containing_rect = tree.sticky_containing_rect(info);
+        if let Some((port, offset)) = tree.nearest_scrollport(id) {
+            let scroll_origin = Point::new(port.x + offset.x, port.y + offset.y);
+            let delta = compute_sticky_offset(
+                b.rect,
+                containing_rect,
+                info.insets,
+                port.size(),
+                scroll_origin,
+            );
+            acc = Affine2D::translate(delta.x, delta.y) * acc;
+        } else {
+            let effective = Point::new(scroll.x - acc.e, scroll.y - acc.f);
+            let delta = compute_sticky_offset(
+                b.rect,
+                containing_rect,
+                info.insets,
+                tree.viewport,
+                effective,
+            );
+            acc = Affine2D::translate(delta.x, delta.y) * acc;
+        }
+    } else if matches!(style.position(), Position::Fixed) {
+        acc = Affine2D::translate(scroll.x, scroll.y);
+    }
+    let box_acc = match crate::util::transform_matrix(style, b.rect) {
+        Some(matrix) => acc * matrix,
+        None => acc,
+    };
+
+    let clip = active_clip(clips);
+    let scroll_offset = tree.inner_scroll_for_box(b);
+    let has_scroll = scroll_offset.x != 0.0 || scroll_offset.y != 0.0;
+    let clip_rect = if b.clips {
+        Some(box_acc.transform_rect(b.padding_rect()))
+    } else {
+        None
+    };
+
+    let mut hit: Option<NodeId> = None;
+
+    // Descendants paint after self, so test them first (reverse paint order).
+    // Prune descendants when this box clips them, the point is outside the
+    // clip rect, and no descendant can escape via absolute/fixed positioning.
+    let descend =
+        !matches!(clip_rect, Some(pad) if !b.has_escaping_descendant && !pad.contains(point));
+    if descend && !b.children.is_empty() {
+        let pushed_clip = if let Some(pad) = clip_rect {
+            clips.push(HitClip {
+                owner: id,
+                rect: pad,
+                scroll: has_scroll.then_some(scroll_offset),
+            });
+            true
+        } else {
+            false
+        };
+        let child_acc = if has_scroll {
+            box_acc * Affine2D::translate(-scroll_offset.x, -scroll_offset.y)
+        } else {
+            box_acc
+        };
+
+        let parent_flex_grid = matches!(
+            b.display,
+            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+        );
+        let is_stacking = |cb: &LayoutBox| -> bool {
+            let pos = cb.style.position();
+            let z = cb.style.z_index();
+            let opacity = cb.style.opacity();
+            let is_positioned = !matches!(pos, Position::Static);
+            let z_applies = z.is_some() && (is_positioned || parent_flex_grid);
+            is_positioned || z_applies || cb.style.has_transform() || opacity < 1.0
+        };
+        let is_float = |cb: &LayoutBox| -> bool {
+            matches!(
+                cb.style.float(),
+                browser_css::Float::Left | browser_css::Float::Right
+            )
+        };
+        let is_inline = |cb: &LayoutBox| -> bool {
+            matches!(
+                cb.display,
+                Display::Inline
+                    | Display::InlineBlock
+                    | Display::InlineFlex
+                    | Display::InlineGrid
+                    | Display::InlineTable
+            ) || cb.is_text()
+        };
+
+        // Fast path: 1 child or all children in same non-stacking bucket.
+        let mut fast = b.children.len() == 1;
+        if !fast {
+            let mut all_block = true;
+            let mut all_inline = true;
+            for &c in &b.children {
+                let Some(cb) = tree.boxes.get(c as usize) else {
+                    continue;
+                };
+                if !cb.laid_out {
+                    continue;
+                }
+                if is_stacking(cb) || is_float(cb) {
+                    all_block = false;
+                    all_inline = false;
+                    break;
+                }
+                if is_inline(cb) {
+                    all_block = false;
+                } else {
+                    all_inline = false;
+                }
+            }
+            fast = all_block || all_inline;
+        }
+        if fast {
+            for &c in b.children.iter().rev() {
+                if tree.boxes.get(c as usize).is_some_and(|cb| cb.laid_out)
+                    && let Some(n) =
+                        hit_test_box(tree, c, clips, child_acc, scroll, point, depth + 1)
+                {
+                    hit = Some(n);
+                    break;
+                }
+            }
+        } else {
+            let mut neg: Vec<(i32, usize, BoxId)> = Vec::new();
+            let mut normal_blocks: Vec<BoxId> = Vec::new();
+            let mut floats: Vec<BoxId> = Vec::new();
+            let mut inline: Vec<BoxId> = Vec::new();
+            let mut positioned: Vec<(i32, usize, BoxId)> = Vec::new();
+            for (idx, &c) in b.children.iter().enumerate() {
+                let Some(cb) = tree.boxes.get(c as usize) else {
+                    continue;
+                };
+                if !cb.laid_out {
+                    continue;
+                }
+                if is_stacking(cb) {
+                    let zz = cb.style.z_index().unwrap_or(0);
+                    if zz < 0 {
+                        neg.push((zz, idx, c));
+                    } else {
+                        positioned.push((zz, idx, c));
+                    }
+                } else if is_float(cb) {
+                    floats.push(c);
+                } else if is_inline(cb) {
+                    inline.push(c);
+                } else {
+                    normal_blocks.push(c);
+                }
+            }
+            neg.sort_by_key(|(z, i, _)| (*z, *i));
+            positioned.sort_by_key(|(z, i, _)| (*z, *i));
+
+            'buckets: {
+                for &(_, _, c) in positioned.iter().rev() {
+                    if let Some(n) =
+                        hit_test_box(tree, c, clips, child_acc, scroll, point, depth + 1)
+                    {
+                        hit = Some(n);
+                        break 'buckets;
+                    }
+                }
+                for &c in inline.iter().rev() {
+                    if let Some(n) =
+                        hit_test_box(tree, c, clips, child_acc, scroll, point, depth + 1)
+                    {
+                        hit = Some(n);
+                        break 'buckets;
+                    }
+                }
+                for &c in floats.iter().rev() {
+                    if let Some(n) =
+                        hit_test_box(tree, c, clips, child_acc, scroll, point, depth + 1)
+                    {
+                        hit = Some(n);
+                        break 'buckets;
+                    }
+                }
+                for &c in normal_blocks.iter().rev() {
+                    if let Some(n) =
+                        hit_test_box(tree, c, clips, child_acc, scroll, point, depth + 1)
+                    {
+                        hit = Some(n);
+                        break 'buckets;
+                    }
+                }
+                for &(_, _, c) in neg.iter().rev() {
+                    if let Some(n) =
+                        hit_test_box(tree, c, clips, child_acc, scroll, point, depth + 1)
+                    {
+                        hit = Some(n);
+                        break 'buckets;
+                    }
+                }
+            }
+        }
+        if pushed_clip {
+            clips.pop();
+        }
+    }
+
+    if hit.is_none()
+        && !pointer_none
+        && visible
+        && matches!(
+            b.kind,
+            BoxKind::Element | BoxKind::Text | BoxKind::Pseudo(_)
+        )
+        && b.laid_out
+        && clip.is_none_or(|c| c.contains(point))
+        && let Some(inverse) = invert_affine(box_acc)
+    {
+        let local_point = inverse.transform_point(point);
+        if b.kind == BoxKind::Text {
+            for &i in &b.frag_indices {
+                if let Some(f) = tree.fragments.get(i)
+                    && f.rect.contains(local_point)
+                {
+                    hit = Some(f.host);
+                    break;
+                }
+            }
+        } else if !b.inline_fragments.is_empty() {
+            if b.inline_fragments.iter().any(|r| r.contains(local_point)) {
+                hit = Some(b.node);
+            }
+        } else if b.rect.width > 0.0 && b.rect.height > 0.0 && b.rect.contains(local_point) {
+            hit = Some(b.node);
+        }
+    }
+
+    for frame in popped_clips.into_iter().rev() {
+        clips.push(frame);
+    }
+    hit
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -122,8 +379,6 @@ fn collect_hit_entries(
         return;
     };
     let style = &b.style;
-    let visible = matches!(style.visibility(), Visibility::Visible);
-    let pointer_none = matches!(style.pointer_events(), PointerEvents::None);
 
     // Pop clip frames this positioned box escapes (its containing block lies
     // outside them); restore after its subtree. Undo any escaped inner-scroll
@@ -188,46 +443,31 @@ fn collect_hit_entries(
     ) && b.laid_out
     {
         if b.kind == BoxKind::Text {
-            let mut rects = Vec::new();
             let mut host = None;
+            let mut has_frag = false;
             for &i in &b.frag_indices {
                 if let Some(f) = tree.fragments.get(i) {
-                    rects.push(f.rect);
+                    has_frag = true;
                     if host.is_none() {
                         host = Some(f.host);
                     }
                 }
             }
-            if !rects.is_empty() {
+            if has_frag {
                 out.push(HitEntry {
                     node: host.unwrap_or(b.node),
                     box_id: id,
-                    rects,
                     clip,
                     inverse,
-                    pointer_none,
-                    visible,
                 });
             }
-        } else {
-            let rects: Vec<Rect> = if !b.inline_fragments.is_empty() {
-                b.inline_fragments.clone()
-            } else if b.rect.width > 0.0 && b.rect.height > 0.0 {
-                vec![b.rect]
-            } else {
-                Vec::new()
-            };
-            if !rects.is_empty() {
-                out.push(HitEntry {
-                    node: b.node,
-                    box_id: id,
-                    rects,
-                    clip,
-                    inverse,
-                    pointer_none,
-                    visible,
-                });
-            }
+        } else if !b.inline_fragments.is_empty() || (b.rect.width > 0.0 && b.rect.height > 0.0) {
+            out.push(HitEntry {
+                node: b.node,
+                box_id: id,
+                clip,
+                inverse,
+            });
         }
     }
 
@@ -377,14 +617,13 @@ pub(crate) fn frame_local_point(
 /// Content-box rectangle of a laid-out `<frame>`/`<iframe>` element in
 /// unzoomed content CSS pixels.
 pub(crate) fn frame_content_rect(tree: &LayoutTree, node: NodeId) -> Option<Rect> {
-    for b in &tree.boxes {
-        if b.laid_out
-            && b.kind == BoxKind::Element
-            && b.node == node
-            && b.tag.as_deref().is_some_and(crate::util::is_frame_tag)
-        {
-            return Some(b.content_rect());
-        }
+    let id = tree.primary_box_for_node(node)?;
+    let b = tree.boxes.get(id as usize)?;
+    if b.laid_out
+        && b.kind == BoxKind::Element
+        && b.tag.as_deref().is_some_and(crate::util::is_frame_tag)
+    {
+        return Some(b.content_rect());
     }
     None
 }
@@ -573,11 +812,13 @@ pub(crate) fn find_matches(tree: &LayoutTree, query: &str, case_sensitive: bool)
 
 // ---- Text selection ----
 
-struct SelectionModel {
+#[derive(Clone, Debug)]
+pub(crate) struct SelectionModel {
     text: Vec<char>,
     segments: Vec<SelectionSegment>,
 }
 
+#[derive(Clone, Debug)]
 struct SelectionSegment {
     fragment: usize,
     model_start: usize,
@@ -673,10 +914,12 @@ fn collect_selection_fragments(
     }
 }
 
-fn selection_model(tree: &LayoutTree) -> SelectionModel {
-    let mut builder = SelectionBuilder::new();
-    collect_selection_fragments(tree, tree.root, &mut builder, 0);
-    builder.model
+fn selection_model(tree: &LayoutTree) -> &SelectionModel {
+    tree.selection_model.get_or_init(|| {
+        let mut builder = SelectionBuilder::new();
+        collect_selection_fragments(tree, tree.root, &mut builder, 0);
+        builder.model
+    })
 }
 
 impl SelectionModel {

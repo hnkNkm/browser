@@ -2591,6 +2591,43 @@ impl DomHostBridge for JsHost<'_> {
         self.dom.child_ids(node)
     }
 
+    fn first_child(&mut self, node: NodeId) -> Option<NodeId> {
+        self.dom.first_child(node)
+    }
+
+    fn last_child(&mut self, node: NodeId) -> Option<NodeId> {
+        self.dom.last_child(node)
+    }
+
+    fn node_meta(&mut self, node: NodeId) -> Option<(u8, String)> {
+        let n = self.dom.node(node)?;
+        let (kind, tag) = match &n.data {
+            NodeData::Element(e) => (1u8, self.dom.resolve(e.tag).to_string()),
+            NodeData::Text(_) => (3u8, String::new()),
+            NodeData::Comment(_) => (8u8, String::new()),
+            NodeData::Document { .. } => (9u8, String::new()),
+            NodeData::Doctype { .. } => (10u8, String::new()),
+            NodeData::DocumentFragment | NodeData::ShadowRoot(_) => (11u8, String::new()),
+        };
+        Some((kind, tag))
+    }
+
+    fn node_metrics(&mut self, node: NodeId) -> Option<[f32; 8]> {
+        let rect = self.layout.node_rect(node)?;
+        let content = self.layout.node_content_rect(node).unwrap_or(rect);
+        let max_scroll = self.layout.max_inner_scroll(node).unwrap_or(Point::ZERO);
+        Some([
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+            content.width,
+            content.height,
+            content.width + max_scroll.x,
+            content.height + max_scroll.y,
+        ])
+    }
+
     fn next_sibling(&mut self, node: NodeId) -> Option<NodeId> {
         self.dom.next_sibling(node)
     }
@@ -2630,6 +2667,13 @@ impl DomHostBridge for JsHost<'_> {
                     }
                 }
                 self.dom.bump_generation();
+                if self
+                    .dom
+                    .parent(node)
+                    .is_some_and(|p| self.tag_is(p, "style"))
+                {
+                    self.dom.bump_stylesheet_generation();
+                }
             }
             2 => {
                 // Detach (do not destroy) old children so JS can run
@@ -2641,6 +2685,9 @@ impl DomHostBridge for JsHost<'_> {
                     let owner = self.dom.owner_document_of(node).unwrap_or(NodeId::ROOT);
                     let text_node = self.dom.create_text_owned(owner, text);
                     self.dom.append_child(node, text_node);
+                }
+                if self.tag_is(node, "style") {
+                    self.dom.bump_stylesheet_generation();
                 }
             }
             _ => return false,
@@ -2661,6 +2708,9 @@ impl DomHostBridge for JsHost<'_> {
             return false;
         }
         browser_html::parse_fragment_into(self.dom, node, html);
+        if self.tag_is(node, "style") {
+            self.dom.bump_stylesheet_generation();
+        }
         for child in self.dom.child_ids(node) {
             self.note_dynamic_nodes(child);
         }

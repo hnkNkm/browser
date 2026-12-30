@@ -348,6 +348,8 @@ impl<'a> LayoutState<'a> {
         }
 
         let mut occupied: HashSet<(usize, usize)> = HashSet::new();
+        let mut max_occupied_row = 0usize;
+        let mut max_occupied_col = 0usize;
         let mut placed: Vec<Option<GridItem>> = vec![None; raw_items.len()];
 
         // Pass 1: fully explicit placements.
@@ -363,6 +365,8 @@ impl<'a> LayoutState<'a> {
                 num_cols = num_cols.max(item.col + item.colspan);
                 num_rows = num_rows.max(item.row + item.rowspan);
                 if occupied.len() < MAX_GRID_CELLS {
+                    max_occupied_row = max_occupied_row.max(item.row + item.rowspan);
+                    max_occupied_col = max_occupied_col.max(item.col + item.colspan);
                     for rr in item.row..item.row + item.rowspan {
                         for cc in item.col..item.col + item.colspan {
                             occupied.insert((rr, cc));
@@ -401,7 +405,7 @@ impl<'a> LayoutState<'a> {
                     let c = c.min(MAX_TRACKS.saturating_sub(colspan));
                     num_cols = num_cols.max(c + colspan);
                     let mut r = if dense { 0 } else { cursor_row };
-                    let limit = num_rows.max(guessed_rows(&occupied, num_cols)) + 1024;
+                    let limit = num_rows.max(max_occupied_row) + 1024;
                     while r < limit && r < MAX_TRACKS * 4 {
                         if fits(r, c, &occupied) {
                             found = Some((r, c));
@@ -457,7 +461,7 @@ impl<'a> LayoutState<'a> {
                 let r = r.min(MAX_TRACKS.saturating_sub(rowspan));
                 num_rows = num_rows.max(r + rowspan);
                 let mut c = if dense { 0 } else { cursor_col };
-                let limit = num_cols.max(guessed_cols(&occupied, num_rows)) + 1024;
+                let limit = num_cols.max(max_occupied_col) + 1024;
                 while c < limit && c < MAX_TRACKS * 4 {
                     if fits(r, c, &occupied) {
                         found = Some((r, c));
@@ -502,6 +506,8 @@ impl<'a> LayoutState<'a> {
             num_cols = num_cols.max(c + colspan);
             num_rows = num_rows.max(r + rowspan);
             if occupied.len() < MAX_GRID_CELLS {
+                max_occupied_row = max_occupied_row.max(item.row + item.rowspan);
+                max_occupied_col = max_occupied_col.max(item.col + item.colspan);
                 for rr in item.row..item.row + item.rowspan {
                     for cc in item.col..item.col + item.colspan {
                         occupied.insert((rr, cc));
@@ -1053,12 +1059,4 @@ fn resolve_fr_tracks(tracks: &[TrackSize], widths: &mut [f32], available: f32) {
         }
         break;
     }
-}
-
-fn guessed_rows(occupied: &HashSet<(usize, usize)>, _cols: usize) -> usize {
-    occupied.iter().map(|(r, _)| r + 1).max().unwrap_or(0)
-}
-
-fn guessed_cols(occupied: &HashSet<(usize, usize)>, _rows: usize) -> usize {
-    occupied.iter().map(|(_, c)| c + 1).max().unwrap_or(0)
 }

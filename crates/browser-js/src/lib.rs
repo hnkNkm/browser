@@ -23,6 +23,8 @@
 //! all C FFI is encapsulated by `rquickjs`.
 
 pub mod bridge;
+#[cfg(feature = "js-engine")]
+mod canvas2d;
 pub mod engine;
 #[cfg(feature = "js-engine")]
 mod quickjs;

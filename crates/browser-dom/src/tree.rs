@@ -1,15 +1,75 @@
 //! Arena tree storage and mutation.
 
+use std::borrow::Cow;
+use std::sync::Mutex;
+
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use browser_common::{Atom, NodeId};
 
-use crate::interner::{CLASS_ATOM, ID_ATOM, StringInterner};
+use crate::interner::{
+    CLASS_ATOM, DISABLED_ATOM, HREF_ATOM, ID_ATOM, LINK_ATOM, MEDIA_ATOM, NAME_ATOM, REL_ATOM,
+    SLOT_ATOM, STYLE_ATOM, StringInterner, TEMPLATE_ATOM,
+};
 use crate::{
     Attribute, ElementData, FormControlState, MAX_DEPTH, Namespace, Node, NodeData, NodeFlags,
     QuirksMode, ShadowRootData, ShadowRootMode,
 };
+
+#[derive(Debug, Default)]
+struct SlotAssignmentCache {
+    generation: u64,
+    valid: bool,
+    slot_to_assigned: FxHashMap<NodeId, SmallVec<[NodeId; 4]>>,
+    node_to_slot: FxHashMap<NodeId, NodeId>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SlotCacheGuard(Mutex<SlotAssignmentCache>);
+
+impl Clone for SlotCacheGuard {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// Zero-allocation iterator over a node's direct children.
+#[derive(Clone, Copy)]
+pub struct ChildIdIter<'a> {
+    tree: &'a DomTree,
+    next: Option<NodeId>,
+    remaining: usize,
+}
+
+impl Iterator for ChildIdIter<'_> {
+    type Item = NodeId;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let id = self.next?;
+        self.remaining -= 1;
+        self.next = self.tree.next_sibling(id);
+        Some(id)
+    }
+}
+
+/// Zero-allocation iterator over a node's direct element children.
+#[derive(Clone, Copy)]
+pub struct ElementChildIter<'a> {
+    inner: ChildIdIter<'a>,
+}
+
+impl Iterator for ElementChildIter<'_> {
+    type Item = NodeId;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let tree = self.inner.tree;
+        self.inner.by_ref().find(|&id| tree.is_element(id))
+    }
+}
 
 /// Arena-backed DOM document.
 ///
@@ -26,10 +86,16 @@ pub struct DomTree {
     pub free_list: Vec<NodeId>,
     /// Tag/attribute/class string interner.
     pub atoms: StringInterner,
-    /// `#id` -> element lookup index.
-    pub id_index: FxHashMap<String, NodeId>,
+    /// `#id` -> element lookup index (atom-keyed, preserving multiple elements).
+    pub id_index: FxHashMap<Atom, SmallVec<[NodeId; 1]>>,
     /// Monotonic DOM mutation counter.
     pub generation: u64,
+    /// Monotonic counter bumped only when `<style>` / `<link>` stylesheets may change.
+    pub stylesheet_generation: u64,
+    /// Tracked shadow root node ids for O(1) empty checks.
+    pub(crate) shadow_root_nodes: Vec<NodeId>,
+    /// Cached slot assignments keyed by `generation`.
+    pub(crate) slot_cache: SlotCacheGuard,
     /// Tombstones for destroyed slots (true = slot is free).
     pub(crate) freed: Vec<bool>,
 }
@@ -52,6 +118,9 @@ impl DomTree {
             atoms: StringInterner::new(),
             id_index: FxHashMap::default(),
             generation: 0,
+            stylesheet_generation: 0,
+            shadow_root_nodes: Vec::new(),
+            slot_cache: SlotCacheGuard::default(),
             freed: vec![false],
         }
     }
@@ -99,14 +168,46 @@ impl DomTree {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    /// Current stylesheet-relevant mutation generation.
+    pub fn stylesheet_generation(&self) -> u64 {
+        self.stylesheet_generation
+    }
+
+    /// Increments the stylesheet mutation generation (wrapping).
+    pub fn bump_stylesheet_generation(&mut self) {
+        self.stylesheet_generation = self.stylesheet_generation.wrapping_add(1);
+    }
+
     /// Interns a string, returning its `Atom`.
     pub fn intern(&mut self, text: &str) -> Atom {
         self.atoms.intern(text)
     }
 
+    /// Looks up an already-interned `Atom` without inserting.
+    pub fn lookup_atom(&self, text: &str) -> Option<Atom> {
+        self.atoms.lookup(text)
+    }
+
     /// Resolves an `Atom` to its string (unknown handles resolve to `""`).
     pub fn resolve(&self, atom: Atom) -> &str {
         self.atoms.resolve(atom)
+    }
+
+    /// Returns true if `id` is a `<style>` or `<link>` element.
+    fn is_stylesheet_element(&self, id: NodeId) -> bool {
+        self.element_data(id)
+            .is_some_and(|el| el.tag == STYLE_ATOM || el.tag == LINK_ATOM)
+    }
+
+    /// Marks stylesheets dirty if `node` or its parent is a `<style>`/`<link>` element.
+    fn maybe_bump_stylesheet_for_node(&mut self, node: NodeId) {
+        if self.is_stylesheet_element(node)
+            || self
+                .parent(node)
+                .is_some_and(|p| self.is_stylesheet_element(p))
+        {
+            self.bump_stylesheet_generation();
+        }
     }
 
     fn alloc_node(&mut self, data: NodeData) -> NodeId {
@@ -154,7 +255,7 @@ impl DomTree {
     pub fn create_element_ns_owned(&mut self, owner: NodeId, tag: &str, ns: Namespace) -> NodeId {
         let tag_atom = self.intern(tag);
         let id = self.alloc_node_owned(
-            NodeData::Element(ElementData {
+            NodeData::Element(Box::new(ElementData {
                 tag: tag_atom,
                 namespace: ns,
                 id: None,
@@ -163,17 +264,191 @@ impl DomTree {
                 form_state: None,
                 template_contents: None,
                 shadow_root: None,
-            }),
+            })),
             Some(owner),
         );
-        if ns == Namespace::Html && tag.eq_ignore_ascii_case("template") {
+        if ns == Namespace::Html && tag_atom == TEMPLATE_ATOM {
             let fragment = self.create_fragment_in(id);
             if let Some(NodeData::Element(el)) = self.node_mut(id).map(|n| &mut n.data) {
                 el.template_contents = Some(fragment);
             }
             self.bump_generation();
+        } else if tag_atom == STYLE_ATOM || tag_atom == LINK_ATOM {
+            self.bump_stylesheet_generation();
         }
         id
+    }
+
+    /// Fast parser entrypoint that creates a fresh element with its attributes
+    /// and attaches it directly to `parent` without redundant O(depth) root or
+    /// cycle checks (since the new node has no children).
+    pub fn create_and_append_parsed_element(
+        &mut self,
+        parent: NodeId,
+        owner_doc: NodeId,
+        tag: &str,
+        ns: Namespace,
+        attrs: &[(Atom, String)],
+    ) -> Option<NodeId> {
+        if !self.can_have_children(parent) {
+            return None;
+        }
+        let tag_atom = self.intern(tag);
+        let mut elem_id_atom = None;
+        let mut classes: SmallVec<[Atom; 4]> = SmallVec::new();
+        let mut built_attrs = Vec::with_capacity(attrs.len());
+        let touches_stylesheet = tag_atom == STYLE_ATOM || tag_atom == LINK_ATOM;
+        for &(name_atom, ref value) in attrs {
+            if built_attrs.iter().any(|a: &Attribute| a.name == name_atom) {
+                continue;
+            }
+            if name_atom == ID_ATOM && !value.is_empty() {
+                elem_id_atom = Some(self.atoms.intern(value));
+            } else if name_atom == CLASS_ATOM {
+                classes.extend(value.split_whitespace().map(|c| self.atoms.intern(c)));
+            }
+            built_attrs.push(Attribute {
+                name: name_atom,
+                value: value.clone(),
+            });
+        }
+        let data = NodeData::Element(Box::new(ElementData {
+            tag: tag_atom,
+            namespace: ns,
+            id: elem_id_atom,
+            classes,
+            attrs: built_attrs,
+            form_state: None,
+            template_contents: None,
+            shadow_root: None,
+        }));
+        let id = self.alloc_node_owned(data, Some(owner_doc));
+        let last = self.node(parent).and_then(|n| n.last_child);
+        if let Some(n) = self.node_mut(id) {
+            n.parent = Some(parent);
+            n.prev_sibling = last;
+            n.next_sibling = None;
+        }
+        if let Some(p) = self.node_mut(parent) {
+            p.last_child = Some(id);
+            if p.first_child.is_none() {
+                p.first_child = Some(id);
+            }
+        }
+        if let Some(last) = last
+            && let Some(n) = self.node_mut(last)
+        {
+            n.next_sibling = Some(id);
+        }
+        if let Some(id_atom) = elem_id_atom
+            && owner_doc == NodeId::ROOT
+        {
+            let entry = self.id_index.entry(id_atom).or_default();
+            if !entry.contains(&id) {
+                entry.push(id);
+            }
+        }
+        if ns == Namespace::Html && tag_atom == TEMPLATE_ATOM {
+            let fragment = self.create_fragment_in(id);
+            if let Some(NodeData::Element(el)) = self.node_mut(id).map(|n| &mut n.data) {
+                el.template_contents = Some(fragment);
+            }
+        }
+        if touches_stylesheet {
+            self.bump_stylesheet_generation();
+        }
+        Some(id)
+    }
+
+    /// Variant of [`DomTree::create_and_append_parsed_element`] accepting string
+    /// attribute names (interned once for the parser).
+    pub fn create_and_append_parsed_element_str(
+        &mut self,
+        parent: NodeId,
+        owner_doc: NodeId,
+        tag: &str,
+        ns: Namespace,
+        attrs: &[(&str, &str)],
+    ) -> Option<NodeId> {
+        if !self.can_have_children(parent) {
+            return None;
+        }
+        let tag_atom = self.intern(tag);
+        let mut elem_id_atom = None;
+        let mut classes: SmallVec<[Atom; 4]> = SmallVec::new();
+        let mut built_attrs = Vec::with_capacity(attrs.len());
+        let mut touches_stylesheet = tag_atom == STYLE_ATOM || tag_atom == LINK_ATOM;
+        for &(raw_name, value) in attrs {
+            let name_atom =
+                if ns == Namespace::Html && raw_name.bytes().any(|b| b.is_ascii_uppercase()) {
+                    let lower = raw_name.to_ascii_lowercase();
+                    self.atoms.intern(&lower)
+                } else {
+                    self.atoms.intern(raw_name)
+                };
+            if built_attrs.iter().any(|a: &Attribute| a.name == name_atom) {
+                continue;
+            }
+            if name_atom == ID_ATOM && !value.is_empty() {
+                elem_id_atom = Some(self.atoms.intern(value));
+            } else if name_atom == CLASS_ATOM {
+                classes.extend(value.split_whitespace().map(|c| self.atoms.intern(c)));
+            } else if (tag_atom == STYLE_ATOM || tag_atom == LINK_ATOM)
+                && matches!(name_atom, REL_ATOM | HREF_ATOM | MEDIA_ATOM | DISABLED_ATOM)
+            {
+                touches_stylesheet = true;
+            }
+            built_attrs.push(Attribute {
+                name: name_atom,
+                value: value.to_string(),
+            });
+        }
+        let data = NodeData::Element(Box::new(ElementData {
+            tag: tag_atom,
+            namespace: ns,
+            id: elem_id_atom,
+            classes,
+            attrs: built_attrs,
+            form_state: None,
+            template_contents: None,
+            shadow_root: None,
+        }));
+        let id = self.alloc_node_owned(data, Some(owner_doc));
+        let last = self.node(parent).and_then(|n| n.last_child);
+        if let Some(n) = self.node_mut(id) {
+            n.parent = Some(parent);
+            n.prev_sibling = last;
+            n.next_sibling = None;
+        }
+        if let Some(p) = self.node_mut(parent) {
+            p.last_child = Some(id);
+            if p.first_child.is_none() {
+                p.first_child = Some(id);
+            }
+        }
+        if let Some(last) = last
+            && let Some(n) = self.node_mut(last)
+        {
+            n.next_sibling = Some(id);
+        }
+        if let Some(id_atom) = elem_id_atom
+            && owner_doc == NodeId::ROOT
+        {
+            let entry = self.id_index.entry(id_atom).or_default();
+            if !entry.contains(&id) {
+                entry.push(id);
+            }
+        }
+        if ns == Namespace::Html && tag_atom == TEMPLATE_ATOM {
+            let fragment = self.create_fragment_in(id);
+            if let Some(NodeData::Element(el)) = self.node_mut(id).map(|n| &mut n.data) {
+                el.template_contents = Some(fragment);
+            }
+        }
+        if touches_stylesheet {
+            self.bump_stylesheet_generation();
+        }
+        Some(id)
     }
 
     /// Creates a detached element owned by `owner`.
@@ -302,6 +577,7 @@ impl DomTree {
         if let Some(NodeData::Element(el)) = self.node_mut(host).map(|n| &mut n.data) {
             el.shadow_root = Some(root);
         }
+        self.shadow_root_nodes.push(root);
         self.bump_generation();
         Some(root)
     }
@@ -343,14 +619,19 @@ impl DomTree {
     /// order. Detached/inert roots are included; callers can filter with
     /// [`DomTree::is_connected`].
     pub fn shadow_roots(&self) -> Vec<NodeId> {
-        let mut out = Vec::new();
-        for idx in 0..self.nodes.len() {
-            let id = NodeId(idx as u32);
-            if self.is_shadow_root(id) {
-                out.push(id);
-            }
+        if self.shadow_root_nodes.is_empty() {
+            return Vec::new();
         }
-        out
+        self.shadow_root_nodes
+            .iter()
+            .copied()
+            .filter(|&id| self.is_shadow_root(id))
+            .collect()
+    }
+
+    /// Zero-allocation check for whether any shadow root exists in this tree.
+    pub fn has_shadow_roots(&self) -> bool {
+        !self.shadow_root_nodes.is_empty()
     }
 
     /// Returns all `<slot>` elements in every tree, in allocation order.
@@ -375,6 +656,87 @@ impl DomTree {
             .is_some_and(|root| self.is_shadow_root(root))
     }
 
+    /// Returns true when `slot` is a `<slot>` element in a shadow tree.
+    fn is_shadow_slot(&self, slot: NodeId) -> bool {
+        self.element_data(slot)
+            .is_some_and(|el| el.tag == SLOT_ATOM)
+            && self
+                .tree_root(slot)
+                .is_some_and(|root| self.is_shadow_root(root))
+    }
+
+    fn ensure_slot_cache(&self) -> std::sync::MutexGuard<'_, SlotAssignmentCache> {
+        let mut cache = self
+            .slot_cache
+            .0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if cache.valid && cache.generation == self.generation {
+            return cache;
+        }
+        cache.slot_to_assigned.clear();
+        cache.node_to_slot.clear();
+        cache.generation = self.generation;
+        cache.valid = true;
+        if self.shadow_root_nodes.is_empty() {
+            return cache;
+        }
+        for &root in &self.shadow_root_nodes {
+            let Some(host) = self.shadow_host(root) else {
+                continue;
+            };
+            // Find the first <slot> in tree order for each slot name.
+            let mut first_slot_by_name: FxHashMap<&str, NodeId> = FxHashMap::default();
+            let mut stack: Vec<NodeId> = Vec::new();
+            let mut cur = self.first_child(root);
+            while let Some(c) = cur {
+                stack.push(c);
+                cur = self.next_sibling(c);
+            }
+            stack.reverse();
+            let max_steps = self.nodes.len().saturating_add(16);
+            let mut steps = 0usize;
+            while let Some(node) = stack.pop() {
+                if steps >= max_steps {
+                    break;
+                }
+                steps += 1;
+                if let Some(el) = self.element_data(node)
+                    && el.tag == SLOT_ATOM
+                {
+                    let name = self.get_attribute(node, "name").unwrap_or("");
+                    first_slot_by_name.entry(name).or_insert(node);
+                }
+                let start = stack.len();
+                let mut child = self.first_child(node);
+                while let Some(c) = child {
+                    stack.push(c);
+                    child = self.next_sibling(c);
+                }
+                stack[start..].reverse();
+            }
+            if first_slot_by_name.is_empty() {
+                continue;
+            }
+            for child in self.child_id_iter(host) {
+                let slot_name = match self.node(child).map(|n| &n.data) {
+                    Some(NodeData::Element(_)) => self.get_attribute(child, "slot").unwrap_or(""),
+                    Some(NodeData::Text(_)) => "",
+                    _ => continue,
+                };
+                if let Some(&slot_id) = first_slot_by_name.get(slot_name) {
+                    cache
+                        .slot_to_assigned
+                        .entry(slot_id)
+                        .or_default()
+                        .push(child);
+                    cache.node_to_slot.insert(child, slot_id);
+                }
+            }
+        }
+        cache
+    }
+
     /// Flat-tree children of `node`.
     ///
     /// A host with a shadow root exposes its shadow root's children; a slot in
@@ -387,13 +749,7 @@ impl DomTree {
         {
             return self.child_ids(root);
         }
-        if self
-            .tag_name(node)
-            .is_some_and(|tag| tag.eq_ignore_ascii_case("slot"))
-            && self
-                .tree_root(node)
-                .is_some_and(|root| self.is_shadow_root(root))
-        {
+        if !self.shadow_root_nodes.is_empty() && self.is_shadow_slot(node) {
             let assigned = self.assigned_nodes(node);
             if !assigned.is_empty() {
                 return assigned;
@@ -404,59 +760,26 @@ impl DomTree {
 
     /// Light-tree nodes assigned to a `<slot>` in a shadow tree.
     pub fn assigned_nodes(&self, slot: NodeId) -> Vec<NodeId> {
-        if !self
-            .tag_name(slot)
-            .is_some_and(|tag| tag.eq_ignore_ascii_case("slot"))
-        {
+        if self.shadow_root_nodes.is_empty() {
             return Vec::new();
         }
-        let Some(root) = self.tree_root(slot) else {
-            return Vec::new();
-        };
-        let Some(host) = self.shadow_host(root) else {
-            return Vec::new();
-        };
-        let name = self.get_attribute(slot, "name").unwrap_or("");
-        // Only the first slot in tree order with a given name receives
-        // assignment; later same-named slots use their fallback content.
-        let first_slot = self.descendants(root).into_iter().find(|&candidate| {
-            self.tag_name(candidate)
-                .is_some_and(|tag| tag.eq_ignore_ascii_case("slot"))
-                && self.get_attribute(candidate, "name").unwrap_or("") == name
-        });
-        if first_slot != Some(slot) {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for child in self.child_ids(host) {
-            match self.node(child).map(|n| &n.data) {
-                Some(NodeData::Element(_)) => {
-                    if self.get_attribute(child, "slot").unwrap_or("") == name {
-                        out.push(child);
-                    }
-                }
-                Some(NodeData::Text(_)) if name.is_empty() => out.push(child),
-                _ => {}
-            }
-        }
-        out
+        let cache = self.ensure_slot_cache();
+        cache
+            .slot_to_assigned
+            .get(&slot)
+            .map(|list| list.to_vec())
+            .unwrap_or_default()
     }
 
     /// Slot in the shadow tree of `node`'s host to which `node` is assigned.
     pub fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {
-        let parent = self.parent(node)?;
-        let root = self.shadow_root(parent)?;
-        if !matches!(
-            self.node(node).map(|n| &n.data),
-            Some(NodeData::Element(_) | NodeData::Text(_))
-        ) {
+        if self.shadow_root_nodes.is_empty() {
             return None;
         }
-        self.descendants(root).into_iter().find(|&slot| {
-            self.tag_name(slot)
-                .is_some_and(|tag| tag.eq_ignore_ascii_case("slot"))
-                && self.assigned_nodes(slot).contains(&node)
-        })
+        let parent = self.parent(node)?;
+        self.shadow_root(parent)?;
+        let cache = self.ensure_slot_cache();
+        cache.node_to_slot.get(&node).copied()
     }
 
     /// Preorder traversal of the flat tree rooted at `root`.
@@ -588,6 +911,7 @@ impl DomTree {
         {
             n.next_sibling = Some(child);
         }
+        self.maybe_bump_stylesheet_for_node(child);
         self.bump_generation();
     }
 
@@ -641,6 +965,7 @@ impl DomTree {
                 }
             }
         }
+        self.maybe_bump_stylesheet_for_node(child);
         self.bump_generation();
     }
 
@@ -675,6 +1000,7 @@ impl DomTree {
         {
             n.prev_sibling = prev;
         }
+        self.maybe_bump_stylesheet_for_node(child);
         if let Some(n) = self.node_mut(child) {
             n.parent = None;
             n.prev_sibling = None;
@@ -740,15 +1066,32 @@ impl DomTree {
             }
         }
         let mut freed_count = 0usize;
+        let mut touched_stylesheet = false;
         for id in ids {
-            if let Some(node) = self.node(id).cloned()
-                && let NodeData::Element(el) = &node.data
-                && let Some(atom) = el.id
-            {
-                let text = self.atoms.resolve(atom).to_string();
-                if self.id_index.get(&text) == Some(&id) {
-                    self.id_index.remove(&text);
+            let mut removed_shadow = false;
+            if let Some(node) = self.node(id) {
+                match &node.data {
+                    NodeData::Element(el) => {
+                        if el.tag == STYLE_ATOM || el.tag == LINK_ATOM {
+                            touched_stylesheet = true;
+                        }
+                        if let Some(atom) = el.id
+                            && let Some(list) = self.id_index.get_mut(&atom)
+                        {
+                            list.retain(|n| *n != id);
+                            if list.is_empty() {
+                                self.id_index.remove(&atom);
+                            }
+                        }
+                    }
+                    NodeData::ShadowRoot(_) => {
+                        removed_shadow = true;
+                    }
+                    _ => {}
                 }
+            }
+            if removed_shadow {
+                self.shadow_root_nodes.retain(|&r| r != id);
             }
             let idx = id.index();
             if let Some(slot) = self.nodes.get_mut(idx) {
@@ -760,21 +1103,24 @@ impl DomTree {
             self.free_list.push(id);
             freed_count += 1;
         }
+        if touched_stylesheet {
+            self.bump_stylesheet_generation();
+        }
         if freed_count > 0 {
             self.bump_generation();
         }
         freed_count
     }
 
-    fn normalize_attr_name(&self, elem: NodeId, name: &str) -> Option<String> {
+    fn normalize_attr_name<'a>(&self, elem: NodeId, name: &'a str) -> Option<Cow<'a, str>> {
         let ns = match self.node(elem).map(|n| &n.data) {
             Some(NodeData::Element(el)) => el.namespace,
             _ => return None,
         };
-        if ns == Namespace::Html {
-            Some(name.to_ascii_lowercase())
+        if ns == Namespace::Html && name.bytes().any(|b| b.is_ascii_uppercase()) {
+            Some(Cow::Owned(name.to_ascii_lowercase()))
         } else {
-            Some(name.to_string())
+            Some(Cow::Borrowed(name))
         }
     }
 
@@ -783,9 +1129,16 @@ impl DomTree {
         let Some(norm_name) = self.normalize_attr_name(elem, name) else {
             return;
         };
-        let index_global_id =
-            self.owner_document_of(elem) == Some(NodeId::ROOT) && !self.is_in_shadow_tree(elem);
-        let atom = self.intern(&norm_name);
+        let atom = match self.atoms.lookup(&norm_name) {
+            Some(a) => a,
+            None => {
+                let owned = norm_name.into_owned();
+                self.atoms.intern(&owned)
+            }
+        };
+        let index_global_id = atom == ID_ATOM
+            && self.owner_document_of(elem) == Some(NodeId::ROOT)
+            && !self.is_in_shadow_tree(elem);
         let new_id_atom = if atom == ID_ATOM && !value.is_empty() {
             Some(self.intern(value))
         } else {
@@ -801,16 +1154,17 @@ impl DomTree {
         } else {
             None
         };
-        let old_id_text = if atom == ID_ATOM {
-            match self.node(elem).map(|n| &n.data) {
-                Some(NodeData::Element(el)) => el
-                    .id
-                    .map(|a| self.atoms.resolve(a).to_string())
-                    .filter(|s| !s.is_empty()),
-                _ => None,
+        let (old_id_atom, touches_stylesheet) = match self.node(elem).map(|n| &n.data) {
+            Some(NodeData::Element(el)) => {
+                let old = if atom == ID_ATOM { el.id } else { None };
+                let ss = (el.tag == STYLE_ATOM || el.tag == LINK_ATOM)
+                    && matches!(
+                        atom,
+                        REL_ATOM | HREF_ATOM | MEDIA_ATOM | DISABLED_ATOM | NAME_ATOM
+                    );
+                (old, ss)
             }
-        } else {
-            None
+            _ => return,
         };
         let Some(NodeData::Element(el)) = self.node_mut(elem).map(|n| &mut n.data) else {
             return;
@@ -831,14 +1185,25 @@ impl DomTree {
             el.classes = classes;
         }
         if atom == ID_ATOM {
-            if let Some(old) = old_id_text
-                && self.id_index.get(&old) == Some(&elem)
+            if let Some(old) = old_id_atom
+                && let Some(list) = self.id_index.get_mut(&old)
             {
-                self.id_index.remove(&old);
+                list.retain(|n| *n != elem);
+                if list.is_empty() {
+                    self.id_index.remove(&old);
+                }
             }
-            if new_id_atom.is_some() && index_global_id {
-                self.id_index.insert(value.to_string(), elem);
+            if let Some(new_atom) = new_id_atom
+                && index_global_id
+            {
+                let list = self.id_index.entry(new_atom).or_default();
+                if !list.contains(&elem) {
+                    list.push(elem);
+                }
             }
+        }
+        if touches_stylesheet {
+            self.bump_stylesheet_generation();
         }
         self.bump_generation();
     }
@@ -848,12 +1213,16 @@ impl DomTree {
         let Some(NodeData::Element(el)) = self.node(elem).map(|n| &n.data) else {
             return None;
         };
-        let lookup_name = if el.namespace == Namespace::Html {
-            name.to_ascii_lowercase()
-        } else {
-            name.to_string()
-        };
-        let atom = self.atoms.lookup(&lookup_name)?;
+        if el.attrs.is_empty() {
+            return None;
+        }
+        let atom =
+            if el.namespace == Namespace::Html && name.bytes().any(|b| b.is_ascii_uppercase()) {
+                let lower = name.to_ascii_lowercase();
+                self.atoms.lookup(&lower)?
+            } else {
+                self.atoms.lookup(name)?
+            };
         el.attrs
             .iter()
             .find(|a| a.name == atom)
@@ -865,24 +1234,39 @@ impl DomTree {
         self.get_attribute(elem, name).is_some()
     }
 
+    /// Returns true when the element has zero attributes (or is not an element).
+    pub fn has_no_attributes(&self, elem: NodeId) -> bool {
+        self.element_data(elem).is_none_or(|el| el.attrs.is_empty())
+    }
+
+    /// Returns an attribute value by pre-interned `Atom` in O(attrs).
+    pub fn get_attribute_atom(&self, elem: NodeId, atom: Atom) -> Option<&str> {
+        let el = self.element_data(elem)?;
+        el.attrs
+            .iter()
+            .find(|a| a.name == atom)
+            .map(|a| a.value.as_str())
+    }
+
     /// Removes an attribute, updating cached `id`/`classes` and `id_index`.
     pub fn remove_attribute(&mut self, elem: NodeId, name: &str) {
-        let Some(norm_name) = self.normalize_attr_name(elem, name) else {
+        let Some(atom) = self
+            .normalize_attr_name(elem, name)
+            .and_then(|norm| self.atoms.lookup(&norm))
+        else {
             return;
         };
-        let Some(atom) = self.atoms.lookup(&norm_name) else {
-            return;
-        };
-        let old_id_text = if atom == ID_ATOM {
-            match self.node(elem).map(|n| &n.data) {
-                Some(NodeData::Element(el)) => el
-                    .id
-                    .map(|a| self.atoms.resolve(a).to_string())
-                    .filter(|s| !s.is_empty()),
-                _ => None,
+        let (old_id_atom, touches_stylesheet) = match self.node(elem).map(|n| &n.data) {
+            Some(NodeData::Element(el)) => {
+                let old = if atom == ID_ATOM { el.id } else { None };
+                let ss = (el.tag == STYLE_ATOM || el.tag == LINK_ATOM)
+                    && matches!(
+                        atom,
+                        REL_ATOM | HREF_ATOM | MEDIA_ATOM | DISABLED_ATOM | NAME_ATOM
+                    );
+                (old, ss)
             }
-        } else {
-            None
+            _ => return,
         };
         let Some(NodeData::Element(el)) = self.node_mut(elem).map(|n| &mut n.data) else {
             return;
@@ -896,10 +1280,16 @@ impl DomTree {
         } else if atom == CLASS_ATOM {
             el.classes.clear();
         }
-        if let Some(old) = old_id_text
-            && self.id_index.get(&old) == Some(&elem)
+        if let Some(old) = old_id_atom
+            && let Some(list) = self.id_index.get_mut(&old)
         {
-            self.id_index.remove(&old);
+            list.retain(|n| *n != elem);
+            if list.is_empty() {
+                self.id_index.remove(&old);
+            }
+        }
+        if touches_stylesheet {
+            self.bump_stylesheet_generation();
         }
         self.bump_generation();
     }
@@ -961,24 +1351,25 @@ impl DomTree {
         self.node(id)?.next_sibling
     }
 
+    /// Zero-allocation iterator over direct child ids in order.
+    pub fn child_id_iter(&self, id: NodeId) -> ChildIdIter<'_> {
+        ChildIdIter {
+            tree: self,
+            next: self.node(id).and_then(|n| n.first_child),
+            remaining: self.nodes.len() + 1,
+        }
+    }
+
+    /// Zero-allocation iterator over direct element child ids in order.
+    pub fn element_child_iter(&self, id: NodeId) -> ElementChildIter<'_> {
+        ElementChildIter {
+            inner: self.child_id_iter(id),
+        }
+    }
+
     /// Collects all child ids in order.
     pub fn child_ids(&self, id: NodeId) -> Vec<NodeId> {
-        let mut out = Vec::new();
-        let Some(node) = self.node(id) else {
-            return out;
-        };
-        let mut cur = node.first_child;
-        let mut steps = 0usize;
-        let limit = self.nodes.len() + 1;
-        while let Some(child) = cur {
-            if steps >= limit {
-                break;
-            }
-            out.push(child);
-            steps += 1;
-            cur = self.next_sibling(child);
-        }
-        out
+        self.child_id_iter(id).collect()
     }
 
     /// Alias of [`DomTree::child_ids`].
@@ -988,10 +1379,7 @@ impl DomTree {
 
     /// Collects child ids that are elements.
     pub fn element_children(&self, id: NodeId) -> Vec<NodeId> {
-        self.child_ids(id)
-            .into_iter()
-            .filter(|c| self.is_element(*c))
-            .collect()
+        self.element_child_iter(id).collect()
     }
 
     /// Collects descendants of `id` in preorder (excluding `id` itself).
@@ -1170,18 +1558,60 @@ impl DomTree {
         if id.is_empty() {
             return None;
         }
-        if let Some(&elem) = self.id_index.get(id)
-            && self.tree_root(elem) == Some(NodeId::ROOT)
-            && self.is_connected(elem)
-            && self.get_attribute(elem, "id") == Some(id)
-        {
-            return Some(elem);
+        let atom = self.atoms.lookup(id)?;
+        if let Some(list) = self.id_index.get(&atom) {
+            if list.len() == 1 {
+                let elem = list[0];
+                if self.tree_root(elem) == Some(NodeId::ROOT)
+                    && self
+                        .element_data(elem)
+                        .is_some_and(|el| el.id == Some(atom))
+                {
+                    return Some(elem);
+                }
+            } else {
+                for &elem in list {
+                    if self.tree_root(elem) == Some(NodeId::ROOT)
+                        && self
+                            .element_data(elem)
+                            .is_some_and(|el| el.id == Some(atom))
+                    {
+                        return Some(elem);
+                    }
+                }
+            }
         }
-        // The global index can be clobbered by detached/inert documents or
-        // stale after subtree moves; fall back to a bounded document scan.
-        self.descendants(NodeId::ROOT)
-            .into_iter()
-            .find(|&node| self.is_element(node) && self.get_attribute(node, "id") == Some(id))
+        // Fallback bounded document scan (only if the id string is already interned
+        // and the index missed due to a detached-then-connected subtree move).
+        let mut stack = Vec::new();
+        let start = self.first_child(NodeId::ROOT);
+        let mut cur = start;
+        while let Some(c) = cur {
+            stack.push(c);
+            cur = self.next_sibling(c);
+        }
+        stack.reverse();
+        let max_steps = self.nodes.len() + 1;
+        let mut steps = 0usize;
+        while let Some(node) = stack.pop() {
+            if steps >= max_steps {
+                break;
+            }
+            steps += 1;
+            if let Some(el) = self.element_data(node)
+                && el.id == Some(atom)
+            {
+                return Some(node);
+            }
+            let base = stack.len();
+            let mut c = self.first_child(node);
+            while let Some(child) = c {
+                stack.push(child);
+                c = self.next_sibling(child);
+            }
+            stack[base..].reverse();
+        }
+        None
     }
 
     /// Looks up the first element with the given `id` inside `root`
@@ -1302,6 +1732,16 @@ impl DomTree {
         };
         el.form_state = state.into().map(Box::new);
         self.bump_generation();
+    }
+
+    /// Updates a form control state without bumping `generation` (for visual-only
+    /// updates such as caret/selection movement that cannot change CSS matching or
+    /// outer box geometry).
+    pub fn set_form_state_visual_only(&mut self, id: NodeId, state: FormControlState) {
+        let Some(el) = self.element_data_mut(id) else {
+            return;
+        };
+        el.form_state = Some(Box::new(state));
     }
 
     /// Number of edges from the tree root to `id` (document root has depth 0).

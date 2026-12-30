@@ -684,7 +684,18 @@ impl Rasterizer {
             signature.push(raw);
         };
 
-        for item in list.items() {
+        let mut iter_stack: Vec<(&[DisplayItem], usize)> = vec![(list.items(), 0)];
+        while let Some((items, idx)) = iter_stack.last_mut() {
+            if *idx >= items.len() {
+                iter_stack.pop();
+                continue;
+            }
+            let item = &items[*idx];
+            *idx += 1;
+            if let DisplayItem::SubList(sub) = item {
+                iter_stack.push((sub.items(), 0));
+                continue;
+            }
             match item {
                 DisplayItem::PushSticky {
                     normal_rect,
@@ -1041,7 +1052,18 @@ impl Rasterizer {
         let mut clip_stack: Vec<Option<Rect>> = Vec::new();
         let mut viewports: Vec<ViewportState> = Vec::new();
         let mut out: Vec<(u32, u32, u32, u32)> = Vec::new();
-        for item in list.items() {
+        let mut iter_stack: Vec<(&[DisplayItem], usize)> = vec![(list.items(), 0)];
+        while let Some((items, idx)) = iter_stack.last_mut() {
+            if *idx >= items.len() {
+                iter_stack.pop();
+                continue;
+            }
+            let item = &items[*idx];
+            *idx += 1;
+            if let DisplayItem::SubList(sub) = item {
+                iter_stack.push((sub.items(), 0));
+                continue;
+            }
             match item {
                 DisplayItem::PushSticky {
                     normal_rect,
@@ -1534,7 +1556,7 @@ impl Rasterizer {
         match Pixmap::new(width, height) {
             Some(mut pixmap) => {
                 pixmap.fill(to_skia_color(clear_color, 1.0));
-                self.finish_frame(pixmap, width, height, scale, true)
+                self.finish_frame(pixmap, width, height, scale, true, clear_color.a == 255)
             }
             None => self.empty_frame(scale),
         }
@@ -1547,8 +1569,13 @@ impl Rasterizer {
         height: u32,
         scale: f32,
         tile: bool,
+        opaque_clear: bool,
     ) -> RenderedFrame {
-        let pixels = demultiply_pixels(pixmap.take());
+        let pixels = if opaque_clear {
+            pixmap.take()
+        } else {
+            demultiply_pixels(pixmap.take())
+        };
         let capacity = pixels.capacity();
         let frame = RenderedFrame::new(width, height, scale, pixels);
         self.stats.frames_rendered = self.stats.frames_rendered.saturating_add(1);
@@ -1604,7 +1631,7 @@ impl Rasterizer {
                 RenderPass::ScrollbarsOnly,
             );
         }
-        self.finish_frame(pixmap, width, height, scale, tile)
+        self.finish_frame(pixmap, width, height, scale, tile, clear_color.a == 255)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1644,23 +1671,108 @@ impl Rasterizer {
         let mut skip_depth = 0u32;
 
         let mut stats = std::mem::take(&mut self.stats);
-        for item in list.items() {
+        self.draw_items_slice(
+            list,
+            pixmap,
+            width,
+            height,
+            base_transform,
+            offset_x,
+            offset_y,
+            scroll,
+            scale,
+            pass,
+            &mut current_transform,
+            &mut transform_stack,
+            &mut current_opacity,
+            &mut opacity_stack,
+            &mut current_clip,
+            &mut clip_stack,
+            &mut viewports,
+            &mut scratch,
+            &mut skip_depth,
+            &mut stats,
+        );
+        self.stats = stats;
+        self.enforce_glyph_budget();
+        self.scratch = scratch;
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_items_slice(
+        &mut self,
+        list: &DisplayList,
+        pixmap: &mut Pixmap,
+        width: u32,
+        height: u32,
+        base_transform: Affine2D,
+        offset_x: f32,
+        offset_y: f32,
+        scroll: Point,
+        scale: f32,
+        pass: RenderPass,
+        current_transform: &mut Affine2D,
+        transform_stack: &mut Vec<Affine2D>,
+        current_opacity: &mut f32,
+        opacity_stack: &mut Vec<f32>,
+        current_clip: &mut ClipState,
+        clip_stack: &mut Vec<ClipState>,
+        viewports: &mut Vec<ViewportState>,
+        scratch: &mut Scratch,
+        skip_depth: &mut u32,
+        stats: &mut RasterStats,
+    ) {
+        let items = list.items();
+        let jumps = list.pop_clip_jumps();
+        let mut idx = 0usize;
+        while idx < items.len() {
+            let item = &items[idx];
+            let next_idx = idx + 1;
+            idx = next_idx;
             if pass == RenderPass::StaticOnly {
                 match item {
                     DisplayItem::PushSticky { .. } | DisplayItem::PushFixed => {
-                        skip_depth = skip_depth.saturating_add(1);
+                        *skip_depth = skip_depth.saturating_add(1);
                         continue;
                     }
                     DisplayItem::PopSticky | DisplayItem::PopFixed => {
-                        skip_depth = skip_depth.saturating_sub(1);
+                        *skip_depth = skip_depth.saturating_sub(1);
                         continue;
                     }
                     DisplayItem::Scrollbar { .. } | DisplayItem::ViewportScrollbar { .. } => {
                         continue;
                     }
-                    _ if skip_depth > 0 => continue,
+                    _ if *skip_depth > 0 => continue,
                     _ => {}
                 }
+            }
+            if let DisplayItem::SubList(sub) = item {
+                if !current_clip.is_empty() {
+                    self.draw_items_slice(
+                        sub,
+                        pixmap,
+                        width,
+                        height,
+                        base_transform,
+                        offset_x,
+                        offset_y,
+                        scroll,
+                        scale,
+                        pass,
+                        current_transform,
+                        transform_stack,
+                        current_opacity,
+                        opacity_stack,
+                        current_clip,
+                        clip_stack,
+                        viewports,
+                        scratch,
+                        skip_depth,
+                        stats,
+                    );
+                }
+                continue;
             }
             match item {
                 DisplayItem::PushSticky {
@@ -1669,12 +1781,12 @@ impl Rasterizer {
                     insets,
                     viewport,
                 } => {
-                    transform_stack.push(current_transform);
+                    transform_stack.push(*current_transform);
                     let (viewport_size, effective) = match viewports.last() {
                         Some(vp) => (vp.viewport, vp.scroll),
                         None => (
                             *viewport,
-                            effective_scroll(current_transform, offset_x, offset_y),
+                            effective_scroll(*current_transform, offset_x, offset_y),
                         ),
                     };
                     let delta = compute_sticky_offset(
@@ -1684,58 +1796,73 @@ impl Rasterizer {
                         viewport_size,
                         effective,
                     );
-                    current_transform = current_transform * Affine2D::translate(delta.x, delta.y);
+                    *current_transform = *current_transform * Affine2D::translate(delta.x, delta.y);
                 }
                 DisplayItem::PopSticky => {
-                    current_transform = transform_stack.pop().unwrap_or(base_transform);
+                    *current_transform = transform_stack.pop().unwrap_or(base_transform);
                 }
                 DisplayItem::PushFixed => {
-                    transform_stack.push(current_transform);
+                    transform_stack.push(*current_transform);
                     let effective = match viewports.last() {
                         Some(vp) => vp.scroll,
-                        None => effective_scroll(current_transform, offset_x, offset_y),
+                        None => effective_scroll(*current_transform, offset_x, offset_y),
                     };
-                    current_transform =
-                        current_transform * Affine2D::translate(effective.x, effective.y);
+                    *current_transform =
+                        *current_transform * Affine2D::translate(effective.x, effective.y);
                 }
                 DisplayItem::PopFixed => {
-                    current_transform = transform_stack.pop().unwrap_or(base_transform);
+                    *current_transform = transform_stack.pop().unwrap_or(base_transform);
                 }
-                DisplayItem::PushViewport { viewport, scroll } => {
-                    transform_stack.push(current_transform);
-                    let state = sanitize_viewport_state(*viewport, *scroll);
+                DisplayItem::PushViewport {
+                    viewport,
+                    scroll: vp_scroll,
+                } => {
+                    transform_stack.push(*current_transform);
+                    let state = sanitize_viewport_state(*viewport, *vp_scroll);
                     viewports.push(state);
-                    current_transform =
-                        current_transform * Affine2D::translate(-state.scroll.x, -state.scroll.y);
+                    *current_transform =
+                        *current_transform * Affine2D::translate(-state.scroll.x, -state.scroll.y);
                 }
                 DisplayItem::PopViewport => {
                     if viewports.pop().is_some() {
-                        current_transform = transform_stack.pop().unwrap_or(base_transform);
+                        *current_transform = transform_stack.pop().unwrap_or(base_transform);
                     }
                 }
-                DisplayItem::DrawFrame { .. } => {}
+                DisplayItem::DrawFrame { .. } | DisplayItem::SubList(_) => {}
                 DisplayItem::PushClip {
                     rect,
                     border_radius,
                 } => {
+                    // Fast O(1) skip when the clip is already empty or this clip's
+                    // axis-aligned bounds do not intersect the current clip region.
+                    let jump = jumps.get(idx - 1).copied().unwrap_or(u32::MAX);
+                    if current_clip.is_empty() && jump != u32::MAX && (jump as usize) <= items.len()
+                    {
+                        idx = jump as usize;
+                        continue;
+                    }
                     let (next_clip, mask_bytes) = push_clip_state(
-                        &current_clip,
+                        current_clip,
                         *rect,
                         *border_radius,
-                        current_transform,
+                        *current_transform,
                         width,
                         height,
                     );
+                    if next_clip.is_empty() && jump != u32::MAX && (jump as usize) <= items.len() {
+                        idx = jump as usize;
+                        continue;
+                    }
                     if mask_bytes > 0 {
                         stats.clip_masks_allocated = stats.clip_masks_allocated.saturating_add(1);
                         stats.clip_mask_bytes_allocated =
                             stats.clip_mask_bytes_allocated.saturating_add(mask_bytes);
                     }
-                    clip_stack.push(current_clip);
-                    current_clip = next_clip;
+                    clip_stack.push(current_clip.clone());
+                    *current_clip = next_clip;
                 }
                 DisplayItem::PopClip => {
-                    current_clip = clip_stack
+                    *current_clip = clip_stack
                         .pop()
                         .unwrap_or_else(|| ClipState::full(width, height));
                 }
@@ -1745,20 +1872,20 @@ impl Rasterizer {
                     } else {
                         1.0
                     };
-                    opacity_stack.push(current_opacity);
-                    current_opacity *= factor;
+                    opacity_stack.push(*current_opacity);
+                    *current_opacity *= factor;
                 }
                 DisplayItem::PopOpacity => {
-                    current_opacity = opacity_stack.pop().unwrap_or(1.0);
+                    *current_opacity = opacity_stack.pop().unwrap_or(1.0);
                 }
                 DisplayItem::PushTransform { matrix } => {
-                    transform_stack.push(current_transform);
+                    transform_stack.push(*current_transform);
                     if transform_is_finite(*matrix) {
-                        current_transform = current_transform * *matrix;
+                        *current_transform = *current_transform * *matrix;
                     }
                 }
                 DisplayItem::PopTransform => {
-                    current_transform = transform_stack.pop().unwrap_or(base_transform);
+                    *current_transform = transform_stack.pop().unwrap_or(base_transform);
                 }
                 DisplayItem::Scrollbar {
                     axis,
@@ -1770,15 +1897,15 @@ impl Rasterizer {
                     if pass == RenderPass::ScrollbarsOnly {
                         draw_scrollbar_rects(
                             pixmap,
-                            &mut scratch,
+                            scratch,
                             *axis,
                             *track,
                             *port,
                             *max_scroll,
                             *item_scroll,
-                            current_transform,
-                            current_opacity,
-                            &current_clip,
+                            *current_transform,
+                            *current_opacity,
+                            current_clip,
                         );
                         stats.items_drawn = stats.items_drawn.saturating_add(1);
                     }
@@ -1791,7 +1918,7 @@ impl Rasterizer {
                 } => {
                     if pass == RenderPass::ScrollbarsOnly {
                         let (current_scroll, fixed_transform) = viewport_fixed_scroll(
-                            current_transform,
+                            *current_transform,
                             viewports.last().copied(),
                             scroll,
                             scale,
@@ -1799,15 +1926,15 @@ impl Rasterizer {
                         let axis_scroll = axis.scroll_component(current_scroll);
                         draw_scrollbar_rects(
                             pixmap,
-                            &mut scratch,
+                            scratch,
                             *axis,
                             *track,
                             *port,
                             *max_scroll,
                             axis_scroll,
                             fixed_transform,
-                            current_opacity,
-                            &current_clip,
+                            *current_opacity,
+                            current_clip,
                         );
                         stats.items_drawn = stats.items_drawn.saturating_add(1);
                     }
@@ -1818,16 +1945,16 @@ impl Rasterizer {
                     color,
                     border_radius,
                 } => {
-                    if bounds_intersect_viewport(*rect, current_transform, width, height, 2.0) {
+                    if bounds_intersect_viewport(*rect, *current_transform, width, height, 2.0) {
                         fill_logical_rect(
                             pixmap,
-                            &mut scratch,
+                            scratch,
                             *rect,
                             *border_radius,
                             *color,
-                            current_transform,
-                            current_opacity,
-                            &current_clip,
+                            *current_transform,
+                            *current_opacity,
+                            current_clip,
                         );
                     }
                     stats.items_drawn = stats.items_drawn.saturating_add(1);
@@ -1837,16 +1964,16 @@ impl Rasterizer {
                     border_radius,
                     gradient,
                 } => {
-                    if bounds_intersect_viewport(*rect, current_transform, width, height, 2.0) {
+                    if bounds_intersect_viewport(*rect, *current_transform, width, height, 2.0) {
                         fill_logical_gradient(
                             pixmap,
-                            &mut scratch,
+                            scratch,
                             *rect,
                             *border_radius,
                             gradient,
-                            current_transform,
-                            current_opacity,
-                            &current_clip,
+                            *current_transform,
+                            *current_opacity,
+                            current_clip,
                         );
                     }
                     stats.items_drawn = stats.items_drawn.saturating_add(1);
@@ -1869,19 +1996,19 @@ impl Rasterizer {
                         rect.width + max_width * 2.0,
                         rect.height + max_width * 2.0,
                     );
-                    if bounds_intersect_viewport(expanded, current_transform, width, height, 2.0) {
+                    if bounds_intersect_viewport(expanded, *current_transform, width, height, 2.0) {
                         draw_stroke_border(
                             pixmap,
-                            &mut scratch,
+                            scratch,
                             *rect,
                             *widths,
                             *colors,
                             *styles,
                             *radii,
-                            current_transform,
-                            current_opacity,
-                            &current_clip,
-                            &mut stats,
+                            *current_transform,
+                            *current_opacity,
+                            current_clip,
+                            stats,
                         );
                     }
                     stats.items_drawn = stats.items_drawn.saturating_add(1);
@@ -1896,7 +2023,7 @@ impl Rasterizer {
                 } => {
                     draw_box_shadow_item(
                         pixmap,
-                        &mut scratch,
+                        scratch,
                         *rect,
                         *offset,
                         *blur,
@@ -1904,9 +2031,9 @@ impl Rasterizer {
                         *color,
                         *inset,
                         BorderRadii::ZERO,
-                        current_transform,
-                        current_opacity,
-                        &current_clip,
+                        *current_transform,
+                        *current_opacity,
+                        current_clip,
                     );
                     stats.items_drawn = stats.items_drawn.saturating_add(1);
                 }
@@ -1921,7 +2048,7 @@ impl Rasterizer {
                 } => {
                     draw_box_shadow_item(
                         pixmap,
-                        &mut scratch,
+                        scratch,
                         *rect,
                         *offset,
                         *blur,
@@ -1929,9 +2056,9 @@ impl Rasterizer {
                         *color,
                         *inset,
                         *border_radius,
-                        current_transform,
-                        current_opacity,
-                        &current_clip,
+                        *current_transform,
+                        *current_opacity,
+                        current_clip,
                     );
                     stats.items_drawn = stats.items_drawn.saturating_add(1);
                 }
@@ -1940,17 +2067,17 @@ impl Rasterizer {
                     text,
                     style,
                 } => {
-                    if text_maybe_visible(*origin, text, style, current_transform, width, height) {
+                    if text_maybe_visible(*origin, text, style, *current_transform, width, height) {
                         self.draw_text(
                             pixmap,
-                            &mut scratch,
+                            scratch,
                             *origin,
                             text,
                             style,
-                            current_transform,
-                            current_opacity,
-                            &current_clip,
-                            &mut stats,
+                            *current_transform,
+                            *current_opacity,
+                            current_clip,
+                            stats,
                         );
                     }
                 }
@@ -1964,18 +2091,14 @@ impl Rasterizer {
                         *dest,
                         *image_id,
                         *sampling,
-                        current_transform,
-                        current_opacity,
-                        &current_clip,
-                        &mut stats,
+                        *current_transform,
+                        *current_opacity,
+                        current_clip,
+                        stats,
                     );
                 }
             }
         }
-        self.stats = stats;
-        self.enforce_glyph_budget();
-        self.scratch = scratch;
-        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2077,19 +2200,143 @@ impl Rasterizer {
                     );
                     let before_len = glyph_cache.image_cache.len();
                     let before_cap = glyph_cache.image_cache.capacity();
-                    glyph_cache.with_pixels(font_system, cache_key, base_color, |dx, dy, color| {
-                        let px = gx.saturating_add(dx);
-                        let py = gy.saturating_add(dy);
-                        if px < 0 || py < 0 {
-                            return;
+                    if let Some(image) = glyph_cache.get_image(font_system, cache_key) {
+                        let gl = image.placement.left;
+                        let gt = image.placement.top;
+                        let gw = image.placement.width as usize;
+                        let gh = image.placement.height as usize;
+                        let gx0 = gx.saturating_add(gl);
+                        let gy0 = gy.saturating_sub(gt);
+                        let clip_x0 = i32::try_from(clip.bounds.x0).unwrap_or(i32::MAX);
+                        let clip_y0 = i32::try_from(clip.bounds.y0).unwrap_or(i32::MAX);
+                        let clip_x1 = i32::try_from(clip.bounds.x1).unwrap_or(i32::MAX);
+                        let clip_y1 = i32::try_from(clip.bounds.y1).unwrap_or(i32::MAX);
+                        let dst_x0 = gx0.max(0).max(clip_x0);
+                        let dst_y0 = gy0.max(0).max(clip_y0);
+                        let dst_x1 = gx0
+                            .saturating_add(gw as i32)
+                            .min(pixmap_w as i32)
+                            .min(clip_x1);
+                        let dst_y1 = gy0
+                            .saturating_add(gh as i32)
+                            .min(pixmap_h as i32)
+                            .min(clip_y1);
+                        if dst_x0 < dst_x1 && dst_y0 < dst_y1 {
+                            match image.content {
+                                cosmic_text::SwashContent::Mask => {
+                                    let alpha_u8 = (f32::from(style.color.a) * effective_opacity)
+                                        .round()
+                                        .clamp(0.0, 255.0)
+                                        as u8;
+                                    if alpha_u8 > 0 {
+                                        let sr = premultiply_u8(style.color.r, alpha_u8);
+                                        let sg = premultiply_u8(style.color.g, alpha_u8);
+                                        let sb = premultiply_u8(style.color.b, alpha_u8);
+                                        let data = pixmap.data_mut();
+                                        let has_mask = clip.mask.is_some();
+                                        let src_data = &image.data;
+                                        for py in dst_y0..dst_y1 {
+                                            let sy = (py - gy0) as usize;
+                                            let src_row = sy * gw;
+                                            let dst_row = py as usize * pixmap_w as usize;
+                                            for px in dst_x0..dst_x1 {
+                                                let sx = (px - gx0) as usize;
+                                                let cov = src_data[src_row + sx];
+                                                if cov == 0 {
+                                                    continue;
+                                                }
+                                                let cov_final = if has_mask {
+                                                    premultiply_u8(
+                                                        cov,
+                                                        (clip.coverage_at(px as u32, py as u32)
+                                                            * 255.0)
+                                                            .round()
+                                                            .clamp(0.0, 255.0)
+                                                            as u8,
+                                                    )
+                                                } else {
+                                                    cov
+                                                };
+                                                if cov_final == 0 {
+                                                    continue;
+                                                }
+                                                let di = (dst_row + px as usize) * 4;
+                                                blend_axis_pixel(
+                                                    &mut data[di..di + 4],
+                                                    style.color.r,
+                                                    style.color.g,
+                                                    style.color.b,
+                                                    sr,
+                                                    sg,
+                                                    sb,
+                                                    alpha_u8,
+                                                    cov_final,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                cosmic_text::SwashContent::Color => {
+                                    let src_data = &image.data;
+                                    for py in dst_y0..dst_y1 {
+                                        let sy = (py - gy0) as usize;
+                                        for px in dst_x0..dst_x1 {
+                                            let sx = (px - gx0) as usize;
+                                            let si = (sy * gw + sx) * 4;
+                                            if si + 3 < src_data.len() {
+                                                let a = src_data[si + 3];
+                                                if a > 0 {
+                                                    composite_straight(
+                                                        pixmap,
+                                                        px as u32,
+                                                        py as u32,
+                                                        src_data[si],
+                                                        src_data[si + 1],
+                                                        src_data[si + 2],
+                                                        a,
+                                                        effective_opacity,
+                                                        clip,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                cosmic_text::SwashContent::SubpixelMask => {
+                                    let src_data = &image.data;
+                                    for py in dst_y0..dst_y1 {
+                                        let sy = (py - gy0) as usize;
+                                        for px in dst_x0..dst_x1 {
+                                            let sx = (px - gx0) as usize;
+                                            let si = (sy * gw + sx) * 4;
+                                            if si + 2 < src_data.len() {
+                                                let avg = ((u16::from(src_data[si])
+                                                    + u16::from(src_data[si + 1])
+                                                    + u16::from(src_data[si + 2]))
+                                                    / 3)
+                                                    as u8;
+                                                if avg > 0 {
+                                                    let a = premultiply_u8(style.color.a, avg);
+                                                    composite_straight(
+                                                        pixmap,
+                                                        px as u32,
+                                                        py as u32,
+                                                        style.color.r,
+                                                        style.color.g,
+                                                        style.color.b,
+                                                        a,
+                                                        effective_opacity,
+                                                        clip,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        let (px, py) = (px as u32, py as u32);
-                        if px >= pixmap_w || py >= pixmap_h {
-                            return;
-                        }
-                        let [r, g, b, a] = color.as_rgba();
-                        composite_straight(pixmap, px, py, r, g, b, a, effective_opacity, clip);
-                    });
+                    }
+                    let _ = base_color;
                     let after_len = glyph_cache.image_cache.len();
                     let after_cap = glyph_cache.image_cache.capacity();
                     let mut delta = after_cap.saturating_sub(before_cap).saturating_mul(96);
@@ -2172,9 +2419,6 @@ impl Rasterizer {
         if opacity <= 0.0 {
             return;
         }
-        let Some(inverse) = invert_affine(transform) else {
-            return;
-        };
         let bounds = transform.transform_rect(dest);
         if !bounds.x.is_finite()
             || !bounds.y.is_finite()
@@ -2200,6 +2444,9 @@ impl Rasterizer {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
+        let Some(inverse) = invert_affine(transform) else {
+            return;
+        };
 
         let images = &mut self.images;
         let scaled_images = &mut self.scaled_images;
@@ -2275,11 +2522,11 @@ impl Rasterizer {
                             stats.scaled_image_cache_misses.saturating_add(1);
                         if let Some(entry_bytes) = scaled_entry_bytes(width, height)
                             && entry_bytes <= scaled_images.budget()
-                            && let Some(pixels) = build_scaled_pixels(
+                            && let Some((pixels, opaque)) = build_scaled_pixels(
                                 image, width, height, phase_x, phase_y, dw, dh, sampling,
                             )
                         {
-                            scaled_images.insert(key, width, height, pixels);
+                            scaled_images.insert(key, width, height, pixels, opaque);
                             if let Some(entry) = scaled_images.get(key) {
                                 draw_scaled_entry(
                                     pixmap,
@@ -2906,7 +3153,10 @@ struct ScaledImageKey {
 struct ScaledImageEntry {
     width: u32,
     height: u32,
-    pixels: Vec<[f32; 4]>,
+    /// Premultiplied RGBA8 pixels (4 bytes per pixel; 4x smaller than `[f32; 4]`).
+    pixels: Vec<u8>,
+    /// True when every pixel in `pixels` has alpha == 255 (enables row memcpy).
+    opaque: bool,
     generation: u64,
     bytes: usize,
 }
@@ -2957,7 +3207,14 @@ impl ScaledImageCache {
         Some(entry)
     }
 
-    fn insert(&mut self, key: ScaledImageKey, width: u32, height: u32, pixels: Vec<[f32; 4]>) {
+    fn insert(
+        &mut self,
+        key: ScaledImageKey,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        opaque: bool,
+    ) {
         if let Some(old) = self.entries.remove(&key) {
             self.current_bytes = self.current_bytes.saturating_sub(old.bytes);
         }
@@ -2966,7 +3223,6 @@ impl ScaledImageCache {
         };
         let bytes = pixels
             .capacity()
-            .saturating_mul(std::mem::size_of::<[f32; 4]>())
             .saturating_add(std::mem::size_of::<ScaledImageEntry>())
             .saturating_add(std::mem::size_of::<ScaledImageKey>());
         if bytes > self.max_bytes {
@@ -2982,6 +3238,7 @@ impl ScaledImageCache {
                 width,
                 height,
                 pixels,
+                opaque,
                 generation,
                 bytes,
             },
@@ -3066,7 +3323,7 @@ impl ScaledImageCache {
 fn scaled_entry_bytes(width: u32, height: u32) -> Option<usize> {
     let pixels = (width as usize)
         .checked_mul(height as usize)?
-        .checked_mul(std::mem::size_of::<[f32; 4]>())?;
+        .checked_mul(4)?;
     Some(
         pixels
             .saturating_add(std::mem::size_of::<ScaledImageEntry>())
@@ -3074,12 +3331,19 @@ fn scaled_entry_bytes(width: u32, height: u32) -> Option<usize> {
     )
 }
 
-/// Convert premultiplied RGBA8 pixels to straight RGBA8.
-///
-/// Matches `tiny_skia::Pixmap::take_demultiplied` rounding while skipping the
-/// floating-point division for fully transparent and fully opaque pixels,
-/// which dominate chrome overlays and opaque page frames.
+/// Static fixed-point reciprocal table for straight-alpha demultiplication:
+/// `RECIP_ALPHA[a] = round((255 << 16) / a)` for `a in 1..255`.
 fn demultiply_pixels(mut pixels: Vec<u8>) -> Vec<u8> {
+    static RECIP_ALPHA: std::sync::LazyLock<[u32; 256]> = std::sync::LazyLock::new(|| {
+        let mut table = [0u32; 256];
+        let mut a = 1u32;
+        while a < 256 {
+            table[a as usize] = ((255u32 << 16) + a / 2) / a;
+            a += 1;
+        }
+        table
+    });
+    let table = &*RECIP_ALPHA;
     for pixel in pixels.as_chunks_mut::<4>().0 {
         let alpha = pixel[3];
         if alpha == 0 {
@@ -3087,9 +3351,10 @@ fn demultiply_pixels(mut pixels: Vec<u8>) -> Vec<u8> {
             pixel[1] = 0;
             pixel[2] = 0;
         } else if alpha != 255 {
-            let a = f64::from(alpha) / 255.0;
+            let recip = table[alpha as usize];
             for channel in &mut pixel[..3] {
-                *channel = (f64::from(*channel) / a + 0.5) as u8;
+                let v = (u32::from(*channel) * recip + (1 << 15)) >> 16;
+                *channel = v.min(255) as u8;
             }
         }
     }
@@ -3106,9 +3371,12 @@ fn build_scaled_pixels(
     dest_width: f32,
     dest_height: f32,
     sampling: ImageSampling,
-) -> Option<Vec<[f32; 4]>> {
-    let count = (width as usize).checked_mul(height as usize)?;
+) -> Option<(Vec<u8>, bool)> {
+    let count = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
     let mut pixels = Vec::with_capacity(count);
+    let mut opaque = true;
     for j in 0..height {
         let v_raw = j as f32 + 0.5 - phase_y;
         let v_inside = v_raw >= 0.0 && v_raw < dest_height;
@@ -3120,7 +3388,8 @@ fn build_scaled_pixels(
         for i in 0..width {
             let u_raw = i as f32 + 0.5 - phase_x;
             if !v_inside || u_raw < 0.0 || u_raw >= dest_width {
-                pixels.push([0.0; 4]);
+                pixels.extend_from_slice(&[0u8; 4]);
+                opaque = false;
                 continue;
             }
             let u = (u_raw / dest_width).clamp(0.0, 1.0);
@@ -3128,10 +3397,17 @@ fn build_scaled_pixels(
                 ImageSampling::Nearest => sample_nearest(image, u, v),
                 ImageSampling::Linear => sample_bilinear(image, u, v),
             };
-            pixels.push(src);
+            let r = src[0].round().clamp(0.0, 255.0) as u8;
+            let g = src[1].round().clamp(0.0, 255.0) as u8;
+            let b = src[2].round().clamp(0.0, 255.0) as u8;
+            let a = src[3].round().clamp(0.0, 255.0) as u8;
+            if a != 255 {
+                opaque = false;
+            }
+            pixels.extend_from_slice(&[r, g, b, a]);
         }
     }
-    Some(pixels)
+    Some((pixels, opaque))
 }
 
 fn draw_scaled_entry(
@@ -3155,14 +3431,76 @@ fn draw_scaled_entry(
     if x1 <= x0 || y1 <= y0 {
         return;
     }
-    let stride = entry.width as usize;
+    let src_stride = entry.width as usize * 4;
+    let dst_stride = pixmap_w as usize * 4;
+    let span_bytes = (x1 - x0) as usize * 4;
+    let src_x_off = (x0 - origin_x) as usize * 4;
+    let dst_x_off = x0 as usize * 4;
+    let op_u8 = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if op_u8 == 0 {
+        return;
+    }
+    if entry.opaque && op_u8 == 255 && clip.mask.is_none() {
+        let data = pixmap.data_mut();
+        for y in y0..y1 {
+            let sy = (y - origin_y) as usize * src_stride + src_x_off;
+            let dy = y as usize * dst_stride + dst_x_off;
+            data[dy..dy + span_bytes].copy_from_slice(&entry.pixels[sy..sy + span_bytes]);
+        }
+        return;
+    }
+    let has_mask = clip.mask.is_some();
+    let data = pixmap.data_mut();
     for y in y0..y1 {
-        let row = (y - origin_y) as usize * stride;
+        let src_row = (y - origin_y) as usize * src_stride;
+        let dst_row = y as usize * dst_stride;
         for x in x0..x1 {
-            let src = entry.pixels[row + (x - origin_x) as usize];
-            composite_pixel(
-                pixmap, x as u32, y as u32, src[0], src[1], src[2], src[3], opacity, clip,
-            );
+            let si = src_row + (x - origin_x) as usize * 4;
+            let sa0 = entry.pixels[si + 3];
+            if sa0 == 0 {
+                continue;
+            }
+            let factor = if has_mask {
+                premultiply_u8(
+                    op_u8,
+                    (clip.coverage_at(x as u32, y as u32) * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u8,
+                )
+            } else {
+                op_u8
+            };
+            if factor == 0 {
+                continue;
+            }
+            let di = dst_row + x as usize * 4;
+            let (sr, sg, sb, sa) = if factor == 255 {
+                (
+                    entry.pixels[si],
+                    entry.pixels[si + 1],
+                    entry.pixels[si + 2],
+                    sa0,
+                )
+            } else {
+                (
+                    premultiply_u8(entry.pixels[si], factor),
+                    premultiply_u8(entry.pixels[si + 1], factor),
+                    premultiply_u8(entry.pixels[si + 2], factor),
+                    premultiply_u8(sa0, factor),
+                )
+            };
+            if sa == 255 {
+                data[di] = sr;
+                data[di + 1] = sg;
+                data[di + 2] = sb;
+                data[di + 3] = 255;
+            } else {
+                let inv = 255 - sa;
+                data[di] = sr.saturating_add(premultiply_u8(data[di], inv));
+                data[di + 1] = sg.saturating_add(premultiply_u8(data[di + 1], inv));
+                data[di + 2] = sb.saturating_add(premultiply_u8(data[di + 2], inv));
+                data[di + 3] = sa.saturating_add(premultiply_u8(data[di + 3], inv));
+            }
         }
     }
 }
@@ -3179,18 +3517,27 @@ fn draw_scaled_entry(
 /// with text/antialiased glyphs and transparent-background text remain exact.
 fn overlay_cache_supported(list: &DisplayList) -> bool {
     let mut depth = 0u32;
+    overlay_cache_supported_inner(list, &mut depth)
+}
+
+fn overlay_cache_supported_inner(list: &DisplayList, depth: &mut u32) -> bool {
     for item in list.items() {
         match item {
             DisplayItem::PushSticky { .. } | DisplayItem::PushFixed => {
-                depth = depth.saturating_add(1);
+                *depth = depth.saturating_add(1);
             }
             DisplayItem::PopSticky | DisplayItem::PopFixed => {
-                depth = depth.saturating_sub(1);
+                *depth = depth.saturating_sub(1);
             }
             DisplayItem::PushOpacity { alpha } if alpha.is_finite() && *alpha < 1.0 => {
                 return false;
             }
-            _ if depth > 0 => match item {
+            DisplayItem::SubList(sub) => {
+                if !overlay_cache_supported_inner(sub, depth) {
+                    return false;
+                }
+            }
+            _ if *depth > 0 => match item {
                 DisplayItem::FillRect { color, .. } if color.a != 255 => return false,
                 DisplayItem::FillGradient { gradient, .. }
                     if gradient.stops.iter().any(|stop| stop.color.a != 255) =>
@@ -3546,11 +3893,10 @@ fn draw_scrollbar_rects(
 }
 
 fn has_scrollbar_items(list: &DisplayList) -> bool {
-    list.items().iter().any(|item| {
-        matches!(
-            item,
-            DisplayItem::Scrollbar { .. } | DisplayItem::ViewportScrollbar { .. }
-        )
+    list.items().iter().any(|item| match item {
+        DisplayItem::Scrollbar { .. } | DisplayItem::ViewportScrollbar { .. } => true,
+        DisplayItem::SubList(sub) => has_scrollbar_items(sub),
+        _ => false,
     })
 }
 
@@ -3878,6 +4224,18 @@ fn text_maybe_visible(
         return true;
     }
     let font_size = style.font_size.min(4096.0);
+    // Cheap Y-bounds reject before scanning `text.chars().count()`!
+    let slack_y = font_size * 2.5;
+    let y_bounds = Rect::new(0.0, origin.y - slack_y, 1.0, slack_y * 2.0);
+    if transform.b == 0.0 && transform.c == 0.0 {
+        let py0 = (transform.f + transform.d * y_bounds.y)
+            .min(transform.f + transform.d * y_bounds.bottom());
+        let py1 = (transform.f + transform.d * y_bounds.y)
+            .max(transform.f + transform.d * y_bounds.bottom());
+        if py1 < -2.0 || py0 > height as f32 + 2.0 {
+            return false;
+        }
+    }
     let chars = text.chars().count().min(1_000_000) as f32;
     let spacing = if style.letter_spacing.is_finite() {
         style.letter_spacing.abs()
@@ -3885,7 +4243,6 @@ fn text_maybe_visible(
         0.0
     };
     let estimate = (chars * (font_size * 2.0 + spacing) + font_size * 2.0).min(1.0e7);
-    let slack_y = font_size * 2.5;
     let bounds = Rect::new(
         origin.x - estimate,
         origin.y - slack_y,
@@ -5086,8 +5443,8 @@ mod tests {
         };
         list.push(DisplayItem::DrawText {
             origin: Point::new(2.0, 40.0),
-            text: "WWWWWW cache".into(),
-            style,
+            text: Arc::from("WWWWWW cache"),
+            style: Arc::new(style),
         });
         let viewport = Size::new(240.0, 64.0);
         let frame = raster.render(&list, viewport, Point::ZERO, 1.0, Color::WHITE);

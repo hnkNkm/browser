@@ -165,7 +165,7 @@ pub struct TextFragment {
     /// Nearest element host used for hit testing, selection and find results.
     pub host: NodeId,
     /// Rendered text (after whitespace collapsing and text-transform).
-    pub text: String,
+    pub text: Arc<str>,
     /// Tight text rectangle in absolute unzoomed content CSS pixels.
     pub rect: Rect,
     /// Absolute baseline y coordinate.
@@ -291,6 +291,8 @@ pub struct LayoutTree {
     pub(crate) capped: bool,
     /// Whether the tree contains sticky or fixed boxes painted as overlays.
     pub(crate) has_overlay: bool,
+    /// Whether any laid-out box has a CSS transform.
+    pub(crate) has_transforms: bool,
     /// Current inner scroll offsets keyed by scroll container DOM node.
     pub(crate) scroll_offsets: FxHashMap<NodeId, Point>,
     /// Maximum inner scroll offset per `overflow: auto/scroll` container.
@@ -299,6 +301,13 @@ pub struct LayoutTree {
     pub(crate) box_scroll_shifts: Vec<Point>,
     /// Accumulated ancestor inner-scroll translation per text fragment.
     pub(crate) fragment_scroll_shifts: Vec<Point>,
+    /// Dense O(1) lookup from `NodeId` to its primary laid-out `BoxId`
+    /// (`u32::MAX` when absent).
+    pub(crate) node_to_primary_box: Vec<u32>,
+    /// Overflow/secondary laid-out boxes keyed by `NodeId`.
+    pub(crate) node_extra_boxes: FxHashMap<NodeId, Vec<BoxId>>,
+    /// Lazily cached text-selection model shared across drag/copy queries.
+    pub(crate) selection_model: std::sync::OnceLock<inspect::SelectionModel>,
 }
 
 impl LayoutTree {
@@ -353,6 +362,7 @@ impl LayoutTree {
             pending_fixed: Vec::new(),
             depth: 0,
             capped,
+            auto_height_cache: FxHashMap::default(),
         };
         state.layout_document(root);
         let mut tree = state.finish(root, viewport, logical, zoom);
@@ -627,6 +637,11 @@ impl LayoutTree {
         self.has_overlay
     }
 
+    /// Whether any laid-out box has a CSS transform.
+    pub fn has_transforms(&self) -> bool {
+        self.has_transforms
+    }
+
     /// Resolved sticky metadata for every laid-out sticky box.
     ///
     /// `rect` is the normal-flow border box (no static inset translation);
@@ -716,12 +731,25 @@ impl LayoutTree {
 
     /// Border-box rectangle(s) for an inline element (all line fragments).
     pub fn node_fragments(&self, node: NodeId) -> Vec<Rect> {
-        for b in &self.boxes {
-            if b.node == node && b.kind == boxtree::BoxKind::Element {
-                if !b.inline_fragments.is_empty() {
-                    return b.inline_fragments.clone();
+        if let Some(id) = self.primary_box_for_node(node)
+            && let Some(b) = self.boxes.get(id as usize)
+            && b.kind == boxtree::BoxKind::Element
+        {
+            if !b.inline_fragments.is_empty() {
+                return b.inline_fragments.clone();
+            }
+            return vec![b.rect];
+        }
+        if let Some(extras) = self.node_extra_boxes.get(&node) {
+            for &id in extras {
+                if let Some(b) = self.boxes.get(id as usize)
+                    && b.kind == boxtree::BoxKind::Element
+                {
+                    if !b.inline_fragments.is_empty() {
+                        return b.inline_fragments.clone();
+                    }
+                    return vec![b.rect];
                 }
-                return vec![b.rect];
             }
         }
         Vec::new()
@@ -740,8 +768,21 @@ impl LayoutTree {
     fn node_rect_inner(&self, node: NodeId, kind: RectKind) -> Option<Rect> {
         let mut out: Option<Rect> = None;
         let mut found = false;
-        for b in &self.boxes {
-            if b.node != node || !b.laid_out {
+        let primary = self
+            .node_to_primary_box
+            .get(node.0 as usize)
+            .copied()
+            .filter(|&id| id != u32::MAX);
+        let extras = self
+            .node_extra_boxes
+            .get(&node)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for id in primary.into_iter().chain(extras.iter().copied()) {
+            let Some(b) = self.boxes.get(id as usize) else {
+                continue;
+            };
+            if !b.laid_out {
                 continue;
             }
             // Prefer the primary element box over anonymous wrappers.
@@ -770,10 +811,10 @@ impl LayoutTree {
                 continue;
             }
             if b.kind == boxtree::BoxKind::Text {
-                // Union of text fragments for the text node.
+                // Union of text fragments for the text box via its index list.
                 let mut u: Option<Rect> = None;
-                for f in &self.fragments {
-                    if f.node == node {
+                for &fi in &b.frag_indices {
+                    if let Some(f) = self.fragments.get(fi) {
                         u = Some(match u {
                             Some(prev) => prev.union(f.rect),
                             None => f.rect,
@@ -860,6 +901,26 @@ impl LayoutTree {
         selection: Option<&SelectionHighlight>,
     ) -> DisplayList {
         paint::build_display_list(self, dom, styles, highlight, selection)
+    }
+
+    /// Build a display list without selection highlights (safe to keep cached
+    /// while text selection drags).
+    pub fn build_display_list_static(
+        &self,
+        dom: &DomTree,
+        styles: &StyleTree,
+        highlight: Option<&FindHighlight>,
+    ) -> DisplayList {
+        paint::build_display_list(self, dom, styles, highlight, None)
+    }
+
+    /// Build an overlay-only display list containing text-selection highlight
+    /// rectangles for `selection`.
+    pub fn build_selection_overlay_display_list(
+        &self,
+        selection: &SelectionHighlight,
+    ) -> DisplayList {
+        paint::build_selection_overlay_display_list(self, selection)
     }
 
     /// Hit test a viewport point against laid-out text and return the nearest
@@ -971,7 +1032,9 @@ impl LayoutTree {
             + self.scroll_offsets.capacity() * std::mem::size_of::<(NodeId, Point)>()
             + self.scroll_extents.capacity() * std::mem::size_of::<(NodeId, Point)>()
             + self.box_scroll_shifts.capacity() * std::mem::size_of::<Point>()
-            + self.fragment_scroll_shifts.capacity() * std::mem::size_of::<Point>();
+            + self.fragment_scroll_shifts.capacity() * std::mem::size_of::<Point>()
+            + self.node_to_primary_box.capacity() * std::mem::size_of::<u32>()
+            + self.node_extra_boxes.capacity() * std::mem::size_of::<(NodeId, Vec<BoxId>)>();
         for b in &self.boxes {
             bytes = bytes.saturating_add(b.children.capacity() * std::mem::size_of::<BoxId>());
             bytes = bytes.saturating_add(b.frag_indices.capacity() * std::mem::size_of::<usize>());
@@ -984,10 +1047,10 @@ impl LayoutTree {
                 bytes = bytes.saturating_add(t.capacity());
             }
             if let Some(m) = &b.marker {
-                bytes = bytes.saturating_add(m.text.capacity());
-                bytes = bytes
-                    .saturating_add(m.style.font_family.capacity() * std::mem::size_of::<String>());
-                for f in &m.style.font_family {
+                bytes = bytes.saturating_add(m.text.len());
+                bytes =
+                    bytes.saturating_add(m.style.font_family.len() * std::mem::size_of::<String>());
+                for f in m.style.font_family.iter() {
                     bytes = bytes.saturating_add(f.capacity());
                 }
             }
@@ -996,7 +1059,7 @@ impl LayoutTree {
             }
         }
         for f in &self.fragments {
-            bytes = bytes.saturating_add(f.text.capacity());
+            bytes = bytes.saturating_add(f.text.len());
         }
         bytes
     }
@@ -1008,16 +1071,25 @@ impl LayoutTree {
     }
 
     pub(crate) fn primary_box_for_node(&self, node: NodeId) -> Option<BoxId> {
+        if let Some(&id) = self.node_to_primary_box.get(node.0 as usize)
+            && id != u32::MAX
+        {
+            return Some(id);
+        }
+        let extras = self.node_extra_boxes.get(&node)?;
         let mut fallback = None;
-        for (index, b) in self.boxes.iter().enumerate() {
-            if b.node != node || !b.laid_out {
+        for &id in extras {
+            let Some(b) = self.boxes.get(id as usize) else {
+                continue;
+            };
+            if !b.laid_out {
                 continue;
             }
             if b.kind == boxtree::BoxKind::Element {
-                return Some(index as BoxId);
+                return Some(id);
             }
             if fallback.is_none() {
-                fallback = Some(index as BoxId);
+                fallback = Some(id);
             }
         }
         fallback

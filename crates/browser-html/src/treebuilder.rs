@@ -311,6 +311,10 @@ pub(crate) struct TreeBuilder<'d, 'h> {
     root: NodeId,
     /// Arena length before this parse started (per-parse node budget base).
     start_len: usize,
+    /// Recorded `<template>` elements created during this parse.
+    templates: Vec<NodeId>,
+    /// Recorded form control elements (`<input>`, `<textarea>`, `<select>`).
+    form_controls: Vec<NodeId>,
 }
 
 impl<'d, 'h> TreeBuilder<'d, 'h> {
@@ -352,6 +356,8 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
             seen_doctype: false,
             root,
             start_len,
+            templates: Vec::new(),
+            form_controls: Vec::new(),
         }
     }
 
@@ -525,19 +531,51 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
         } else {
             tag
         };
-        let owner = self.owner_document_for(parent);
-        let id = self.dom.create_element_ns_owned(owner, tag, ns);
-        for (name, value) in attrs {
-            let name = if ns == Namespace::Svg {
-                adjust_svg_attr(name)
+        let owner = if !self.fragment && self.root == NodeId::ROOT {
+            NodeId::ROOT
+        } else {
+            self.owner_document_for(parent)
+        };
+        let id = if reference.is_none() {
+            if ns == Namespace::Svg {
+                let adjusted: Vec<(&str, &str)> = attrs
+                    .iter()
+                    .map(|(k, v)| (adjust_svg_attr(k), v.as_str()))
+                    .collect();
+                self.dom
+                    .create_and_append_parsed_element_str(parent, owner, tag, ns, &adjusted)?
             } else {
-                name.as_str()
-            };
-            self.dom.set_attribute(id, name, value);
-        }
-        match reference {
-            Some(r) => self.dom.insert_before(parent, id, Some(r)),
-            None => self.dom.append_child(parent, id),
+                let refs: Vec<(&str, &str)> = attrs
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                self.dom
+                    .create_and_append_parsed_element_str(parent, owner, tag, ns, &refs)?
+            }
+        } else {
+            let id = self.dom.create_element_ns_owned(owner, tag, ns);
+            for (name, value) in attrs {
+                let name = if ns == Namespace::Svg {
+                    adjust_svg_attr(name)
+                } else {
+                    name.as_str()
+                };
+                self.dom.set_attribute(id, name, value);
+            }
+            if let Some(r) = reference {
+                self.dom.insert_before(parent, id, Some(r));
+            }
+            id
+        };
+        if ns == Namespace::Html {
+            if tag.eq_ignore_ascii_case("template") {
+                self.templates.push(id);
+            } else if tag.eq_ignore_ascii_case("input")
+                || tag.eq_ignore_ascii_case("textarea")
+                || tag.eq_ignore_ascii_case("select")
+            {
+                self.form_controls.push(id);
+            }
         }
         Some(id)
     }
@@ -549,9 +587,13 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
         ns: Namespace,
     ) -> Option<NodeId> {
         let (parent0, reference0) = self.appropriate_parent_and_ref()?;
-        let over = self
-            .dom
-            .would_exceed_depth_limit(parent0, self.opts.max_depth);
+        let over =
+            if reference0.is_none() && !self.fragment && self.open.len() < self.opts.max_depth {
+                false
+            } else {
+                self.dom
+                    .would_exceed_depth_limit(parent0, self.opts.max_depth)
+            };
         let (parent, reference) = if over {
             (self.dom.clamped_parent(parent0, self.opts.max_depth), None)
         } else {
@@ -570,9 +612,13 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
 
     fn insert_void_element(&mut self, tag: &str, attrs: &[(String, String)]) -> Option<NodeId> {
         let (parent0, reference0) = self.appropriate_parent_and_ref()?;
-        let over = self
-            .dom
-            .would_exceed_depth_limit(parent0, self.opts.max_depth);
+        let over =
+            if reference0.is_none() && !self.fragment && self.open.len() < self.opts.max_depth {
+                false
+            } else {
+                self.dom
+                    .would_exceed_depth_limit(parent0, self.opts.max_depth)
+            };
         let (parent, reference) = if over {
             (self.dom.clamped_parent(parent0, self.opts.max_depth), None)
         } else {
@@ -905,9 +951,48 @@ impl<'d, 'h> TreeBuilder<'d, 'h> {
     // ---- active formatting elements ----
 
     fn push_formatting(&mut self, id: NodeId) {
-        if self.open.contains(&id) {
-            self.formatting.push(Afe::Element(id));
+        if !self.open.contains(&id) {
+            return;
         }
+        // WHATWG Noah's Ark clause: keep at most 3 identical formatting elements
+        // after the last marker.
+        if let Some(el) = self.dom.element_data(id) {
+            let tag = el.tag;
+            let ns = el.namespace;
+            let attr_len = el.attrs.len();
+            let mut matches = 0usize;
+            let mut idx = self.formatting.len();
+            while idx > 0 {
+                idx -= 1;
+                match self.formatting[idx] {
+                    Afe::Marker => break,
+                    Afe::Element(existing) => {
+                        if existing == id {
+                            return;
+                        }
+                        if let (Some(a), Some(b)) =
+                            (self.dom.element_data(id), self.dom.element_data(existing))
+                            && b.tag == tag
+                            && b.namespace == ns
+                            && b.attrs.len() == attr_len
+                            && a.attrs.len() == b.attrs.len()
+                            && a.attrs.iter().all(|aa| {
+                                b.attrs
+                                    .iter()
+                                    .any(|bb| aa.name == bb.name && aa.value == bb.value)
+                            })
+                        {
+                            matches += 1;
+                            if matches >= 3 {
+                                self.formatting.remove(idx);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.formatting.push(Afe::Element(id));
     }
 
     fn clear_formatting_to_marker(&mut self) {
@@ -3456,16 +3541,21 @@ pub(crate) fn parse_document_into(
     opts: &ParseOptions,
     resources: &mut Vec<DiscoveredResource>,
 ) {
-    let start_len = dom.len();
-    {
+    let (templates, form_controls) = {
         let mut b = TreeBuilder::new(dom, root, html, opts, resources);
         b.fragment = false;
         b.mode = InsertionMode::Initial;
         b.run();
-        finalize_form_states(b.dom, start_len, None);
+        let controls = std::mem::take(&mut b.form_controls);
+        let templates = std::mem::take(&mut b.templates);
+        finalize_form_states_for(b.dom, &controls, None);
+        (templates, controls)
+    };
+    let _ = form_controls;
+    if !templates.is_empty() {
+        extract_template_contents_for(dom, &templates);
+        attach_declarative_shadow_roots_for(dom, &templates);
     }
-    extract_template_contents(dom, start_len);
-    attach_declarative_shadow_roots(dom, start_len);
 }
 
 pub(crate) fn parse_fragment_into(
@@ -3490,31 +3580,32 @@ pub(crate) fn parse_fragment_into(
     for child in old_children {
         dom.remove_child(parent, child);
     }
-    let start_len = dom.len();
     let select_parent = if dom.tag_name(parent) == Some("select") {
         Some(parent)
     } else {
         None
     };
     let mut resources = Vec::new();
-    {
+    let templates = {
         let mut b = TreeBuilder::new(dom, parent, html, opts, &mut resources);
         b.fragment = true;
         b.open.push(parent);
         b.configure_fragment_context(&context);
         b.run();
-        finalize_form_states(b.dom, start_len, select_parent);
+        let controls = std::mem::take(&mut b.form_controls);
+        let templates = std::mem::take(&mut b.templates);
+        finalize_form_states_for(b.dom, &controls, select_parent);
+        templates
+    };
+    if !templates.is_empty() {
+        extract_template_contents_for(dom, &templates);
     }
-    extract_template_contents(dom, start_len);
 }
 
-/// Moves parsed `<template>` children into their template-content fragments.
-/// Templates are visited in reverse allocation order so nested templates are
-/// finalized before an outer template moves its children.
-pub(crate) fn extract_template_contents(dom: &mut DomTree, from_len: usize) {
-    let len = dom.len();
-    for idx in (from_len..len).rev() {
-        let id = NodeId(idx as u32);
+fn extract_template_contents_for(dom: &mut DomTree, templates: &[NodeId]) {
+    let mut sorted: Vec<NodeId> = templates.to_vec();
+    sorted.sort_by_key(|id| std::cmp::Reverse(id.index()));
+    for id in sorted {
         let is_template = dom.element_data(id).is_some_and(|el| {
             el.namespace == Namespace::Html && dom.resolve(el.tag).eq_ignore_ascii_case("template")
         });
@@ -3539,10 +3630,10 @@ pub(crate) fn extract_template_contents(dom: &mut DomTree, from_len: usize) {
 /// `<template shadowrootmode="open|closed">` and removes the template element
 /// from the light DOM. Templates are processed in reverse allocation order so
 /// nested declarative shadow trees are finalized inside-out.
-fn attach_declarative_shadow_roots(dom: &mut DomTree, from_len: usize) {
-    let len = dom.len();
-    for idx in (from_len..len).rev() {
-        let id = NodeId(idx as u32);
+fn attach_declarative_shadow_roots_for(dom: &mut DomTree, templates: &[NodeId]) {
+    let mut sorted: Vec<NodeId> = templates.to_vec();
+    sorted.sort_by_key(|id| std::cmp::Reverse(id.index()));
+    for id in sorted {
         let is_template = dom.element_data(id).is_some_and(|el| {
             el.namespace == Namespace::Html && dom.resolve(el.tag).eq_ignore_ascii_case("template")
         });
@@ -3596,11 +3687,8 @@ pub(crate) fn parse_fragment_tree(
     dom.destroy_subtree(ctx_elem);
 }
 
-fn finalize_form_states(dom: &mut DomTree, from: usize, extra_select: Option<NodeId>) {
-    let mut ids: Vec<NodeId> = (from..dom.len())
-        .map(|i| NodeId(i as u32))
-        .filter(|&id| dom.element_data(id).is_some())
-        .collect();
+fn finalize_form_states_for(dom: &mut DomTree, controls: &[NodeId], extra_select: Option<NodeId>) {
+    let mut ids: Vec<NodeId> = controls.to_vec();
     if let Some(sel) = extra_select
         && !ids.contains(&sel)
     {
@@ -3610,12 +3698,13 @@ fn finalize_form_states(dom: &mut DomTree, from: usize, extra_select: Option<Nod
         let Some(el) = dom.element_data(id) else {
             continue;
         };
-        let tag = dom.resolve(el.tag).to_string();
-        if el.form_state.is_some() && tag != "select" {
+        let tag_atom = el.tag;
+        let is_select = tag_atom == browser_dom::SELECT_ATOM;
+        if el.form_state.is_some() && !is_select {
             continue;
         }
-        match tag.as_str() {
-            "input" => {
+        match tag_atom {
+            browser_dom::INPUT_ATOM => {
                 let input_type = dom
                     .get_attribute(id, "type")
                     .unwrap_or("text")
@@ -3646,7 +3735,7 @@ fn finalize_form_states(dom: &mut DomTree, from: usize, extra_select: Option<Nod
                 };
                 dom.set_form_state(id, state);
             }
-            "textarea" => {
+            browser_dom::TEXTAREA_ATOM => {
                 let value = dom.text_content(id);
                 dom.set_form_state(
                     id,
@@ -3658,7 +3747,7 @@ fn finalize_form_states(dom: &mut DomTree, from: usize, extra_select: Option<Nod
                     },
                 );
             }
-            "select" => {
+            browser_dom::SELECT_ATOM => {
                 let previous_open = matches!(
                     dom.form_state(id),
                     Some(FormControlState::Select { is_open: true, .. })

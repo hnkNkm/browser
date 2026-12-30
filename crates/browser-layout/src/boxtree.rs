@@ -80,7 +80,7 @@ pub(crate) struct StickyInfo {
 /// List item marker text and its paint geometry (computed during layout).
 #[derive(Clone, Debug)]
 pub(crate) struct MarkerInfo {
-    pub text: String,
+    pub text: Arc<str>,
     pub rect: browser_common::Rect,
     pub baseline: f32,
     pub style: Arc<browser_gfx::TextStyle>,
@@ -122,6 +122,9 @@ pub(crate) struct LayoutBox {
     pub intrinsic: Option<(f32, f32)>,
     /// True when this box clips its descendants (overflow != visible).
     pub clips: bool,
+    /// True when some descendant is `position: absolute` or `fixed` and might
+    /// escape this box's overflow clip during hit testing.
+    pub has_escaping_descendant: bool,
     /// True when this box establishes a block formatting context.
     pub bfc_root: bool,
     /// Sticky positioning metadata (normal-flow geometry is kept in `rect`).
@@ -164,6 +167,7 @@ impl LayoutBox {
             frag_indices: Vec::new(),
             intrinsic: None,
             clips,
+            has_escaping_descendant: false,
             bfc_root,
             sticky: None,
             laid_out: false,
@@ -421,7 +425,8 @@ impl<'a> BoxTreeBuilder<'a> {
             children.push(ps);
         }
 
-        let drop_ws = self.dom.flat_child_ids(node).iter().any(|&c| {
+        let flat_children = self.dom.flat_child_ids(node);
+        let drop_ws = flat_children.iter().any(|&c| {
             self.dom.tag_name(c).is_some_and(|t| {
                 let s = self.style_of(c);
                 let d = s.display();
@@ -440,7 +445,7 @@ impl<'a> BoxTreeBuilder<'a> {
             })
         });
 
-        for child in self.dom.flat_child_ids(node) {
+        for child in flat_children {
             match self.dom.node(child).map(|n| &n.data) {
                 Some(NodeData::Text(t)) => {
                     if drop_ws && t.chars().all(|c| c.is_whitespace()) {
@@ -693,7 +698,7 @@ impl<'a> BoxTreeBuilder<'a> {
         let gfx_style = Arc::new(crate::util::gfx_text_style(style));
         if let Some(b) = self.boxes.get_mut(id as usize) {
             b.marker = Some(MarkerInfo {
-                text,
+                text: Arc::from(text),
                 rect: browser_common::Rect::ZERO,
                 baseline: 0.0,
                 style: gfx_style,

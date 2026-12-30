@@ -179,7 +179,7 @@ fn clip_applies_to_text_and_images() {
         list.push(DisplayItem::DrawText {
             origin: Point::new(2.0, 32.0),
             text: "Clipped text".into(),
-            style,
+            style: style.into(),
         });
     }
     list.push(DisplayItem::PopClip);
@@ -512,7 +512,7 @@ fn rendered_text_and_baseline_placement() {
     list.push(DisplayItem::DrawText {
         origin: Point::new(5.0, baseline),
         text: "Hello".into(),
-        style: style.clone(),
+        style: style.clone().into(),
     });
     let frame = raster.render(
         &list,
@@ -573,7 +573,7 @@ fn renders_japanese_text_when_fonts_available() {
     list.push(DisplayItem::DrawText {
         origin: Point::new(4.0, 36.0),
         text: "日本語".into(),
-        style,
+        style: style.into(),
     });
     let frame = raster.render(
         &list,
@@ -622,7 +622,7 @@ fn text_decorations_are_drawn() {
     list.push(DisplayItem::DrawText {
         origin: Point::new(5.0, baseline),
         text: "H".into(),
-        style,
+        style: style.into(),
     });
     let frame = raster.render(&list, Size::new(60.0, 60.0), Point::ZERO, 1.0, Color::WHITE);
     // Underline sits below the baseline.
@@ -1016,19 +1016,19 @@ fn degenerate_inputs_do_not_panic() {
     list.push(DisplayItem::DrawText {
         origin: Point::new(nan, nan),
         text: "bad origin".into(),
-        style: TextStyle::default(),
+        style: TextStyle::default().into(),
     });
     let mut bad_style = TextStyle::default();
     bad_style.font_size = nan;
     list.push(DisplayItem::DrawText {
         origin: Point::ZERO,
         text: "bad size".into(),
-        style: bad_style,
+        style: bad_style.into(),
     });
     list.push(DisplayItem::DrawText {
         origin: Point::new(1.0, 20.0),
-        text: String::new(),
-        style: TextStyle::default(),
+        text: String::new().into(),
+        style: TextStyle::default().into(),
     });
     list.push(DisplayItem::DrawImage {
         dest: Rect::new(0.0, 0.0, -1.0, 10.0),
@@ -1087,7 +1087,7 @@ fn glyph_cache_budget_and_trim_memory() {
     list.push(DisplayItem::DrawText {
         origin: Point::new(2.0, 40.0),
         text: "WWWWWW".into(),
-        style,
+        style: style.into(),
     });
     let frame = raster.render(
         &list,
@@ -1133,12 +1133,12 @@ fn offscreen_text_and_primitives_are_culled() {
     list.push(DisplayItem::DrawText {
         origin: Point::new(100_000.0, 100_000.0),
         text: "offscreen".into(),
-        style: style.clone(),
+        style: style.clone().into(),
     });
     list.push(DisplayItem::DrawText {
         origin: Point::new(-100_000.0, 10.0),
         text: "offscreen left".into(),
-        style: style.clone(),
+        style: style.clone().into(),
     });
     list.push(fill(
         Rect::new(100_000.0, 100_000.0, 10.0, 10.0),
@@ -1189,8 +1189,8 @@ fn rasterizer_initializes_fonts_lazily() {
     let mut empty_text = DisplayList::new();
     empty_text.push(DisplayItem::DrawText {
         origin: Point::new(2.0, 12.0),
-        text: String::new(),
-        style: TextStyle::default(),
+        text: String::new().into(),
+        style: TextStyle::default().into(),
     });
     raster.render(
         &empty_text,
@@ -1208,7 +1208,7 @@ fn rasterizer_initializes_fonts_lazily() {
     text_list.push(DisplayItem::DrawText {
         origin: Point::new(2.0, 16.0),
         text: "Hi".into(),
-        style,
+        style: style.into(),
     });
     let frame = raster.render(
         &text_list,
@@ -1388,7 +1388,7 @@ fn text_shaping_cache_reuses_runs_across_frames() {
     list.push(DisplayItem::DrawText {
         origin: Point::new(4.0, 30.0),
         text: "Cache this shaped run".into(),
-        style: style.clone(),
+        style: style.clone().into(),
     });
     let viewport = Size::new(300.0, 48.0);
     let frame1 = raster.render(&list, viewport, Point::ZERO, 1.0, Color::WHITE);
@@ -1407,7 +1407,7 @@ fn text_shaping_cache_reuses_runs_across_frames() {
     changed.push(DisplayItem::DrawText {
         origin: Point::new(4.0, 34.0),
         text: "Cache this shaped run".into(),
-        style: style.clone(),
+        style: style.clone().into(),
     });
     let frame3 = raster.render(&changed, viewport, Point::ZERO, 1.0, Color::WHITE);
     assert_ne!(frame3.pixels, frame2.pixels);
@@ -1429,7 +1429,7 @@ fn text_shaping_cache_reuses_runs_across_frames() {
     spaced.push(DisplayItem::DrawText {
         origin: Point::new(4.0, 34.0),
         text: "Cache this shaped run".into(),
-        style,
+        style: style.into(),
     });
     let frame5 = raster.render(&spaced, viewport, Point::ZERO, 1.0, Color::WHITE);
     assert_ne!(frame5.pixels, frame3.pixels);
@@ -1531,8 +1531,8 @@ fn scaled_image_cache_eviction_and_replacement() {
     let mut raster = Rasterizer::new();
     raster.insert_image(ImageId(1), solid_image(2, 2, [255, 0, 0, 255]));
     raster.insert_image(ImageId(2), solid_image(2, 2, [0, 255, 0, 255]));
-    // Fits one 16x16 scaled entry (about 4.2 KiB).
-    raster.set_scaled_image_cache_budget(5000);
+    // Fits one 16x16 scaled RGBA8 entry (about 1.1 KiB).
+    raster.set_scaled_image_cache_budget(1500);
 
     let frame1 = raster.render(
         &make_list(1),
@@ -1691,7 +1691,7 @@ fn render_region_pixels_matches_full_render_crop() {
     list.push(DisplayItem::DrawText {
         origin: Point::new(18.0, 70.0),
         text: "Region crop".into(),
-        style,
+        style: style.into(),
     });
     let viewport = Size::new(128.0, 96.0);
     let mut raster = Rasterizer::new();
@@ -1737,8 +1737,8 @@ fn text_rendering_is_translation_invariant_across_region_origins() {
     style.color = Color::rgb(6, 69, 173);
     list.push(DisplayItem::DrawText {
         origin: Point::new(20.0, 163.09615),
-        text: "This translation may be out of date. To help with the translations please access the link.".to_string(),
-        style: style.clone(),
+        text: "This translation may be out of date. To help with the translations please access the link.".to_string().into(),
+        style: style.clone().into(),
     });
     let mut raster = Rasterizer::new();
     let full = raster.render(
@@ -1793,8 +1793,8 @@ fn performance_sanity_800x600_many_items() {
     for i in 0..20u32 {
         list.push(DisplayItem::DrawText {
             origin: Point::new(10.0 + (i % 4) as f32 * 190.0, 30.0 + (i / 4) as f32 * 110.0),
-            text: format!("Rendering item {i} — 日本語"),
-            style: style.clone(),
+            text: format!("Rendering item {i} — 日本語").into(),
+            style: style.clone().into(),
         });
     }
     let mut raster = Rasterizer::new();

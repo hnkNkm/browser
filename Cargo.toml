@@ -104,3 +104,30 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "unwind"
+
+[profile.release.package.browser-gfx]
+opt-level = 3
+
+[profile.release.package.browser-layout]
+opt-level = 3
+
+[profile.release.package.browser-css]
+opt-level = 3
+
+[profile.release.package.browser-js]
+opt-level = 3
+
+[profile.release.package.browser-app]
+opt-level = 3
+
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.brotli]
+opt-level = 3
+
+[profile.release.package.image]
+opt-level = 3

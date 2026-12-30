@@ -464,7 +464,7 @@ mod tests {
         assert!(engine.has_font_family("Abel Test"));
         assert_eq!(engine.web_font_bytes(), sfnt.len());
         let style = crate::text::TextStyle {
-            font_family: vec!["Abel Test".into()],
+            font_family: vec!["Abel Test".into()].into(),
             ..crate::text::TextStyle::default()
         };
         let metrics = engine.measure("Abel", &style);

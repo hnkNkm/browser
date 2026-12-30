@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use bitflags::bitflags;
 use browser_common::{Color, Size};
@@ -23,8 +23,9 @@ const DEFAULT_FONT_FAMILY: &str = "sans-serif";
 const LINE_HEIGHT_FACTOR: f32 = 1.2;
 const MIN_FONT_SIZE: f32 = 0.01;
 const MAX_FONT_SIZE: f32 = 4096.0;
-const MEASURE_CACHE_MAX_ENTRIES: usize = 4096;
+const MEASURE_CACHE_MAX_ENTRIES: usize = 32_768;
 const MEASURE_CACHE_MAX_TEXT_BYTES: usize = 2048;
+const PARAGRAPH_CACHE_MAX_ENTRIES: usize = 8_192;
 const SHAPING_CACHE_MAX_ENTRIES: usize = 4096;
 const SHAPING_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Ratio of the line box above the baseline used by the synthetic fallback
@@ -44,6 +45,23 @@ bitflags! {
     }
 }
 
+mod arc_string_slice_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer>(val: &Arc<[String]>, s: S) -> Result<S::Ok, S::Error> {
+        val.as_ref().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<[String]>, D::Error> {
+        let v = Vec::<String>::deserialize(d)?;
+        Ok(Arc::from(v))
+    }
+}
+
+static DEFAULT_FONT_FAMILY_LIST: LazyLock<Arc<[String]>> =
+    LazyLock::new(|| Arc::from(vec![DEFAULT_FONT_FAMILY.to_string()]));
+
 /// Styling for a single run of text, in logical CSS pixels.
 ///
 /// `font_family` is a CSS-style fallback list; generic families
@@ -52,8 +70,9 @@ bitflags! {
 /// skipped in favour of the next entry, then the generic fallback.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TextStyle {
-    /// Ordered list of font family names.
-    pub font_family: Vec<String>,
+    /// Ordered list of font family names (shared via `Arc` for cheap cloning).
+    #[serde(with = "arc_string_slice_serde")]
+    pub font_family: Arc<[String]>,
     /// Font size in logical pixels.
     pub font_size: f32,
     /// CSS font weight (`1..=1000`, `400` is normal).
@@ -71,7 +90,7 @@ pub struct TextStyle {
 impl Default for TextStyle {
     fn default() -> Self {
         Self {
-            font_family: vec![DEFAULT_FONT_FAMILY.to_string()],
+            font_family: Arc::clone(&DEFAULT_FONT_FAMILY_LIST),
             font_size: 16.0,
             font_weight: 400,
             italic: false,
@@ -84,9 +103,14 @@ impl Default for TextStyle {
 
 impl TextStyle {
     /// Construct a style with the given family, size, weight and color.
-    pub fn new(font_family: Vec<String>, font_size: f32, font_weight: u16, color: Color) -> Self {
+    pub fn new(
+        font_family: impl Into<Arc<[String]>>,
+        font_size: f32,
+        font_weight: u16,
+        color: Color,
+    ) -> Self {
         Self {
-            font_family,
+            font_family: font_family.into(),
             font_size,
             font_weight,
             color,
@@ -181,7 +205,7 @@ const FANTASY_PREFS: &[&str] = &["impact", "papyrus", "urw bookman"];
 #[derive(Clone, Debug)]
 struct MeasureCacheEntry {
     text: Box<str>,
-    font_family: Vec<String>,
+    font_family: Arc<[String]>,
     font_size_bits: u32,
     font_weight: u16,
     italic: bool,
@@ -196,12 +220,33 @@ impl MeasureCacheEntry {
             && self.font_weight == style.font_weight
             && self.italic == style.italic
             && self.letter_spacing_bits == style.letter_spacing.to_bits()
-            && self.font_family.len() == style.font_family.len()
-            && self
-                .font_family
-                .iter()
-                .zip(style.font_family.iter())
-                .all(|(a, b)| a == b)
+            && (Arc::ptr_eq(&self.font_family, &style.font_family)
+                || self.font_family.as_ref() == style.font_family.as_ref())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ParagraphCacheEntry {
+    text: Box<str>,
+    font_family: Arc<[String]>,
+    font_size_bits: u32,
+    font_weight: u16,
+    italic: bool,
+    letter_spacing_bits: u32,
+    max_width_bits: u32,
+    size: Size,
+}
+
+impl ParagraphCacheEntry {
+    fn matches(&self, text: &str, style: &TextStyle, width_bits: u32) -> bool {
+        self.text.as_ref() == text
+            && self.max_width_bits == width_bits
+            && self.font_size_bits == style.font_size.to_bits()
+            && self.font_weight == style.font_weight
+            && self.italic == style.italic
+            && self.letter_spacing_bits == style.letter_spacing.to_bits()
+            && (Arc::ptr_eq(&self.font_family, &style.font_family)
+                || self.font_family.as_ref() == style.font_family.as_ref())
     }
 }
 
@@ -266,7 +311,7 @@ impl ShapedText {
 #[derive(Clone, Debug)]
 struct ShapingCacheEntry {
     text: Box<str>,
-    font_family: Vec<String>,
+    font_family: Arc<[String]>,
     font_size_bits: u32,
     font_weight: u16,
     italic: bool,
@@ -311,21 +356,47 @@ struct FontState {
     web_font_bytes: usize,
 }
 
+struct SystemFontTemplate {
+    locale: String,
+    db: cosmic_text::fontdb::Database,
+    available_families: FxHashMap<String, String>,
+    resolved: Arc<ResolvedFamilies>,
+    has_fonts: bool,
+    face_count: usize,
+}
+
+/// Process-wide pre-scanned system font database so creating new tabs clones
+/// metadata in memory instead of re-scanning OS font directories (~100-400 ms).
+static SYSTEM_FONT_TEMPLATE: LazyLock<SystemFontTemplate> = LazyLock::new(|| {
+    let font_system = FontSystem::new();
+    let locale = font_system.locale().to_string();
+    let (available_families, resolved, face_count) = collect_families(&font_system);
+    let has_fonts = face_count > 0;
+    let db = font_system.db().clone();
+    SystemFontTemplate {
+        locale,
+        db,
+        available_families,
+        resolved: Arc::new(resolved),
+        has_fonts,
+        face_count,
+    }
+});
+
 impl FontState {
     fn load() -> Self {
-        let font_system = FontSystem::new();
-        let (available_families, resolved, face_count) = collect_families(&font_system);
-        let has_fonts = face_count > 0;
+        let tmpl = &*SYSTEM_FONT_TEMPLATE;
+        let font_system = FontSystem::new_with_locale_and_db(tmpl.locale.clone(), tmpl.db.clone());
         let metrics = Metrics::new(16.0, 16.0 * LINE_HEIGHT_FACTOR);
         let mut buffer = Buffer::new_empty(metrics);
         buffer.set_hinting(cosmic_text::Hinting::Disabled);
         Self {
             font_system,
             buffer,
-            available_families,
-            resolved: Arc::new(resolved),
-            has_fonts,
-            face_count,
+            available_families: tmpl.available_families.clone(),
+            resolved: Arc::clone(&tmpl.resolved),
+            has_fonts: tmpl.has_fonts,
+            face_count: tmpl.face_count,
             web_font_bytes: 0,
         }
     }
@@ -341,6 +412,9 @@ impl FontState {
 pub struct TextEngine {
     state: Option<Box<FontState>>,
     measure_cache: FxHashMap<u64, MeasureCacheEntry>,
+    measure_cache_cold: FxHashMap<u64, MeasureCacheEntry>,
+    paragraph_cache: FxHashMap<u64, ParagraphCacheEntry>,
+    paragraph_cache_cold: FxHashMap<u64, ParagraphCacheEntry>,
     shape_cache: FxHashMap<u64, ShapingCacheEntry>,
     shape_cache_order: VecDeque<(u64, u64)>,
     shape_cache_next_generation: u64,
@@ -382,6 +456,9 @@ impl TextEngine {
         Self {
             state: None,
             measure_cache: FxHashMap::default(),
+            measure_cache_cold: FxHashMap::default(),
+            paragraph_cache: FxHashMap::default(),
+            paragraph_cache_cold: FxHashMap::default(),
             shape_cache: FxHashMap::default(),
             shape_cache_order: VecDeque::new(),
             shape_cache_next_generation: 1,
@@ -587,6 +664,18 @@ impl TextEngine {
         {
             return entry.metrics;
         }
+        if let Some(entry) = self.measure_cache_cold.get(&hash)
+            && entry.matches(text, style)
+        {
+            let entry = entry.clone();
+            if self.measure_cache.len() >= MEASURE_CACHE_MAX_ENTRIES {
+                std::mem::swap(&mut self.measure_cache, &mut self.measure_cache_cold);
+                self.measure_cache.clear();
+            }
+            let metrics = entry.metrics;
+            self.measure_cache.insert(hash, entry);
+            return metrics;
+        }
 
         if !self.ensure_fonts_loaded() {
             return fallback_measure(text, style, font_size);
@@ -596,13 +685,14 @@ impl TextEngine {
 
         if text.len() <= MEASURE_CACHE_MAX_TEXT_BYTES {
             if self.measure_cache.len() >= MEASURE_CACHE_MAX_ENTRIES {
+                std::mem::swap(&mut self.measure_cache, &mut self.measure_cache_cold);
                 self.measure_cache.clear();
             }
             self.measure_cache.insert(
                 hash,
                 MeasureCacheEntry {
                     text: text.into(),
-                    font_family: style.font_family.clone(),
+                    font_family: Arc::clone(&style.font_family),
                     font_size_bits: style.font_size.to_bits(),
                     font_weight: style.font_weight,
                     italic: style.italic,
@@ -635,6 +725,28 @@ impl TextEngine {
         if text.is_empty() {
             return Size::new(0.0, line_height_for(font_size));
         }
+        let width_bits = width_opt.map_or(u32::MAX, f32::to_bits);
+        let mut hasher = FxHasher::default();
+        hash_measure(text, style).hash(&mut hasher);
+        width_bits.hash(&mut hasher);
+        let p_hash = hasher.finish();
+        if let Some(entry) = self.paragraph_cache.get(&p_hash)
+            && entry.matches(text, style, width_bits)
+        {
+            return entry.size;
+        }
+        if let Some(entry) = self.paragraph_cache_cold.get(&p_hash)
+            && entry.matches(text, style, width_bits)
+        {
+            let size = entry.size;
+            let entry = entry.clone();
+            if self.paragraph_cache.len() >= PARAGRAPH_CACHE_MAX_ENTRIES {
+                std::mem::swap(&mut self.paragraph_cache, &mut self.paragraph_cache_cold);
+                self.paragraph_cache.clear();
+            }
+            self.paragraph_cache.insert(p_hash, entry);
+            return size;
+        }
         if !self.ensure_fonts_loaded() {
             return fallback_paragraph(text, style, font_size, width_opt);
         }
@@ -660,13 +772,36 @@ impl TextEngine {
         if !any {
             total_height = line_height_for(font_size);
         }
-        Size::new(max_line_width.max(0.0), total_height.max(0.0))
+        let size = Size::new(max_line_width.max(0.0), total_height.max(0.0));
+        if text.len() <= MEASURE_CACHE_MAX_TEXT_BYTES * 2 {
+            if self.paragraph_cache.len() >= PARAGRAPH_CACHE_MAX_ENTRIES {
+                std::mem::swap(&mut self.paragraph_cache, &mut self.paragraph_cache_cold);
+                self.paragraph_cache.clear();
+            }
+            self.paragraph_cache.insert(
+                p_hash,
+                ParagraphCacheEntry {
+                    text: text.into(),
+                    font_family: Arc::clone(&style.font_family),
+                    font_size_bits: style.font_size.to_bits(),
+                    font_weight: style.font_weight,
+                    italic: style.italic,
+                    letter_spacing_bits: style.letter_spacing.to_bits(),
+                    max_width_bits: width_bits,
+                    size,
+                },
+            );
+        }
+        size
     }
 
     /// Clear measurement and shaping caches (keeps fonts and the shaping
     /// buffer, and does not initialize lazy fonts).
     pub fn clear_caches(&mut self) {
         self.measure_cache.clear();
+        self.measure_cache_cold.clear();
+        self.paragraph_cache.clear();
+        self.paragraph_cache_cold.clear();
         self.shape_cache.clear();
         self.shape_cache_order.clear();
         self.shape_cache_bytes = 0;
@@ -679,6 +814,12 @@ impl TextEngine {
     pub fn trim_memory(&mut self) {
         self.measure_cache.clear();
         self.measure_cache.shrink_to_fit();
+        self.measure_cache_cold.clear();
+        self.measure_cache_cold.shrink_to_fit();
+        self.paragraph_cache.clear();
+        self.paragraph_cache.shrink_to_fit();
+        self.paragraph_cache_cold.clear();
+        self.paragraph_cache_cold.shrink_to_fit();
         self.shape_cache.clear();
         self.shape_cache.shrink_to_fit();
         self.shape_cache_order.clear();
@@ -893,7 +1034,7 @@ impl TextEngine {
             hash,
             ShapingCacheEntry {
                 text: text.into(),
-                font_family: style.font_family.clone(),
+                font_family: Arc::clone(&style.font_family),
                 font_size_bits: style.font_size.to_bits(),
                 font_weight: style.font_weight,
                 italic: style.italic,
@@ -1028,7 +1169,7 @@ fn resolve_family_name(
     style: &TextStyle,
     resolved: &ResolvedFamilies,
 ) -> Option<String> {
-    for raw in &style.font_family {
+    for raw in style.font_family.iter() {
         let name = raw.trim().trim_matches(['"', '\'']);
         if name.is_empty() {
             continue;
@@ -1283,7 +1424,7 @@ fn fallback_paragraph(
 fn hash_measure(text: &str, style: &TextStyle) -> u64 {
     let mut hasher = FxHasher::default();
     text.hash(&mut hasher);
-    for family in &style.font_family {
+    for family in style.font_family.iter() {
         family.hash(&mut hasher);
     }
     0xffu8.hash(&mut hasher);
@@ -1307,7 +1448,7 @@ fn hash_shaping(text: &str, style: &TextStyle, wrap: Wrap, max_width: Option<f32
     let mut hasher = FxHasher::default();
     0x5au8.hash(&mut hasher);
     text.hash(&mut hasher);
-    for family in &style.font_family {
+    for family in style.font_family.iter() {
         family.hash(&mut hasher);
     }
     0xa5u8.hash(&mut hasher);
@@ -1333,7 +1474,7 @@ mod tests {
     #[test]
     fn default_style_matches_spec() {
         let style = TextStyle::default();
-        assert_eq!(style.font_family, vec!["sans-serif".to_string()]);
+        assert_eq!(style.font_family.as_ref(), &["sans-serif".to_string()]);
         assert_eq!(style.font_size, 16.0);
         assert_eq!(style.font_weight, 400);
         assert!(!style.italic);
@@ -1546,7 +1687,7 @@ mod tests {
     fn registers_web_font_and_invalidates_caches() {
         let mut engine = TextEngine::new();
         let style = TextStyle {
-            font_family: vec!["Test Web Family".into()],
+            font_family: vec!["Test Web Family".into()].into(),
             ..TextStyle::default()
         };
         let _ = engine.measure("Hello", &style);
@@ -1630,7 +1771,7 @@ mod tests {
 
         // Text styled with the alias resolves through the installed family.
         let style = TextStyle {
-            font_family: vec![alias.into()],
+            font_family: vec![alias.into()].into(),
             ..TextStyle::default()
         };
         let metrics = engine.measure("Local alias text", &style);
@@ -1648,17 +1789,17 @@ mod tests {
             fantasy: Some("Test Fantasy".into()),
         };
         let mut style = TextStyle::default();
-        style.font_family = vec!["monospace".into()];
+        style.font_family = vec!["monospace".into()].into();
         assert_eq!(
             resolve_family_name(&available, &style, &resolved).as_deref(),
             Some("Test Mono")
         );
-        style.font_family = vec!["definitely-not-installed-xyz".into(), "serif".into()];
+        style.font_family = vec!["definitely-not-installed-xyz".into(), "serif".into()].into();
         assert_eq!(
             resolve_family_name(&available, &style, &resolved).as_deref(),
             Some("Test Serif")
         );
-        style.font_family = vec!["definitely-not-installed-xyz".into()];
+        style.font_family = vec!["definitely-not-installed-xyz".into()].into();
         assert_eq!(
             resolve_family_name(&available, &style, &resolved).as_deref(),
             Some("Test Sans")

@@ -282,11 +282,8 @@ const LEGACY: &[&str] = &[
 const MAX_NAME_LEN: usize = 32;
 
 fn lookup_named_without_semicolon(name: &str) -> Option<&'static str> {
-    let mut key = String::with_capacity(name.len() + 1);
-    key.push_str(name);
-    key.push(';');
     let idx = NAMED
-        .binary_search_by(|(k, _)| (*k).cmp(key.as_str()))
+        .binary_search_by(|(k, _)| k.bytes().cmp(name.bytes().chain(std::iter::once(b';'))))
         .ok()?;
     NAMED.get(idx).map(|(_, v)| *v)
 }

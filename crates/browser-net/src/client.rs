@@ -2,7 +2,7 @@
 //! HTTPS-First -> hyper/rustls -> decompress -> cache/cookie storage).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use browser_blocker::{BlockDecision, BlockerEngine, RequestContext};
@@ -37,8 +37,8 @@ pub(crate) struct Inner {
     pub(crate) config: NetConfig,
     /// `None` only while `Inner` is being dropped.
     runtime: Option<Runtime>,
-    blocker: Mutex<BlockerEngine>,
-    cache: HttpCache,
+    blocker: RwLock<BlockerEngine>,
+    cache: Arc<HttpCache>,
     cookies: Mutex<CookieJar>,
     storage: Option<Arc<Mutex<Storage>>>,
     transport: Arc<Transport>,
@@ -97,7 +97,7 @@ impl NetClient {
         storage: Option<Storage>,
     ) -> Result<Self, NetError> {
         let runtime = Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .thread_name("browser-net")
             .enable_all()
             .build()
@@ -105,17 +105,17 @@ impl NetClient {
                 NetError::Other(format!("failed to start network runtime: {error}"))
             })?;
         let transport = Arc::new(Transport::new()?);
-        let cache = HttpCache::new(
+        let cache = Arc::new(HttpCache::new(
             config.memory_cache_bytes,
             config.disk_cache_bytes,
             config.cache_dir.clone(),
-        );
+        ));
         let mut jar = CookieJar::new();
         jar.block_third_party_cookies = config.block_third_party_cookies;
         let inner = Inner {
             config,
             runtime: Some(runtime),
-            blocker: Mutex::new(blocker),
+            blocker: RwLock::new(blocker),
             cache,
             cookies: Mutex::new(jar),
             storage: storage.map(|storage| Arc::new(Mutex::new(storage))),
@@ -197,6 +197,75 @@ impl NetClient {
         }
     }
 
+    /// Fetch multiple resources concurrently on the client's runtime, bounded
+    /// by `max_concurrency` (clamped to `1..=32`), returning results in the
+    /// exact input order.
+    pub fn fetch_many_blocking(
+        &self,
+        requests: Vec<FetchRequest>,
+        max_concurrency: usize,
+    ) -> Vec<Result<ResourceResponse, NetError>> {
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        let count = requests.len();
+        let max_c = max_concurrency.clamp(1, 32);
+        let run = |client: &NetClient| -> Vec<Result<ResourceResponse, NetError>> {
+            let Some(runtime) = client.inner.runtime.as_ref() else {
+                return (0..count)
+                    .map(|_| Err(NetError::Other("network client is shut down".to_string())))
+                    .collect();
+            };
+            runtime.block_on(async {
+                let sem = Arc::new(tokio::sync::Semaphore::new(max_c));
+                let mut handles = Vec::with_capacity(requests.len());
+                for req in requests {
+                    let c = client.clone();
+                    let s = Arc::clone(&sem);
+                    handles.push(tokio::spawn(async move {
+                        let permit = s.acquire_owned().await;
+                        let result = c.fetch(req).await;
+                        drop(permit);
+                        result
+                    }));
+                }
+                let mut out = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    out.push(handle.await.unwrap_or_else(|_| {
+                        Err(NetError::Other("fetch task panicked".to_string()))
+                    }));
+                }
+                out
+            })
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let client = self.clone();
+            std::thread::scope(|scope| {
+                let spawned = std::thread::Builder::new()
+                    .name("browser-net-batch".to_string())
+                    .spawn_scoped(scope, move || run(&client));
+                match spawned {
+                    Ok(handle) => handle.join().unwrap_or_else(|_| {
+                        (0..count)
+                            .map(|_| {
+                                Err(NetError::Other("network batch thread panicked".to_string()))
+                            })
+                            .collect()
+                    }),
+                    Err(error) => (0..count)
+                        .map(|_| {
+                            Err(NetError::Other(format!(
+                                "failed to spawn batch thread: {error}"
+                            )))
+                        })
+                        .collect(),
+                }
+            })
+        } else {
+            run(self)
+        }
+    }
+
     /// Spawn a task on the client's runtime (used by the download manager).
     pub(crate) fn spawn<F>(&self, future: F) -> Option<JoinHandle<F::Output>>
     where
@@ -214,7 +283,7 @@ impl NetClient {
         let mut blocker = self
             .inner
             .blocker
-            .lock()
+            .write()
             .unwrap_or_else(|poison| poison.into_inner());
         blocker.set_host_allowlisted(host, allow);
     }
@@ -224,7 +293,7 @@ impl NetClient {
         let blocker = self
             .inner
             .blocker
-            .lock()
+            .read()
             .unwrap_or_else(|poison| poison.into_inner());
         blocker.is_allowlisted(host)
     }
@@ -234,7 +303,7 @@ impl NetClient {
         let blocker = self
             .inner
             .blocker
-            .lock()
+            .read()
             .unwrap_or_else(|poison| poison.into_inner());
         blocker.clone()
     }
@@ -244,7 +313,7 @@ impl NetClient {
         let blocker = self
             .inner
             .blocker
-            .lock()
+            .read()
             .unwrap_or_else(|poison| poison.into_inner());
         blocker.cosmetic_css_for(host)
     }
@@ -254,7 +323,7 @@ impl NetClient {
         let blocker = self
             .inner
             .blocker
-            .lock()
+            .read()
             .unwrap_or_else(|poison| poison.into_inner());
         blocker.rule_count()
     }
@@ -334,7 +403,7 @@ impl NetClient {
         let blocker = self
             .inner
             .blocker
-            .lock()
+            .read()
             .unwrap_or_else(|poison| poison.into_inner());
         match blocker.check_request(&RequestContext {
             url,
@@ -500,7 +569,16 @@ impl NetClient {
                         etag: etag.clone(),
                         last_modified: last_modified.clone(),
                     };
-                    self.inner.cache.put(key, refreshed);
+                    if config.disk_cache_bytes > 0 && config.cache_dir.is_some() {
+                        let cache = Arc::clone(&self.inner.cache);
+                        let key_owned = key.to_string();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            cache.put(&key_owned, refreshed);
+                        })
+                        .await;
+                    } else {
+                        self.inner.cache.put(key, refreshed);
+                    }
                 }
             }
             let security = security_for_url(&final_url);
@@ -511,7 +589,7 @@ impl NetClient {
                 headers: merged,
                 content_type: None,
                 charset: None,
-                body: entry.body.clone(),
+                body: entry.body.to_vec(),
                 from_cache: true,
                 security,
                 is_third_party,
@@ -539,12 +617,23 @@ impl NetClient {
         .await?;
         lease.finish(keep_alive);
 
-        let (headers, body) = decompress_response(
-            headers,
-            raw,
-            config.max_decompressed_bytes,
-            req.cancellation.as_ref(),
-        )?;
+        let (headers, body) =
+            if raw.len() > 64 * 1024 && header_value(&headers, "content-encoding").is_some() {
+                let max_bytes = config.max_decompressed_bytes;
+                let cancel = req.cancellation.clone();
+                tokio::task::spawn_blocking(move || {
+                    decompress_response(headers, raw, max_bytes, cancel.as_ref())
+                })
+                .await
+                .map_err(|_| NetError::Other("decompression task panicked".to_string()))??
+            } else {
+                decompress_response(
+                    headers,
+                    raw,
+                    config.max_decompressed_bytes,
+                    req.cancellation.as_ref(),
+                )?
+            };
         let security = security_for_url(&final_url);
         let is_third_party = is_third_party_url(&final_url, document_source);
         let mut response = ResourceResponse {
@@ -579,13 +668,22 @@ impl NetClient {
                     final_url: final_url.as_str().to_string(),
                     status: 200,
                     headers: cache_headers,
-                    body: response.body.clone(),
+                    body: Bytes::from(response.body.clone()),
                     stored_at: now,
                     expires_at: now.saturating_add(policy.lifetime_secs),
                     etag,
                     last_modified,
                 };
-                self.inner.cache.put(key, entry);
+                if config.disk_cache_bytes > 0 && config.cache_dir.is_some() {
+                    let cache = Arc::clone(&self.inner.cache);
+                    let key_owned = key.to_string();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        cache.put(&key_owned, entry);
+                    })
+                    .await;
+                } else {
+                    self.inner.cache.put(key, entry);
+                }
             }
         }
 
@@ -611,8 +709,6 @@ impl NetClient {
         let mut visited: HashSet<String> = HashSet::new();
         visited.insert(current_url.as_str().to_string());
         let mut https_fallback = false;
-
-        self.check_blocked(&current_url, blocker_source, req.resource_type)?;
 
         loop {
             check_cancelled(req.cancellation.as_ref())?;
@@ -1151,7 +1247,7 @@ impl NetClient {
             headers: entry.headers.clone(),
             content_type: None,
             charset: None,
-            body: entry.body.clone(),
+            body: entry.body.to_vec(),
             from_cache: true,
             security,
             is_third_party,

@@ -63,7 +63,7 @@ const SCROLL_STEP: f32 = 40.0;
 const TAB_DRAG_THRESHOLD: f32 = 5.0;
 
 /// In-progress press/drag on a tab.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TabDrag {
     /// Tab that was pressed.
     pub(crate) tab_id: TabId,
@@ -484,7 +484,19 @@ impl BrowserUi {
     /// the target tab slot, and cancels the drag if the pointer leaves the
     /// window or the source tab disappears.
     pub fn handle_pointer_move(&mut self, point: Point, state: &mut UiState) -> Vec<UiAction> {
+        self.handle_pointer_move_ex(point, state).0
+    }
+
+    /// Like [`BrowserUi::handle_pointer_move`], also returning whether any
+    /// chrome hover or tab-drag visual state changed.
+    pub fn handle_pointer_move_ex(
+        &mut self,
+        point: Point,
+        state: &mut UiState,
+    ) -> (Vec<UiAction>, bool) {
         self.pointer = point;
+        let old_hover = self.hover;
+        let old_drag = self.tab_drag.clone();
         if !self.point_in_viewport(point) {
             // Pointer left the window: abandon any in-progress drag.
             self.tab_drag = None;
@@ -511,7 +523,8 @@ impl BrowserUi {
         } else {
             self.hover_at(point, state)
         };
-        Vec::new()
+        let visual_changed = self.hover != old_hover || self.tab_drag != old_drag;
+        (Vec::new(), visual_changed)
     }
 
     /// Handle a pointer press using the most recent chrome layout.

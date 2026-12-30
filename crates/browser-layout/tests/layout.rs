@@ -215,11 +215,7 @@ fn ifc_basic_text_and_wrapping() {
     assert!(frags.iter().all(|fr| fr.rect.width <= 121.0));
     assert!(frags.iter().any(|fr| fr.text.contains("Hello")));
     // Concatenated text preserves words.
-    let joined: String = frags
-        .iter()
-        .map(|x| x.text.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let joined: String = frags.iter().map(|x| &*x.text).collect::<Vec<_>>().join(" ");
     assert!(joined.contains("Hello"));
     assert!(joined.contains("wrapping"));
 }
@@ -239,7 +235,7 @@ c</pre><div id="nw" style="white-space: nowrap; width: 30px">hello world</div><d
     assert!(
         frags
             .iter()
-            .any(|fr| fr.text == "    " || fr.text.contains("   "))
+            .any(|fr| &*fr.text == "    " || fr.text.contains("   "))
     );
     let nw = rect_of(&f, "nw");
     approx(nw.height, 19.0); // single line ~ 1.2 * 16
@@ -524,7 +520,7 @@ fn box_shadow_outline_and_text_overflow_paint() {
         .items()
         .iter()
         .filter_map(|item| match item {
-            DisplayItem::DrawText { text, .. } => Some(text.clone()),
+            DisplayItem::DrawText { text, .. } => Some(text.to_string()),
             _ => None,
         })
         .collect();
@@ -553,7 +549,7 @@ fn box_shadow_outline_and_text_overflow_paint() {
         .items()
         .iter()
         .find_map(|item| match item {
-            DisplayItem::DrawText { text, .. } => Some(text.clone()),
+            DisplayItem::DrawText { text, .. } => Some(text.to_string()),
             _ => None,
         })
         .unwrap();
@@ -842,7 +838,7 @@ fn pseudo_before_after_and_display_none() {
         .layout
         .text_fragments()
         .iter()
-        .map(|fr| fr.text.as_str())
+        .map(|fr| &*fr.text)
         .collect();
     assert!(
         all_text.contains("pre"),
@@ -877,7 +873,7 @@ fn visibility_hidden_not_painted_or_found() {
         .items()
         .iter()
         .filter_map(|it| match it {
-            DisplayItem::DrawText { text, .. } => Some(text.clone()),
+            DisplayItem::DrawText { text, .. } => Some(text.to_string()),
             _ => None,
         })
         .collect();
@@ -903,7 +899,7 @@ fn list_markers_ul_ol() {
         .items()
         .iter()
         .filter_map(|it| match it {
-            DisplayItem::DrawText { text, .. } => Some(text.clone()),
+            DisplayItem::DrawText { text, .. } => Some(text.to_string()),
             _ => None,
         })
         .collect();
@@ -946,7 +942,7 @@ fn form_controls_geometry_and_paint() {
         .items()
         .iter()
         .filter_map(|it| match it {
-            DisplayItem::DrawText { text, .. } => Some(text.clone()),
+            DisplayItem::DrawText { text, .. } => Some(text.to_string()),
             _ => None,
         })
         .collect();
@@ -1008,7 +1004,7 @@ fn button_children_and_pseudo_content_layout_and_paint() {
         .items()
         .iter()
         .filter_map(|item| match item {
-            DisplayItem::DrawText { text, .. } => Some(text.clone()),
+            DisplayItem::DrawText { text, .. } => Some(text.to_string()),
             _ => None,
         })
         .collect();
@@ -1822,7 +1818,7 @@ fn pseudo_content_attr_resolves_from_host_attribute() {
         .layout
         .text_fragments()
         .iter()
-        .map(|fr| fr.text.as_str())
+        .map(|fr| &*fr.text)
         .collect::<Vec<_>>()
         .join(" ");
     assert!(
@@ -1842,7 +1838,7 @@ fn pseudo_content_attr_resolves_from_host_attribute() {
         .items()
         .iter()
         .filter_map(|it| match it {
-            DisplayItem::DrawText { text, .. } => Some(text.clone()),
+            DisplayItem::DrawText { text, .. } => Some(text.to_string()),
             _ => None,
         })
         .collect();
@@ -1996,7 +1992,7 @@ fn absolutely_positioned_table_cell_is_out_of_flow_and_attr_title_fits() {
         .layout
         .text_fragments()
         .iter()
-        .map(|fr| fr.text.as_str())
+        .map(|fr| &*fr.text)
         .collect();
     assert!(
         texts.contains(&"Note"),
@@ -2358,7 +2354,7 @@ fn blockified_inline_flex_item_keeps_mixed_inline_text() {
         .items()
         .iter()
         .filter_map(|it| match it {
-            DisplayItem::DrawText { text, .. } => Some(text.clone()),
+            DisplayItem::DrawText { text, .. } => Some(text.to_string()),
             _ => None,
         })
         .collect();
@@ -2402,7 +2398,12 @@ fn absolute_positioned_direct_text_has_nonzero_size() {
     approx(a.y, 20.0);
     assert!(a.width > 20.0, "abs text width {}", a.width);
     assert!(a.height > 5.0, "abs text height {}", a.height);
-    assert!(f.layout.text_fragments().iter().any(|t| t.text == "Hello"));
+    assert!(
+        f.layout
+            .text_fragments()
+            .iter()
+            .any(|t| &*t.text == "Hello")
+    );
 }
 
 #[test]
@@ -2420,13 +2421,13 @@ fn text_indent_indents_only_the_first_line() {
         .layout
         .text_fragments()
         .iter()
-        .find(|t| t.text == "Hello")
+        .find(|t| &*t.text == "Hello")
         .expect("Hello fragment");
     let world = f
         .layout
         .text_fragments()
         .iter()
-        .find(|t| t.text == "World")
+        .find(|t| &*t.text == "World")
         .expect("World fragment");
     approx(hello.rect.x, 20.0);
     approx(world.rect.x, 0.0);
@@ -2434,7 +2435,7 @@ fn text_indent_indents_only_the_first_line() {
         .layout
         .text_fragments()
         .iter()
-        .find(|t| t.text == "Hi")
+        .find(|t| &*t.text == "Hi")
         .expect("Hi fragment");
     approx(hi.rect.x, 20.0);
 }
@@ -2519,7 +2520,7 @@ fn shadow_root_slots_fallback_and_flat_layout_order() {
         .text_fragments()
         .iter()
         .filter(|f| f.visible)
-        .map(|f| f.text.clone())
+        .map(|f| f.text.to_string())
         .collect();
     assert_eq!(rendered, vec!["Title", "L1", "L2"]);
     assert!(
@@ -2546,7 +2547,7 @@ fn shadow_root_slots_fallback_and_flat_layout_order() {
         .text_fragments()
         .iter()
         .filter(|f| f.visible)
-        .map(|f| f.text.clone())
+        .map(|f| f.text.to_string())
         .collect();
     assert_eq!(rendered, vec!["Title", "L1", "Fallback"]);
     assert!(layout.node_rect(fallback).is_some());

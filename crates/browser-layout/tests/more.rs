@@ -61,7 +61,7 @@ fn draw_texts(f: &Fx) -> Vec<String> {
         .items()
         .iter()
         .filter_map(|it| match it {
-            DisplayItem::DrawText { text, .. } => Some(text.clone()),
+            DisplayItem::DrawText { text, .. } => Some(text.to_string()),
             _ => None,
         })
         .collect()
@@ -914,7 +914,7 @@ line2</textarea><input id="ck" type="checkbox" checked>"#,
             origin,
             text,
         } => {
-            text == "off"
+            &**text == "off"
                 && style.color == browser_common::Color::rgb(0x88, 0x88, 0x88)
                 && origin.x >= off_rect.x
         }
@@ -1163,8 +1163,8 @@ fn flex_align_items_baseline() {
         200.0,
     );
     let frags = f.layout.text_fragments();
-    let fa = frags.iter().find(|fr| fr.text == "A").unwrap();
-    let fb = frags.iter().find(|fr| fr.text == "B").unwrap();
+    let fa = frags.iter().find(|fr| &*fr.text == "A").unwrap();
+    let fb = frags.iter().find(|fr| &*fr.text == "B").unwrap();
     ap(fa.baseline, fb.baseline);
     // The smaller item is shifted down so its line sits on the same baseline.
     let b = r(&f, "b");

@@ -312,6 +312,56 @@ impl ScrollTileCache {
         self.key = None;
     }
 
+    /// Evict only cached tiles intersecting `content_rect` (unzoomed CSS px).
+    pub(crate) fn invalidate_content_rect(
+        &mut self,
+        content_rect: browser_common::Rect,
+        zoom: f32,
+        scale_factor: f32,
+    ) {
+        if self.tiles.is_empty() {
+            return;
+        }
+        let z = if zoom.is_finite() && zoom > 0.0 {
+            zoom
+        } else {
+            1.0
+        };
+        let s = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor
+        } else {
+            1.0
+        };
+        let factor = z * s;
+        if !content_rect.x.is_finite()
+            || !content_rect.y.is_finite()
+            || !content_rect.width.is_finite()
+            || !content_rect.height.is_finite()
+            || content_rect.width <= 0.0
+            || content_rect.height <= 0.0
+        {
+            self.reset();
+            return;
+        }
+        let px0 = (content_rect.x * factor).floor() as i64 - 2;
+        let py0 = (content_rect.y * factor).floor() as i64 - 2;
+        let px1 = (content_rect.right() * factor).ceil() as i64 + 2;
+        let py1 = (content_rect.bottom() * factor).ceil() as i64 + 2;
+        let tw = i64::from(SCROLL_TILE_WIDTH);
+        let th = i64::from(SCROLL_TILE_HEIGHT);
+        let tx0 = (px0.div_euclid(tw)).max(0) as i32;
+        let ty0 = (py0.div_euclid(th)).max(0) as i32;
+        let tx1 = (px1.div_euclid(tw)).max(0) as i32;
+        let ty1 = (py1.div_euclid(th)).max(0) as i32;
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                if let Some(removed) = self.tiles.remove(&(tx, ty)) {
+                    self.bytes = self.bytes.saturating_sub(removed.frame.byte_len());
+                }
+            }
+        }
+    }
+
     fn prepare(&mut self, key: TileCacheKey, budget: usize) {
         let budget = budget.clamp(SCROLL_TILE_BASE_BUDGET, SCROLL_TILE_MAX_BUDGET);
         if self.key != Some(key) {
@@ -663,6 +713,7 @@ pub struct PageEngine {
     // Lifecycle
     pub(crate) pending_events: Vec<browser_common::EngineToUi>,
     pub(crate) suspended: bool,
+    pub(crate) last_observer_key: Option<(u64, u32, u32, u32, u32, u32)>,
 }
 
 impl PageEngine {
@@ -813,6 +864,7 @@ impl PageEngine {
             applied_blocker: FxHashSet::default(),
             pending_events: Vec::new(),
             suspended: false,
+            last_observer_key: None,
         };
         engine.last_built_generation = engine.dom.generation();
         engine.rebuild_styles();
@@ -1033,8 +1085,72 @@ impl PageEngine {
         }
     }
 
-    /// Notify observers and, if their callbacks mutated the DOM, rebuild
-    /// styles/layout/display list. Bounded to avoid observer-induced loops.
+    /// Key capturing inputs that can change ResizeObserver / IntersectionObserver
+    /// results so idle ticks skip unnecessary observer scans.
+    pub(crate) fn observer_key(&self) -> (u64, u32, u32, u32, u32, u32) {
+        (
+            self.dom.generation(),
+            self.viewport.width.to_bits(),
+            self.viewport.height.to_bits(),
+            self.zoom.to_bits(),
+            self.scroll.x.to_bits(),
+            self.scroll.y.to_bits(),
+        )
+    }
+
+    /// Next time this tab worker needs to wake up for timers, hover coalescing,
+    /// or pending dynamic script/image work. Returns `None` when completely
+    /// idle so the worker can block on `rx.recv()` with zero CPU usage.
+    pub(crate) fn next_wake_deadline(&self) -> Option<Instant> {
+        let now = Instant::now();
+        if self.pending_hover_generation.is_some()
+            || !self.pending_dynamic_scripts.is_empty()
+            || !self.pending_dynamic_images.is_empty()
+            || !self.pending_frame_messages.is_empty()
+            || !self.pending_events.is_empty()
+            || !self.pending_inner_scroll_events.is_empty()
+            || !self.pending_page_scroll_events.is_empty()
+            || !self.pending_frame_navs.is_empty()
+            || !self.pending_frame_focus.is_empty()
+            || (self.visible && self.dom.generation() != self.last_built_generation)
+            || self.frames.iter().any(|doc| {
+                doc.pending_hover_generation.is_some()
+                    || !doc.pending_dynamic_scripts.is_empty()
+                    || !doc.pending_dynamic_images.is_empty()
+            })
+        {
+            return Some(
+                now + std::time::Duration::from_millis(if self.visible { 50 } else { 1000 }),
+            );
+        }
+        let mut min_ms: Option<u64> = None;
+        if let Some(js) = self.js.as_ref()
+            && self.js_enabled
+            && !self.js_disabled_for_load
+            && let Some(ms) = js.next_timer_delay_ms()
+        {
+            min_ms = Some(min_ms.map_or(ms, |cur| cur.min(ms)));
+        }
+        for doc in self.frames.iter() {
+            if let Some(js) = doc.js.as_ref()
+                && let Some(ms) = js.next_timer_delay_ms()
+            {
+                min_ms = Some(min_ms.map_or(ms, |cur| cur.min(ms)));
+            }
+        }
+        let delay_ms = match min_ms {
+            Some(ms) => ms,
+            None if !self.frames.is_empty() => 2000,
+            None => return None,
+        };
+        let clamped = if self.visible {
+            delay_ms.clamp(16, 10_000)
+        } else {
+            delay_ms.clamp(1000, 10_000)
+        };
+        Some(now + std::time::Duration::from_millis(clamped))
+    }
+
     pub(crate) fn settle_js_observers(&mut self, max_rounds: u32) {
         for _ in 0..max_rounds {
             if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
@@ -1047,7 +1163,7 @@ impl PageEngine {
             forms::ensure_form_states(&mut self.dom);
             self.rebuild_styles();
             self.rebuild_layout();
-            self.rebuild_display_list();
+            self.display_list_valid = false;
         }
     }
 
@@ -1952,8 +2068,8 @@ impl PageEngine {
             };
             list.push(DisplayItem::DrawText {
                 origin: Point::new(rect.x + 4.0, rect.y + 17.0),
-                text: label,
-                style,
+                text: Arc::from(label),
+                style: Arc::new(style),
             });
         }
         if (zoom - 1.0).abs() > f32::EPSILON {
@@ -2629,7 +2745,7 @@ impl PageEngine {
 /// Build a filtered display list containing sticky/fixed overlay scopes and
 /// the enclosing transform/clip/opacity context items needed to render them
 /// identically to the full display list.
-fn build_overlay_display_list(list: &DisplayList) -> Option<DisplayList> {
+pub(crate) fn build_overlay_display_list(list: &DisplayList) -> Option<DisplayList> {
     let mut out = DisplayList::with_capacity(list.len());
     let mut overlay_depth = 0u32;
     let mut has_scope = false;

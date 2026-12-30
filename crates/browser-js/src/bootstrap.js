@@ -493,8 +493,10 @@
   }
 
   function onNodeInserted(parentId, childId) {
-    walkElements(childId, true, function (id) { addCustomCandidate(id); });
-    if (isConnectedId(parentId)) connectSubtree(childId);
+    if (customCandidateMap !== null || customElementsRegistry.size > 0) {
+      walkElements(childId, true, function (id) { addCustomCandidate(id); });
+      if (isConnectedId(parentId)) connectSubtree(childId);
+    }
     scheduleSlotRefresh();
   }
 
@@ -2904,10 +2906,12 @@
           return;
         }
       }
-      const oldKids = this.childNodes.slice();
       const wasConnected = isConnectedId(id);
+      const oldKids = (wasConnected && (customCandidateMap !== null || customElementsRegistry.size > 0)) || mutationObservers.length > 0
+        ? this.childNodes.slice()
+        : __native.childNodes(id).map(function (kidId) { return nodeCache.get(kidId) || { __nodeId: kidId }; });
       __native.setInnerHTML(id, asString(value));
-      if (wasConnected) {
+      if (wasConnected && (customCandidateMap !== null || customElementsRegistry.size > 0)) {
         for (let i = 0; i < oldKids.length; i++) {
           const kidId = oldKids[i].__nodeId;
           if (typeof kidId === 'number') disconnectSubtree(kidId);
@@ -2921,22 +2925,26 @@
           listeners.delete(kidId);
         }
       }
-      const newKids = this.childNodes.slice();
-      queueMutationRecord(this, 'childList', {
-        addedNodes: newKids,
-        removedNodes: oldKids,
-        previousSibling: null,
-        nextSibling: null,
-      });
+      if (mutationObservers.length > 0) {
+        const newKids = this.childNodes.slice();
+        queueMutationRecord(this, 'childList', {
+          addedNodes: newKids,
+          removedNodes: oldKids,
+          previousSibling: null,
+          nextSibling: null,
+        });
+      }
       if (kind === 1 || kind === 11) {
-        if (wasConnected) {
-          connectSubtree(id);
-        } else if (kind === 1 && tagLowerOf(id) !== 'template' &&
-                   ownerDocumentIdOf(id) === DOCUMENT_TARGET) {
-          upgradeSubtree(id);
-        } else if (kind === 11 && isShadowRootId(id) &&
-                   ownerDocumentIdOf(id) === DOCUMENT_TARGET) {
-          upgradeSubtree(id);
+        if (customCandidateMap !== null || customElementsRegistry.size > 0) {
+          if (wasConnected) {
+            connectSubtree(id);
+          } else if (kind === 1 && tagLowerOf(id) !== 'template' &&
+                     ownerDocumentIdOf(id) === DOCUMENT_TARGET) {
+            upgradeSubtree(id);
+          } else if (kind === 11 && isShadowRootId(id) &&
+                     ownerDocumentIdOf(id) === DOCUMENT_TARGET) {
+            upgradeSubtree(id);
+          }
         }
         scheduleSlotRefresh();
       }
@@ -2965,11 +2973,19 @@
     },
     get firstChild() {
       const id = nodeIdOf(this);
+      if (typeof __native.firstChild === 'function') {
+        const kid = Number(__native.firstChild(id));
+        return kid >= 0 ? wrapNode(kid) : null;
+      }
       const kids = __native.childNodes(id);
       return kids.length > 0 ? wrapNode(kids[0]) : null;
     },
     get lastChild() {
       const id = nodeIdOf(this);
+      if (typeof __native.lastChild === 'function') {
+        const kid = Number(__native.lastChild(id));
+        return kid >= 0 ? wrapNode(kid) : null;
+      }
       const kids = __native.childNodes(id);
       return kids.length > 0 ? wrapNode(kids[kids.length - 1]) : null;
     },
@@ -3054,13 +3070,15 @@
       const id = nodeIdOf(this);
       const childId = unwrapNode(child);
       detachWrapper(child);
-      const prev = this.lastChild;
+      const prev = mutationObservers.length > 0 ? this.lastChild : null;
       if (__native.appendChild(id, childId)) {
-        queueMutationRecord(this, 'childList', {
-          addedNodes: [child],
-          previousSibling: prev,
-          nextSibling: null,
-        });
+        if (mutationObservers.length > 0) {
+          queueMutationRecord(this, 'childList', {
+            addedNodes: [child],
+            previousSibling: prev,
+            nextSibling: null,
+          });
+        }
         onNodeInserted(id, childId);
         return child;
       }
@@ -3076,14 +3094,20 @@
       const childId = unwrapNode(child);
       const refId = reference === undefined || reference === null ? undefined : unwrapNode(reference);
       detachWrapper(child);
-      const prev = reference === undefined || reference === null ? this.lastChild : reference.previousSibling;
-      const next = reference === undefined || reference === null ? null : reference;
+      const prev = mutationObservers.length > 0
+        ? (reference === undefined || reference === null ? this.lastChild : reference.previousSibling)
+        : null;
+      const next = mutationObservers.length > 0
+        ? (reference === undefined || reference === null ? null : reference)
+        : null;
       if (__native.insertBefore(id, childId, refId)) {
-        queueMutationRecord(this, 'childList', {
-          addedNodes: [child],
-          previousSibling: prev,
-          nextSibling: next,
-        });
+        if (mutationObservers.length > 0) {
+          queueMutationRecord(this, 'childList', {
+            addedNodes: [child],
+            previousSibling: prev,
+            nextSibling: next,
+          });
+        }
         onNodeInserted(id, childId);
         return child;
       }
@@ -3093,15 +3117,17 @@
       const id = nodeIdOf(this);
       const childId = unwrapNode(child);
       const wasConnected = isConnectedId(id);
-      const prev = child.previousSibling;
-      const next = child.nextSibling;
+      const prev = mutationObservers.length > 0 ? child.previousSibling : null;
+      const next = mutationObservers.length > 0 ? child.nextSibling : null;
       if (__native.removeChild(id, childId)) {
         if (wasConnected) disconnectSubtree(childId);
-        queueMutationRecord(this, 'childList', {
-          removedNodes: [child],
-          previousSibling: prev,
-          nextSibling: next,
-        });
+        if (mutationObservers.length > 0) {
+          queueMutationRecord(this, 'childList', {
+            removedNodes: [child],
+            previousSibling: prev,
+            nextSibling: next,
+          });
+        }
         scheduleSlotRefresh();
         return child;
       }
@@ -5678,6 +5704,7 @@
     if (ctx && ctx._dirty) return;
     if (ctx) ctx._dirty = true;
     dirtyCanvases.add(canvas);
+    if (typeof __native.markCanvasDirty === 'function') __native.markCanvasDirty();
   }
 
   function flushDirtyCanvases() {
@@ -5699,8 +5726,7 @@
           ctx._width * ctx._height * 4 > CANVAS_MAX_BYTES) {
         continue;
       }
-      const bytes = new Uint8Array(ctx._pixels.buffer, ctx._pixels.byteOffset, ctx._pixels.byteLength);
-      __native.commitCanvas(id, ctx._width, ctx._height, bytesToBase64(bytes));
+      __native.commitCanvas(id, ctx._width, ctx._height, ctx._pixels.buffer);
     }
   }
 
@@ -5856,7 +5882,7 @@
         if (ctx._width > CANVAS_MAX_DIMENSION || ctx._height > CANVAS_MAX_DIMENSION ||
             ctx._width * ctx._height * 4 > CANVAS_MAX_BYTES) return 'data:,';
         if (typeof __native.encodePng !== 'function') return 'data:,';
-        const b64 = __native.encodePng(ctx._width, ctx._height, bytesToBase64(ctx._pixels));
+        const b64 = __native.encodePng(ctx._width, ctx._height, ctx._pixels.buffer);
         if (!b64) return 'data:,';
         return 'data:image/png;base64,' + String(b64);
       },
@@ -5957,6 +5983,12 @@
     pixels[idx + 3] = clampByte(outA * 255);
   };
 
+  function canvasOpCode(op) {
+    if (op === 'lighter') return 1;
+    if (op === 'copy') return 2;
+    return 0;
+  }
+
   CanvasRenderingContext2D.prototype._fillDeviceRect = function (x0, y0, x1, y1, paint, alpha) {
     let ix0 = Math.floor(x0);
     let iy0 = Math.floor(y0);
@@ -5976,6 +6008,15 @@
     }
     if (ix1 <= ix0 || iy1 <= iy0) return;
     const solid = isCanvasSolidPaint(paint);
+    if (solid && typeof __native.canvasFillRect === 'function') {
+      const sa = Math.max(0, Math.min(1, paint.a * alpha));
+      __native.canvasFillRect(
+        this._pixels.buffer,
+        [this._width, this._height, ix0, iy0, ix1, iy1, canvasOpCode(this._state.globalCompositeOperation)],
+        [paint.r | 0, paint.g | 0, paint.b | 0, sa]
+      );
+      return;
+    }
     if (solid && alpha * paint.a >= 0.999 && this._state.globalCompositeOperation !== 'lighter') {
       const packed = packedOpaqueCanvasColor(paint);
       for (let y = iy0; y < iy1; y++) {
@@ -5995,6 +6036,31 @@
 
   CanvasRenderingContext2D.prototype._fillPolygonsDevice = function (polygons, paint, alpha) {
     if (polygons.length === 0) return;
+    const solid = isCanvasSolidPaint(paint);
+    if (solid && typeof __native.canvasFillPolygons === 'function') {
+      const coords = [];
+      const counts = [];
+      for (let p = 0; p < polygons.length; p++) {
+        const pts = polygons[p];
+        if (!pts || pts.length < 3) continue;
+        counts.push(pts.length);
+        for (let i = 0; i < pts.length; i++) {
+          coords.push(pts[i][0], pts[i][1]);
+        }
+      }
+      if (counts.length > 0) {
+        const sa = Math.max(0, Math.min(1, paint.a * alpha));
+        const clip = this._clipBounds();
+        __native.canvasFillPolygons(
+          this._pixels.buffer,
+          [this._width, this._height, clip[0], clip[1], clip[2], clip[3], canvasOpCode(this._state.globalCompositeOperation)],
+          coords,
+          counts,
+          [paint.r | 0, paint.g | 0, paint.b | 0, sa]
+        );
+      }
+      return;
+    }
     const edges = [];
     let minY = Infinity;
     let maxY = -Infinity;
@@ -6017,7 +6083,6 @@
     const yStart = Math.max(clip[1], Math.floor(minY));
     const yEnd = Math.min(clip[3], Math.ceil(maxY));
     if (yEnd <= yStart) return;
-    const solid = isCanvasSolidPaint(paint);
     const inverse = solid ? null : canvasMatrixInvert(this._state.transform);
     const packed = solid && alpha * paint.a >= 0.999 && this._state.globalCompositeOperation !== 'lighter'
       ? packedOpaqueCanvasColor(paint)
@@ -6054,8 +6119,23 @@
   CanvasRenderingContext2D.prototype._strokeSegmentsDevice = function (segments, paint, alpha, lineWidth) {
     if (segments.length === 0) return;
     const clip = this._clipBounds();
-    const half = Math.max(0.5, lineWidth * 0.5);
     const solid = isCanvasSolidPaint(paint);
+    if (solid && typeof __native.canvasStrokeSegments === 'function') {
+      const flat = [];
+      for (let s = 0; s < segments.length; s++) {
+        const seg = segments[s];
+        flat.push(seg[0], seg[1], seg[2], seg[3]);
+      }
+      const sa = Math.max(0, Math.min(1, paint.a * alpha));
+      __native.canvasStrokeSegments(
+        this._pixels.buffer,
+        [this._width, this._height, clip[0], clip[1], clip[2], clip[3], canvasOpCode(this._state.globalCompositeOperation)],
+        flat,
+        [lineWidth, paint.r | 0, paint.g | 0, paint.b | 0, sa]
+      );
+      return;
+    }
+    const half = Math.max(0.5, lineWidth * 0.5);
     const inverse = solid ? null : canvasMatrixInvert(this._state.transform);
     for (let s = 0; s < segments.length; s++) {
       const seg = segments[s];
@@ -6515,6 +6595,22 @@
     const srcPixels = src.pixels;
     const srcWidth = src.width;
     const srcHeight = src.height;
+    if (typeof __native.canvasBlitImage === 'function' &&
+        srcPixels && srcPixels.buffer instanceof ArrayBuffer) {
+      const srcBuf = (srcPixels.byteOffset === 0 && srcPixels.byteLength >= srcWidth * srcHeight * 4)
+        ? srcPixels.buffer
+        : srcPixels.buffer.slice(srcPixels.byteOffset, srcPixels.byteOffset + srcPixels.byteLength);
+      if (__native.canvasBlitImage(
+        this._pixels.buffer,
+        srcBuf,
+        [this._width, this._height, srcWidth, srcHeight, clip[0], clip[1], clip[2], clip[3], minX, minY, maxX, maxY, canvasOpCode(this._state.globalCompositeOperation)],
+        [sx, sy, sw, sh, dx, dy, dw, dh, inverse[0], inverse[1], inverse[2], inverse[3], inverse[4], inverse[5]],
+        alpha
+      )) {
+        markCanvasDirty(this.canvas);
+        return;
+      }
+    }
     const axisAligned = m[1] === 0 && m[2] === 0;
     const srcU32 = axisAligned && alpha >= 0.999 && this._state.globalCompositeOperation !== 'lighter'
       ? new Uint32Array(srcPixels.buffer, srcPixels.byteOffset, Math.floor(srcPixels.byteLength / 4))
@@ -8598,6 +8694,16 @@
     return d;
   }
 
+  function notifyNextTimerDue() {
+    if (typeof __native.setNextTimerDue !== 'function') return;
+    let minDue = null;
+    for (const entry of timers) {
+      const due = entry[1].due;
+      if (minDue === null || due < minDue) minDue = due;
+    }
+    __native.setNextTimerDue(minDue);
+  }
+
   function scheduleTimer(kind, callback, delay, args) {
     const id = nextTimerId++;
     let fn = callback;
@@ -8625,6 +8731,7 @@
       passTime: passTime,
       createdRun: timerRunGeneration,
     });
+    notifyNextTimerDue();
     return id;
   }
 
@@ -8641,7 +8748,7 @@
   }
 
   function clearTimerFn(id) {
-    timers.delete(Number(id));
+    if (timers.delete(Number(id))) notifyNextTimerDue();
   }
 
   function requestIdleCallbackFn(callback, options) {
@@ -8662,6 +8769,7 @@
       passTime: false,
       createdRun: timerRunGeneration,
     });
+    notifyNextTimerDue();
     return id;
   }
 
@@ -8780,6 +8888,7 @@
         }
       }
     }
+    notifyNextTimerDue();
   }
   windowObj.__browser_run_timers = runTimersInternal;
 
@@ -10085,7 +10194,6 @@
       type: raw.type === undefined || raw.type === null || raw.type === '' ? 'basic' : String(raw.type),
       redirected: !!raw.redirected,
       body: raw.body,
-      text: raw.text === undefined || raw.text === null ? '' : String(raw.text),
     };
   }
 
@@ -10380,9 +10488,10 @@
     this._setState(3);
     const type = this._responseType;
     if (type === 'json') {
-      this._responseText = raw.text;
+      const text = raw.body instanceof ArrayBuffer ? decodeUtf8Bytes(new Uint8Array(raw.body), false, false) : '';
+      this._responseText = text;
       try {
-        this._response = JSON.parse(raw.text);
+        this._response = JSON.parse(text);
       } catch (_e) {
         this._response = null;
       }
@@ -10394,8 +10503,9 @@
       this._response = new Blob([bytes], { type: raw.contentType || '' });
       this._responseText = '';
     } else {
-      this._responseText = raw.text;
-      this._response = raw.text;
+      const text = raw.body instanceof ArrayBuffer ? decodeUtf8Bytes(new Uint8Array(raw.body), false, false) : '';
+      this._responseText = text;
+      this._response = text;
     }
     this._dispatchUpload('progress', total, total);
     this._dispatchUpload('load', total, total);

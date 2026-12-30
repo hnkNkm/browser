@@ -1004,6 +1004,76 @@ fn parse_signed_int(s: &str) -> Option<(i32, usize)> {
     i32::try_from(v).ok().map(|v| (v, i))
 }
 
+pub(crate) fn bloom_insert_bytes(bloom: &mut [u64; 4], bytes: &[u8]) {
+    let h = bloom_hash_bytes(bytes);
+    let b1 = (h & 255) as usize;
+    let b2 = ((h >> 8) & 255) as usize;
+    bloom[b1 >> 6] |= 1u64 << (b1 & 63);
+    bloom[b2 >> 6] |= 1u64 << (b2 & 63);
+}
+
+pub(crate) fn bloom_insert_ci(bloom: &mut [u64; 4], s: &str) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= b.to_ascii_lowercase() as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let b1 = (h & 255) as usize;
+    let b2 = ((h >> 8) & 255) as usize;
+    bloom[b1 >> 6] |= 1u64 << (b1 & 63);
+    bloom[b2 >> 6] |= 1u64 << (b2 & 63);
+}
+
+#[inline]
+fn bloom_hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+fn bloom_may_contain_bytes(bloom: &[u64; 4], bytes: &[u8]) -> bool {
+    let h = bloom_hash_bytes(bytes);
+    let b1 = (h & 255) as usize;
+    let b2 = ((h >> 8) & 255) as usize;
+    (bloom[b1 >> 6] & (1u64 << (b1 & 63))) != 0 && (bloom[b2 >> 6] & (1u64 << (b2 & 63))) != 0
+}
+
+#[inline]
+fn bloom_may_contain_ci(bloom: &[u64; 4], s: &str) -> bool {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= b.to_ascii_lowercase() as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let b1 = (h & 255) as usize;
+    let b2 = ((h >> 8) & 255) as usize;
+    (bloom[b1 >> 6] & (1u64 << (b1 & 63))) != 0 && (bloom[b2 >> 6] & (1u64 << (b2 & 63))) != 0
+}
+
+#[inline]
+fn compound_may_match_bloom(bloom: &[u64; 4], compound: &CompoundSelector) -> bool {
+    if let Some(TypeSelector::Tag(tag)) = &compound.type_selector
+        && !bloom_may_contain_ci(bloom, tag)
+    {
+        return false;
+    }
+    if let Some(id) = &compound.id
+        && !bloom_may_contain_bytes(bloom, id.as_bytes())
+    {
+        return false;
+    }
+    for cls in &compound.classes {
+        if !bloom_may_contain_bytes(bloom, cls.as_bytes()) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Per-pass selector matching state: bounds `:has()` traversal work and
 /// caches repeated `:has()` evaluations for the same subject/selector pair.
 pub(crate) struct MatchState {
@@ -1011,6 +1081,13 @@ pub(crate) struct MatchState {
     has_cache: FxHashMap<(NodeId, usize, Option<NodeId>), bool>,
     /// Shadow root scope (`None` = document/light tree).
     pub(crate) scope: Option<NodeId>,
+    /// Cached sibling element list for the last queried parent to avoid O(K^2)
+    /// `:nth-child` / `:nth-of-type` scans across large sibling lists.
+    sibling_cache_parent: Option<NodeId>,
+    sibling_cache_elements: Vec<NodeId>,
+    /// Optional 256-bit ancestor Bloom filter for the node currently being
+    /// matched (enabled on light-tree style passes without Shadow DOM).
+    pub(crate) ancestor_bloom: Option<[u64; 4]>,
 }
 
 impl MatchState {
@@ -1023,6 +1100,9 @@ impl MatchState {
             has_budget: 250_000,
             has_cache: FxHashMap::default(),
             scope,
+            sibling_cache_parent: None,
+            sibling_cache_elements: Vec::new(),
+            ancestor_bloom: None,
         }
     }
 }
@@ -1251,6 +1331,11 @@ fn match_from_state(
             _ => false,
         },
         Combinator::Descendant => {
+            if let Some(bloom) = &state.ancestor_bloom
+                && !compound_may_match_bloom(bloom, &sel.compounds[idx - 1])
+            {
+                return false;
+            }
             let mut cur = parent_for_selector(dom, node, sel, idx - 1, state);
             while let Some(p) = cur {
                 if dom.is_element(p) && match_from_state(dom, p, sel, idx - 1, state) {
@@ -1436,24 +1521,41 @@ fn next_element_sibling(dom: &DomTree, node: NodeId) -> Option<NodeId> {
     None
 }
 
+fn element_index_cached(dom: &DomTree, node: NodeId, state: &mut MatchState) -> Option<(i32, i32)> {
+    if !dom.is_element(node) {
+        return None;
+    }
+    let parent = dom.parent(node)?;
+    if state.sibling_cache_parent != Some(parent) {
+        state.sibling_cache_parent = Some(parent);
+        state.sibling_cache_elements.clear();
+        state
+            .sibling_cache_elements
+            .extend(dom.element_child_iter(parent));
+    }
+    let total = state.sibling_cache_elements.len() as i32;
+    if let Some(pos) = state.sibling_cache_elements.iter().position(|&c| c == node) {
+        return Some((pos as i32 + 1, total));
+    }
+    element_index(dom, node)
+}
+
 fn element_index(dom: &DomTree, node: NodeId) -> Option<(i32, i32)> {
-    // Returns (1-based index, total element siblings including self).
+    // Returns (1-based index, total element siblings including self) without
+    // allocating a sibling `Vec`.
     if !dom.is_element(node) {
         return None;
     }
     let parent = dom.parent(node)?;
     let mut index = 0i32;
     let mut total = 0i32;
-    for child in dom.children(parent) {
-        if dom.is_element(child) {
-            total += 1;
-            if child == node {
-                index = total;
-            }
+    for child in dom.element_child_iter(parent) {
+        total += 1;
+        if child == node {
+            index = total;
         }
     }
     if index == 0 {
-        // Parent may not expose children directly via children(); fall back to sibling walk.
         let mut idx = 1i32;
         let mut cur = node;
         while let Some(prev) = prev_element_sibling(dom, cur) {
@@ -1474,9 +1576,20 @@ fn element_index(dom: &DomTree, node: NodeId) -> Option<(i32, i32)> {
 fn type_index(dom: &DomTree, node: NodeId) -> Option<(i32, i32)> {
     let tag = dom.tag_name(node)?;
     let parent = dom.parent(node)?;
-    let mut children: Vec<NodeId> = dom.children(parent);
-    if children.is_empty() {
-        // Fallback using sibling links.
+    let mut index = 0i32;
+    let mut total = 0i32;
+    for child in dom.element_child_iter(parent) {
+        if dom
+            .tag_name(child)
+            .is_some_and(|t| t.eq_ignore_ascii_case(tag))
+        {
+            total += 1;
+            if child == node {
+                index = total;
+            }
+        }
+    }
+    if index == 0 {
         let mut idx = 1i32;
         let mut cur = node;
         while let Some(prev) = prev_element_sibling(dom, cur) {
@@ -1500,20 +1613,6 @@ fn type_index(dom: &DomTree, node: NodeId) -> Option<(i32, i32)> {
             cur = next;
         }
         return Some((idx, tot));
-    }
-    children.retain(|c| {
-        dom.tag_name(*c)
-            .is_some_and(|t| t.eq_ignore_ascii_case(tag))
-    });
-    let total = children.len() as i32;
-    let mut index = 0i32;
-    for (i, c) in children.iter().enumerate() {
-        if *c == node {
-            index = i as i32 + 1;
-        }
-    }
-    if index == 0 {
-        return Some((1, total.max(1)));
     }
     Some((index, total))
 }
@@ -1550,11 +1649,7 @@ fn matches_compound_state(
         }
     }
     if let Some(id) = &compound.id {
-        let actual = elem
-            .id
-            .map(|a| dom.resolve(a))
-            .or_else(|| dom.get_attribute(node, "id"));
-        match actual {
+        match elem.id.map(|a| dom.resolve(a)) {
             Some(a) if a == id => {}
             _ => return false,
         }
@@ -1563,10 +1658,7 @@ fn matches_compound_state(
         let found = elem
             .classes
             .iter()
-            .any(|a| dom.resolve(*a) == class.as_str())
-            || dom
-                .get_attribute(node, "class")
-                .is_some_and(|v| v.split_ascii_whitespace().any(|c| c == class));
+            .any(|a| dom.resolve(*a) == class.as_str());
         if !found {
             return false;
         }
@@ -1599,62 +1691,84 @@ fn matches_attr(dom: &DomTree, node: NodeId, attr: &AttrSelector) -> bool {
     } else {
         attr.case_insensitive || html_attr_value_ci(&attr.name)
     };
-    let (actual_c, expected_c) = if ci {
-        (actual.to_ascii_lowercase(), expected.to_ascii_lowercase())
-    } else {
-        (actual.to_string(), expected.clone())
-    };
+    if !ci {
+        let exp = expected.as_str();
+        return match op {
+            AttrOp::Equals => actual == exp,
+            AttrOp::Includes => {
+                !exp.is_empty() && actual.split_ascii_whitespace().any(|p| p == exp)
+            }
+            AttrOp::DashMatch => {
+                actual == exp
+                    || (actual.starts_with(exp) && actual.as_bytes().get(exp.len()) == Some(&b'-'))
+            }
+            AttrOp::Prefix => !exp.is_empty() && actual.starts_with(exp),
+            AttrOp::Suffix => !exp.is_empty() && actual.ends_with(exp),
+            AttrOp::Substring => !exp.is_empty() && actual.contains(exp),
+        };
+    }
+    let exp = expected.as_str();
     match op {
-        AttrOp::Equals => actual_c == expected_c,
+        AttrOp::Equals => actual.eq_ignore_ascii_case(exp),
         AttrOp::Includes => {
-            !expected_c.is_empty()
-                && actual_c
+            !exp.is_empty()
+                && actual
                     .split_ascii_whitespace()
-                    .any(|part| part == expected_c)
+                    .any(|part| part.eq_ignore_ascii_case(exp))
         }
         AttrOp::DashMatch => {
-            actual_c == expected_c
-                || (actual_c.starts_with(&expected_c)
-                    && actual_c.as_bytes().get(expected_c.len()) == Some(&b'-'))
+            actual.eq_ignore_ascii_case(exp)
+                || (actual.len() > exp.len()
+                    && actual.as_bytes()[..exp.len()].eq_ignore_ascii_case(exp.as_bytes())
+                    && actual.as_bytes().get(exp.len()) == Some(&b'-'))
         }
-        AttrOp::Prefix => !expected_c.is_empty() && actual_c.starts_with(&expected_c),
-        AttrOp::Suffix => !expected_c.is_empty() && actual_c.ends_with(&expected_c),
-        AttrOp::Substring => !expected_c.is_empty() && actual_c.contains(&expected_c),
+        AttrOp::Prefix => {
+            !exp.is_empty()
+                && actual.len() >= exp.len()
+                && actual.as_bytes()[..exp.len()].eq_ignore_ascii_case(exp.as_bytes())
+        }
+        AttrOp::Suffix => {
+            !exp.is_empty()
+                && actual.len() >= exp.len()
+                && actual.as_bytes()[actual.len() - exp.len()..]
+                    .eq_ignore_ascii_case(exp.as_bytes())
+        }
+        AttrOp::Substring => {
+            !exp.is_empty()
+                && actual
+                    .as_bytes()
+                    .windows(exp.len())
+                    .any(|w| w.eq_ignore_ascii_case(exp.as_bytes()))
+        }
     }
 }
 
 fn html_attr_value_ci(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "type"
-            | "rel"
-            | "method"
-            | "dir"
-            | "align"
-            | "valign"
-            | "enctype"
-            | "target"
-            | "scope"
-            | "shape"
-            | "clear"
-            | "wrap"
-            | "autocomplete"
-            | "inputmode"
-            | "loading"
-            | "decoding"
-            | "crossorigin"
-            | "referrerpolicy"
-            | "sizes"
-    )
+    name.eq_ignore_ascii_case("type")
+        || name.eq_ignore_ascii_case("rel")
+        || name.eq_ignore_ascii_case("method")
+        || name.eq_ignore_ascii_case("dir")
+        || name.eq_ignore_ascii_case("align")
+        || name.eq_ignore_ascii_case("valign")
+        || name.eq_ignore_ascii_case("enctype")
+        || name.eq_ignore_ascii_case("target")
+        || name.eq_ignore_ascii_case("scope")
+        || name.eq_ignore_ascii_case("shape")
+        || name.eq_ignore_ascii_case("clear")
+        || name.eq_ignore_ascii_case("wrap")
+        || name.eq_ignore_ascii_case("autocomplete")
+        || name.eq_ignore_ascii_case("inputmode")
+        || name.eq_ignore_ascii_case("loading")
+        || name.eq_ignore_ascii_case("decoding")
+        || name.eq_ignore_ascii_case("crossorigin")
+        || name.eq_ignore_ascii_case("referrerpolicy")
+        || name.eq_ignore_ascii_case("sizes")
 }
 
 fn is_link_element(dom: &DomTree, node: NodeId) -> bool {
-    matches!(
-        dom.tag_name(node)
-            .map(|t| t.to_ascii_lowercase())
-            .as_deref(),
-        Some("a") | Some("area")
-    ) && dom.get_attribute(node, "href").is_some()
+    dom.tag_name(node)
+        .is_some_and(|t| t.eq_ignore_ascii_case("a") || t.eq_ignore_ascii_case("area"))
+        && dom.get_attribute(node, "href").is_some()
 }
 
 fn is_form_control(dom: &DomTree, node: NodeId) -> bool {
@@ -1710,15 +1824,25 @@ fn matches_pseudo_state(
         PseudoClass::Focus | PseudoClass::FocusVisible => flags.contains(NodeFlags::IS_FOCUSED),
         PseudoClass::Link | PseudoClass::AnyLink => is_link_element(dom, node),
         PseudoClass::Visited => is_link_element(dom, node) && flags.contains(NodeFlags::IS_VISITED),
-        PseudoClass::FirstChild => element_index(dom, node).is_some_and(|(i, _)| i == 1),
-        PseudoClass::LastChild => element_index(dom, node).is_some_and(|(i, t)| i == t),
-        PseudoClass::OnlyChild => element_index(dom, node).is_some_and(|(_, t)| t == 1),
+        PseudoClass::FirstChild => {
+            dom.parent(node).is_some() && prev_element_sibling(dom, node).is_none()
+        }
+        PseudoClass::LastChild => {
+            dom.parent(node).is_some() && next_element_sibling(dom, node).is_none()
+        }
+        PseudoClass::OnlyChild => {
+            dom.parent(node).is_some()
+                && prev_element_sibling(dom, node).is_none()
+                && next_element_sibling(dom, node).is_none()
+        }
         PseudoClass::FirstOfType => type_index(dom, node).is_some_and(|(i, _)| i == 1),
         PseudoClass::LastOfType => type_index(dom, node).is_some_and(|(i, t)| i == t),
         PseudoClass::OnlyOfType => type_index(dom, node).is_some_and(|(_, t)| t == 1),
-        PseudoClass::NthChild(nth) => element_index(dom, node).is_some_and(|(i, _)| nth.matches(i)),
+        PseudoClass::NthChild(nth) => {
+            element_index_cached(dom, node, state).is_some_and(|(i, _)| nth.matches(i))
+        }
         PseudoClass::NthLastChild(nth) => {
-            element_index(dom, node).is_some_and(|(i, t)| nth.matches(t - i + 1))
+            element_index_cached(dom, node, state).is_some_and(|(i, t)| nth.matches(t - i + 1))
         }
         PseudoClass::NthOfType(nth) => type_index(dom, node).is_some_and(|(i, _)| nth.matches(i)),
         PseudoClass::NthLastOfType(nth) => {

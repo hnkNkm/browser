@@ -41,12 +41,38 @@ pub(crate) enum RawKind {
     PlainText,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Data,
-    RawText { end_tag: String, rcdata: bool },
-    ScriptData { end_tag: String },
+    RawText { end_tag: &'static str, rcdata: bool },
+    ScriptData { end_tag: &'static str },
     PlainText,
+}
+
+fn static_raw_end_tag(end_tag: &str) -> &'static str {
+    if end_tag.eq_ignore_ascii_case("script") {
+        "script"
+    } else if end_tag.eq_ignore_ascii_case("style") {
+        "style"
+    } else if end_tag.eq_ignore_ascii_case("title") {
+        "title"
+    } else if end_tag.eq_ignore_ascii_case("textarea") {
+        "textarea"
+    } else if end_tag.eq_ignore_ascii_case("xmp") {
+        "xmp"
+    } else if end_tag.eq_ignore_ascii_case("iframe") {
+        "iframe"
+    } else if end_tag.eq_ignore_ascii_case("noembed") {
+        "noembed"
+    } else if end_tag.eq_ignore_ascii_case("noframes") {
+        "noframes"
+    } else if end_tag.eq_ignore_ascii_case("noscript") {
+        "noscript"
+    } else if end_tag.eq_ignore_ascii_case("plaintext") {
+        "plaintext"
+    } else {
+        "script"
+    }
 }
 
 /// Streaming HTML tokenizer over a `&str`.
@@ -70,18 +96,17 @@ impl<'a> Tokenizer<'a> {
 
     /// Switches the tokenizer into a raw-content state for the next tokens.
     pub(crate) fn set_raw_text(&mut self, end_tag: &str, kind: RawKind) {
+        let tag = static_raw_end_tag(end_tag);
         self.state = match kind {
             RawKind::RawText => State::RawText {
-                end_tag: end_tag.to_ascii_lowercase(),
+                end_tag: tag,
                 rcdata: false,
             },
             RawKind::RcData => State::RawText {
-                end_tag: end_tag.to_ascii_lowercase(),
+                end_tag: tag,
                 rcdata: true,
             },
-            RawKind::ScriptData => State::ScriptData {
-                end_tag: end_tag.to_ascii_lowercase(),
-            },
+            RawKind::ScriptData => State::ScriptData { end_tag: tag },
             RawKind::PlainText => State::PlainText,
         };
     }
@@ -130,7 +155,7 @@ impl<'a> Tokenizer<'a> {
     /// Returns the next token, or `None` at end of input.
     pub(crate) fn next_token(&mut self) -> Option<Token> {
         loop {
-            match self.state.clone() {
+            match self.state {
                 State::Data => match self.next_data_token() {
                     Some(tok) => return Some(tok),
                     None => {
@@ -140,10 +165,10 @@ impl<'a> Tokenizer<'a> {
                     }
                 },
                 State::RawText { end_tag, rcdata } => {
-                    return self.next_raw_token(&end_tag, rcdata);
+                    return self.next_raw_token(end_tag, rcdata);
                 }
                 State::ScriptData { end_tag } => {
-                    return self.next_raw_token(&end_tag, false);
+                    return self.next_raw_token(end_tag, false);
                 }
                 State::PlainText => {
                     if self.pos >= self.input.len() {
@@ -164,14 +189,15 @@ impl<'a> Tokenizer<'a> {
             let bytes = self.bytes();
             while self.pos < bytes.len() {
                 let b = bytes[self.pos];
-                if b == b'<' || b == b'&' {
+                if b == b'<' || b == b'&' || b == b'\r' {
                     break;
                 }
-                if b == b'\r' {
-                    break;
+                if b < 0x80 {
+                    self.pos += 1;
+                } else {
+                    let ch = self.input[self.pos..].chars().next()?;
+                    self.pos += ch.len_utf8();
                 }
-                let ch = self.input[self.pos..].chars().next()?;
-                self.pos += ch.len_utf8();
             }
             if self.pos > start {
                 text.push_str(&self.input[start..self.pos]);
@@ -699,7 +725,13 @@ impl<'a> Tokenizer<'a> {
     }
 
     fn collect_text(&self, start: usize, end: usize, rcdata: bool) -> String {
-        let mut out = String::new();
+        let Some(slice) = self.input.get(start..end) else {
+            return String::new();
+        };
+        if !slice.bytes().any(|b| b == b'\r' || (rcdata && b == b'&')) {
+            return slice.to_owned();
+        }
+        let mut out = String::with_capacity(slice.len());
         let mut i = start;
         while i < end {
             let Some(ch) = self.input[i..].chars().next() else {

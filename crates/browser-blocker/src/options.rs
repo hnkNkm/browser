@@ -202,21 +202,48 @@ pub fn registrable_domain(host: &str) -> String {
     if unbracketed.parse::<IpAddr>().is_ok() || host.contains(':') {
         return host;
     }
-    let labels: Vec<&str> = host.split('.').filter(|label| !label.is_empty()).collect();
-    if labels.len() <= 1 {
+    // Trim consecutive dots logically and find label boundaries without Vec allocation.
+    let s = host.trim_matches('.');
+    if s.is_empty() {
+        return host;
+    }
+    let mut dot_count = 0usize;
+    let mut last_dot = 0usize;
+    let mut prev2_dot = 0usize;
+    let mut prev3_dot = 0usize;
+    let bytes = s.as_bytes();
+    let mut prev_dot = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'.' {
+            if !prev_dot {
+                dot_count += 1;
+                prev3_dot = prev2_dot;
+                prev2_dot = last_dot;
+                last_dot = i;
+                prev_dot = true;
+            }
+        } else {
+            prev_dot = false;
+        }
+    }
+    if dot_count == 0 {
         return host;
     }
     for suffix in MULTI_LABEL_SUFFIXES {
-        if host == *suffix || host.ends_with(&format!(".{suffix}")) {
-            if labels.len() >= 3 {
-                let start = labels.len() - 3;
-                return labels[start..].join(".");
+        if s == *suffix
+            || (s.len() > suffix.len()
+                && s.ends_with(suffix)
+                && bytes[s.len() - suffix.len() - 1] == b'.')
+        {
+            if dot_count >= 2 {
+                let start = if dot_count == 2 { 0 } else { prev3_dot + 1 };
+                return s[start..].to_string();
             }
             return host;
         }
     }
-    let start = labels.len() - 2;
-    labels[start..].join(".")
+    let start = if dot_count == 1 { 0 } else { prev2_dot + 1 };
+    s[start..].to_string()
 }
 
 /// Whether `host` equals `domain` or is a subdomain of it. Both must be normalized.

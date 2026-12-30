@@ -351,6 +351,25 @@ impl<'a> LayoutState<'a> {
         if depth > 64 {
             return 0.0;
         }
+        let key_w = if content_width.is_finite() {
+            (content_width.clamp(0.0, 1.0e7) * 4.0) as u32
+        } else {
+            0
+        };
+        if let Some(&cached) = self.auto_height_cache.get(&(id, key_w)) {
+            return cached;
+        }
+        let result = self.estimate_auto_height_depth_uncached(id, content_width, depth);
+        self.auto_height_cache.insert((id, key_w), result);
+        result
+    }
+
+    fn estimate_auto_height_depth_uncached(
+        &mut self,
+        id: BoxId,
+        content_width: f32,
+        depth: u32,
+    ) -> f32 {
         let Some(b) = self.boxes.get(id as usize) else {
             return 0.0;
         };

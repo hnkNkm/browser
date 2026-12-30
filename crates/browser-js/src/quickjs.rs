@@ -15,14 +15,70 @@ use rquickjs::context::EvalOptions;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{
     ArrayBuffer, Coerced, Context, Ctx, Error as RqError, FromJs, Function, JobError, Module,
-    Object, Runtime, Value,
+    Object, Runtime, TypedArray, Value, qjs,
 };
 use std::cell::{Cell, RefCell};
-use std::io::Read;
+use std::ffi::CString;
 use std::rc::Rc;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 const BOOTSTRAP_JS: &str = include_str!("bootstrap.js");
+
+/// Precompiled QuickJS bytecode for `BOOTSTRAP_JS`, built once per process.
+///
+/// Falls back to source evaluation if compilation fails on any platform.
+static BOOTSTRAP_BYTECODE: LazyLock<Option<Vec<u8>>> = LazyLock::new(|| {
+    let rt = Runtime::new().ok()?;
+    let ctx = Context::full(&rt).ok()?;
+    ctx.with(|ctx| {
+        let filename = CString::new("browser-bootstrap.js").ok()?;
+        let source = BOOTSTRAP_JS.as_bytes();
+        // SAFETY: `ctx` is live, `source` and `filename` are valid pointers for
+        // the duration of `JS_Eval`. Returned JSValue is owned and freed below.
+        let func = unsafe {
+            qjs::JS_Eval(
+                ctx.as_raw().as_ptr(),
+                source.as_ptr() as *const core::ffi::c_char,
+                source.len() as qjs::size_t,
+                filename.as_ptr(),
+                qjs::JS_EVAL_FLAG_COMPILE_ONLY as core::ffi::c_int,
+            )
+        };
+        if unsafe { qjs::JS_IsException(func) } {
+            let _ = ctx.catch();
+            return None;
+        }
+        let mut size: qjs::size_t = 0;
+        // SAFETY: `func` is a compiled QuickJS function object belonging to `ctx`.
+        let ptr = unsafe {
+            qjs::JS_WriteObject(
+                ctx.as_raw().as_ptr(),
+                &mut size,
+                func,
+                qjs::JS_WRITE_OBJ_BYTECODE as core::ffi::c_int,
+            )
+        };
+        let out = if !ptr.is_null() && size > 0 {
+            // SAFETY: `ptr` is valid for `size` bytes until `js_free`.
+            let slice = unsafe { std::slice::from_raw_parts(ptr, size as usize) };
+            let vec = slice.to_vec();
+            unsafe { qjs::js_free(ctx.as_raw().as_ptr(), ptr as *mut core::ffi::c_void) };
+            Some(vec)
+        } else {
+            if !ptr.is_null() {
+                unsafe { qjs::js_free(ctx.as_raw().as_ptr(), ptr as *mut core::ffi::c_void) };
+            }
+            None
+        };
+        unsafe { qjs::JS_FreeValue(ctx.as_raw().as_ptr(), func) };
+        out
+    })
+});
+
+#[cfg(unix)]
+static FALLBACK_URANDOM: LazyLock<Option<Mutex<std::fs::File>>> =
+    LazyLock::new(|| std::fs::File::open("/dev/urandom").ok().map(Mutex::new));
 
 // ---------------------------------------------------------------------------
 // Scoped host borrow for synchronous JS callbacks
@@ -92,6 +148,15 @@ fn with_host<R>(f: impl FnOnce(&mut dyn DomHostBridge) -> R) -> Option<R> {
     // SAFETY: `ptr` was installed by a live `HostScope` on this thread. The
     // engine never re-enters JS from inside a host callback, so no second
     // mutable borrow of the same host is created.
+    let host: &mut (dyn DomHostBridge + 'static) = unsafe { &mut *ptr };
+    Some(f(host))
+}
+
+fn with_host_pausing_watchdog<R>(f: impl FnOnce(&mut dyn DomHostBridge) -> R) -> Option<R> {
+    let ptr = ACTIVE_HOST.with(Cell::get)?;
+    // SAFETY: same as `with_host`. Used only around blocking host I/O calls
+    // (network fetch, module loading) so non-JS wait time is credited back to
+    // the watchdog without calling `Instant::now()` on every tiny DOM access.
     let host: &mut (dyn DomHostBridge + 'static) = unsafe { &mut *ptr };
     let started = Instant::now();
     let result = f(host);
@@ -180,6 +245,9 @@ pub struct QuickJsEngine {
     limits: JsLimits,
     interrupted: Rc<Cell<bool>>,
     deadline: Rc<Cell<Option<Instant>>>,
+    canvas_dirty: Rc<Cell<bool>>,
+    next_timer_due_ms: Rc<Cell<Option<u64>>>,
+    last_timer_now_ms: Rc<Cell<u64>>,
 }
 
 impl QuickJsEngine {
@@ -196,13 +264,16 @@ impl QuickJsEngine {
         let stack_bytes = limits
             .max_call_stack_depth
             .saturating_mul(1024)
-            .max(8 * 1024);
+            .max(2 * 1024 * 1024);
         runtime.set_max_stack_size(stack_bytes);
         runtime.set_loader(BrowserModuleResolver, BrowserModuleLoader);
         let context = Context::full(&runtime).map_err(map_setup_error)?;
 
         let interrupted = Rc::new(Cell::new(false));
         let deadline = Rc::new(Cell::new(None::<Instant>));
+        let canvas_dirty = Rc::new(Cell::new(false));
+        let next_timer_due_ms = Rc::new(Cell::new(None::<u64>));
+        let last_timer_now_ms = Rc::new(Cell::new(0u64));
         {
             let handler_deadline = deadline.clone();
             let handler_interrupted = interrupted.clone();
@@ -224,6 +295,9 @@ impl QuickJsEngine {
             limits,
             interrupted,
             deadline,
+            canvas_dirty,
+            next_timer_due_ms,
+            last_timer_now_ms,
         };
         engine.install_bindings()?;
         engine
@@ -256,9 +330,18 @@ impl QuickJsEngine {
     fn install_bindings(&self) -> Result<(), JsError> {
         let context = self.context.clone();
         let interrupted = self.interrupted.clone();
+        let canvas_dirty = self.canvas_dirty.clone();
+        let next_timer_due_ms = self.next_timer_due_ms.clone();
         context.with(|ctx| {
             let native = Object::new(ctx.clone()).map_err(map_setup_error)?;
-            register_native(&ctx, &native, Instant::now()).map_err(map_setup_error)?;
+            register_native(
+                &ctx,
+                &native,
+                Instant::now(),
+                canvas_dirty,
+                next_timer_due_ms,
+            )
+            .map_err(map_setup_error)?;
             let globals = ctx.globals();
             globals
                 .set("__browser_native", native)
@@ -272,12 +355,38 @@ impl QuickJsEngine {
             globals
                 .set("__browser_hardware_concurrency", hardware_concurrency())
                 .map_err(map_setup_error)?;
-            let mut options = EvalOptions::default();
-            options.global = true;
-            options.strict = false;
-            options.filename = Some("browser-bootstrap.js".to_string());
-            if let Err(err) = ctx.eval_with_options::<(), _>(BOOTSTRAP_JS, options) {
-                return Err(map_eval_error(&ctx, err, interrupted.get()));
+            let mut ran_bytecode = false;
+            if let Some(bytes) = BOOTSTRAP_BYTECODE.as_deref() {
+                // SAFETY: `bytes` was emitted by `JS_WriteObject(JS_WRITE_OBJ_BYTECODE)`
+                // from the same QuickJS build in this process.
+                let func = unsafe {
+                    qjs::JS_ReadObject(
+                        ctx.as_raw().as_ptr(),
+                        bytes.as_ptr(),
+                        bytes.len() as qjs::size_t,
+                        qjs::JS_READ_OBJ_BYTECODE as core::ffi::c_int,
+                    )
+                };
+                if unsafe { !qjs::JS_IsException(func) } {
+                    ran_bytecode = true;
+                    let res = unsafe { qjs::JS_EvalFunction(ctx.as_raw().as_ptr(), func) };
+                    if unsafe { qjs::JS_IsException(res) } {
+                        unsafe { qjs::JS_FreeValue(ctx.as_raw().as_ptr(), res) };
+                        return Err(map_eval_error(&ctx, RqError::Exception, interrupted.get()));
+                    }
+                    unsafe { qjs::JS_FreeValue(ctx.as_raw().as_ptr(), res) };
+                } else {
+                    let _ = ctx.catch();
+                }
+            }
+            if !ran_bytecode {
+                let mut options = EvalOptions::default();
+                options.global = true;
+                options.strict = false;
+                options.filename = Some("browser-bootstrap.js".to_string());
+                if let Err(err) = ctx.eval_with_options::<(), _>(BOOTSTRAP_JS, options) {
+                    return Err(map_eval_error(&ctx, err, interrupted.get()));
+                }
             }
             globals
                 .remove("__browser_native")
@@ -467,7 +576,7 @@ impl Loader for BrowserModuleLoader {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<Module<'js>> {
-        let fetched = with_host(|host| {
+        let fetched = with_host_pausing_watchdog(|host| {
             let source_url = host.current_url();
             host.fetch_module(name, &source_url)
         });
@@ -518,8 +627,6 @@ fn fetch_result_object<'js>(
             obj.set("headers", flat_headers)?;
             obj.set("type", response.response_type)?;
             obj.set("redirected", response.redirected)?;
-            let text = String::from_utf8_lossy(&response.body).into_owned();
-            obj.set("text", text)?;
             let buffer = ArrayBuffer::new(ctx.clone(), response.body)?;
             obj.set("body", buffer)?;
         }
@@ -635,6 +742,7 @@ impl JsEngine for QuickJsEngine {
         let _scope = HostScope::new(host);
         let _guard = self.begin_execution_with_extra(script_extra_budget(source.len()));
         let interrupted = self.interrupted.clone();
+        let canvas_dirty = self.canvas_dirty.clone();
         let context = self.context.clone();
         let result = context.with(|ctx| {
             let mut options = EvalOptions::default();
@@ -644,7 +752,7 @@ impl JsEngine for QuickJsEngine {
             match ctx.eval_with_options::<(), _>(source, options) {
                 Ok(()) => {
                     drain_jobs(&ctx, &interrupted)?;
-                    flush_canvas_hook(&ctx, &interrupted)
+                    flush_canvas_hook(&ctx, &interrupted, &canvas_dirty)
                 }
                 Err(err) => Err(map_eval_error(&ctx, err, interrupted.get())),
             }
@@ -661,6 +769,7 @@ impl JsEngine for QuickJsEngine {
         let _scope = HostScope::new(host);
         let _guard = self.begin_execution_with_extra(script_extra_budget(source.len()));
         let interrupted = self.interrupted.clone();
+        let canvas_dirty = self.canvas_dirty.clone();
         let context = self.context.clone();
         let patched = prepend_module_meta(filename, source);
         let result = context.with(|ctx| {
@@ -684,7 +793,7 @@ impl JsEngine for QuickJsEngine {
             }
             let _ = module;
             drain_jobs(&ctx, &interrupted)?;
-            flush_canvas_hook(&ctx, &interrupted)
+            flush_canvas_hook(&ctx, &interrupted, &canvas_dirty)
         });
         self.reclassify_oom(result)
     }
@@ -697,6 +806,7 @@ impl JsEngine for QuickJsEngine {
         let _scope = HostScope::new(host);
         let _guard = self.begin_execution();
         let interrupted = self.interrupted.clone();
+        let canvas_dirty = self.canvas_dirty.clone();
         let context = self.context.clone();
         let result = context.with(|ctx| {
             let hook: Function = ctx
@@ -706,7 +816,7 @@ impl JsEngine for QuickJsEngine {
             match hook.call::<_, ()>((phase.as_str(),)) {
                 Ok(()) => {
                     drain_jobs(&ctx, &interrupted)?;
-                    flush_canvas_hook(&ctx, &interrupted)
+                    flush_canvas_hook(&ctx, &interrupted, &canvas_dirty)
                 }
                 Err(err) => Err(map_eval_error(&ctx, err, interrupted.get())),
             }
@@ -731,10 +841,16 @@ impl JsEngine for QuickJsEngine {
         })
     }
 
+    fn next_timer_delay_ms(&self) -> Option<u64> {
+        let due = self.next_timer_due_ms.get()?;
+        Some(due.saturating_sub(self.last_timer_now_ms.get()))
+    }
+
     fn run_observers(&mut self, host: &mut dyn DomHostBridge) -> Result<(), JsError> {
         let _scope = HostScope::new(host);
         let _guard = self.begin_execution();
         let interrupted = self.interrupted.clone();
+        let canvas_dirty = self.canvas_dirty.clone();
         let context = self.context.clone();
         context.with(|ctx| {
             let hook: Function = match ctx.globals().get("__browser_run_observers") {
@@ -746,7 +862,7 @@ impl JsEngine for QuickJsEngine {
                 Ok(false) => {}
                 Err(err) => return Err(map_eval_error(&ctx, err, interrupted.get())),
             }
-            flush_canvas_hook(&ctx, &interrupted)
+            flush_canvas_hook(&ctx, &interrupted, &canvas_dirty)
         })
     }
 
@@ -759,6 +875,7 @@ impl JsEngine for QuickJsEngine {
         let _scope = HostScope::new(host);
         let _guard = self.begin_execution();
         let interrupted = self.interrupted.clone();
+        let canvas_dirty = self.canvas_dirty.clone();
         let context = self.context.clone();
         context.with(|ctx| {
             let hook: Function = ctx
@@ -775,7 +892,7 @@ impl JsEngine for QuickJsEngine {
                 detail,
             ));
             let prevented = result.map_err(|err| map_eval_error(&ctx, err, interrupted.get()))?;
-            flush_canvas_hook(&ctx, &interrupted)?;
+            flush_canvas_hook(&ctx, &interrupted, &canvas_dirty)?;
             Ok(prevented)
         })
     }
@@ -784,17 +901,20 @@ impl JsEngine for QuickJsEngine {
         let _scope = HostScope::new(host);
         let _guard = self.begin_execution();
         let interrupted = self.interrupted.clone();
+        let canvas_dirty = self.canvas_dirty.clone();
         let context = self.context.clone();
         context.with(|ctx| {
             drain_jobs(&ctx, &interrupted)?;
-            flush_canvas_hook(&ctx, &interrupted)
+            flush_canvas_hook(&ctx, &interrupted, &canvas_dirty)
         })
     }
 
     fn run_due_timers(&mut self, now_ms: u64, host: &mut dyn DomHostBridge) -> Result<(), JsError> {
+        self.last_timer_now_ms.set(now_ms);
         let _scope = HostScope::new(host);
         let _guard = self.begin_execution();
         let interrupted = self.interrupted.clone();
+        let canvas_dirty = self.canvas_dirty.clone();
         let context = self.context.clone();
         context.with(|ctx| {
             let hook: Function = ctx
@@ -803,7 +923,7 @@ impl JsEngine for QuickJsEngine {
                 .map_err(|err| map_eval_error(&ctx, err, interrupted.get()))?;
             hook.call::<_, ()>((now_ms as f64,))
                 .map_err(|err| map_eval_error(&ctx, err, interrupted.get()))?;
-            flush_canvas_hook(&ctx, &interrupted)
+            flush_canvas_hook(&ctx, &interrupted, &canvas_dirty)
         })
     }
 
@@ -863,7 +983,15 @@ fn map_setup_error(err: RqError) -> JsError {
     }
 }
 
-fn flush_canvas_hook<'js>(ctx: &Ctx<'js>, interrupted: &Rc<Cell<bool>>) -> Result<(), JsError> {
+fn flush_canvas_hook<'js>(
+    ctx: &Ctx<'js>,
+    interrupted: &Rc<Cell<bool>>,
+    canvas_dirty: &Rc<Cell<bool>>,
+) -> Result<(), JsError> {
+    if !canvas_dirty.get() {
+        return Ok(());
+    }
+    canvas_dirty.set(false);
     let hook: Function = match ctx.globals().get("__browser_flush_canvases") {
         Ok(hook) => hook,
         Err(_) => return Ok(()),
@@ -871,6 +999,67 @@ fn flush_canvas_hook<'js>(ctx: &Ctx<'js>, interrupted: &Rc<Cell<bool>>) -> Resul
     match hook.call::<_, ()>(()) {
         Ok(()) => Ok(()),
         Err(err) => Err(map_eval_error(ctx, err, interrupted.get())),
+    }
+}
+
+fn value_to_bytes<'js>(val: &Value<'js>) -> Option<Vec<u8>> {
+    if let Some(ab) = val
+        .as_object()
+        .and_then(|o| ArrayBuffer::from_object(o.clone()))
+    {
+        // SAFETY: synchronous native callback; JS cannot mutate/free the buffer
+        // while we copy it into a Vec<u8>.
+        return unsafe { ab.as_bytes() }.map(|s| s.to_vec());
+    }
+    if let Some(ta) = val
+        .as_object()
+        .and_then(|o| TypedArray::<u8>::from_object(o.clone()).ok())
+    {
+        // SAFETY: same as above.
+        return unsafe { ta.as_bytes() }.map(|s| s.to_vec());
+    }
+    if let Some(s) = val.as_string().and_then(|s| s.to_string().ok()) {
+        return decode_base64(&s).ok();
+    }
+    None
+}
+
+fn with_buffer_bytes_mut<'js>(ctx: &Ctx<'js>, val: &Value<'js>, f: impl FnOnce(&mut [u8])) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    let mut size: qjs::size_t = 0;
+    let raw_val = obj.as_raw();
+    // SAFETY: `obj` is a live JS object belonging to `ctx`; `JS_GetArrayBuffer`
+    // returns NULL if it is not an ArrayBuffer.
+    let ptr = unsafe { qjs::JS_GetArrayBuffer(ctx.as_raw().as_ptr(), &mut size, raw_val) };
+    if ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `ptr` points to `size` writable bytes owned by the ArrayBuffer,
+    // and we do not re-enter JS during `f`.
+    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, size as usize) };
+    f(slice);
+    true
+}
+
+fn fill_random_bytes_fallback(buf: &mut [u8]) -> Result<(), String> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Some(mutex) = FALLBACK_URANDOM.as_ref() {
+            let mut file = mutex.lock().unwrap_or_else(|poison| poison.into_inner());
+            return file.read_exact(buf).map_err(|e| e.to_string());
+        }
+        let mut file = std::fs::File::open("/dev/urandom").map_err(|e| e.to_string())?;
+        file.read_exact(buf).map_err(|e| e.to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        Err("random bytes unavailable".to_string())
     }
 }
 
@@ -1043,6 +1232,8 @@ fn register_native<'js>(
     ctx: &Ctx<'js>,
     native: &Object<'js>,
     start: Instant,
+    canvas_dirty: Rc<Cell<bool>>,
+    next_timer_due_ms: Rc<Cell<Option<u64>>>,
 ) -> rquickjs::Result<()> {
     // DOM queries.
     let f = Function::new(ctx.clone(), |id: String| {
@@ -1133,6 +1324,36 @@ fn register_native<'js>(
         host_or(Vec::new(), |h| ids(h.child_nodes(node_id(node))))
     })?;
     native.set("childNodes", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> i32 {
+        host_or(-1, |h| id_or_none(h.first_child(node_id(node))))
+    })?;
+    native.set("firstChild", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> i32 {
+        host_or(-1, |h| id_or_none(h.last_child(node_id(node))))
+    })?;
+    native.set("lastChild", f)?;
+
+    let f = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, node: u32| -> rquickjs::Result<Option<Object<'js>>> {
+            let Some((kind, tag)) = host_or(None, |h| h.node_meta(node_id(node))) else {
+                return Ok(None);
+            };
+            let obj = Object::new(ctx)?;
+            obj.set("kind", i32::from(kind))?;
+            obj.set("tag", tag)?;
+            Ok(Some(obj))
+        },
+    )?;
+    native.set("nodeMeta", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> Option<Vec<f64>> {
+        host_or(None, |h| h.node_metrics(node_id(node)))
+            .map(|m| m.into_iter().map(f64::from).collect())
+    })?;
+    native.set("nodeMetrics", f)?;
 
     let f = Function::new(ctx.clone(), |node: u32| -> i32 {
         host_or(-1, |h| id_or_none(h.next_sibling(node_id(node))))
@@ -1459,7 +1680,7 @@ fn register_native<'js>(
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
                 .map(|(_, value)| value.clone());
-            let result = host_or(Err("host bridge unavailable".to_string()), |h| {
+            let result = with_host_pausing_watchdog(|h| {
                 let source_url = h.current_url();
                 let request = FetchBridgeRequest {
                     url,
@@ -1473,7 +1694,8 @@ fn register_native<'js>(
                     redirect,
                 };
                 h.fetch(&request)
-            });
+            })
+            .unwrap_or_else(|| Err("host bridge unavailable".to_string()));
             fetch_result_object(&ctx, result)
         },
     )?;
@@ -1482,9 +1704,8 @@ fn register_native<'js>(
     let f = Function::new(
         ctx.clone(),
         |ctx: Ctx<'js>, url: String, source_url: String| -> rquickjs::Result<Object<'js>> {
-            let result = host_or(Err("host bridge unavailable".to_string()), |h| {
-                h.fetch_module(&url, &source_url)
-            });
+            let result = with_host_pausing_watchdog(|h| h.fetch_module(&url, &source_url))
+                .unwrap_or_else(|| Err("host bridge unavailable".to_string()));
             fetch_result_object(&ctx, result)
         },
     )?;
@@ -1650,12 +1871,12 @@ fn register_native<'js>(
             let len = usize::try_from(len).unwrap_or(0).min(1_048_576);
             let mut bytes = vec![0u8; len];
             if len > 0 {
-                let mut file = std::fs::File::open("/dev/urandom").map_err(|error| {
-                    RqError::new_from_js_message("crypto", "randomBytes", error.to_string())
-                })?;
-                file.read_exact(&mut bytes).map_err(|error| {
-                    RqError::new_from_js_message("crypto", "randomBytes", error.to_string())
-                })?;
+                let host_res = with_host(|h| h.fill_random_bytes(&mut bytes));
+                let res = match host_res {
+                    Some(Ok(())) => Ok(()),
+                    Some(Err(_)) | None => fill_random_bytes_fallback(&mut bytes),
+                };
+                res.map_err(|error| RqError::new_from_js_message("crypto", "randomBytes", error))?;
             }
             ArrayBuffer::new(ctx, bytes)
         },
@@ -1887,10 +2108,28 @@ fn register_native<'js>(
     })?;
     native.set("setActiveElement", f)?;
 
+    let dirty_flag = canvas_dirty;
+    let f = Function::new(ctx.clone(), move || {
+        dirty_flag.set(true);
+    })?;
+    native.set("markCanvasDirty", f)?;
+
+    let timer_due = next_timer_due_ms;
+    let f = Function::new(ctx.clone(), move |due_ms: Option<f64>| {
+        timer_due.set(due_ms.and_then(|v| {
+            if v.is_finite() && v >= 0.0 {
+                Some(v as u64)
+            } else {
+                None
+            }
+        }));
+    })?;
+    native.set("setNextTimerDue", f)?;
+
     let f = Function::new(
         ctx.clone(),
-        |node: u32, width: u32, height: u32, pixels_base64: String| -> bool {
-            let Ok(pixels) = decode_base64(&pixels_base64) else {
+        |node: u32, width: u32, height: u32, pixels_val: Value<'js>| -> bool {
+            let Some(pixels) = value_to_bytes(&pixels_val) else {
                 return false;
             };
             host_or(false, |h| {
@@ -1902,13 +2141,166 @@ fn register_native<'js>(
 
     let f = Function::new(
         ctx.clone(),
-        |width: u32, height: u32, pixels_base64: String| -> Option<String> {
-            let pixels = decode_base64(&pixels_base64).ok()?;
+        |width: u32, height: u32, pixels_val: Value<'js>| -> Option<String> {
+            let pixels = value_to_bytes(&pixels_val)?;
             let encoded = host_or(None, |h| h.encode_png(width, height, &pixels))?;
             Some(encode_base64(&encoded))
         },
     )?;
     native.set("encodePng", f)?;
+
+    // Native Canvas 2D software rasterization kernels operating directly on
+    // the canvas ArrayBuffer backing store. Each packs scalar arguments so it
+    // stays within rquickjs's IntoJsFunc arity limit.
+    let f = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, buf: Value<'js>, ints: Vec<i32>, color: Vec<f64>| -> bool {
+            if ints.len() < 7 || color.len() < 4 {
+                return false;
+            }
+            let width = ints[0].max(0) as usize;
+            let height = ints[1].max(0) as usize;
+            let op = ints[6].clamp(0, 2) as u8;
+            with_buffer_bytes_mut(&ctx, &buf, |pixels| {
+                crate::canvas2d::fill_device_rect(
+                    pixels,
+                    width,
+                    height,
+                    ints[2],
+                    ints[3],
+                    ints[4],
+                    ints[5],
+                    color[0].clamp(0.0, 255.0) as u8,
+                    color[1].clamp(0.0, 255.0) as u8,
+                    color[2].clamp(0.0, 255.0) as u8,
+                    color[3] as f32,
+                    op,
+                );
+            })
+        },
+    )?;
+    native.set("canvasFillRect", f)?;
+
+    let f = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>,
+         buf: Value<'js>,
+         meta: Vec<i32>,
+         coords: Vec<f64>,
+         counts: Vec<u32>,
+         color: Vec<f64>|
+         -> bool {
+            if meta.len() < 7 || color.len() < 4 {
+                return false;
+            }
+            let width = meta[0].max(0) as usize;
+            let height = meta[1].max(0) as usize;
+            let clip_arr = [meta[2], meta[3], meta[4], meta[5]];
+            let op = meta[6].clamp(0, 2) as u8;
+            with_buffer_bytes_mut(&ctx, &buf, |pixels| {
+                crate::canvas2d::fill_polygons_device(
+                    pixels,
+                    width,
+                    height,
+                    clip_arr,
+                    &coords,
+                    &counts,
+                    color[0].clamp(0.0, 255.0) as u8,
+                    color[1].clamp(0.0, 255.0) as u8,
+                    color[2].clamp(0.0, 255.0) as u8,
+                    color[3] as f32,
+                    op,
+                );
+            })
+        },
+    )?;
+    native.set("canvasFillPolygons", f)?;
+
+    let f = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>,
+         buf: Value<'js>,
+         meta: Vec<i32>,
+         segments: Vec<f64>,
+         style: Vec<f64>|
+         -> bool {
+            if meta.len() < 7 || style.len() < 5 {
+                return false;
+            }
+            let width = meta[0].max(0) as usize;
+            let height = meta[1].max(0) as usize;
+            let clip_arr = [meta[2], meta[3], meta[4], meta[5]];
+            let op = meta[6].clamp(0, 2) as u8;
+            with_buffer_bytes_mut(&ctx, &buf, |pixels| {
+                crate::canvas2d::stroke_segments_device(
+                    pixels,
+                    width,
+                    height,
+                    clip_arr,
+                    &segments,
+                    style[0],
+                    style[1].clamp(0.0, 255.0) as u8,
+                    style[2].clamp(0.0, 255.0) as u8,
+                    style[3].clamp(0.0, 255.0) as u8,
+                    style[4] as f32,
+                    op,
+                );
+            })
+        },
+    )?;
+    native.set("canvasStrokeSegments", f)?;
+
+    let f = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>,
+         dst_buf: Value<'js>,
+         src_val: Value<'js>,
+         ints: Vec<i32>,
+         params: Vec<f64>,
+         alpha: f64|
+         -> bool {
+            if ints.len() < 13 || params.len() < 14 {
+                return false;
+            }
+            let Some(src_bytes) = value_to_bytes(&src_val) else {
+                return false;
+            };
+            let dst_w = ints[0].max(0) as usize;
+            let dst_h = ints[1].max(0) as usize;
+            let src_w = ints[2].max(0) as usize;
+            let src_h = ints[3].max(0) as usize;
+            let clip_arr = [ints[4], ints[5], ints[6], ints[7]];
+            let bounds_arr = [ints[8], ints[9], ints[10], ints[11]];
+            let op = ints[12].clamp(0, 2) as u8;
+            let inv_m = [
+                params[8], params[9], params[10], params[11], params[12], params[13],
+            ];
+            with_buffer_bytes_mut(&ctx, &dst_buf, |dst| {
+                crate::canvas2d::blit_image_device(
+                    dst,
+                    dst_w,
+                    dst_h,
+                    clip_arr,
+                    &src_bytes,
+                    src_w,
+                    src_h,
+                    params[0],
+                    params[1],
+                    params[2],
+                    params[3],
+                    params[4],
+                    params[5],
+                    params[6],
+                    params[7],
+                    bounds_arr,
+                    inv_m,
+                    alpha as f32,
+                    op,
+                );
+            })
+        },
+    )?;
+    native.set("canvasBlitImage", f)?;
 
     Ok(())
 }

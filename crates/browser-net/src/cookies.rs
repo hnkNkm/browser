@@ -4,6 +4,7 @@
 //! `SameSite=None; Secure` cookies are sent on cross-site requests.
 //! `SameSite=None` without `Secure` is rejected when parsing and storing.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 
 use browser_common::Url;
@@ -79,6 +80,8 @@ pub struct Cookie {
 #[derive(Debug, Clone)]
 pub struct CookieJar {
     cookies: Vec<Cookie>,
+    /// Domain -> indices into `cookies` for O(labels + matches) lookup.
+    domain_index: HashMap<String, Vec<usize>>,
     /// Block all cookies on third-party requests (docs/04 §1.4).
     pub block_third_party_cookies: bool,
 }
@@ -87,6 +90,7 @@ impl Default for CookieJar {
     fn default() -> Self {
         Self {
             cookies: Vec::new(),
+            domain_index: HashMap::new(),
             block_third_party_cookies: true,
         }
     }
@@ -282,13 +286,26 @@ impl CookieJar {
                 && existing.path == cookie.path
         };
         if expired {
+            let before = self.cookies.len();
             self.cookies.retain(|existing| !same_key(existing));
+            if self.cookies.len() != before {
+                self.rebuild_domain_index();
+            }
             return false;
         }
 
+        let before = self.cookies.len();
         self.cookies.retain(|existing| !same_key(existing));
+        let mut need_rebuild = self.cookies.len() != before;
         let domain = cookie.domain.clone();
+        let new_idx = self.cookies.len();
         self.cookies.push(cookie);
+        if !need_rebuild {
+            self.domain_index
+                .entry(domain.clone())
+                .or_default()
+                .push(new_idx);
+        }
 
         // Per-domain cap: evict oldest cookies for this domain.
         let mut domain_count = self
@@ -301,6 +318,7 @@ impl CookieJar {
             if self.cookies[index].domain == domain {
                 self.cookies.remove(index);
                 domain_count -= 1;
+                need_rebuild = true;
             } else {
                 index += 1;
             }
@@ -308,8 +326,22 @@ impl CookieJar {
         // Global cap: evict oldest overall.
         while self.cookies.len() > MAX_TOTAL_COOKIES {
             self.cookies.remove(0);
+            need_rebuild = true;
+        }
+        if need_rebuild {
+            self.rebuild_domain_index();
         }
         true
+    }
+
+    fn rebuild_domain_index(&mut self) {
+        self.domain_index.clear();
+        for (idx, cookie) in self.cookies.iter().enumerate() {
+            self.domain_index
+                .entry(cookie.domain.clone())
+                .or_default()
+                .push(idx);
+        }
     }
 
     /// Remove expired cookies and return how many were removed.
@@ -317,7 +349,11 @@ impl CookieJar {
         let before = self.cookies.len();
         self.cookies
             .retain(|cookie| !cookie.expires.is_some_and(|expires| expires <= now));
-        before - self.cookies.len()
+        let removed = before - self.cookies.len();
+        if removed > 0 {
+            self.rebuild_domain_index();
+        }
+        removed
     }
 
     /// Build the `Cookie` request header for `url`.
@@ -362,9 +398,27 @@ impl CookieJar {
             if path.is_empty() { "/" } else { path }
         };
 
-        let mut matched: Vec<&Cookie> = self
-            .cookies
-            .iter()
+        let mut candidate_indices: Vec<usize> = Vec::new();
+        let mut suffix = host.as_str();
+        let mut steps = 0usize;
+        while !suffix.is_empty() && steps < 16 {
+            steps += 1;
+            if let Some(indices) = self.domain_index.get(suffix) {
+                candidate_indices.extend_from_slice(indices);
+            }
+            if is_ip_literal(&host) {
+                break;
+            }
+            match suffix.find('.') {
+                Some(idx) => suffix = &suffix[idx + 1..],
+                None => break,
+            }
+        }
+        candidate_indices.sort_unstable();
+
+        let mut matched: Vec<&Cookie> = candidate_indices
+            .into_iter()
+            .filter_map(|idx| self.cookies.get(idx))
             .filter(|cookie| {
                 if !include_http_only && cookie.http_only {
                     return false;

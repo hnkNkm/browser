@@ -80,7 +80,7 @@ fn texts(list: &DisplayList) -> Vec<String> {
     list.items()
         .iter()
         .filter_map(|item| match item {
-            DisplayItem::DrawText { text, .. } => Some(text.clone()),
+            DisplayItem::DrawText { text, .. } => Some(text.to_string()),
             _ => None,
         })
         .collect()
@@ -1152,7 +1152,7 @@ fn new_tab_renders_muted_placeholder_with_empty_input() {
         .items()
         .iter()
         .filter_map(|item| match item {
-            DisplayItem::DrawText { text, style, .. } if text == "about:newtab" => {
+            DisplayItem::DrawText { text, style, .. } if &**text == "about:newtab" => {
                 Some(style.color)
             }
             _ => None,
@@ -1162,7 +1162,7 @@ fn new_tab_renders_muted_placeholder_with_empty_input() {
     assert!(!list.items().iter().any(|item| matches!(
         item,
         DisplayItem::DrawText { text, style, .. }
-            if text == "about:newtab" && style.color == palette.text
+            if &**text == "about:newtab" && style.color == palette.text
     )));
     assert_eq!(state.omnibox.text, "");
 
@@ -1172,7 +1172,7 @@ fn new_tab_renders_muted_placeholder_with_empty_input() {
     assert!(list.items().iter().any(|item| matches!(
         item,
         DisplayItem::DrawText { text, style, .. }
-            if text == "about:newtab" && style.color == palette.text_muted
+            if &**text == "about:newtab" && style.color == palette.text_muted
     )));
     let omni = ui.layout().omnibox;
     let accent = palette.accent;
@@ -1199,7 +1199,7 @@ fn normal_page_url_renders_as_input_text() {
     assert!(list.items().iter().any(|item| matches!(
         item,
         DisplayItem::DrawText { text, style, .. }
-            if text == "https://www.google.com/" && style.color == palette.text
+            if &**text == "https://www.google.com/" && style.color == palette.text
     )));
     assert!(!texts(&list).iter().any(|t| t == "Search or enter address"));
 
@@ -1209,7 +1209,7 @@ fn normal_page_url_renders_as_input_text() {
     assert!(list.items().iter().any(|item| matches!(
         item,
         DisplayItem::DrawText { text, style, .. }
-            if text == "https://www.google.com/" && style.color == palette.text
+            if &**text == "https://www.google.com/" && style.color == palette.text
     )));
 }
 
@@ -1228,7 +1228,7 @@ fn typing_on_new_tab_hides_placeholder() {
     let palette = Palette::for_theme(Theme::Light);
     assert!(list.items().iter().any(|item| matches!(
         item,
-        DisplayItem::DrawText { text, style, .. } if text == "rust" && style.color == palette.text
+        DisplayItem::DrawText { text, style, .. } if &**text == "rust" && style.color == palette.text
     )));
     assert!(!texts(&list).iter().any(|t| t == "about:newtab"));
 }

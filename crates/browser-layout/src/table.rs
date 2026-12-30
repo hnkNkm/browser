@@ -559,10 +559,23 @@ impl<'a> LayoutState<'a> {
         (table_bottom - cy).max(0.0)
     }
 
-    fn mark_table_descendants_laid(&mut self, _id: BoxId) {
-        for b in &mut self.boxes {
+    fn mark_table_descendants_laid(&mut self, id: BoxId) {
+        let mut stack = vec![id];
+        let mut guard = 0usize;
+        let limit = self.boxes.len().saturating_add(16);
+        while let Some(cur) = stack.pop() {
+            guard += 1;
+            if guard > limit {
+                break;
+            }
+            let Some(b) = self.boxes.get_mut(cur as usize) else {
+                continue;
+            };
             if matches!(b.display, Display::TableColumn | Display::TableColumnGroup) {
                 b.laid_out = true;
+            }
+            for &child in &b.children {
+                stack.push(child);
             }
         }
     }

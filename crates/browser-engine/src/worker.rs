@@ -68,6 +68,7 @@ impl TabWorker {
         let thread_snapshot = Arc::clone(&snapshot);
         let join = std::thread::Builder::new()
             .name(format!("tab-engine-{}", tab_id.raw()))
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 run_worker_loop(
                     tab_id,
@@ -433,24 +434,31 @@ fn run_worker_loop(
     page.set_retain_last_frame(false);
     page.set_cancel_handle(Arc::clone(&cancel));
     let mut pending: VecDeque<UiToEngine> = VecDeque::new();
-    let mut next_tick = Instant::now() + TICK_INTERVAL;
+    let mut next_tick: Option<Instant> = Some(Instant::now() + TICK_INTERVAL);
     loop {
-        if Instant::now() >= next_tick {
+        if let Some(deadline) = next_tick
+            && Instant::now() >= deadline
+        {
             if !tick_page(
                 tab_id, &live_cfg, &net, &storage, &cancel, &mut page, &tx, &wake,
             ) {
                 break;
             }
-            next_tick = Instant::now() + TICK_INTERVAL;
+            next_tick = page.next_wake_deadline();
         }
         let command = if let Some(command) = pending.pop_front() {
             command
-        } else {
-            let timeout = next_tick.saturating_duration_since(Instant::now());
+        } else if let Some(deadline) = next_tick {
+            let timeout = deadline.saturating_duration_since(Instant::now());
             match rx.recv_timeout(timeout) {
                 Ok(command) => command,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(command) => command,
+                Err(_) => break,
             }
         };
         if matches!(command, UiToEngine::CloseTab { .. }) {
@@ -507,6 +515,7 @@ fn run_worker_loop(
                 }
             }
         }
+        next_tick = page.next_wake_deadline();
     }
 }
 

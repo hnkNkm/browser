@@ -20,8 +20,12 @@ mod tests;
 mod tree;
 
 pub use browser_common::{Atom, NodeId};
-pub use interner::{CLASS_ATOM, EMPTY_ATOM, ID_ATOM, STYLE_ATOM, StringInterner};
-pub use tree::DomTree;
+pub use interner::{
+    BUTTON_ATOM, CLASS_ATOM, DISABLED_ATOM, EMPTY_ATOM, HREF_ATOM, ID_ATOM, INPUT_ATOM, LINK_ATOM,
+    MEDIA_ATOM, NAME_ATOM, OPTION_ATOM, REL_ATOM, SELECT_ATOM, SLOT_ATOM, STYLE_ATOM,
+    StringInterner, TEMPLATE_ATOM, TEXTAREA_ATOM,
+};
+pub use tree::{ChildIdIter, DomTree, ElementChildIter};
 
 /// Hard default limit for the number of nodes in a document (DoS defence).
 pub const MAX_NODES: usize = 500_000;
@@ -295,8 +299,8 @@ pub enum NodeData {
         /// Doctype name (lowercase for HTML).
         name: String,
     },
-    /// Element node.
-    Element(ElementData),
+    /// Element node (boxed so text/comment/document nodes stay compact).
+    Element(Box<ElementData>),
     /// Text node.
     Text(String),
     /// Comment node (content without `<!--` / `-->`).
@@ -380,7 +384,8 @@ pub(crate) fn node_payload_bytes(node: &Node) -> usize {
         NodeData::Doctype { name } => string_bytes(name),
         NodeData::Text(t) | NodeData::Comment(t) => string_bytes(t),
         NodeData::Element(el) => {
-            el.attrs.capacity() * std::mem::size_of::<Attribute>()
+            std::mem::size_of::<ElementData>()
+                + el.attrs.capacity() * std::mem::size_of::<Attribute>()
                 + el.attrs
                     .iter()
                     .map(|a| string_bytes(&a.value))
@@ -403,8 +408,14 @@ impl MemoryUsage for DomTree {
         let freed = self.freed.capacity().div_ceil(8);
         let atoms = self.atoms.estimated_bytes();
         let id_index = self.id_index.capacity()
-            * (std::mem::size_of::<String>() + std::mem::size_of::<NodeId>() + 8)
-            + self.id_index.keys().map(|k| k.capacity()).sum::<usize>();
-        std::mem::size_of::<Self>() + nodes + free + freed + atoms + id_index
+            * (std::mem::size_of::<Atom>() + std::mem::size_of::<SmallVec<[NodeId; 1]>>() + 8)
+            + self
+                .id_index
+                .values()
+                .filter(|v| v.spilled())
+                .map(|v| v.capacity() * std::mem::size_of::<NodeId>())
+                .sum::<usize>();
+        let shadow_roots = self.shadow_root_nodes.capacity() * std::mem::size_of::<NodeId>();
+        std::mem::size_of::<Self>() + nodes + free + freed + atoms + id_index + shadow_roots
     }
 }

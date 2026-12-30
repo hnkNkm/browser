@@ -153,8 +153,8 @@ pub fn draw_text_at(
     let baseline = row_y + (row_height - m.height) * 0.5 + m.ascent;
     list.push(DisplayItem::DrawText {
         origin: browser_common::Point::new(x, baseline),
-        text: text.to_string(),
-        style: style.clone(),
+        text: std::sync::Arc::from(text),
+        style: std::sync::Arc::new(style.clone()),
     });
 }
 

@@ -3,6 +3,8 @@
 //! Items are emitted in CSS paint order. Logical coordinates are in CSS
 //! pixels; the rasterizer applies the scroll offset and device scale factor.
 
+use std::sync::{Arc, OnceLock};
+
 use browser_common::{
     Affine2D, BorderRadii, Color, EdgeSizes, ImageId, MemoryUsage, NodeId, Point, Rect, Size,
 };
@@ -10,6 +12,50 @@ use serde::{Deserialize, Serialize};
 
 use crate::scrollbar::ScrollbarAxis;
 use crate::text::TextStyle;
+
+mod arc_str_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer>(val: &Arc<str>, s: S) -> Result<S::Ok, S::Error> {
+        val.as_ref().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<str>, D::Error> {
+        let v = String::deserialize(d)?;
+        Ok(Arc::from(v))
+    }
+}
+
+mod arc_style_serde {
+    use crate::text::TextStyle;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer>(val: &Arc<TextStyle>, s: S) -> Result<S::Ok, S::Error> {
+        val.as_ref().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<TextStyle>, D::Error> {
+        let v = TextStyle::deserialize(d)?;
+        Ok(Arc::new(v))
+    }
+}
+
+mod arc_list_serde {
+    use super::DisplayList;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer>(val: &Arc<DisplayList>, s: S) -> Result<S::Ok, S::Error> {
+        val.as_ref().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<DisplayList>, D::Error> {
+        let v = DisplayList::deserialize(d)?;
+        Ok(Arc::new(v))
+    }
+}
 
 /// Per-edge border colors.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,6 +394,8 @@ pub enum DisplayItem {
         /// Border-box corner radii.
         border_radius: BorderRadii,
     },
+    /// Embedded child display list referenced via `Arc` without cloning items.
+    SubList(#[serde(with = "arc_list_serde")] Arc<DisplayList>),
     /// Draw a run of shaped text.
     ///
     /// `origin` is the **baseline at the left edge of the first glyph** in
@@ -356,10 +404,12 @@ pub enum DisplayItem {
     DrawText {
         /// Baseline origin (left edge).
         origin: Point,
-        /// UTF-8 text content.
-        text: String,
-        /// Font, size, color and decoration styling.
-        style: TextStyle,
+        /// UTF-8 text content (shared via `Arc<str>`).
+        #[serde(with = "arc_str_serde")]
+        text: Arc<str>,
+        /// Font, size, color and decoration styling (shared via `Arc<TextStyle>`).
+        #[serde(with = "arc_style_serde")]
+        style: Arc<TextStyle>,
     },
     /// Draw a decoded image into `dest`, stretched to fill the rectangle.
     DrawImage {
@@ -408,28 +458,54 @@ pub enum DisplayItem {
 }
 
 /// Flat sequence of drawing commands.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct DisplayList {
     /// Commands in paint order.
     pub items: Vec<DisplayItem>,
+    /// Lazy jump table mapping each `PushClip` index to the index right after
+    /// its matching `PopClip` (or `items.len()` if unbalanced).
+    #[serde(skip)]
+    pop_clip_jumps: OnceLock<Vec<u32>>,
+}
+
+impl Clone for DisplayList {
+    fn clone(&self) -> Self {
+        Self {
+            items: self.items.clone(),
+            pop_clip_jumps: OnceLock::new(),
+        }
+    }
+}
+
+impl PartialEq for DisplayList {
+    fn eq(&self, other: &Self) -> bool {
+        self.items == other.items
+    }
 }
 
 impl DisplayList {
     /// Create an empty display list.
     pub fn new() -> Self {
-        Self { items: Vec::new() }
+        Self {
+            items: Vec::new(),
+            pop_clip_jumps: OnceLock::new(),
+        }
     }
 
     /// Create an empty display list with space for `capacity` items.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             items: Vec::with_capacity(capacity),
+            pop_clip_jumps: OnceLock::new(),
         }
     }
 
     /// Append one item.
     pub fn push(&mut self, item: DisplayItem) {
         self.items.push(item);
+        if self.pop_clip_jumps.get().is_some() {
+            self.pop_clip_jumps = OnceLock::new();
+        }
     }
 
     /// Borrow all items as a slice.
@@ -450,6 +526,9 @@ impl DisplayList {
     /// Remove all items, keeping the allocation.
     pub fn clear(&mut self) {
         self.items.clear();
+        if self.pop_clip_jumps.get().is_some() {
+            self.pop_clip_jumps = OnceLock::new();
+        }
     }
 
     /// Move all items out of `other` and append them to this list.
@@ -457,6 +536,37 @@ impl DisplayList {
     /// `other` is left empty.
     pub fn append(&mut self, other: &mut DisplayList) {
         self.items.append(&mut other.items);
+        if self.pop_clip_jumps.get().is_some() {
+            self.pop_clip_jumps = OnceLock::new();
+        }
+        if other.pop_clip_jumps.get().is_some() {
+            other.pop_clip_jumps = OnceLock::new();
+        }
+    }
+
+    /// Returns a jump table mapping each `PushClip` index to the index right
+    /// after its matching `PopClip` so empty clip subtrees can be skipped in O(1).
+    pub fn pop_clip_jumps(&self) -> &[u32] {
+        self.pop_clip_jumps.get_or_init(|| {
+            let len = self.items.len();
+            let mut jumps = vec![u32::MAX; len];
+            let mut stack: Vec<usize> = Vec::new();
+            for (idx, item) in self.items.iter().enumerate() {
+                match item {
+                    DisplayItem::PushClip { .. } => stack.push(idx),
+                    DisplayItem::PopClip => {
+                        if let Some(open) = stack.pop() {
+                            jumps[open] = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for open in stack {
+                jumps[open] = u32::try_from(len).unwrap_or(u32::MAX);
+            }
+            jumps
+        })
     }
 
     /// Approximate retained heap bytes (vector capacity plus per-item strings).
@@ -464,20 +574,27 @@ impl DisplayList {
         let mut bytes = std::mem::size_of::<Self>()
             + self.items.capacity() * std::mem::size_of::<DisplayItem>();
         for item in &self.items {
-            if let DisplayItem::DrawText { text, style, .. } = item {
-                bytes = bytes.saturating_add(text.capacity());
-                for family in &style.font_family {
-                    bytes = bytes.saturating_add(family.capacity());
+            match item {
+                DisplayItem::DrawText { text, style, .. } => {
+                    bytes = bytes.saturating_add(text.len());
+                    for family in style.font_family.iter() {
+                        bytes = bytes.saturating_add(family.capacity());
+                    }
+                    bytes = bytes
+                        .saturating_add(style.font_family.len() * std::mem::size_of::<String>());
                 }
-                bytes = bytes
-                    .saturating_add(style.font_family.capacity() * std::mem::size_of::<String>());
-            } else if let DisplayItem::FillGradient { gradient, .. } = item {
-                bytes = bytes.saturating_add(
-                    gradient
-                        .stops
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<GradientStop>()),
-                );
+                DisplayItem::FillGradient { gradient, .. } => {
+                    bytes = bytes.saturating_add(
+                        gradient
+                            .stops
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<GradientStop>()),
+                    );
+                }
+                DisplayItem::SubList(sub) => {
+                    bytes = bytes.saturating_add(sub.estimated_bytes());
+                }
+                _ => {}
             }
         }
         bytes
@@ -590,8 +707,8 @@ mod tests {
         style.decoration = crate::TextDecorations::UNDERLINE | crate::TextDecorations::LINE_THROUGH;
         list.push(DisplayItem::DrawText {
             origin: Point::new(4.0, 12.0),
-            text: "hello".into(),
-            style,
+            text: Arc::from("hello"),
+            style: Arc::new(style),
         });
         list.push(DisplayItem::DrawFrame {
             node: NodeId(7),

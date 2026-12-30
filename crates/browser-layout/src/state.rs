@@ -169,6 +169,7 @@ pub(crate) struct LayoutState<'a> {
     pub pending_fixed: Vec<PendingAbs>,
     pub depth: u32,
     pub capped: bool,
+    pub auto_height_cache: FxHashMap<(BoxId, u32), f32>,
 }
 
 impl<'a> LayoutState<'a> {
@@ -818,18 +819,79 @@ impl<'a> LayoutState<'a> {
 
     /// Finalize the layout result.
     pub(crate) fn finish(
-        self,
+        mut self,
         root: BoxId,
         viewport: Size,
         logical: Size,
         zoom: f32,
     ) -> LayoutTree {
+        // Mark ancestors of absolute/fixed boxes so hit testing can safely
+        // prune overflow-clip subtrees that contain no escaping descendants.
+        let box_count = self.boxes.len();
+        for i in 0..box_count {
+            if matches!(
+                self.boxes[i].style.position(),
+                Position::Absolute | Position::Fixed
+            ) {
+                let mut cur = self.boxes[i].parent;
+                let mut guard = 0usize;
+                while let Some(pid) = cur {
+                    guard += 1;
+                    if guard > 2048 {
+                        break;
+                    }
+                    let Some(pb) = self.boxes.get_mut(pid as usize) else {
+                        break;
+                    };
+                    if pb.has_escaping_descendant {
+                        break;
+                    }
+                    pb.has_escaping_descendant = true;
+                    cur = pb.parent;
+                }
+            }
+        }
+        // Build O(1) NodeId -> box lookup index.
+        let dense_cap = box_count.saturating_mul(8).max(4096);
+        let mut max_node_idx = 0usize;
+        for b in &self.boxes {
+            if b.laid_out && (b.node.0 as usize) < dense_cap {
+                max_node_idx = max_node_idx.max(b.node.0 as usize + 1);
+            }
+        }
+        let mut node_to_primary_box = vec![u32::MAX; max_node_idx];
+        let mut node_extra_boxes: FxHashMap<NodeId, Vec<BoxId>> = FxHashMap::default();
+        for (idx, b) in self.boxes.iter().enumerate() {
+            if !b.laid_out {
+                continue;
+            }
+            let bid = idx as BoxId;
+            let ni = b.node.0 as usize;
+            if let Some(slot) = node_to_primary_box.get_mut(ni) {
+                if *slot == u32::MAX {
+                    *slot = bid;
+                } else {
+                    let prev_kind = self.boxes[*slot as usize].kind;
+                    if b.kind == BoxKind::Element && prev_kind != BoxKind::Element {
+                        let old = std::mem::replace(slot, bid);
+                        node_extra_boxes.entry(b.node).or_default().push(old);
+                    } else {
+                        node_extra_boxes.entry(b.node).or_default().push(bid);
+                    }
+                }
+            } else {
+                node_extra_boxes.entry(b.node).or_default().push(bid);
+            }
+        }
         let has_overlay = self.boxes.iter().any(|b| {
             b.laid_out && (b.sticky.is_some() || matches!(b.style.position(), Position::Fixed))
         });
+        let has_transforms = self
+            .boxes
+            .iter()
+            .any(|b| b.laid_out && b.style.has_transform());
         let (max_x, max_y) = scrollable_bounds(&self.boxes, root);
         let scroll_extents = scroll_container_extents(&self.boxes, &self.fragments, root);
-        let box_count = self.boxes.len();
         let fragment_count = self.fragments.len();
         let mut tree = LayoutTree {
             boxes: self.boxes,
@@ -841,10 +903,14 @@ impl<'a> LayoutState<'a> {
             content_size: Size::new(max_x.max(0.0), max_y.max(0.0)),
             capped: self.capped,
             has_overlay,
+            has_transforms,
             scroll_offsets: FxHashMap::default(),
             scroll_extents,
             box_scroll_shifts: vec![Point::ZERO; box_count],
             fragment_scroll_shifts: vec![Point::ZERO; fragment_count],
+            node_to_primary_box,
+            node_extra_boxes,
+            selection_model: std::sync::OnceLock::new(),
         };
         tree.recompute_scroll_shifts();
         tree

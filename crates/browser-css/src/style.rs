@@ -905,7 +905,7 @@ fn custom_props_arc_eq(a: &Arc<CustomProps>, b: &Arc<CustomProps>) -> bool {
 #[derive(Clone, Debug)]
 pub struct InheritedStyle {
     pub color: Color,
-    pub font_family: Vec<String>,
+    pub font_family: Arc<[String]>,
     pub font_size: f32,
     pub font_weight: u16,
     pub font_style: FontStyle,
@@ -931,6 +931,15 @@ pub struct InheritedStyle {
 
 static EMPTY_CUSTOM_PROPS: LazyLock<Arc<CustomProps>> =
     LazyLock::new(|| Arc::new(CustomProps::default()));
+static DEFAULT_FONT_FAMILY: LazyLock<Arc<[String]>> = LazyLock::new(|| {
+    Arc::from(vec![
+        "DejaVu Sans".to_string(),
+        "Noto Sans".to_string(),
+        "Liberation Sans".to_string(),
+        "Arial".to_string(),
+        "sans-serif".to_string(),
+    ])
+});
 
 impl PartialEq for InheritedStyle {
     fn eq(&self, other: &Self) -> bool {
@@ -959,13 +968,7 @@ impl Default for InheritedStyle {
     fn default() -> Self {
         Self {
             color: Color::BLACK,
-            font_family: vec![
-                "DejaVu Sans".to_string(),
-                "Noto Sans".to_string(),
-                "Liberation Sans".to_string(),
-                "Arial".to_string(),
-                "sans-serif".to_string(),
-            ],
+            font_family: Arc::clone(&DEFAULT_FONT_FAMILY),
             font_size: 16.0,
             font_weight: 400,
             font_style: FontStyle::Normal,
@@ -1191,7 +1194,112 @@ impl Default for ComputedStyle {
     }
 }
 
+/// Classification of differences between two computed styles for incremental
+/// layout/paint invalidation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum StyleDiff {
+    /// Identical styles (nothing to do).
+    Unchanged,
+    /// Only paint-time properties changed (layout can be skipped).
+    PaintOnly,
+    /// Layout-affecting properties changed (full or subtree relayout required).
+    LayoutAffecting,
+}
+
 impl ComputedStyle {
+    /// Compare two computed styles to determine whether layout must run again.
+    pub fn diff(&self, other: &Self) -> StyleDiff {
+        if Arc::ptr_eq(&self.inherited, &other.inherited)
+            && Arc::ptr_eq(&self.box_model, &other.box_model)
+            && Arc::ptr_eq(&self.flex, &other.flex)
+            && Arc::ptr_eq(&self.grid, &other.grid)
+        {
+            return StyleDiff::Unchanged;
+        }
+        let inh_a = &self.inherited;
+        let inh_b = &other.inherited;
+        let box_a = &self.box_model;
+        let box_b = &other.box_model;
+        let layout_changed = (!Arc::ptr_eq(&self.flex, &other.flex) && self.flex != other.flex)
+            || (!Arc::ptr_eq(&self.grid, &other.grid) && self.grid != other.grid)
+            || (!Arc::ptr_eq(&self.inherited, &other.inherited)
+                && (inh_a.font_family != inh_b.font_family
+                    || inh_a.font_size != inh_b.font_size
+                    || inh_a.font_weight != inh_b.font_weight
+                    || inh_a.font_style != inh_b.font_style
+                    || inh_a.line_height != inh_b.line_height
+                    || inh_a.text_align != inh_b.text_align
+                    || inh_a.text_indent != inh_b.text_indent
+                    || inh_a.white_space != inh_b.white_space
+                    || inh_a.letter_spacing != inh_b.letter_spacing
+                    || inh_a.word_spacing != inh_b.word_spacing
+                    || inh_a.text_transform != inh_b.text_transform
+                    || inh_a.list_style_type != inh_b.list_style_type))
+            || (!Arc::ptr_eq(&self.box_model, &other.box_model)
+                && (box_a.display != box_b.display
+                    || box_a.position != box_b.position
+                    || box_a.float != box_b.float
+                    || box_a.clear != box_b.clear
+                    || box_a.width != box_b.width
+                    || box_a.height != box_b.height
+                    || box_a.min_width != box_b.min_width
+                    || box_a.min_height != box_b.min_height
+                    || box_a.max_width != box_b.max_width
+                    || box_a.max_height != box_b.max_height
+                    || box_a.margin != box_b.margin
+                    || box_a.padding != box_b.padding
+                    || box_a.border_width != box_b.border_width
+                    || box_a.box_sizing != box_b.box_sizing
+                    || box_a.top != box_b.top
+                    || box_a.right != box_b.right
+                    || box_a.bottom != box_b.bottom
+                    || box_a.left != box_b.left
+                    || box_a.overflow_x != box_b.overflow_x
+                    || box_a.overflow_y != box_b.overflow_y
+                    || box_a.vertical_align != box_b.vertical_align
+                    || box_a.content != box_b.content
+                    || box_a.border_collapse != box_b.border_collapse
+                    || box_a.border_spacing != box_b.border_spacing
+                    || box_a.table_layout != box_b.table_layout
+                    || box_a.container_type != box_b.container_type
+                    || box_a.container_name != box_b.container_name
+                    || box_a.object_fit != box_b.object_fit
+                    || box_a.text_overflow != box_b.text_overflow
+                    || box_a.aspect_ratio != box_b.aspect_ratio));
+        if layout_changed {
+            return StyleDiff::LayoutAffecting;
+        }
+        let paint_changed = (!Arc::ptr_eq(&self.inherited, &other.inherited)
+            && (inh_a.color != inh_b.color
+                || inh_a.text_decoration != inh_b.text_decoration
+                || inh_a.visibility != inh_b.visibility
+                || inh_a.cursor != inh_b.cursor))
+            || (!Arc::ptr_eq(&self.box_model, &other.box_model)
+                && (box_a.border_style != box_b.border_style
+                    || box_a.border_color != box_b.border_color
+                    || box_a.border_radius != box_b.border_radius
+                    || box_a.z_index != box_b.z_index
+                    || box_a.opacity != box_b.opacity
+                    || box_a.background_color != box_b.background_color
+                    || box_a.background_layers != box_b.background_layers
+                    || box_a.background_repeat != box_b.background_repeat
+                    || box_a.background_size != box_b.background_size
+                    || box_a.background_position != box_b.background_position
+                    || box_a.pointer_events != box_b.pointer_events
+                    || box_a.transform != box_b.transform
+                    || box_a.transform_origin != box_b.transform_origin
+                    || box_a.translate != box_b.translate
+                    || box_a.rotate != box_b.rotate
+                    || box_a.scale != box_b.scale
+                    || box_a.box_shadows != box_b.box_shadows
+                    || box_a.outline != box_b.outline));
+        if paint_changed {
+            StyleDiff::PaintOnly
+        } else {
+            StyleDiff::Unchanged
+        }
+    }
+
     /// Initial computed style (no parent).
     pub fn initial() -> Self {
         Self {
@@ -1552,13 +1660,25 @@ fn tier_for(origin: Origin, important: bool) -> u8 {
     }
 }
 
+/// Borrowed-or-owned declaration token slice used during cascade resolution.
+///
+/// Matched stylesheet declarations borrow directly from `sheets` with zero
+/// `Vec<Token>` clones; only inline styles and presentational hints own tokens.
+type DeclTokens<'a> = std::borrow::Cow<'a, [Token]>;
+type PropName<'a> = std::borrow::Cow<'a, str>;
+
 /// Per-property cascade candidates sorted from highest to lowest priority.
 ///
 /// Keeping all candidates (not just the raw-priority winner) lets the style
 /// resolver fall back to an earlier valid declaration when a higher-priority
 /// declaration is syntactically invalid for the property, as CSS requires
 /// parse-time invalid declarations to be ignored before the cascade.
-type PropMap = FxHashMap<String, Vec<(Priority, Vec<Token>, Option<String>)>>;
+type PropMap<'a> = FxHashMap<PropName<'a>, Vec<(Priority, DeclTokens<'a>, Option<&'a str>)>>;
+
+fn tokens_have_var(toks: &[Token]) -> bool {
+    toks.iter()
+        .any(|t| matches!(t, Token::Function(name) if name.eq_ignore_ascii_case("var")))
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Candidate {
@@ -1576,6 +1696,9 @@ enum RuleBucketKey {
     Tag(String),
     Attr(String),
     Root,
+    Hover,
+    Focus,
+    Slotted,
     Universal,
 }
 
@@ -1609,6 +1732,14 @@ fn compound_bucket_keys(
                 out.push(RuleBucketKey::Root);
                 return true;
             }
+            PseudoClass::Hover => {
+                out.push(RuleBucketKey::Hover);
+                return true;
+            }
+            PseudoClass::Focus | PseudoClass::FocusVisible => {
+                out.push(RuleBucketKey::Focus);
+                return true;
+            }
             PseudoClass::Is(list) | PseudoClass::Where(list) => {
                 let mut inner_keys = Vec::new();
                 let mut narrow = !list.selectors.is_empty();
@@ -1637,7 +1768,7 @@ fn compound_bucket_keys(
 
 fn selector_bucket_keys(selector: &ComplexSelector) -> Vec<RuleBucketKey> {
     if selector.slotted.is_some() {
-        return vec![RuleBucketKey::Universal];
+        return vec![RuleBucketKey::Slotted];
     }
     let mut keys = Vec::new();
     if let Some(last) = selector.compounds.last() {
@@ -1659,6 +1790,9 @@ struct RuleIndex {
     tag_map: FxHashMap<String, Vec<Candidate>>,
     attr_map: FxHashMap<String, Vec<Candidate>>,
     root_map: Vec<Candidate>,
+    hover_map: Vec<Candidate>,
+    focus_map: Vec<Candidate>,
+    slotted_map: Vec<Candidate>,
     universal: Vec<Candidate>,
     layer_ranks: FxHashMap<String, usize>,
 }
@@ -1680,6 +1814,9 @@ impl RuleIndex {
             tag_map: FxHashMap::default(),
             attr_map: FxHashMap::default(),
             root_map: Vec::new(),
+            hover_map: Vec::new(),
+            focus_map: Vec::new(),
+            slotted_map: Vec::new(),
             universal: Vec::new(),
             layer_ranks,
         };
@@ -1704,6 +1841,9 @@ impl RuleIndex {
                             RuleBucketKey::Tag(t) => idx.tag_map.entry(t).or_default().push(cand),
                             RuleBucketKey::Attr(a) => idx.attr_map.entry(a).or_default().push(cand),
                             RuleBucketKey::Root => idx.root_map.push(cand),
+                            RuleBucketKey::Hover => idx.hover_map.push(cand),
+                            RuleBucketKey::Focus => idx.focus_map.push(cand),
+                            RuleBucketKey::Slotted => idx.slotted_map.push(cand),
                             RuleBucketKey::Universal => idx.universal.push(cand),
                         }
                     }
@@ -1792,21 +1932,21 @@ impl StyleIndex {
     }
 }
 
-fn insert_decl(
-    map: &mut PropMap,
-    name: &str,
+fn insert_decl<'a>(
+    map: &mut PropMap<'a>,
+    name: PropName<'a>,
     priority: Priority,
-    value: Vec<Token>,
-    source_base: Option<&str>,
+    value: DeclTokens<'a>,
+    source_base: Option<&'a str>,
 ) {
-    let entries = map.entry(name.to_string()).or_default();
+    let entries = map.entry(name).or_default();
     // A later declaration at the exact same priority replaces the earlier one.
     entries.retain(|entry| entry.0 != priority);
     let pos = entries
         .iter()
         .position(|entry| priority > entry.0)
         .unwrap_or(entries.len());
-    entries.insert(pos, (priority, value, source_base.map(str::to_string)));
+    entries.insert(pos, (priority, value, source_base));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1847,69 +1987,93 @@ fn applicable_scopes(dom: &DomTree, node: NodeId) -> Vec<Option<NodeId>> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cascade_element(
+fn cascade_element<'a>(
     dom: &DomTree,
     node: NodeId,
-    sheets: &[StyleSheet],
-    index: &RuleIndex,
+    sheets: &'a [StyleSheet],
+    index: &'a RuleIndex,
     media_active: &[Vec<bool>],
     media: &MediaContext,
     containers: &[ContainerInfo],
     match_state: &mut MatchState,
-) -> (PropMap, FxHashMap<PseudoElement, PropMap>) {
-    let mut prop_map: PropMap = FxHashMap::default();
-    let mut pseudo_maps: FxHashMap<PseudoElement, PropMap> = FxHashMap::default();
+    candidates_buf: &mut Vec<&'a Candidate>,
+) -> (PropMap<'a>, FxHashMap<PseudoElement, PropMap<'a>>) {
+    let mut prop_map: PropMap<'a> = FxHashMap::default();
+    let mut pseudo_maps: FxHashMap<PseudoElement, PropMap<'a>> = FxHashMap::default();
 
     let Some(elem) = dom.element_data(node) else {
         return (prop_map, pseudo_maps);
     };
-    let scopes = applicable_scopes(dom, node);
-    let node_scope = dom.tree_root(node).filter(|root| dom.is_shadow_root(*root));
-    let node_depth = shadow_scope_depth(dom, node_scope);
+    let node_flags = dom.flags(node).unwrap_or_default();
+    let has_shadow = dom.has_shadow_roots();
+    let (scopes, node_scope, node_depth) = if has_shadow {
+        let scopes = applicable_scopes(dom, node);
+        let node_scope = dom.tree_root(node).filter(|root| dom.is_shadow_root(*root));
+        let node_depth = shadow_scope_depth(dom, node_scope);
+        (scopes, node_scope, node_depth)
+    } else {
+        (Vec::new(), None, 0)
+    };
+    let _ = node_scope;
 
-    // Collect candidate references from buckets.
-    let mut candidates: Vec<&Candidate> = Vec::new();
+    // Collect candidate references from buckets into the reusable scratch buffer.
+    candidates_buf.clear();
     if let Some(id_atom) = elem.id {
         let id = dom.resolve(id_atom);
         if let Some(list) = index.id_map.get(id) {
-            candidates.extend(list.iter());
+            candidates_buf.extend(list.iter());
         }
-    } else if let Some(id) = dom.get_attribute(node, "id")
-        && let Some(list) = index.id_map.get(id)
-    {
-        candidates.extend(list.iter());
     }
     for cls_atom in &elem.classes {
         let cls = dom.resolve(*cls_atom);
         if let Some(list) = index.class_map.get(cls) {
-            candidates.extend(list.iter());
+            candidates_buf.extend(list.iter());
         }
     }
-    if let Some(tag) = dom.tag_name(node)
-        && let Some(list) = index.tag_map.get(&tag.to_ascii_lowercase())
-    {
-        candidates.extend(list.iter());
+    if let Some(tag) = dom.tag_name(node) {
+        if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+            let lower = tag.to_ascii_lowercase();
+            if let Some(list) = index.tag_map.get(lower.as_str()) {
+                candidates_buf.extend(list.iter());
+            }
+        } else if let Some(list) = index.tag_map.get(tag) {
+            candidates_buf.extend(list.iter());
+        }
     }
     for attr in &elem.attrs {
         let name = dom.resolve(attr.name);
-        let list = index.attr_map.get(name).or_else(|| {
+        if let Some(list) = index.attr_map.get(name) {
+            candidates_buf.extend(list.iter());
+        } else if name.bytes().any(|b| b.is_ascii_uppercase()) {
             let lower = name.to_ascii_lowercase();
-            index.attr_map.get(lower.as_str())
-        });
-        if let Some(list) = list {
-            candidates.extend(list.iter());
+            if let Some(list) = index.attr_map.get(lower.as_str()) {
+                candidates_buf.extend(list.iter());
+            }
         }
     }
     if dom.parent(node).is_none_or(|p| !dom.is_element(p)) {
-        candidates.extend(index.root_map.iter());
+        candidates_buf.extend(index.root_map.iter());
     }
-    candidates.extend(index.universal.iter());
-    candidates.sort_unstable_by_key(|cand| cand.id);
-    candidates.dedup_by_key(|cand| cand.id);
+    if !index.hover_map.is_empty() && node_flags.hovered() {
+        candidates_buf.extend(index.hover_map.iter());
+    }
+    if !index.focus_map.is_empty() && node_flags.focused() {
+        candidates_buf.extend(index.focus_map.iter());
+    }
+    if has_shadow && !index.slotted_map.is_empty() && dom.assigned_slot(node).is_some() {
+        candidates_buf.extend(index.slotted_map.iter());
+    }
+    candidates_buf.extend(index.universal.iter());
+    candidates_buf.sort_unstable_by_key(|cand| cand.id);
+    candidates_buf.dedup_by_key(|cand| cand.id);
 
-    for cand in candidates {
+    for &cand in candidates_buf.iter() {
         let sheet = &sheets[cand.sheet];
-        if !scopes.contains(&sheet.scope) {
+        if has_shadow {
+            if !scopes.contains(&sheet.scope) {
+                continue;
+            }
+        } else if sheet.scope.is_some() {
             continue;
         }
         let rule: &StyleRule = &sheet.rules[cand.rule];
@@ -1939,7 +2103,11 @@ fn cascade_element(
         if !matched {
             continue;
         }
-        let scope_depth = shadow_scope_depth(dom, sheet.scope);
+        let scope_depth = if has_shadow {
+            shadow_scope_depth(dom, sheet.scope)
+        } else {
+            0
+        };
         let base_order = cand.sheet as u64 * (MAX_RULES as u64 + 1) + rule.source_order as u64;
         for (decl_idx, decl) in rule.declarations.iter().enumerate() {
             let tier = tier_for(rule.origin, decl.important);
@@ -1960,16 +2128,16 @@ fn cascade_element(
             match cand.pseudo {
                 None => insert_decl(
                     &mut prop_map,
-                    &decl.name,
+                    std::borrow::Cow::Borrowed(decl.name.as_str()),
                     priority,
-                    decl.value.clone(),
+                    std::borrow::Cow::Borrowed(decl.value.as_slice()),
                     source_base,
                 ),
                 Some(pe) => insert_decl(
                     pseudo_maps.entry(pe).or_default(),
-                    &decl.name,
+                    std::borrow::Cow::Borrowed(decl.name.as_str()),
                     priority,
-                    decl.value.clone(),
+                    std::borrow::Cow::Borrowed(decl.value.as_slice()),
                     source_base,
                 ),
             }
@@ -1979,7 +2147,7 @@ fn cascade_element(
     // Presentational HTML attributes: author normal, specificity 0, below all
     // author rules (layered or not).
     let hints = crate::properties::presentational_hints(dom, node);
-    for (i, decl) in hints.iter().enumerate() {
+    for (i, decl) in hints.into_iter().enumerate() {
         let priority = Priority {
             tier: TIER_AUTHOR_NORMAL,
             inline: 0,
@@ -1990,9 +2158,9 @@ fn cascade_element(
         };
         insert_decl(
             &mut prop_map,
-            &decl.name,
+            std::borrow::Cow::Owned(decl.name),
             priority,
-            decl.value.clone(),
+            std::borrow::Cow::Owned(decl.value),
             None,
         );
     }
@@ -2003,7 +2171,7 @@ fn cascade_element(
         let toks = crate::tokenizer::tokenize(style);
         let decls = crate::parser::parse_declaration_list(&toks);
         let base = sheets.len() as u64 * (MAX_RULES as u64 + 1) + 1_000_000;
-        for (i, decl) in decls.iter().enumerate() {
+        for (i, decl) in decls.into_iter().enumerate() {
             let tier = tier_for(Origin::Author, decl.important);
             let priority = Priority {
                 tier,
@@ -2019,9 +2187,9 @@ fn cascade_element(
             };
             insert_decl(
                 &mut prop_map,
-                &decl.name,
+                std::borrow::Cow::Owned(decl.name),
                 priority,
-                decl.value.clone(),
+                std::borrow::Cow::Owned(decl.value),
                 None,
             );
         }
@@ -2200,8 +2368,8 @@ fn record_custom_change(
     }
 }
 
-fn compute_style_from_decls(
-    prop_map: &PropMap,
+fn compute_style_from_decls<'a>(
+    prop_map: &'a PropMap<'a>,
     env: &ComputeEnv<'_>,
     registrations: &PropertyRegistry,
     pseudo: Option<PseudoElement>,
@@ -2224,7 +2392,7 @@ fn compute_style_from_decls(
         .filter_map(|(name, entries)| {
             entries
                 .first()
-                .map(|(_, raw, _)| (name.as_str(), raw.as_slice()))
+                .map(|(_, raw, _)| (name.as_ref(), raw.as_ref()))
         })
         .collect();
     if !custom_decls.is_empty() || !registrations.is_empty() {
@@ -2285,27 +2453,59 @@ fn compute_style_from_decls(
         }
     }
 
-    // Expand var() for every non-custom declaration; invalid values are dropped.
-    // Keep priorities so shorthands/longhands apply in cascade order. Borrow the
-    // shared custom property map directly (no second clone).
-    let mut resolved: Vec<(Priority, &str, Vec<Token>, Option<&str>)> = Vec::new();
+    // Expand var() only when a declaration actually contains `var(...)`.
+    // Keep priorities so shorthands/longhands apply in cascade order.
+    type ResolvedDecl<'b> = (
+        Priority,
+        &'b str,
+        std::borrow::Cow<'b, [Token]>,
+        Option<&'b str>,
+    );
+    let mut resolved: Vec<ResolvedDecl<'_>> = Vec::with_capacity(prop_map.len());
     for (name, entries) in prop_map {
         if name.starts_with("--") {
             continue;
         }
         for (priority, raw, base) in entries {
-            let raw = trim_ws(raw);
+            let raw = trim_ws(raw.as_ref());
+            if raw.is_empty() {
+                continue;
+            }
+            if !tokens_have_var(raw) {
+                resolved.push((
+                    *priority,
+                    name.as_ref(),
+                    std::borrow::Cow::Borrowed(raw),
+                    *base,
+                ));
+                continue;
+            }
             // CSS-wide keywords must be preserved for property handling.
             if matches!(raw, [Token::Ident(s)] if matches!(s.to_ascii_lowercase().as_str(), "inherit" | "initial" | "unset" | "revert"))
             {
-                resolved.push((*priority, name.as_str(), raw.to_vec(), base.as_deref()));
+                resolved.push((
+                    *priority,
+                    name.as_ref(),
+                    std::borrow::Cow::Borrowed(raw),
+                    *base,
+                ));
                 continue;
             }
             match expand_vars(raw, inherited.custom_props.as_ref(), &mut Vec::new(), 0) {
                 Some(v) => {
-                    let v = trim_ws(&v).to_vec();
-                    if !v.is_empty() {
-                        resolved.push((*priority, name.as_str(), v, base.as_deref()));
+                    let trimmed = trim_ws(&v);
+                    if !trimmed.is_empty() {
+                        let owned = if trimmed.len() == v.len() {
+                            v
+                        } else {
+                            trimmed.to_vec()
+                        };
+                        resolved.push((
+                            *priority,
+                            name.as_ref(),
+                            std::borrow::Cow::Owned(owned),
+                            *base,
+                        ));
                     }
                 }
                 None => {
@@ -2361,7 +2561,7 @@ fn compute_style_from_decls(
                 }
             }
             "font-size" => {
-                let wide = crate::properties::wide_keyword(value);
+                let wide = crate::properties::wide_keyword(value.as_ref());
                 match wide {
                     Some(crate::properties::Wide::Initial) => inherited.font_size = 16.0,
                     Some(crate::properties::Wide::Inherit)
@@ -2369,14 +2569,16 @@ fn compute_style_from_decls(
                         inherited.font_size = parent_font_size;
                     }
                     None => {
-                        if let Some(sz) = crate::properties::parse_font_size(value, &font_ctx) {
+                        if let Some(sz) =
+                            crate::properties::parse_font_size(value.as_ref(), &font_ctx)
+                        {
                             inherited.font_size = sz;
                         }
                     }
                 }
             }
             "font" => {
-                let wide = crate::properties::wide_keyword(value);
+                let wide = crate::properties::wide_keyword(value.as_ref());
                 match wide {
                     Some(crate::properties::Wide::Initial) => {
                         crate::properties::reset_inherited(&mut inherited, "font");
@@ -2387,7 +2589,7 @@ fn compute_style_from_decls(
                     }
                     None => {
                         crate::properties::apply_font_shorthand(
-                            value,
+                            value.as_ref(),
                             &mut inherited,
                             env.parent,
                             &font_ctx,
@@ -2421,10 +2623,10 @@ fn compute_style_from_decls(
         if *name == "color" || *name == "font-size" || *name == "font" || name.starts_with("--") {
             continue;
         }
-        let wide = crate::properties::wide_keyword(value);
+        let wide = crate::properties::wide_keyword(value.as_ref());
         crate::properties::apply_property(
             name,
-            value,
+            value.as_ref(),
             wide,
             &mut inherited,
             &mut box_model,
@@ -2716,6 +2918,16 @@ pub fn compute_styles_with_index_and_container_sizes(
     index: &StyleIndex,
     container_sizes: Option<&ContainerSizeMap>,
 ) -> StyleTree {
+    compute_styles_inner(dom, sheets, media, index, container_sizes)
+}
+
+fn compute_styles_inner<'a>(
+    dom: &DomTree,
+    sheets: &'a [StyleSheet],
+    media: &MediaContext,
+    index: &'a StyleIndex,
+    container_sizes: Option<&ContainerSizeMap>,
+) -> StyleTree {
     let rule_media_active: Vec<Vec<bool>> = sheets
         .iter()
         .map(|sheet| {
@@ -2730,19 +2942,22 @@ pub fn compute_styles_with_index_and_container_sizes(
     let mut tree = StyleTree::with_capacity(dom.nodes().len());
     let mut root_font_size = 16.0f32;
     let mut match_state = MatchState::new();
+    let mut candidates_buf: Vec<&'a Candidate> = Vec::new();
     let mut container_map: FxHashMap<NodeId, Vec<ContainerInfo>> = FxHashMap::default();
+    let has_shadow = dom.has_shadow_roots();
 
     let compute_node = |node: NodeId,
                         parent_node: Option<NodeId>,
                         tree: &mut StyleTree,
                         container_map: &mut FxHashMap<NodeId, Vec<ContainerInfo>>,
                         root_font_size: &mut f32,
-                        match_state: &mut MatchState| {
+                        match_state: &mut MatchState,
+                        candidates_buf: &mut Vec<&'a Candidate>| {
         let parent_style = parent_node.and_then(|p| tree.get(p).map(Arc::clone));
+        let is_root = parent_style.is_none();
         let containers = parent_node
             .and_then(|p| container_map.get(&p).cloned())
             .unwrap_or_default();
-        let is_root = parent_style.is_none();
         let (container_width, container_height) = container_dimensions(&containers, media);
         let env = ComputeEnv {
             parent: parent_style.as_deref(),
@@ -2762,6 +2977,7 @@ pub fn compute_styles_with_index_and_container_sizes(
             media,
             &containers,
             match_state,
+            candidates_buf,
         );
         let style = Arc::new(compute_style_from_decls(
             &prop_map,
@@ -2806,48 +3022,88 @@ pub fn compute_styles_with_index_and_container_sizes(
             ));
             tree.set_pseudo(node, *pe, pstyle);
         }
-        container_map.insert(node, self_containers);
+        if !self_containers.is_empty() {
+            container_map.insert(node, self_containers);
+        }
         tree.set(node, style);
     };
 
     let mut visited: FxHashSet<NodeId> = FxHashSet::default();
-    let mut flat_stack: Vec<(NodeId, Option<NodeId>)> = dom
-        .flat_child_ids(NodeId::ROOT)
-        .into_iter()
-        .rev()
-        .map(|node| (node, None))
-        .collect();
-    while let Some((node, parent)) = flat_stack.pop() {
-        if !dom.is_element(node) || !visited.insert(node) {
-            continue;
+    if !has_shadow {
+        enum WalkItem {
+            Enter(NodeId, Option<NodeId>),
+            Exit,
         }
-        compute_node(
-            node,
-            parent,
-            &mut tree,
-            &mut container_map,
-            &mut root_font_size,
-            &mut match_state,
-        );
-        let children = dom.flat_child_ids(node);
-        for child in children.into_iter().rev() {
-            flat_stack.push((child, Some(node)));
+        let mut bloom_stack: Vec<[u64; 4]> = vec![[0u64; 4]];
+        let mut stack: Vec<WalkItem> = dom
+            .element_child_iter(NodeId::ROOT)
+            .map(|node| WalkItem::Enter(node, None))
+            .collect();
+        stack.reverse();
+        while let Some(item) = stack.pop() {
+            match item {
+                WalkItem::Exit => {
+                    bloom_stack.pop();
+                }
+                WalkItem::Enter(node, parent) => {
+                    if !dom.is_element(node) || !visited.insert(node) {
+                        continue;
+                    }
+                    let parent_bloom = bloom_stack.last().copied().unwrap_or([0u64; 4]);
+                    match_state.ancestor_bloom = Some(parent_bloom);
+                    compute_node(
+                        node,
+                        parent,
+                        &mut tree,
+                        &mut container_map,
+                        &mut root_font_size,
+                        &mut match_state,
+                        &mut candidates_buf,
+                    );
+                    let mut child_bloom = parent_bloom;
+                    if let Some(elem) = dom.element_data(node) {
+                        crate::selector::bloom_insert_ci(&mut child_bloom, dom.resolve(elem.tag));
+                        if let Some(id_atom) = elem.id {
+                            crate::selector::bloom_insert_bytes(
+                                &mut child_bloom,
+                                dom.resolve(id_atom).as_bytes(),
+                            );
+                        }
+                        for &cls_atom in &elem.classes {
+                            crate::selector::bloom_insert_bytes(
+                                &mut child_bloom,
+                                dom.resolve(cls_atom).as_bytes(),
+                            );
+                        }
+                    }
+                    let start = stack.len();
+                    let mut has_children = false;
+                    for child in dom.element_child_iter(node) {
+                        if !has_children {
+                            stack.push(WalkItem::Exit);
+                            has_children = true;
+                        }
+                        stack.push(WalkItem::Enter(child, Some(node)));
+                    }
+                    if has_children {
+                        bloom_stack.push(child_bloom);
+                        stack[start + 1..].reverse();
+                    }
+                }
+            }
         }
-    }
-
-    // Style non-rendered light children (for example light children hidden by
-    // a shadow root and not assigned to any slot) using real-tree inheritance.
-    let mut real_stack: Vec<(NodeId, Option<NodeId>)> = dom
-        .child_ids(NodeId::ROOT)
-        .into_iter()
-        .rev()
-        .map(|node| (node, None))
-        .collect();
-    while let Some((node, parent)) = real_stack.pop() {
-        if !dom.is_element(node) {
-            continue;
-        }
-        if visited.insert(node) {
+        match_state.ancestor_bloom = None;
+    } else {
+        let mut flat_stack: Vec<(NodeId, Option<NodeId>)> = dom
+            .flat_child_ids(NodeId::ROOT)
+            .into_iter()
+            .rev()
+            .map(|node| (node, None))
+            .collect();
+        while let Some((node, parent)) = flat_stack.pop() {
+            if !dom.is_element(node) || !visited.insert(node) {
+                continue;
+            }
             compute_node(
                 node,
                 parent,
@@ -2855,15 +3111,46 @@ pub fn compute_styles_with_index_and_container_sizes(
                 &mut container_map,
                 &mut root_font_size,
                 &mut match_state,
+                &mut candidates_buf,
             );
-        }
-        if let Some(root) = dom.shadow_root(node) {
-            for child in dom.child_ids(root).into_iter().rev() {
-                real_stack.push((child, Some(node)));
+            let children = dom.flat_child_ids(node);
+            for child in children.into_iter().rev() {
+                flat_stack.push((child, Some(node)));
             }
         }
-        for child in dom.child_ids(node).into_iter().rev() {
-            real_stack.push((child, Some(node)));
+    }
+
+    // Style non-rendered light children only when shadow roots exist.
+    if has_shadow {
+        let mut real_stack: Vec<(NodeId, Option<NodeId>)> = dom
+            .child_ids(NodeId::ROOT)
+            .into_iter()
+            .rev()
+            .map(|node| (node, None))
+            .collect();
+        while let Some((node, parent)) = real_stack.pop() {
+            if !dom.is_element(node) {
+                continue;
+            }
+            if visited.insert(node) {
+                compute_node(
+                    node,
+                    parent,
+                    &mut tree,
+                    &mut container_map,
+                    &mut root_font_size,
+                    &mut match_state,
+                    &mut candidates_buf,
+                );
+            }
+            if let Some(root) = dom.shadow_root(node) {
+                for child in dom.child_ids(root).into_iter().rev() {
+                    real_stack.push((child, Some(node)));
+                }
+            }
+            for child in dom.child_ids(node).into_iter().rev() {
+                real_stack.push((child, Some(node)));
+            }
         }
     }
     tree

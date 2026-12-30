@@ -375,14 +375,10 @@ impl Storage {
 
     /// Whether `url` is bookmarked.
     pub fn is_bookmarked(&self, url: &str) -> Result<bool, StorageError> {
-        let found: Option<i32> = self
+        let mut stmt = self
             .conn
-            .query_row(
-                "SELECT 1 FROM bookmarks WHERE url = ?1 LIMIT 1",
-                params![url],
-                |row| row.get(0),
-            )
-            .optional()?;
+            .prepare_cached("SELECT 1 FROM bookmarks WHERE url = ?1 LIMIT 1")?;
+        let found: Option<i32> = stmt.query_row(params![url], |row| row.get(0)).optional()?;
         Ok(found.is_some())
     }
 
@@ -462,15 +458,15 @@ impl Storage {
     /// `title` is non-empty.
     pub fn record_visit(&self, url: &str, title: &str) -> Result<(), StorageError> {
         let now = unix_now();
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT INTO history (url, title, visit_count, last_visited_at)
              VALUES (?1, ?2, 1, ?3)
              ON CONFLICT(url) DO UPDATE SET
                  title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE history.title END,
                  visit_count = history.visit_count + 1,
                  last_visited_at = excluded.last_visited_at",
-            params![url, title, now],
         )?;
+        stmt.execute(params![url, title, now])?;
         Ok(())
     }
 
@@ -585,7 +581,7 @@ impl Storage {
     fn suggest_bookmarks(&self, query: &str, limit: usize) -> Result<Vec<Bookmark>, StorageError> {
         let prefix = prefix_pattern(query);
         let contains = contains_pattern(query);
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, url, title, folder, tags, created_at, updated_at
              FROM bookmarks
              WHERE url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\'
@@ -612,7 +608,7 @@ impl Storage {
         let mut seen = HashSet::new();
 
         {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT id, url, title, visit_count, last_visited_at
                  FROM history
                  WHERE url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\'
@@ -683,12 +679,12 @@ impl Storage {
     ) -> Result<bool, StorageError> {
         let received = i64::try_from(received).unwrap_or(i64::MAX);
         let total = total.map(|value| i64::try_from(value).unwrap_or(i64::MAX));
-        let changed = self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "UPDATE downloads
              SET received_bytes = ?2, total_bytes = COALESCE(?3, total_bytes)
              WHERE id = ?1",
-            params![id, received, total],
         )?;
+        let changed = stmt.execute(params![id, received, total])?;
         Ok(changed > 0)
     }
 
@@ -749,7 +745,7 @@ impl Storage {
 
     /// Insert or replace a persistent cookie keyed by `(host, path, name)`.
     pub fn upsert_cookie(&self, cookie: &CookieRecord) -> Result<(), StorageError> {
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT INTO cookies (host, path, name, value, expires_at, secure, http_only, same_site)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(host, path, name) DO UPDATE SET
@@ -758,34 +754,104 @@ impl Storage {
                  secure = excluded.secure,
                  http_only = excluded.http_only,
                  same_site = excluded.same_site",
-            params![
-                cookie.host,
-                cookie.path,
-                cookie.name,
-                cookie.value,
-                cookie.expires_at,
-                cookie.secure,
-                cookie.http_only,
-                cookie.same_site
-            ],
         )?;
+        stmt.execute(params![
+            cookie.host,
+            cookie.path,
+            cookie.name,
+            cookie.value,
+            cookie.expires_at,
+            cookie.secure,
+            cookie.http_only,
+            cookie.same_site
+        ])?;
+        Ok(())
+    }
+
+    /// Persist a batch of cookie upserts/deletions in a single SQLite transaction.
+    ///
+    /// Each item is `(record, is_delete)`.
+    pub fn persist_cookies_batch(&self, ops: &[(CookieRecord, bool)]) -> Result<(), StorageError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO cookies (host, path, name, value, expires_at, secure, http_only, same_site)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(host, path, name) DO UPDATE SET
+                     value = excluded.value,
+                     expires_at = excluded.expires_at,
+                     secure = excluded.secure,
+                     http_only = excluded.http_only,
+                     same_site = excluded.same_site",
+            )?;
+            let mut del = tx.prepare_cached(
+                "DELETE FROM cookies WHERE host = ?1 AND path = ?2 AND name = ?3",
+            )?;
+            for (cookie, is_delete) in ops {
+                if *is_delete {
+                    del.execute(params![cookie.host, cookie.path, cookie.name])?;
+                } else {
+                    upsert.execute(params![
+                        cookie.host,
+                        cookie.path,
+                        cookie.name,
+                        cookie.value,
+                        cookie.expires_at,
+                        cookie.secure,
+                        cookie.http_only,
+                        cookie.same_site
+                    ])?;
+                }
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
     /// Cookies whose domain matches `host` (exact or subdomain suffix).
     /// Path matching is left to the network layer.
     pub fn cookies_for_host(&self, host: &str) -> Result<Vec<CookieRecord>, StorageError> {
-        let mut stmt = self.conn.prepare(
+        let normalized = host
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare_cached(
             "SELECT host, path, name, value, expires_at, secure, http_only, same_site
              FROM cookies
-             ORDER BY host, path, name",
+             WHERE host = ?1",
         )?;
-        let rows = stmt.query_map([], row_to_cookie)?;
         let mut cookies: Vec<CookieRecord> = Vec::new();
-        for cookie in rows {
-            let cookie = cookie?;
-            if cookie_domain_matches(&cookie.host, host) {
-                cookies.push(cookie);
+        let mut seen: HashSet<(String, String, String)> = HashSet::new();
+        let mut suffix = normalized.as_str();
+        let mut steps = 0usize;
+        while !suffix.is_empty() && steps < 16 {
+            steps += 1;
+            let dotted = format!(".{suffix}");
+            for candidate in [suffix, dotted.as_str()] {
+                let rows = stmt.query_map(params![candidate], row_to_cookie)?;
+                for cookie in rows {
+                    let cookie = cookie?;
+                    if cookie_domain_matches(&cookie.host, &normalized)
+                        && seen.insert((
+                            cookie.host.clone(),
+                            cookie.path.clone(),
+                            cookie.name.clone(),
+                        ))
+                    {
+                        cookies.push(cookie);
+                    }
+                }
+            }
+            match suffix.find('.') {
+                Some(idx) => suffix = &suffix[idx + 1..],
+                None => break,
             }
         }
         cookies.sort_by(|a, b| {
@@ -801,10 +867,10 @@ impl Storage {
 
     /// Delete a single cookie; returns whether a row was removed.
     pub fn delete_cookie(&self, host: &str, path: &str, name: &str) -> Result<bool, StorageError> {
-        let changed = self.conn.execute(
-            "DELETE FROM cookies WHERE host = ?1 AND path = ?2 AND name = ?3",
-            params![host, path, name],
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare_cached("DELETE FROM cookies WHERE host = ?1 AND path = ?2 AND name = ?3")?;
+        let changed = stmt.execute(params![host, path, name])?;
         Ok(changed > 0)
     }
 
@@ -829,20 +895,18 @@ impl Storage {
 
     /// Fetch per-host settings.
     pub fn site_settings(&self, host: &str) -> Result<Option<SiteSettings>, StorageError> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT host, blocker_enabled, js_enabled, zoom_level, updated_at
-                 FROM site_settings WHERE host = ?1",
-                params![host],
-                row_to_site_settings,
-            )
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT host, blocker_enabled, js_enabled, zoom_level, updated_at
+             FROM site_settings WHERE host = ?1",
+        )?;
+        Ok(stmt
+            .query_row(params![host], row_to_site_settings)
             .optional()?)
     }
 
     /// Insert or replace per-host settings.
     pub fn upsert_site_settings(&self, settings: &SiteSettings) -> Result<(), StorageError> {
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT INTO site_settings (host, blocker_enabled, js_enabled, zoom_level, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(host) DO UPDATE SET
@@ -850,14 +914,14 @@ impl Storage {
                  js_enabled = excluded.js_enabled,
                  zoom_level = excluded.zoom_level,
                  updated_at = excluded.updated_at",
-            params![
-                settings.host,
-                settings.blocker_enabled,
-                settings.js_enabled,
-                settings.zoom_level,
-                settings.updated_at
-            ],
         )?;
+        stmt.execute(params![
+            settings.host,
+            settings.blocker_enabled,
+            settings.js_enabled,
+            settings.zoom_level,
+            settings.updated_at
+        ])?;
         Ok(())
     }
 

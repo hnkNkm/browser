@@ -2905,8 +2905,8 @@ fn push_frame_placeholder(
         };
         out.push(DisplayItem::DrawText {
             origin: Point::new(content_rect.x + 6.0, content_rect.y + 18.0),
-            text: message.to_string(),
-            style,
+            text: Arc::from(message),
+            style: Arc::new(style),
         });
     } else {
         out.push(DisplayItem::FillRect {

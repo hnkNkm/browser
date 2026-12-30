@@ -1562,7 +1562,7 @@ pub(crate) fn apply_property(
         }
         "font-family" => {
             if let Some(f) = parse_font_family(value) {
-                inherited.font_family = f;
+                inherited.font_family = f.into();
             }
         }
         "font-weight" => {
@@ -3710,7 +3710,7 @@ pub(crate) fn apply_font_shorthand(
     inherited.font_weight = weight;
     inherited.font_size = size;
     inherited.line_height = line_height;
-    inherited.font_family = family;
+    inherited.font_family = family.into();
 }
 
 // ---------------------------------------------------------------------------
@@ -3760,6 +3760,9 @@ fn color_attr_tokens(raw: &str) -> Option<Vec<Token>> {
 /// Low-specificity presentational hints from HTML attributes (`width`, `height`,
 /// `bgcolor`, `align`, `hspace`, `vspace`, `border`).
 pub(crate) fn presentational_hints(dom: &DomTree, node: NodeId) -> Vec<Declaration> {
+    if dom.has_no_attributes(node) {
+        return Vec::new();
+    }
     let Some(tag) = dom.tag_name(node) else {
         return Vec::new();
     };

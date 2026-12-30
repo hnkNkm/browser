@@ -325,6 +325,35 @@ pub trait DomHostBridge {
         false
     }
 
+    /// Fills `buf` with cryptographically-secure random bytes.
+    fn fill_random_bytes(&mut self, buf: &mut [u8]) -> Result<(), String> {
+        let _ = buf;
+        Err("random bytes unavailable".to_string())
+    }
+
+    /// Returns the first child node of `node`, if any.
+    fn first_child(&mut self, node: NodeId) -> Option<NodeId> {
+        self.child_nodes(node).into_iter().next()
+    }
+
+    /// Returns the last child node of `node`, if any.
+    fn last_child(&mut self, node: NodeId) -> Option<NodeId> {
+        self.child_nodes(node).into_iter().next_back()
+    }
+
+    /// Compact `(node_kind, tag_name)` metadata for a node.
+    fn node_meta(&mut self, node: NodeId) -> Option<(u8, String)> {
+        let kind = self.node_kind(node);
+        let tag = self.tag_name(node).unwrap_or_default();
+        Some((kind, tag))
+    }
+
+    /// Batched box geometry & scroll metrics:
+    /// `[rect_x, rect_y, rect_w, rect_h, client_w, client_h, scroll_w, scroll_h]`.
+    fn node_metrics(&mut self, _node: NodeId) -> Option<[f32; 8]> {
+        None
+    }
+
     /// Encodes straight RGBA8 pixels as PNG bytes (for `canvas.toDataURL`).
     fn encode_png(&mut self, _width: u32, _height: u32, _pixels: &[u8]) -> Option<Vec<u8>> {
         None

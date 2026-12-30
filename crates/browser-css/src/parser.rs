@@ -432,8 +432,11 @@ impl<'a> RuleListParser<'a> {
                     );
                 }
                 _ => {
-                    if let Some((prelude, block)) = self.consume_qualified_rule() {
-                        let selectors = match parse_selector_list_tokens(&prelude) {
+                    if let Some((prelude_range, block_range)) = self.consume_qualified_rule_ranges()
+                    {
+                        let prelude = &self.toks[prelude_range.0..prelude_range.1];
+                        let block = &self.toks[block_range.0..block_range.1];
+                        let selectors = match parse_selector_list_tokens(prelude) {
                             Ok(s) => s,
                             Err(e) => {
                                 if sheet.errors.len() < 32 {
@@ -442,7 +445,7 @@ impl<'a> RuleListParser<'a> {
                                 continue;
                             }
                         };
-                        let declarations = parse_declaration_list(&block);
+                        let declarations = parse_declaration_list(block);
                         let source_order = sheet.rules.len() as u32;
                         sheet.rules.push(StyleRule {
                             selectors,
@@ -464,119 +467,122 @@ impl<'a> RuleListParser<'a> {
         }
     }
 
-    /// Consume a qualified rule's prelude (until `{`) and block.
-    fn consume_qualified_rule(&mut self) -> Option<(Vec<Token>, Vec<Token>)> {
-        let mut prelude = Vec::new();
+    /// Consume a qualified rule's prelude (until `{`) and block as index ranges
+    /// into `self.tokens` (zero token clones).
+    fn consume_qualified_rule_ranges(&mut self) -> Option<((usize, usize), (usize, usize))> {
+        let prelude_start = self.pos;
         let mut paren_depth = 0i32;
         loop {
-            let tok = self.peek()?.clone();
-            match &tok {
+            let tok = self.peek()?;
+            match tok {
                 Token::Eof => return None,
                 Token::Semicolon if paren_depth <= 0 => {
-                    // Invalid rule terminated by `;`: discard and recover.
                     self.pos += 1;
                     return None;
                 }
                 Token::LBrace if paren_depth <= 0 => {
+                    let prelude_end = self.pos;
                     self.pos += 1;
-                    let block = self.consume_block();
-                    return Some((prelude, block));
+                    let block_range = self.consume_block_range();
+                    return Some(((prelude_start, prelude_end), block_range));
                 }
                 Token::LParen | Token::Function(_) => {
                     paren_depth += 1;
-                    prelude.push(tok);
                     self.pos += 1;
                 }
                 Token::RParen => {
                     paren_depth = (paren_depth - 1).max(0);
-                    prelude.push(tok);
                     self.pos += 1;
                 }
                 Token::RBrace if paren_depth <= 0 => {
-                    // Stray `}` — discard accumulated prelude.
                     self.pos += 1;
                     return None;
                 }
                 _ => {
-                    prelude.push(tok);
                     self.pos += 1;
                 }
             }
         }
     }
 
-    /// Consume tokens after an opening `{` up to its matching `}` (exclusive).
-    fn consume_block(&mut self) -> Vec<Token> {
-        let mut out = Vec::new();
+    /// Consume tokens after an opening `{` up to its matching `}` (exclusive)
+    /// as an index range into `self.tokens` (zero token clones).
+    fn consume_block_range(&mut self) -> (usize, usize) {
+        let start = self.pos;
         let mut depth = 1i32;
-        while let Some(tok) = self.peek().cloned() {
-            self.pos += 1;
-            match &tok {
+        while let Some(tok) = self.peek() {
+            match tok {
                 Token::LBrace => {
                     depth += 1;
-                    out.push(tok);
+                    self.pos += 1;
                 }
                 Token::RBrace => {
+                    let end = self.pos;
                     depth -= 1;
+                    self.pos += 1;
                     if depth == 0 {
-                        return out;
+                        return (start, end);
                     }
-                    out.push(tok);
                 }
-                Token::Eof => return out,
-                _ => out.push(tok),
+                Token::Eof => return (start, self.pos),
+                _ => {
+                    self.pos += 1;
+                }
             }
         }
-        out
+        (start, self.pos)
     }
 
     /// Consume an at-rule prelude up to `;` (returns `None` block) or `{...}`.
     fn consume_at_rule_prelude(&mut self) -> (Vec<Token>, Option<Vec<Token>>) {
-        let mut prelude = Vec::new();
+        let (prelude_range, block_range) = self.consume_at_rule_prelude_ranges();
+        let prelude = self.toks[prelude_range.0..prelude_range.1].to_vec();
+        let block = block_range.map(|(s, e)| self.toks[s..e].to_vec());
+        (prelude, block)
+    }
+
+    /// Zero-clone range variant of `consume_at_rule_prelude`.
+    fn consume_at_rule_prelude_ranges(&mut self) -> ((usize, usize), Option<(usize, usize)>) {
+        let prelude_start = self.pos;
         let mut depth = 0i32;
         loop {
-            let Some(tok) = self.peek().cloned() else {
-                return (prelude, None);
+            let Some(tok) = self.peek() else {
+                return ((prelude_start, self.pos), None);
             };
-            match &tok {
-                Token::Eof => return (prelude, None),
+            match tok {
+                Token::Eof => return ((prelude_start, self.pos), None),
                 Token::Semicolon if depth <= 0 => {
+                    let end = self.pos;
                     self.pos += 1;
-                    return (prelude, None);
+                    return ((prelude_start, end), None);
                 }
                 Token::LBrace if depth <= 0 => {
+                    let end = self.pos;
                     self.pos += 1;
-                    let block = self.consume_block();
-                    return (prelude, Some(block));
+                    let block = self.consume_block_range();
+                    return ((prelude_start, end), Some(block));
                 }
                 Token::LParen | Token::LBracket | Token::Function(_) => {
                     depth += 1;
-                    prelude.push(tok);
                     self.pos += 1;
                 }
                 Token::RParen | Token::RBracket => {
                     depth = (depth - 1).max(0);
-                    prelude.push(tok);
                     self.pos += 1;
                 }
-                // Nested braces inside prelude (unusual): consume balanced.
                 Token::LBrace if depth > 0 => {
                     depth += 1;
-                    prelude.push(tok);
                     self.pos += 1;
                 }
                 Token::RBrace => {
                     if depth > 0 {
                         depth -= 1;
-                        prelude.push(tok);
                         self.pos += 1;
                     } else {
-                        // Unexpected `}` terminates prelude; let outer handle it.
-                        return (prelude, None);
+                        return ((prelude_start, self.pos), None);
                     }
                 }
                 _ => {
-                    prelude.push(tok);
                     self.pos += 1;
                 }
             }
@@ -1594,11 +1600,16 @@ pub fn build_document_stylesheets_with_bases(
     sheets
 }
 
-fn ua_stylesheet() -> StyleSheet {
+/// Returns the shared, pre-parsed user-agent stylesheet without cloning.
+pub fn default_ua_stylesheet() -> std::sync::Arc<StyleSheet> {
     static UA: std::sync::LazyLock<std::sync::Arc<StyleSheet>> = std::sync::LazyLock::new(|| {
         std::sync::Arc::new(parse_stylesheet(default_ua_css(), Origin::UserAgent))
     });
-    (**UA).clone()
+    std::sync::Arc::clone(&UA)
+}
+
+fn ua_stylesheet() -> StyleSheet {
+    (*default_ua_stylesheet()).clone()
 }
 
 /// Builds scoped UA + author stylesheets for every connected shadow root.

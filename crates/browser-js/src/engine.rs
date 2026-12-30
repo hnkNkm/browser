@@ -67,6 +67,12 @@ pub trait JsEngine {
         false
     }
 
+    /// Milliseconds until the earliest scheduled timer is due, or `None` when
+    /// no timers are pending.
+    fn next_timer_delay_ms(&self) -> Option<u64> {
+        None
+    }
+
     /// Checks active `ResizeObserver` / `IntersectionObserver` registrations
     /// against the current layout and delivers any changed entries. The
     /// embedding engine calls this after layout/geometry changes.

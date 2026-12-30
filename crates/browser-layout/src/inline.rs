@@ -555,7 +555,7 @@ impl<'a> LayoutState<'a> {
                     let frag = TextFragment {
                         node,
                         host: rep.host,
-                        text: run_text,
+                        text: Arc::from(run_text),
                         rect,
                         baseline: run_baseline,
                         style: rep.style,

@@ -603,6 +603,9 @@ struct App {
     last_cursor_icon: Option<WinitCursorIcon>,
     last_physical_size: Option<PhysicalSize<u32>>,
     last_maximized_or_fullscreen: bool,
+    last_window_title: String,
+    bookmark_cache: HashMap<String, bool>,
+    site_js_cache: HashMap<String, Option<bool>>,
 
     download_owners: HashMap<DownloadId, TabId>,
     tab_downloads: HashMap<TabId, usize>,
@@ -673,13 +676,15 @@ impl App {
         };
 
         let net_cfg = NetConfig::from_config(&config);
-        let blocker = if config.blocker.enabled {
-            BlockerEngine::with_builtin_rules()
+        let net = if config.blocker.enabled {
+            match net_storage {
+                Some(storage) => NetClient::with_storage(net_cfg, storage),
+                None => NetClient::new(net_cfg),
+            }
         } else {
-            BlockerEngine::new()
-        };
-        let net = NetClient::with_blocker(net_cfg, blocker, net_storage)
-            .map_err(|error| anyhow!("failed to initialize the network client: {error}"))?;
+            NetClient::with_blocker(net_cfg, BlockerEngine::new(), net_storage)
+        }
+        .map_err(|error| anyhow!("failed to initialize the network client: {error}"))?;
 
         let download_dir = dirs::download_dir(Some(&config.general.download_dir));
         if let Err(error) = dirs::ensure_dir(&download_dir) {
@@ -739,6 +744,9 @@ impl App {
             last_cursor_icon: None,
             last_physical_size: None,
             last_maximized_or_fullscreen: false,
+            last_window_title: String::new(),
+            bookmark_cache: HashMap::new(),
+            site_js_cache: HashMap::new(),
             download_owners: HashMap::new(),
             tab_downloads: HashMap::new(),
             last_download_fingerprint: 0,
@@ -914,7 +922,7 @@ impl App {
         }
     }
 
-    fn update_window_title(&self, title: &str) {
+    fn update_window_title(&mut self, title: &str) {
         if let Some(window) = &self.window {
             let trimmed = title.trim();
             let text = if trimmed.is_empty() {
@@ -922,7 +930,10 @@ impl App {
             } else {
                 format!("{trimmed} - {APP_NAME}")
             };
-            window.set_title(&text);
+            if self.last_window_title != text {
+                window.set_title(&text);
+                self.last_window_title = text;
+            }
         }
     }
 
@@ -953,10 +964,34 @@ impl App {
                 self.ui_state.loading_progress = progress;
                 self.ui_state.security = security;
                 self.ui_state.zoom = zoom;
-                self.ui_state.js_enabled = effective_js_enabled(&self.config, &self.storage, &url);
-                self.ui_state.bookmark_active = lock_storage(&self.storage)
-                    .is_bookmarked(url.as_str())
-                    .unwrap_or(false);
+                let url_key = url.as_str().to_string();
+                let site_key = site_key(&url);
+                let js_override = if let Some(&cached) = self.site_js_cache.get(&site_key) {
+                    cached
+                } else {
+                    let loaded = lock_storage(&self.storage)
+                        .site_settings(&site_key)
+                        .ok()
+                        .flatten()
+                        .and_then(|s| s.js_enabled);
+                    self.site_js_cache.insert(site_key, loaded);
+                    loaded
+                };
+                self.ui_state.js_enabled = match self.config.javascript.mode {
+                    JsMode::Disabled => false,
+                    JsMode::Enabled => js_override != Some(false),
+                    JsMode::Allowlist => js_override == Some(true),
+                };
+                self.ui_state.bookmark_active =
+                    if let Some(&cached) = self.bookmark_cache.get(&url_key) {
+                        cached
+                    } else {
+                        let bm = lock_storage(&self.storage)
+                            .is_bookmarked(&url_key)
+                            .unwrap_or(false);
+                        self.bookmark_cache.insert(url_key, bm);
+                        bm
+                    };
                 if !self.ui_state.omnibox.focused {
                     self.ui_state.sync_omnibox_from_active();
                     self.ui_state.omnibox.suggestions.clear();
@@ -1871,6 +1906,7 @@ impl App {
                         }
                     }
                 };
+                self.bookmark_cache.insert(url.clone(), bookmarked);
                 self.ui_state.bookmark_active = bookmarked;
                 if self.ui_state.panel == Panel::Bookmarks {
                     self.refresh_panel_data();
@@ -1940,6 +1976,7 @@ impl App {
                         warn!(%error, key, "failed to persist JavaScript override");
                     }
                 }
+                self.site_js_cache.insert(key, override_value);
                 if let Some(slot) = self.tabs.active_slot_mut() {
                     slot.js_enabled = new_value;
                 }
@@ -2436,7 +2473,7 @@ impl App {
         let logical = position.to_logical::<f32>(f64::from(self.scale_factor));
         let point = Point::new(logical.x, logical.y);
         self.cursor_pos = Some(point);
-        let _ = self.ui.handle_pointer_move(point, &mut self.ui_state);
+        let (_, chrome_changed) = self.ui.handle_pointer_move_ex(point, &mut self.ui_state);
         let page_hit = self.page_rect.contains(point) && !self.overlay_blocking();
         let in_chrome = self.point_in_chrome(point);
         let mut status_changed = false;
@@ -2458,7 +2495,7 @@ impl App {
             }
             self.set_cursor_icon(WinitCursorIcon::Default);
         }
-        if in_chrome || self.cursor_in_chrome || status_changed {
+        if chrome_changed || status_changed {
             self.rebuild_chrome();
             self.request_redraw();
         }
@@ -2920,15 +2957,29 @@ impl ApplicationHandler<AppEvent> for App {
         if self.session_dirty && now.duration_since(self.session_changed_at) >= SESSION_DEBOUNCE {
             self.persist_session();
         }
-        let has_workers = self.tabs.slots.iter().any(|slot| slot.worker.is_some());
-        let interval = if has_workers {
-            ACTIVE_POLL_MS
-        } else {
-            IDLE_POLL_MS
-        };
-        event_loop.set_control_flow(ControlFlow::WaitUntil(
-            now + Duration::from_millis(interval),
-        ));
+        let has_downloads = !self.download_owners.is_empty();
+        let has_loading_tabs = self.tabs.slots.iter().any(|slot| slot.loading);
+        let has_bg_workers = self
+            .tabs
+            .slots
+            .iter()
+            .any(|slot| slot.worker.is_some() && !slot.pinned);
+        let mut next_wake: Option<Instant> = None;
+        if self.session_dirty {
+            let due = self.session_changed_at + SESSION_DEBOUNCE;
+            next_wake = Some(next_wake.map_or(due, |cur| cur.min(due)));
+        }
+        if has_downloads || has_loading_tabs {
+            let due = now + Duration::from_millis(ACTIVE_POLL_MS);
+            next_wake = Some(next_wake.map_or(due, |cur| cur.min(due)));
+        } else if has_bg_workers {
+            let due = now + Duration::from_millis(IDLE_POLL_MS.max(1000));
+            next_wake = Some(next_wake.map_or(due, |cur| cur.min(due)));
+        }
+        match next_wake {
+            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: AppEvent) {

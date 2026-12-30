@@ -10,6 +10,8 @@ pub mod dirs;
 pub mod file_dialog;
 pub mod memory;
 pub mod open;
+pub mod random;
 pub mod theme;
 
 pub use memory::rss_bytes;
+pub use random::fill_random_bytes;
