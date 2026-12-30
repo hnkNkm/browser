@@ -129,7 +129,7 @@ WHATWG HTML Living Standard の構文解析仕様に準拠した **ストリー�
 - **高速化手法**:
   1. **Rule Bucketing**: ルールの最右端セレクタ（Key Selector）に基づき、`id_map` / `class_map` / `tag_map` / `attr_map` / `root_map` / `universal` バケットへ事前分類し、`:is()`/`:where()` の内側キーも利用する。同一要素で複数バケットから得た候補は ID で重複排除し、メディアクエリの有効性はパスごとに事前計算する。
   2. **右から左（Right-to-Left）マッチング**: ほとんどのミスマッチを最右端で即座に棄却する。`:has()` はパス単位の予算と結果キャッシュで有界化する。
-  3. **スタイル計算のキャッシュ**: `StyleIndex` を再利用し、ホバー等の再計算はスタイルツリー全体を再評価する（dirty-subtree の増分スタイリングは行わない）。カスタムプロパティの構造的等価性は弱参照キャッシュで高速化する。
+  3. **スタイル計算のキャッシュ**: `StyleIndex` を再利用し、ホバー等の再計算はスタイルツリー全体を再評価する（dirty-subtree の増分スタイリングは行わない）。カスタムプロパティの構造的等価性は弱参照キャッシュで高速化する。可視タブのホバーは 50 ms ティックを待たず即時ウェイクするが、計算スタイルが不変ならレイアウト/ペイントを省略し、`StyleDiff` / ペイント専用差分は未接続。
 
 ### 3.4 カスケードと `ComputedStyle` 省メモリ設計
 - **適用優先順**:
@@ -169,11 +169,11 @@ WHATWG HTML Living Standard の構文解析仕様に準拠した **ストリー�
 | **Frameset / Frame** | ADR-0007 | `frameset` の `rows`/`cols` 2D グリッド（絶対長・`%`・重み付き `*`）、Chrome 互換トラック配分、`border` / `frameborder` / `framespacing` 近似、`frame` セル配置、`iframe` 既定 300×150、子 content box と親 zoom の分離 |
 
 ### 4.3 再レイアウトの範囲と制約
-- 現在は dirty-subtree のホバー増分スタイリングを行わない。`StyleIndex` を再利用し、ホバー等のスタイル変更時はスタイルツリー全体を再評価する。計算スタイルが不変ならレイアウト/ペイントをスキップし、ホバー変更はティックに合流させるが、大規模 CSS ページでは数百 ms かかることがある。
+- 現在は dirty-subtree のホバー増分スタイリングを行わない。`StyleIndex` を再利用し、ホバー等のスタイル変更時はスタイルツリー全体を再評価する。可視タブではホバー変更を 50 ms ティック待ちせず即時ウェイクし、ポインタ移動バーストは合流させる。計算スタイルが不変ならレイアウト/ペイントをスキップし、ホバー / 子ホバー / lazy 再描画は `paint_frame_with_seed(false)` でタイルシードを省略する。`StyleDiff` / ペイント専用差分は未接続で、大規模 CSS ページでは数百 ms かかることがある。非表示タブは遅延ウェイクのままレイアウト/ラスタライズを遅延する。
 - リサイズはフルレイアウト/ラスタライズで、GitHub では約 1 秒かかることがある。古いジオメトリのフレームは拒否され、合流後のリサイズフレームが届くまでページ領域が一時的に空白になることがある（旧 `last_frame` は内部的に保持されても不一致ジオメトリでは提示しない）。
 - `aspect-ratio` は置換要素と片軸が確定したボックスに適用し、`object-fit` は `object-position` なしで画像をフィットする。`box-shadow` は近似ブラー/角丸インセット、`outline` はアウトラインとして描画する。`text-overflow: ellipsis` は 1 行の溢れに省略記号を付ける。
-- 子フレームのレイアウトは `viewport = frame content rect`、`zoom = 1.0`、`MediaContext` も content rect 基準で行う（親の全体ズームは親 display list の transform が子にも掛かるため、子側で再適用しない）。content rect の変化が 0.5px 未満なら子の再レイアウトを省略する。子のスクロール / 再レイアウト / ナビゲーションは `invalidate_frame_composition()` で親 display list・overlay layer・タイルキャッシュを全体リセットする（子矩形の部分無効化は未実装）。
-- `overflow: auto/scroll` コンテナは内部スクロールに対応する。レイアウトは各コンテナのスクロール可能オーバーフロー（padding box 基準、ネストしたクリップと abs/fixed のクリップ脱出を考慮）を計算し、`LayoutTree` は `NodeId -> Point` の現在オフセットを保持する。エンジンはルートの `PageEngine.inner_scroll` と子フレームの `FrameDocument.inner_scroll` でオフセットを永続化し、リサイズ / 再レイアウト時にクランプ、ナビゲーションでリセットする。ペイントは padding box の `PushClip` の内側で `PushTransform(-scroll)` を発行し、絶対 / 固定ボックスがクリップを脱出する場合は補正する。ヒットテスト、テキスト位置 / 選択、検索ハイライトの描画も同じオフセットを反映し、内部スクロールが変化した際は display list とタイルキャッシュを再構築する。ホイール / トラックパッドはポインタ下の最も内側のスクロールコンテナから祖先コンテナ、最後にページ（子フレームでは親フレームへ）へ残差分をチェインする。スクロールバーはオーバーレイ描画（太さ 10 CSS px、つまみ最小 20 px、つまみ長はスクロールポート / コンテンツ比に比例）で、レイアウト領域を消費せずスクロールタイルにも焼き込まれない専用オーバーレイパスで描画する。ルート / 子フレームのページと内部コンテナに対応し、`overflow: auto` は内容が収まれば非表示、`overflow: scroll` は常時表示する。つまみドラッグとトラッククリック（1 ビューポート分ページ移動）に対応し、スクロール時は `scroll` イベントを発火する。制約: CSS スクロールバースタイル（`scrollbar-color` / `scrollbar-width` / `::-webkit-scrollbar`）非対応、ホバー / アクティブ状態・角丸つまみ・矢印ボタンなし、トラッククリックはつまみジャンプではなく 1 ビューポート分ページ移動、回転 / スキューされたコンテナは軸平行近似、ルートページのスクロールバー表示はページの `max_scroll` に従い `html` / `body` の `overflow: hidden` を参照しない。`overflow: hidden/clip` はスクロール不可。JS の `Element.scrollTop` / `scrollLeft` / `scrollTo()` / `scrollBy()` / `scroll()` は各文書（ルート / 子フレーム）の内部スクロールオフセットへ接続し、クランプ後にレイアウトと display list を更新して内部コンテナの `scroll` イベントを発火する。検索の初期移動と次 / 前移動は一致箇所を含む内部コンテナ（親フレームの内部コンテナを含む）を可視になるよう自動スクロールする。内部スクロールオフセットは `TabSnapshot.inner_scroll` / `SessionHistoryEntry.inner_scroll` / `FrameHistoryEntry.inner_scroll` としてスナップショット・セッション保存・履歴に保存し、復元時に接続ノードとスクロール範囲を検証してクランプする。ページスクロールの変化は文書をターゲットにした `scroll` イベント（`bubbles: true` で `window` にも到達、要素の内部スクロールは非バブル）として合流・上限付きで発火し、履歴 / フラグメント復元でも実際にオフセットが変わった場合のみ発火する。`Element.scrollIntoView()` は `LayoutTree::scroll_offsets_to_reveal_with` で祖先の内部コンテナを指定の `block` / `inline` 配置に合わせ、ページと（子フレームでは）親コンテナ / 親フレームもスクロールする。検索の自動スクロールは変更された内部コンテナの `scroll` イベントを発火する。`scrollWidth` / `scrollHeight` は `clientWidth/Height + max_inner_scroll`、`documentElement` / `body` は `content_size`（クライアントサイズ以上）を返す。
+- 子フレームのレイアウトは `viewport = frame content rect`、`zoom = 1.0`、`MediaContext` も content rect 基準で行う（親の全体ズームは親 display list の transform が子にも掛かるため、子側で再適用しない）。content rect の変化が 0.5px 未満なら子の再レイアウトを省略する。子スクロールはフレーム内容矩形の部分 display list / タイル無効化を使う（安全でない場合は全体フォールバック）。子の再レイアウト / ナビゲーション / 可視性 / lazy 変化は `invalidate_frame_composition()` で親 display list・overlay layer・タイルキャッシュを全体リセットする。
+- `overflow: auto/scroll` コンテナは内部スクロールに対応する。レイアウトは各コンテナのスクロール可能オーバーフロー（padding box 基準、ネストしたクリップと abs/fixed のクリップ脱出を考慮）を計算し、`LayoutTree` は `NodeId -> Point` の現在オフセットを保持する。エンジンはルートの `PageEngine.inner_scroll` と子フレームの `FrameDocument.inner_scroll` でオフセットを永続化し、リサイズ / 再レイアウト時にクランプ、ナビゲーションでリセットする。ペイントは padding box の `PushClip` の内側で `PushTransform(-scroll)` を発行し、絶対 / 固定ボックスがクリップを脱出する場合は補正する。ヒットテスト、テキスト位置 / 選択、検索ハイライトの描画も同じオフセットを反映する。内部スクロールの変化は対象子孫のシフトを増分更新し、内部スクロール / 子フレームスクロールの変化は display list を再構築しつつ影響コンテナ / フレーム内容矩形のタイルだけを無効化する（それ以外のタイルキャッシュは保持）。ルート CSS transform がある場合、lazy フレーム変化、検索自動スクロール、子ローカル JS リアルムの要素スクロール、stale なロード済み子リストがある場合は全体再構築にフォールバックする。ホイール / トラックパッドはポインタ下の最も内側のスクロールコンテナから祖先コンテナ、最後にページ（子フレームでは親フレームへ）へ残差分をチェインする。スクロールバーはオーバーレイ描画（太さ 10 CSS px、つまみ最小 20 px、つまみ長はスクロールポート / コンテンツ比に比例）で、レイアウト領域を消費せずスクロールタイルにも焼き込まれない専用オーバーレイパスで描画する。ルート / 子フレームのページと内部コンテナに対応し、`overflow: auto` は内容が収まれば非表示、`overflow: scroll` は常時表示する。つまみドラッグとトラッククリック（1 ビューポート分ページ移動）に対応し、スクロール時は `scroll` イベントを発火する。スクロールバーヒットは `LayoutTree::scrollbar_snapshot` の O(1) 空高速パスと、layout epoch / ページスクロール / 内部スクロール revision / 子フレームの layout・スクロール・ロード・owner をキーとするエンジンキャッシュを使う。選択ドラッグのテキスト位置は y ソート済み `TextHitIndex`（スクロール revision キー、prefix-max 枝刈り、線形走査と同じ距離・fragment 順 tie-break）で探索する。制約: CSS スクロールバースタイル（`scrollbar-color` / `scrollbar-width` / `::-webkit-scrollbar`）非対応、ホバー / アクティブ状態・角丸つまみ・矢印ボタンなし、トラッククリックはつまみジャンプではなく 1 ビューポート分ページ移動、回転 / スキューされたコンテナは軸平行近似、ルートページのスクロールバー表示はページの `max_scroll` に従い `html` / `body` の `overflow: hidden` を参照しない。`overflow: hidden/clip` はスクロール不可。JS の `Element.scrollTop` / `scrollLeft` / `scrollTo()` / `scrollBy()` / `scroll()` は各文書（ルート / 子フレーム）の内部スクロールオフセットへ接続し、クランプ後にレイアウトと display list を更新して内部コンテナの `scroll` イベントを発火する。検索の初期移動と次 / 前移動は一致箇所を含む内部コンテナ（親フレームの内部コンテナを含む）を可視になるよう自動スクロールする。内部スクロールオフセットは `TabSnapshot.inner_scroll` / `SessionHistoryEntry.inner_scroll` / `FrameHistoryEntry.inner_scroll` としてスナップショット・セッション保存・履歴に保存し、復元時に接続ノードとスクロール範囲を検証してクランプする。ページスクロールの変化は文書をターゲットにした `scroll` イベント（`bubbles: true` で `window` にも到達、要素の内部スクロールは非バブル）として合流・上限付きで発火し、履歴 / フラグメント復元でも実際にオフセットが変わった場合のみ発火する。`Element.scrollIntoView()` は `LayoutTree::scroll_offsets_to_reveal_with` で祖先の内部コンテナを指定の `block` / `inline` 配置に合わせ、ページと（子フレームでは）親コンテナ / 親フレームもスクロールする。検索の自動スクロールは変更された内部コンテナの `scroll` イベントを発火する。`scrollWidth` / `scrollHeight` は `clientWidth/Height + max_inner_scroll`、`documentElement` / `body` は `content_size`（クライアントサイズ以上）を返す。
 - CSS keyframes / animation timeline は未対応で、アニメーションは静的状態で描画する。
 
 ---
@@ -191,18 +191,27 @@ pub enum DisplayItem {
     PopOpacity,
     PushTransform { matrix: Affine2D },
     PopTransform,
+    PushSticky { normal_rect: Rect, containing_rect: Rect, insets: StickyInsets, viewport: Size },
+    PopSticky,
+    PushFixed,
+    PopFixed,
     PushViewport { viewport: Size, scroll: Point },
     PopViewport,
     DrawFrame { node: NodeId, content_rect: Rect },
     FillRect { rect: Rect, color: Color, border_radius: BorderRadii },
-    StrokeBorder { rect: Rect, widths: EdgeSizes, colors: EdgeColors, styles: EdgeStyles, radii: BorderRadii },
+    FillGradient { rect: Rect, border_radius: BorderRadii, gradient: GradientSpec },
+    StrokeBorder { rect: Rect, widths: EdgeSizes, colors: BorderColors, styles: BorderStyles, radii: BorderRadii },
     BoxShadow { rect: Rect, offset: Point, blur: f32, spread: f32, color: Color, inset: bool },
-    DrawText { origin: Point, glyphs: Arc<ShapedGlyphRun>, color: Color, decorations: TextDecorations },
+    BoxShadowRounded { rect: Rect, offset: Point, blur: f32, spread: f32, color: Color, inset: bool, border_radius: BorderRadii },
+    SubList(Arc<DisplayList>),
+    DrawText { origin: Point, text: Arc<str>, style: Arc<TextStyle> },
     DrawImage { dest: Rect, image_id: ImageId, sampling: ImageSampling },
+    Scrollbar { axis: ScrollbarAxis, track: Rect, port: f32, max_scroll: f32, scroll: f32 },
+    ViewportScrollbar { axis: ScrollbarAxis, track: Rect, port: f32, max_scroll: f32 },
 }
 ```
 
-- **フレームの埋込**: `browser-layout/src/paint.rs` は `iframe` / `frame` の装飾を描いた後、`DisplayItem::DrawFrame { node, content_rect }` を親の transform / opacity / clip の内側に出力する（`browser-layout` は子 display list を知らない）。エンジンの `expand_root_frames` が `DrawFrame` を次の形へ再帰展開する（深さ上限 8）:
+- **フレームの埋込**: `browser-layout/src/paint.rs` は `iframe` / `frame` の装飾を描いた後、`DisplayItem::DrawFrame { node, content_rect }` を親の transform / opacity / clip の内側に出力する（`browser-layout` は子 display list を知らない）。子の display list は `Arc<DisplayList>` で保持し、`DrawFrame` を持たない葉フレームは `DisplayItem::SubList(Arc::clone(&doc.display_list))` で項目を clone せず参照する。フレームを持たないルートは `expand_root_frames` が項目を move して再利用し、入れ子 / 非葉フレームは子用の展開済み `Arc` リストを構築して自身の非フレーム項目のみ clone する。`DisplayList` は `has_scrollbar_items`（`Scrollbar` / `ViewportScrollbar` / `SubList` を再帰走査）を `OnceLock` にキャッシュする（serde 非対象、clone / 変更時に無効化）。エンジンの `expand_root_frames` が `DrawFrame` を次の形へ再帰展開する（深さ上限 8）:
   ```text
   PushClip { rect: content_rect }
   PushViewport { viewport: content_rect.size(), scroll: child.scroll }
@@ -212,12 +221,12 @@ pub enum DisplayItem {
   PopViewport
   PopClip
   ```
-  未ロード・lazy 待機・失敗フレームは同じ clip の下に有界の placeholder（`FillRect` + `DrawText`）を出力し、展開後の項目数が上限を超えた場合は残りを placeholder に落とす。ラスタライザの `PushViewport` は子ビューポートのローカル座標系を確立して `translate(-scroll)` を適用し、内側の `PushFixed` は子スクロールだけを打ち消し、`PushSticky` は子ビューポートと子スクロールでオフセットを計算する。`PushViewport` / `PushFixed` / `PushSticky` はビューポートスタックで管理し、`RenderPass::StaticOnly` は子の fixed/sticky もスキップする。`DrawFrame` 自体はラスタライザでは no-op。`overflow: auto/scroll` の内部スクロールは padding box の `PushClip` 内に `PushTransform(-scroll)` を出力し、コンテナ内の sticky はスクロールポート基準のオフセットを事前計算した `PushTransform` として描画する。
+  未ロード・lazy 待機・失敗フレームは同じ clip の下に有界の placeholder（`FillRect` + `DrawText`）を出力し、展開後の項目数が上限を超えた場合は残りを placeholder に落とす。overlay 抽出（`build_overlay_display_list`）は `SubList` を再帰し、sticky/fixed がどこにもなければ割り当て前に `None` を返す。ラスタライザの `PushViewport` は子ビューポートのローカル座標系を確立して `translate(-scroll)` を適用し、内側の `PushFixed` は子スクロールだけを打ち消し、`PushSticky` は子ビューポートと子スクロールでオフセットを計算する。`PushViewport` / `PushFixed` / `PushSticky` はビューポートスタックで管理し、`RenderPass::StaticOnly` は子の fixed/sticky もスキップする。`DrawFrame` 自体はラスタライザでは no-op。`overflow: auto/scroll` の内部スクロールは padding box の `PushClip` 内に `PushTransform(-scroll)` を出力し、コンテナ内の sticky はスクロールポート基準のオフセットを事前計算した `PushTransform` として描画する。
 
 ### 5.2 ビューポートカリングとタイルラスタライズ
 - 縦に長いページ全体を 1 枚の巨大ビットマップに描くと数十〜数百 MB のメモリを消費する。
 - **固定サイズタイル（256×128 物理ピクセル）単位でラスタライズ**し、可視タイルグリッド最大 + 予備 2 行をクランプした 64–256 MiB の適応 LRU 予算で画面外タイルを破棄する。`sticky`/`fixed` はタイルに焼き込まず、キャッシュしたオーバーレイ層として合成する。
-- **親タイルキャッシュ所有**: `ScrollTileCache` はタブの `PageEngine` に 1 つだけ存在し、子フレームは独自のタイルキャッシュや `RenderedFrame` を持たない。子 display list は親の `DrawFrame` 展開で親 display list に埋め込まれ、親のラスタライザが 1 回だけ描画する。子のスクロール・可視性変化・再レイアウトは親のタイルキャッシュ / overlay layer を全体リセットする。
+- **親タイルキャッシュ所有**: `ScrollTileCache` はタブの `PageEngine` に 1 つだけ存在し、子フレームは独自のタイルキャッシュや `RenderedFrame` を持たない。子 display list は親の `DrawFrame` 展開で親 display list に埋め込まれ、親のラスタライザが 1 回だけ描画する。子スクロールはフレーム内容矩形のタイルだけを無効化し、それ以外のタイルキャッシュは保持する（安全でない場合は全体リセット）。子の可視性変化・再レイアウト・ナビゲーション・lazy 変化は親のタイルキャッシュ / overlay layer を全体リセットする。
 - 描画バックエンドは初期フェーズで `tiny-skia`（CPU SIMD 最適化済み 2D パス・矩形・角丸・クリップ描画）+ `softbuffer`（OS ウィンドウへのゼロコピーに近いブリット）を採用する（[ADR-0003](./adr/0003-rendering-backend.md)）。
 - レンダリング抽象トレイト `CanvasBackend` を設けることで、将来的に `vello` / `wgpu` 等の GPU バックエンドへ差し替え可能とする。
 
