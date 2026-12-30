@@ -180,16 +180,17 @@ fn sticky_header_sidebar_and_toc_stay_fixed_and_clickable_while_scrolling() {
 
     // Click the sticky TOC link at its visual (sticky) position while scrolled.
     // Its normal-flow position is off-screen above the viewport.
+    // Stay clear of the overlay page scrollbar on the right edge.
     let mut click = engine.handle_command(UiToEngine::PointerDown {
         tab_id: tab(),
-        x: 390.0,
+        x: 380.0,
         y: 115.0,
         button: MouseButton::Left,
         modifiers: Modifiers::NONE,
     });
     click.extend(engine.handle_command(UiToEngine::PointerUp {
         tab_id: tab(),
-        x: 390.0,
+        x: 380.0,
         y: 115.0,
         button: MouseButton::Left,
         modifiers: Modifiers::NONE,

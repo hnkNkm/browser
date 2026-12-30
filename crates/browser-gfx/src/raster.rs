@@ -39,6 +39,7 @@ use crate::display_list::{
 };
 use crate::error::GfxError;
 use crate::image::{DEFAULT_IMAGE_CACHE_BYTES, ImageCache, ImageData};
+use crate::scrollbar::{SCROLLBAR_THUMB_COLOR, SCROLLBAR_TRACK_COLOR, ScrollbarAxis, thumb_rect};
 use crate::text::{TextDecorations, TextEngine, TextStyle};
 
 /// Maximum physical width or height of a rendered frame or tile.
@@ -88,10 +89,14 @@ impl OverlayLayer {
 /// Which display-list scopes a rasterization pass processes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RenderPass {
-    /// Paint everything (static content plus sticky/fixed overlays).
+    /// Paint content and sticky/fixed overlays (scrollbars are drawn in the
+    /// dedicated scrollbar pass afterwards).
     All,
-    /// Skip sticky/fixed overlay scopes so content-anchored tiles stay valid.
+    /// Skip sticky/fixed overlay scopes and scrollbars so content-anchored
+    /// tiles stay valid.
     StaticOnly,
+    /// Draw only scrollbar items (used for the dedicated overlay pass).
+    ScrollbarsOnly,
 }
 
 /// Active nested child viewport state (unzoomed CSS pixels).
@@ -912,6 +917,235 @@ impl Rasterizer {
         Some((out, signature))
     }
 
+    /// Draw only the scrollbar overlay items from `list` onto an existing
+    /// opaque straight-RGBA8 frame.
+    ///
+    /// Returns `false` without modifying the frame when the frame geometry
+    /// does not match `viewport`/`scale_factor`.
+    pub fn draw_scrollbars(
+        &mut self,
+        frame: &mut RenderedFrame,
+        list: &DisplayList,
+        viewport: Size,
+        scroll: Point,
+        scale_factor: f32,
+    ) -> bool {
+        if !has_scrollbar_items(list) {
+            return true;
+        }
+        let scale = sanitize_scale(scale_factor);
+        if !viewport.width.is_finite()
+            || !viewport.height.is_finite()
+            || viewport.width <= 0.0
+            || viewport.height <= 0.0
+        {
+            return false;
+        }
+        let phys_w = viewport.width * scale;
+        let phys_h = viewport.height * scale;
+        if !phys_w.is_finite() || !phys_h.is_finite() {
+            return false;
+        }
+        let phys_w = phys_w.ceil();
+        let phys_h = phys_h.ceil();
+        if phys_w < 1.0
+            || phys_h < 1.0
+            || phys_w > MAX_FRAME_DIMENSION as f32
+            || phys_h > MAX_FRAME_DIMENSION as f32
+        {
+            return false;
+        }
+        let width = phys_w as u32;
+        let height = phys_h as u32;
+        if (width as usize).saturating_mul(height as usize) > MAX_FRAME_PIXELS {
+            return false;
+        }
+        if frame.width != width || frame.height != height || !frame.is_valid() {
+            return false;
+        }
+        let Some(size) = IntSize::from_wh(width, height) else {
+            return false;
+        };
+        let pixels = std::mem::take(&mut frame.pixels);
+        let Some(mut pixmap) = Pixmap::from_vec(pixels, size) else {
+            return false;
+        };
+        let drawn = self.draw_region_items(
+            list,
+            &mut pixmap,
+            width,
+            height,
+            0.0,
+            0.0,
+            scroll,
+            scale,
+            RenderPass::ScrollbarsOnly,
+        );
+        frame.pixels = pixmap.take();
+        drawn
+    }
+
+    /// Physical-pixel bounds of all scrollbar tracks painted from `list`.
+    ///
+    /// Used to avoid seeding content-anchored scroll tiles from full frames
+    /// that contain scrollbar overlay pixels.
+    pub fn scrollbar_content_bounds(
+        &self,
+        list: &DisplayList,
+        viewport: Size,
+        scroll: Point,
+        scale_factor: f32,
+    ) -> Option<Vec<(u32, u32, u32, u32)>> {
+        if !has_scrollbar_items(list) {
+            return Some(Vec::new());
+        }
+        let scale = sanitize_scale(scale_factor);
+        if !viewport.width.is_finite()
+            || !viewport.height.is_finite()
+            || viewport.width <= 0.0
+            || viewport.height <= 0.0
+        {
+            return None;
+        }
+        let phys_w = (viewport.width * scale).ceil();
+        let phys_h = (viewport.height * scale).ceil();
+        if !phys_w.is_finite()
+            || !phys_h.is_finite()
+            || phys_w < 1.0
+            || phys_h < 1.0
+            || phys_w > MAX_FRAME_DIMENSION as f32
+            || phys_h > MAX_FRAME_DIMENSION as f32
+        {
+            return None;
+        }
+        let width = phys_w as u32;
+        let height = phys_h as u32;
+        if (width as usize).saturating_mul(height as usize) > MAX_FRAME_PIXELS {
+            return None;
+        }
+        let scroll_x = if scroll.x.is_finite() { scroll.x } else { 0.0 };
+        let scroll_y = if scroll.y.is_finite() { scroll.y } else { 0.0 };
+        let e = -(scroll_x * scale);
+        let f = -(scroll_y * scale);
+        if !e.is_finite()
+            || !f.is_finite()
+            || e.abs() > MAX_TRANSLATION
+            || f.abs() > MAX_TRANSLATION
+        {
+            return None;
+        }
+        let base_transform = Affine2D::new(scale, 0.0, 0.0, scale, e, f);
+        let mut current_transform = base_transform;
+        let mut transform_stack: Vec<Affine2D> = Vec::new();
+        let mut current_clip: Option<Rect> = None;
+        let mut clip_stack: Vec<Option<Rect>> = Vec::new();
+        let mut viewports: Vec<ViewportState> = Vec::new();
+        let mut out: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for item in list.items() {
+            match item {
+                DisplayItem::PushSticky {
+                    normal_rect,
+                    containing_rect,
+                    insets,
+                    viewport: sticky_viewport,
+                } => {
+                    transform_stack.push(current_transform);
+                    let (viewport_size, effective) = match viewports.last() {
+                        Some(vp) => (vp.viewport, vp.scroll),
+                        None => (
+                            *sticky_viewport,
+                            effective_scroll(current_transform, 0.0, 0.0),
+                        ),
+                    };
+                    let delta = compute_sticky_offset(
+                        *normal_rect,
+                        *containing_rect,
+                        *insets,
+                        viewport_size,
+                        effective,
+                    );
+                    current_transform = current_transform * Affine2D::translate(delta.x, delta.y);
+                }
+                DisplayItem::PopSticky | DisplayItem::PopFixed | DisplayItem::PopTransform => {
+                    current_transform = transform_stack.pop().unwrap_or(base_transform);
+                }
+                DisplayItem::PushFixed => {
+                    transform_stack.push(current_transform);
+                    let effective = match viewports.last() {
+                        Some(vp) => vp.scroll,
+                        None => effective_scroll(current_transform, 0.0, 0.0),
+                    };
+                    current_transform =
+                        current_transform * Affine2D::translate(effective.x, effective.y);
+                }
+                DisplayItem::PushViewport { viewport, scroll } => {
+                    transform_stack.push(current_transform);
+                    let state = sanitize_viewport_state(*viewport, *scroll);
+                    viewports.push(state);
+                    current_transform =
+                        current_transform * Affine2D::translate(-state.scroll.x, -state.scroll.y);
+                }
+                DisplayItem::PopViewport => {
+                    if viewports.pop().is_some() {
+                        current_transform = transform_stack.pop().unwrap_or(base_transform);
+                    }
+                }
+                DisplayItem::PushTransform { matrix } => {
+                    transform_stack.push(current_transform);
+                    if transform_is_finite(*matrix) {
+                        current_transform = current_transform * *matrix;
+                    }
+                }
+                DisplayItem::PushClip { rect, .. } => {
+                    clip_stack.push(current_clip);
+                    let transformed = current_transform.transform_rect(*rect);
+                    let clipped = if transformed.x.is_finite()
+                        && transformed.y.is_finite()
+                        && transformed.width.is_finite()
+                        && transformed.height.is_finite()
+                    {
+                        Some(match current_clip {
+                            Some(existing) => intersect_rects(existing, transformed),
+                            None => transformed,
+                        })
+                    } else {
+                        current_clip
+                    };
+                    current_clip = clipped;
+                }
+                DisplayItem::PopClip => {
+                    current_clip = clip_stack.pop().flatten();
+                }
+                DisplayItem::Scrollbar { track, .. } => {
+                    add_scrollbar_bounds(
+                        &mut out,
+                        current_transform.transform_rect(*track),
+                        current_clip,
+                        width,
+                        height,
+                    );
+                }
+                DisplayItem::ViewportScrollbar { track, .. } => {
+                    let (_, fixed) = viewport_fixed_scroll(
+                        current_transform,
+                        viewports.last().copied(),
+                        Point::new(scroll_x, scroll_y),
+                        scale,
+                    );
+                    add_scrollbar_bounds(
+                        &mut out,
+                        fixed.transform_rect(*track),
+                        current_clip,
+                        width,
+                        height,
+                    );
+                }
+                _ => {}
+            }
+        }
+        Some(out)
+    }
+
     /// Draw a filtered overlay display list (sticky/fixed scopes plus their
     /// enclosing context) onto an opaque frame.
     ///
@@ -1357,6 +1591,19 @@ impl Rasterizer {
             scale,
             pass,
         );
+        if pass == RenderPass::All && has_scrollbar_items(list) {
+            self.draw_region_items(
+                list,
+                &mut pixmap,
+                width,
+                height,
+                offset_x,
+                offset_y,
+                scroll,
+                scale,
+                RenderPass::ScrollbarsOnly,
+            );
+        }
         self.finish_frame(pixmap, width, height, scale, tile)
     }
 
@@ -1406,6 +1653,9 @@ impl Rasterizer {
                     }
                     DisplayItem::PopSticky | DisplayItem::PopFixed => {
                         skip_depth = skip_depth.saturating_sub(1);
+                        continue;
+                    }
+                    DisplayItem::Scrollbar { .. } | DisplayItem::ViewportScrollbar { .. } => {
                         continue;
                     }
                     _ if skip_depth > 0 => continue,
@@ -1510,6 +1760,59 @@ impl Rasterizer {
                 DisplayItem::PopTransform => {
                     current_transform = transform_stack.pop().unwrap_or(base_transform);
                 }
+                DisplayItem::Scrollbar {
+                    axis,
+                    track,
+                    port,
+                    max_scroll,
+                    scroll: item_scroll,
+                } => {
+                    if pass == RenderPass::ScrollbarsOnly {
+                        draw_scrollbar_rects(
+                            pixmap,
+                            &mut scratch,
+                            *axis,
+                            *track,
+                            *port,
+                            *max_scroll,
+                            *item_scroll,
+                            current_transform,
+                            current_opacity,
+                            &current_clip,
+                        );
+                        stats.items_drawn = stats.items_drawn.saturating_add(1);
+                    }
+                }
+                DisplayItem::ViewportScrollbar {
+                    axis,
+                    track,
+                    port,
+                    max_scroll,
+                } => {
+                    if pass == RenderPass::ScrollbarsOnly {
+                        let (current_scroll, fixed_transform) = viewport_fixed_scroll(
+                            current_transform,
+                            viewports.last().copied(),
+                            scroll,
+                            scale,
+                        );
+                        let axis_scroll = axis.scroll_component(current_scroll);
+                        draw_scrollbar_rects(
+                            pixmap,
+                            &mut scratch,
+                            *axis,
+                            *track,
+                            *port,
+                            *max_scroll,
+                            axis_scroll,
+                            fixed_transform,
+                            current_opacity,
+                            &current_clip,
+                        );
+                        stats.items_drawn = stats.items_drawn.saturating_add(1);
+                    }
+                }
+                _ if pass == RenderPass::ScrollbarsOnly => {}
                 DisplayItem::FillRect {
                     rect,
                     color,
@@ -3150,6 +3453,137 @@ fn partition_overlay_bounds(mut bounds: Vec<(u32, u32, u32, u32)>) -> Vec<(u32, 
         out.extend(pieces);
     }
     out
+}
+
+/// Resolve the current scroll offset and viewport-fixed transform for a
+/// [`DisplayItem::ViewportScrollbar`].
+///
+/// Inside a child viewport the nearest viewport's scroll offset is used and
+/// its `PushViewport` translation is cancelled. At the root the page scroll is
+/// derived from the render scroll argument and the display-list zoom scale so
+/// the scrollbar stays anchored to the viewport while its thumb follows page
+/// scrolling without rebuilding the display list.
+fn viewport_fixed_scroll(
+    transform: Affine2D,
+    viewport: Option<ViewportState>,
+    scroll: Point,
+    scale: f32,
+) -> (Point, Affine2D) {
+    let current = match viewport {
+        Some(vp) => vp.scroll,
+        None => {
+            let zoom = if scale.is_finite()
+                && scale > 0.0
+                && transform.a.is_finite()
+                && transform.a.abs() > 1.0e-9
+            {
+                transform.a / scale
+            } else {
+                1.0
+            };
+            let zoom = if zoom.is_finite() && zoom > 0.0 {
+                zoom
+            } else {
+                1.0
+            };
+            Point::new(
+                if scroll.x.is_finite() {
+                    scroll.x / zoom
+                } else {
+                    0.0
+                },
+                if scroll.y.is_finite() {
+                    scroll.y / zoom
+                } else {
+                    0.0
+                },
+            )
+        }
+    };
+    let fixed = transform * Affine2D::translate(current.x, current.y);
+    (current, fixed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_scrollbar_rects(
+    pixmap: &mut Pixmap,
+    scratch: &mut Scratch,
+    axis: ScrollbarAxis,
+    track: Rect,
+    port: f32,
+    max_scroll: f32,
+    scroll: f32,
+    transform: Affine2D,
+    opacity: f32,
+    clip: &ClipState,
+) {
+    let width = pixmap.width();
+    let height = pixmap.height();
+    if !bounds_intersect_viewport(track, transform, width, height, 2.0) {
+        return;
+    }
+    let thumb = thumb_rect(track, axis, port, max_scroll, scroll);
+    fill_logical_rect(
+        pixmap,
+        scratch,
+        track,
+        BorderRadii::ZERO,
+        SCROLLBAR_TRACK_COLOR,
+        transform,
+        opacity,
+        clip,
+    );
+    fill_logical_rect(
+        pixmap,
+        scratch,
+        thumb,
+        BorderRadii::ZERO,
+        SCROLLBAR_THUMB_COLOR,
+        transform,
+        opacity,
+        clip,
+    );
+}
+
+fn has_scrollbar_items(list: &DisplayList) -> bool {
+    list.items().iter().any(|item| {
+        matches!(
+            item,
+            DisplayItem::Scrollbar { .. } | DisplayItem::ViewportScrollbar { .. }
+        )
+    })
+}
+
+fn add_scrollbar_bounds(
+    out: &mut Vec<(u32, u32, u32, u32)>,
+    bounds: Rect,
+    clip: Option<Rect>,
+    width: u32,
+    height: u32,
+) {
+    if !bounds.x.is_finite()
+        || !bounds.y.is_finite()
+        || !bounds.width.is_finite()
+        || !bounds.height.is_finite()
+        || bounds.width <= 0.0
+        || bounds.height <= 0.0
+    {
+        return;
+    }
+    let clipped = match clip {
+        Some(clip) => intersect_rects(clip, bounds),
+        None => bounds,
+    };
+    if clipped.width <= 0.0 || clipped.height <= 0.0 {
+        return;
+    }
+    let x0 = (clipped.x - 2.0).floor().clamp(0.0, width as f32);
+    let y0 = (clipped.y - 2.0).floor().clamp(0.0, height as f32);
+    let x1 = (clipped.right() + 2.0).ceil().clamp(0.0, width as f32);
+    let y1 = (clipped.bottom() + 2.0).ceil().clamp(0.0, height as f32);
+    if x1 > x0 && y1 > y0 {
+        out.push((x0 as u32, y0 as u32, x1 as u32, y1 as u32));
+    }
 }
 
 /// Effective unzoomed CSS scroll offset in the current local transform.

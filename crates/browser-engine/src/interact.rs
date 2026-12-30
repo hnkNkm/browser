@@ -15,6 +15,7 @@ use crate::forms;
 use crate::frames::{FrameLoadState, HitTarget, MAX_FRAME_DEPTH};
 use crate::load::web_to_local_blocked;
 use crate::page::{PageEngine, PostRequest};
+use crate::scrollbar::{ScrollbarDrag, ScrollbarTarget, track_click_scroll};
 
 enum ScrollTarget {
     Container { frame: FrameId, node: NodeId },
@@ -82,6 +83,7 @@ impl PageEngine {
             UiToEngine::TrimMemory { level, .. } => self.trim_memory(level),
             UiToEngine::SuspendTab { .. } => {
                 let snapshot = self.snapshot();
+                self.scrollbar_drag = None;
                 self.clear_for_suspend();
                 self.cached_sheets = None;
                 self.cached_style_index = None;
@@ -111,6 +113,7 @@ impl PageEngine {
                 self.focused_frame = FrameId::ROOT;
                 self.pointer_target = None;
                 self.pressed_target = None;
+                self.scrollbar_drag = None;
                 self.find_match_frames.clear();
                 self.scroll_tiles.reset();
                 Vec::new()
@@ -441,6 +444,7 @@ impl PageEngine {
         }
         self.viewport = viewport;
         self.scale_factor = scale;
+        self.scrollbar_drag = None;
         if !self.visible {
             // Background tabs must not rasterize 4K frames during a resize or
             // tab activation burst; defer style/layout/paint until shown.
@@ -478,6 +482,7 @@ impl PageEngine {
             return Vec::new();
         }
         self.zoom = zoom;
+        self.scrollbar_drag = None;
         let before_generation = self.dom.generation();
         let frame = self.relayout_and_paint_with_seed(false);
         self.settle_js_observers(2);
@@ -707,6 +712,7 @@ impl PageEngine {
                 self.memory_event(),
             ]
         } else {
+            self.scrollbar_drag = None;
             self.rasterizer.trim_memory();
             self.last_frame = None;
             self.scroll_tiles.reset();
@@ -1057,6 +1063,16 @@ impl PageEngine {
 
     pub(crate) fn pointer_move(&mut self, x: f32, y: f32) -> Vec<EngineToUi> {
         let mut events = Vec::new();
+        if let Some(drag) = self.scrollbar_drag {
+            if x.is_finite()
+                && y.is_finite()
+                && let Some(value) = drag.drag_scroll(Point::new(x, y))
+            {
+                let produced = self.apply_scrollbar_scroll(drag.target, drag.axis, value);
+                events.extend(produced);
+            }
+            return events;
+        }
         if self.selection_drag {
             let frame = self.selection_frame;
             if frame == FrameId::ROOT {
@@ -1106,8 +1122,26 @@ impl PageEngine {
             }
             return events;
         }
-        let target = self.hit_target(x, y);
-        self.pointer_target = target;
+        let scrollbar = self.scrollbar_hit_at(x, y);
+        let target = if scrollbar.is_some() {
+            None
+        } else {
+            self.hit_target(x, y)
+        };
+        if let Some(hit) = scrollbar {
+            // Wheel scrolling over a scrollbar targets the owning container or
+            // page, while content hover/hit testing is suppressed.
+            self.pointer_target = match hit.target {
+                ScrollbarTarget::Container { frame, node } => Some(HitTarget::Node(frame, node)),
+                ScrollbarTarget::Page(FrameId::ROOT) => None,
+                ScrollbarTarget::Page(frame) => self.frames.get(frame).and_then(|doc| {
+                    doc.owner_node
+                        .map(|owner| HitTarget::Frame(doc.parent.unwrap_or(FrameId::ROOT), owner))
+                }),
+            };
+        } else {
+            self.pointer_target = target;
+        }
         let Some(target) = target else {
             let old = self.hover_frame;
             if old == FrameId::ROOT {
@@ -1191,6 +1225,9 @@ impl PageEngine {
         modifiers: Modifiers,
     ) -> Vec<EngineToUi> {
         let mut events = Vec::new();
+        // A new press starts a fresh interaction even if a previous release
+        // was missed (e.g. the pointer left the window).
+        self.scrollbar_drag = None;
         // Native <select> dropdown overlay takes precedence while open.
         if let Some(select) = self.open_select() {
             let content = Point::new(x / self.zoom + self.scroll.x, y / self.zoom + self.scroll.y);
@@ -1219,6 +1256,27 @@ impl PageEngine {
         }
 
         self.user_activated = true;
+        if let Some(hit) = self.scrollbar_hit_at(x, y) {
+            self.pressed = None;
+            self.pressed_target = None;
+            self.selection_drag = false;
+            self.swallow_pointer_up = false;
+            let pointer = Point::new(x, y);
+            if button == MouseButton::Left && hit.thumb.contains(pointer) {
+                self.scrollbar_drag = Some(ScrollbarDrag::from_hit(&hit, pointer, true));
+                return events;
+            }
+            if button == MouseButton::Left {
+                let value = track_click_scroll(&hit, pointer);
+                self.scrollbar_drag = Some(ScrollbarDrag::from_hit(&hit, pointer, false));
+                let produced = self.apply_scrollbar_scroll(hit.target, hit.axis, value);
+                events.extend(produced);
+                return events;
+            }
+            // Non-left buttons over a scrollbar are swallowed until release.
+            self.scrollbar_drag = Some(ScrollbarDrag::from_hit(&hit, pointer, false));
+            return events;
+        }
         let target = self.hit_target(x, y);
         self.pointer_target = target;
         self.pressed_target = target;
@@ -1409,6 +1467,11 @@ impl PageEngine {
         button: MouseButton,
         modifiers: Modifiers,
     ) -> Vec<EngineToUi> {
+        if self.scrollbar_drag.take().is_some() {
+            self.pressed = None;
+            self.pressed_target = None;
+            return Vec::new();
+        }
         if self.swallow_pointer_up {
             self.swallow_pointer_up = false;
             self.pressed = None;

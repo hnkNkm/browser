@@ -13,6 +13,7 @@ pub mod display_list;
 pub mod error;
 pub mod image;
 pub mod raster;
+pub mod scrollbar;
 pub mod text;
 pub mod webfont;
 
@@ -28,6 +29,10 @@ pub use image::{
 pub use raster::{
     CanvasBackend, DEFAULT_GLYPH_CACHE_BYTES, MAX_FRAME_DIMENSION, MAX_FRAME_PIXELS, RasterStats,
     Rasterizer,
+};
+pub use scrollbar::{
+    SCROLLBAR_MIN_THUMB, SCROLLBAR_THICKNESS, SCROLLBAR_THUMB_COLOR, SCROLLBAR_TRACK_COLOR,
+    ScrollbarAxis, scrollbar_tracks, thumb_metrics, thumb_rect, viewport_scrollbar_tracks,
 };
 pub use text::{TextDecorations, TextEngine, TextMetrics, TextStyle};
 pub use webfont::{decode_woff1, decode_woff2};

@@ -1149,7 +1149,9 @@ fn error_page_background_fills_viewport_and_card_is_centered() {
     );
     let frame = last_frame(&events).unwrap();
     assert_eq!((frame.width, frame.height), (1024, 728));
-    let corner = pixel(&frame, 1020, 720);
+    // The overlay page scrollbar occupies the right edge; probe the
+    // background just inside it.
+    let corner = pixel(&frame, 1000, 700);
     assert_eq!(
         corner,
         [0xf5, 0xf6, 0xf8, 255],

@@ -8,6 +8,7 @@ use browser_common::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::scrollbar::ScrollbarAxis;
 use crate::text::TextStyle;
 
 /// Per-edge border colors.
@@ -368,6 +369,41 @@ pub enum DisplayItem {
         image_id: ImageId,
         /// Resampling filter.
         sampling: ImageSampling,
+    },
+    /// Draw an overlay scrollbar for an inner scroll container.
+    ///
+    /// `track` is in current local CSS pixels (inside the container padding
+    /// box, outside the container's own inner-scroll translation). The thumb
+    /// is derived from `port`, `max_scroll` and `scroll` in unzoomed CSS px.
+    /// Scrollbars are painted in a dedicated pass on top of content and are
+    /// skipped by content-anchored scroll tiles.
+    Scrollbar {
+        /// Scrollbar orientation.
+        axis: ScrollbarAxis,
+        /// Track rectangle in current local CSS pixels.
+        track: Rect,
+        /// Scrollport extent along the axis in unzoomed CSS pixels.
+        port: f32,
+        /// Maximum scroll offset along the axis in unzoomed CSS pixels.
+        max_scroll: f32,
+        /// Current scroll offset along the axis in unzoomed CSS pixels.
+        scroll: f32,
+    },
+    /// Draw a viewport-anchored (page) scrollbar.
+    ///
+    /// `track` is in viewport-local CSS pixels (root or child viewport). The
+    /// rasterizer cancels the enclosing viewport/page scroll translation and
+    /// derives the thumb offset from the current scroll offset so page
+    /// scrolling does not require rebuilding the display list.
+    ViewportScrollbar {
+        /// Scrollbar orientation.
+        axis: ScrollbarAxis,
+        /// Track rectangle in viewport-local CSS pixels.
+        track: Rect,
+        /// Scrollport extent along the axis in unzoomed CSS pixels.
+        port: f32,
+        /// Maximum scroll offset along the axis in unzoomed CSS pixels.
+        max_scroll: f32,
     },
 }
 

@@ -41,6 +41,7 @@ mod interact;
 mod js_host;
 mod load;
 mod page;
+mod scrollbar;
 mod snapshot;
 mod util;
 mod worker;

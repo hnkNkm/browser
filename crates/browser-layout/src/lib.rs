@@ -31,8 +31,9 @@
 //! installs the current per-container offsets, painting translates descendants
 //! by the offsets inside the container's padding-box clip, and hit testing /
 //! text position queries apply the same offsets. The engine owns the
-//! persistent offsets and rebuilds the display list when they change. No
-//! scrollbars are painted, and `overflow: hidden/clip` boxes remain
+//! persistent offsets and rebuilds the display list when they change. Overlay
+//! scrollbars are emitted as display items and resolved for hit testing via
+//! [`LayoutTree::scrollbar_snapshot`]; `overflow: hidden/clip` boxes remain
 //! non-scrollable.
 //!
 //! # Formatting contexts
@@ -54,6 +55,7 @@ mod inline;
 mod inline_tokens;
 mod inspect;
 mod paint;
+mod scrollbar;
 mod state;
 mod table;
 mod util;
@@ -68,6 +70,8 @@ use rustc_hash::FxHashMap;
 
 use crate::boxtree::BoxId;
 use crate::state::LayoutState;
+
+pub use scrollbar::{FrameViewport, ScrollbarGeometry, ScrollbarOwner, ScrollbarSnapshot};
 
 /// Parameters for one layout pass.
 #[derive(Clone, Debug)]

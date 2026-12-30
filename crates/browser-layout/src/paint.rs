@@ -12,8 +12,8 @@ use browser_css::{
 use browser_dom::DomTree;
 use browser_gfx::{
     BorderColors, BorderLineStyle, BorderStyles, DisplayItem, DisplayList, GradientKind,
-    GradientSpec, GradientStop as DisplayGradientStop, ImageSampling, TextStyle,
-    compute_sticky_offset,
+    GradientSpec, GradientStop as DisplayGradientStop, ImageSampling, ScrollbarAxis, TextStyle,
+    compute_sticky_offset, scrollbar_tracks, viewport_scrollbar_tracks,
 };
 
 use crate::boxtree::{BoxId, BoxKind, FormWidget, LayoutBox};
@@ -92,6 +92,30 @@ pub(crate) fn build_display_list(
                 painter.list.push(DisplayItem::PopClip);
             }
         }
+    }
+    // Viewport-anchored page scrollbars (root document and child frames).
+    let viewport = tree.viewport;
+    let max_x = (tree.content_size.width - viewport.width).max(0.0);
+    let max_y = (tree.content_size.height - viewport.height).max(0.0);
+    let vertical = max_y > 0.0;
+    let horizontal = max_x > 0.0;
+    let (vertical_track, horizontal_track) =
+        viewport_scrollbar_tracks(viewport, vertical, horizontal);
+    if let Some(track) = vertical_track {
+        painter.list.push(DisplayItem::ViewportScrollbar {
+            axis: ScrollbarAxis::Vertical,
+            track,
+            port: viewport.height,
+            max_scroll: max_y,
+        });
+    }
+    if let Some(track) = horizontal_track {
+        painter.list.push(DisplayItem::ViewportScrollbar {
+            axis: ScrollbarAxis::Horizontal,
+            track,
+            port: viewport.width,
+            max_scroll: max_x,
+        });
     }
     if tree.zoom != 1.0 {
         painter.list.push(DisplayItem::PopTransform);
@@ -252,7 +276,7 @@ impl<'a> Painter<'a> {
         }
 
         if clips {
-            self.pop_box_clip();
+            self.pop_box_clip(b);
         }
         if visible {
             self.paint_outline(b);
@@ -323,7 +347,7 @@ impl<'a> Painter<'a> {
         });
     }
 
-    fn pop_box_clip(&mut self) {
+    fn pop_box_clip(&mut self, b: &LayoutBox) {
         if self
             .clips
             .last()
@@ -331,8 +355,49 @@ impl<'a> Painter<'a> {
         {
             self.list.push(DisplayItem::PopTransform);
         }
+        // The scrollbar stays inside the padding-box clip but outside the
+        // container's own inner-scroll translation.
+        self.paint_box_scrollbars(b);
         self.clips.pop();
         self.list.push(DisplayItem::PopClip);
+    }
+
+    fn paint_box_scrollbars(&mut self, b: &LayoutBox) {
+        if !b.is_scroll_container() || !matches!(b.style.visibility(), Visibility::Visible) {
+            return;
+        }
+        let Some(max) = self.tree.max_inner_scroll(b.node) else {
+            return;
+        };
+        let (scroll_x_axis, scroll_y_axis) = b.scroll_axes();
+        let vertical = scroll_y_axis
+            && (max.y > 0.0 || matches!(b.style.box_model.overflow_y, Overflow::Scroll));
+        let horizontal = scroll_x_axis
+            && (max.x > 0.0 || matches!(b.style.box_model.overflow_x, Overflow::Scroll));
+        if !vertical && !horizontal {
+            return;
+        }
+        let pad = b.padding_rect();
+        let (vertical_track, horizontal_track) = scrollbar_tracks(pad, vertical, horizontal);
+        let scroll = self.tree.inner_scroll(b.node);
+        if let Some(track) = vertical_track {
+            self.list.push(DisplayItem::Scrollbar {
+                axis: ScrollbarAxis::Vertical,
+                track,
+                port: pad.height,
+                max_scroll: max.y,
+                scroll: scroll.y,
+            });
+        }
+        if let Some(track) = horizontal_track {
+            self.list.push(DisplayItem::Scrollbar {
+                axis: ScrollbarAxis::Horizontal,
+                track,
+                port: pad.width,
+                max_scroll: max.x,
+                scroll: scroll.x,
+            });
+        }
     }
 
     fn push_sticky_scope(&mut self, id: BoxId, b: &LayoutBox) {

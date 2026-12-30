@@ -595,6 +595,8 @@ pub struct PageEngine {
     pub(crate) pressed_target: Option<HitTarget>,
     pub(crate) pressed: Option<NodeId>,
     pub(crate) swallow_pointer_up: bool,
+    /// Active scrollbar thumb drag or track-click pointer capture.
+    pub(crate) scrollbar_drag: Option<crate::scrollbar::ScrollbarDrag>,
     /// Current page text selection (mouse drag or JS Selection API).
     pub(crate) selection: Option<TextSelection>,
     /// True while a left-button drag is extending the page selection.
@@ -770,6 +772,7 @@ impl PageEngine {
             pressed_target: None,
             pressed: None,
             swallow_pointer_up: false,
+            scrollbar_drag: None,
             selection: None,
             selection_drag: false,
             pending_file_input: None,
@@ -2051,6 +2054,15 @@ impl PageEngine {
                 0
             };
             if overlay_ok {
+                // Scrollbars are an overlay pass on top of tiles and
+                // sticky/fixed content, matching full-render order.
+                let _ = self.rasterizer.draw_scrollbars(
+                    &mut frame,
+                    &self.display_list,
+                    self.viewport,
+                    scroll,
+                    scale,
+                );
                 self.tile_stats.tile_frames = self.tile_stats.tile_frames.saturating_add(1);
                 self.tile_stats.last_scroll_nanos = duration_nanos(total_start.elapsed());
                 return frame;
@@ -2423,7 +2435,7 @@ impl PageEngine {
         // pixels (they would bake the overlay into content-anchored tiles);
         // all other fully covered tiles are pure static content and can be
         // reused by the first scroll.
-        let overlay_bounds = if let Some(overlay_list) = self.overlay_display_list.as_ref() {
+        let mut overlay_bounds = if let Some(overlay_list) = self.overlay_display_list.as_ref() {
             match self
                 .rasterizer
                 .overlay_content_bounds(overlay_list, self.viewport, scroll, scale)
@@ -2434,6 +2446,15 @@ impl PageEngine {
         } else {
             Vec::new()
         };
+        match self.rasterizer.scrollbar_content_bounds(
+            &self.display_list,
+            self.viewport,
+            scroll,
+            scale,
+        ) {
+            Some(bounds) => overlay_bounds.extend(bounds),
+            None => return,
+        }
         let budget = scroll_tile_budget_for_physical(frame.width, frame.height);
         self.scroll_tiles.prepare(
             TileCacheKey {
@@ -2631,6 +2652,7 @@ fn build_overlay_display_list(list: &DisplayList) -> Option<DisplayList> {
             | DisplayItem::PopOpacity
             | DisplayItem::PushViewport { .. }
             | DisplayItem::PopViewport => out.push(item.clone()),
+            DisplayItem::Scrollbar { .. } | DisplayItem::ViewportScrollbar { .. } => {}
             _ if overlay_depth > 0 => out.push(item.clone()),
             _ => {}
         }

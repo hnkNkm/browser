@@ -595,6 +595,7 @@ impl PageEngine {
         self.pressed = None;
         self.selection = None;
         self.selection_drag = false;
+        self.scrollbar_drag = None;
         self.loading_history_state = Some(match &mode {
             LoadMode::Normal | LoadMode::Replace => "null".to_string(),
             LoadMode::Reload => self
@@ -1437,6 +1438,7 @@ impl PageEngine {
         self.pressed = None;
         self.selection = None;
         self.selection_drag = false;
+        self.scrollbar_drag = None;
         self.loading_history_state = None;
         let had_find = !self.find_query.is_empty();
         self.find_query.clear();
