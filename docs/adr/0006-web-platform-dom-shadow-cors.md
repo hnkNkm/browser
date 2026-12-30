@@ -20,7 +20,7 @@
 1. **DOM / Shadow DOM は Arena DOM のフラットツリー拡張として実装する**
    - `browser-dom` に `DocumentFragment` / `template.content`、`ShadowRoot`、スロット割り当て（named/default/fallback、`assigned_nodes` / `assigned_slot`）、ホスト・スロットを跨ぐ継承、`tree_root` / イベント composed path の再ターゲット（closed root の秘匿を含む）を追加する。
    - `browser-html` のツリービルダーは `<template shadowrootmode="open|closed">` を文書順・内側から外側へ確定し、テンプレート要素を除去する。HTML フラグメント / 文書パースは既存の深さ・ノード数上限を共有する。
-   - `browser-css` は `:host` / `:host(...)` / `::slotted(...)` とスコープ付きカスケード（`build_shadow_stylesheets`、シャドウ内 `<style>`）を扱う。文書スタイルはシャドウツリーへ漏らさない。
+   - `browser-css` は `:host` / `:host(...)` / `:host-context(...)` / `::slotted(...)` とスコープ付きカスケード（`build_shadow_stylesheets`、シャドウ内 `<style>`）を扱う。文書スタイルはシャドウツリーへ漏らさない。
    - `browser-js` の `bootstrap.js` と `DomHostBridge` は `customElements`（`define` / `get` / `whenDefined` / `upgrade`、lifecycle、`observedAttributes`、`:defined`）、`DOMParser`（HTML と最小 XML、不正時は `parsererror`）、`document.implementation.createHTMLDocument`、ネイティブセレクタブリッジ、`Attr` / attributes、`CSS.escape` / `CSS.supports`、`CSSStyleSheet` / `adoptedStyleSheets` を提供する。
 2. **Web API は JS ブートストラップ + ネイティブブリッジで段階的に提供する**
    - 選択・コピーはエンジン所有のテキスト選択（`TextSelection` / `TextPosition`）と表示リストのハイライト、`EngineToUi::CopyText` 経由のシステムクリップボード連携で実装する。`getSelection().toString()` / `removeAllRanges()` と `selectionchange` をエンジン選択へ接続する。
@@ -35,7 +35,7 @@
    - `<canvas>` を `img` / `svg` と同じ置換リーフとして扱い、既定 300×150、属性サイズと CSS サイズをレイアウトへ反映する。JS のピクセルバッファはブリッジ経由で `ImageId` にコミットし、DisplayList の `DrawImage` として通常のクリップ / 変換 / 不透明度の下で描画する。
    - `toDataURL` / `toBlob` は `browser-gfx::encode_rgba_png`（64 MiB / 16,384 px 上限）を使う。`Path2D`、`getTransform` / `reset`、`createPattern` を追加する。WebGL / OffscreenCanvas は対象外とする。
 5. **明示的な延期・対象外**
-   - CSS keyframes / animation timeline / Web Animations API、contenteditable / popover、手動スロット割り当て / `slot.assign` / 実 `delegatesFocus` / `:host-context` / `::part` / `exportparts` / シャドウ `<link>`・`@import` / `clonable`・`serializable`、完全なフォーム検証（step / tooLong / tooShort / badInput / radio リスト / 制約検証 API）、WebAssembly / WebGL / WebGPU / WebRTC / メディア・MSE / Service Worker / IndexedDB / Web Push / `crypto.subtle` / 拡張機能 / 開発者ツールは延期または v1 対象外とする。WPT 完全準拠は目標にしない。
+   - CSS keyframes / animation timeline / Web Animations API、contenteditable / popover、手動スロット割り当て / `slot.assign` / 実 `delegatesFocus` / `::part` / `exportparts` / シャドウ `<link>`・`@import` / `clonable`・`serializable`、完全なフォーム検証（step / tooLong / tooShort / badInput / radio リスト / 制約検証 API）、WebAssembly / WebGL / WebGPU / WebRTC / メディア・MSE / Service Worker / IndexedDB / Web Push / `crypto.subtle` / 拡張機能 / 開発者ツールは延期または v1 対象外とする。WPT 完全準拠は目標にしない。
    - 本 ADR で延期した iframe のブラウジングコンテキストは、その後 [ADR-0007](./0007-lightweight-web-standards-and-frames.md)（Accepted / 実装済み）で frameset / frame / iframe の Phase 1〜3 を実装した。残存制限（sandbox 4 フラグ、子 select オーバーレイ / フレーム内スクロールバー未描画、joint session history 近似、リモート DOM プロキシの範囲など）は ADR-0007 §5 を参照。
 
 ## 結果・トレードオフ
