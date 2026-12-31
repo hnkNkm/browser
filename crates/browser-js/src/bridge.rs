@@ -64,6 +64,11 @@ pub trait DomHostBridge {
         None
     }
 
+    /// Returns the doctype name of a doctype node, if available.
+    fn doctype_name(&mut self, _node: NodeId) -> Option<String> {
+        None
+    }
+
     /// Creates a detached text node.
     fn create_text_node(&mut self, text: &str) -> NodeId;
 
@@ -423,6 +428,29 @@ pub trait DomHostBridge {
     /// Removes an attribute. Returns `true` on success.
     fn remove_attribute(&mut self, node: NodeId, name: &str) -> bool;
 
+    /// Intrinsic pixel dimensions of a loaded `<img>` element.
+    fn image_dimensions(&mut self, _node: NodeId) -> Option<(u32, u32)> {
+        None
+    }
+
+    /// Whether a node currently has a layout box (false for `display:none`,
+    /// detached nodes, or nodes not yet laid out).
+    fn node_has_box(&mut self, _node: NodeId) -> bool {
+        true
+    }
+
+    /// Whether an `<img>` element's current source load attempt has finished
+    /// (successfully or with an error), or the element has no source.
+    fn image_complete(&mut self, _node: NodeId) -> bool {
+        true
+    }
+
+    /// Absolute URL of the source most recently loaded/attempted for an
+    /// `<img>` element.
+    fn image_current_src(&mut self, _node: NodeId) -> Option<String> {
+        None
+    }
+
     /// Reads a single inline style declaration (`None` when unset/invalid).
     fn get_style(&mut self, node: NodeId, prop: &str) -> Option<String>;
 
@@ -659,6 +687,13 @@ pub trait DomHostBridge {
     /// Returns the current page scroll offset in unzoomed CSS pixels.
     fn scroll_offset(&mut self) -> (f32, f32) {
         (0.0, 0.0)
+    }
+
+    /// Hit-tests a viewport point (CSS pixels relative to the viewport
+    /// top-left) and returns the deepest hit DOM node. Used by
+    /// `document.elementFromPoint`/`elementsFromPoint`.
+    fn element_from_point(&mut self, _x: f32, _y: f32) -> Option<NodeId> {
+        None
     }
 
     /// Queues a request to scroll the page to `(x, y)` in CSS pixels.

@@ -31,8 +31,9 @@ pub use media::{
 pub use parser::{
     Declaration, FontFace, FontFaceSource, MAX_RULES, Origin, PropertyRegistration, PropertySyntax,
     StyleRule, StyleSheet, build_document_stylesheets, build_document_stylesheets_with_bases,
-    build_shadow_stylesheets, default_ua_css, default_ua_stylesheet, eval_supports,
-    is_supported_property, parse_declaration_list, parse_stylesheet, parse_stylesheet_with_base,
+    build_document_stylesheets_with_bases_and_scripting, build_shadow_stylesheets, default_ua_css,
+    default_ua_stylesheet, eval_supports, is_supported_property, parse_declaration_list,
+    parse_stylesheet, parse_stylesheet_with_base,
 };
 pub use selector::{
     AttrOp, AttrSelector, Combinator, ComplexSelector, CompoundSelector, Nth, PseudoClass,

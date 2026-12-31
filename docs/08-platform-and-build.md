@@ -99,7 +99,7 @@ panic = "warn"
 - `APP_NAME = "Browser"`
 - `APP_ID = "dev.local.browser"`（macOS Bundle ID / Wayland `app_id`）
 - `DIR_NAME = "browser"`（XDG / macOS 設定・データ・キャッシュディレクトリ名）
-- `USER_AGENT = "Mozilla/5.0 (compatible; Browser/0.1)"`
+- `USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"`（`[general] user_agent` で上書き可能）
 
 ### 3.1.2 グローバルアロケータ・ロギング・エラー規約
 - **グローバルアロケータ（`mimalloc`）**: Linux の標準 `glibc malloc` はタブ解放後にアリーナメモリを OS へ返しにくく RSS が高止まりする問題がある。`browser-app` のバイナリで `mimalloc` を `#[global_allocator]` に設定し、タブサスペンド時に OS への物理メモリ返却を確実に行う。

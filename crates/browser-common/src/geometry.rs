@@ -393,7 +393,25 @@ impl Affine2D {
     }
 
     /// Transform a rectangle into its axis-aligned bounding box.
+    #[inline]
     pub fn transform_rect(self, rect: Rect) -> Rect {
+        if self.b == 0.0
+            && self.c == 0.0
+            && rect.x.is_finite()
+            && rect.y.is_finite()
+            && rect.width.is_finite()
+            && rect.height.is_finite()
+        {
+            let x0 = self.a * rect.x + self.e;
+            let x1 = self.a * rect.right() + self.e;
+            let y0 = self.d * rect.y + self.f;
+            let y1 = self.d * rect.bottom() + self.f;
+            let min_x = x0.min(x1);
+            let max_x = x0.max(x1);
+            let min_y = y0.min(y1);
+            let max_y = y0.max(y1);
+            return Rect::new(min_x, min_y, max_x - min_x, max_y - min_y);
+        }
         let corners = [
             Point::new(rect.x, rect.y),
             Point::new(rect.right(), rect.y),
@@ -490,6 +508,20 @@ mod tests {
         let id = Affine2D::IDENTITY * composed;
         approx(id.e, 10.0);
         approx(id.d, 3.0);
+    }
+
+    #[test]
+    fn affine_axis_aligned_transform_rect_matches_corner_bounds() {
+        let t = Affine2D::new(-2.0, 0.0, 0.0, 0.5, 7.0, -3.0);
+        let rect = Rect::new(4.0, 8.0, 10.0, 6.0);
+        let out = t.transform_rect(rect);
+        approx(out.x, -21.0);
+        approx(out.y, 1.0);
+        approx(out.width, 20.0);
+        approx(out.height, 3.0);
+        let rotated = Affine2D::rotate(0.3);
+        let rotated_out = rotated.transform_rect(rect);
+        assert!(rotated_out.width > 0.0 && rotated_out.height > 0.0);
     }
 
     #[test]

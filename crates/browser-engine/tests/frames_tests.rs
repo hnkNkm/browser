@@ -2511,6 +2511,47 @@ fn child_js_oom_disables_child_realm_only() {
 
 #[cfg(feature = "js-engine")]
 #[test]
+fn child_detached_preloader_and_visible_image_load_and_paint() {
+    use browser_storage::JsMode;
+    let png = std::fs::read(support::fixture_path("red.png")).unwrap();
+    let server = TestServer::start(move |request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0}</style>\
+             <iframe name=\"child\" src=\"/child\" style=\"display:block;width:200px;height:100px;border:0\"></iframe>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0}</style><body>\
+             <img id=\"v\" width=\"20\" height=\"20\"><p id=\"out\">idle</p><script>\
+             var pre = new Image();\
+             pre.onload = function() {\
+               document.getElementById('v').src = pre.src;\
+               document.getElementById('out').textContent = 'loaded:' + pre.naturalWidth;\
+             };\
+             pre.src = '/red.png';\
+             </script></body>",
+        ),
+        "/red.png" => TestResponse::bytes(png.clone(), "image/png"),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config);
+    let events = engine.navigate(server.url("/page"), None);
+    let child_id = frame_id_by_name(&engine, "child");
+    let child = engine.frame_document(child_id).unwrap();
+    let out = child.dom.get_element_by_id("out").unwrap();
+    assert_eq!(child.dom.text_content(out), "loaded:2");
+    assert!(!server.requests_for("/red.png").is_empty());
+    let frame = last_frame(&events).unwrap();
+    assert_eq!(
+        pixel(&frame, 5, 5),
+        [255, 0, 0, 255],
+        "child detached preloader and visible image must paint"
+    );
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
 fn root_js_heap_is_reduced_while_child_realm_active() {
     use browser_storage::JsMode;
     let alloc_script = "<p id=\"res\">pending</p><script>\
@@ -2530,6 +2571,9 @@ fn root_js_heap_is_reduced_while_child_realm_active() {
     });
     let mut config = Config::default();
     config.javascript.mode = JsMode::Enabled;
+    // This test exercises the dynamic root/child pool split independently of
+    // the default heap size.
+    config.javascript.max_heap_mb = 32;
     let mut plain = make_engine(config.clone());
     let _ = plain.navigate(server.url("/noframe"), None);
     let plain_res = plain.dom().get_element_by_id("res").unwrap();

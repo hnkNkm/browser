@@ -20,6 +20,9 @@ const TICK_INTERVAL: Duration = Duration::from_millis(50);
 /// Maximum time `shutdown` waits for the worker thread to exit before
 /// detaching it. Keeps UI-thread shutdown bounded even if a worker is busy.
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(150);
+/// Tolerance for treating two queued pointer positions as the same stationary
+/// pointer during scroll-burst coalescing.
+const POINTER_POSITION_EPSILON: f32 = 0.01;
 
 /// Callback invoked after the worker sends events so the UI event loop can
 /// wake immediately instead of waiting for its polling timer.
@@ -284,13 +287,65 @@ fn is_pointer_move_command(command: &UiToEngine) -> bool {
     matches!(command, UiToEngine::PointerMove { .. })
 }
 
+fn pointer_position_matches(a: (f32, f32), b: (f32, f32)) -> bool {
+    (a.0 - b.0).abs() <= POINTER_POSITION_EPSILON && (a.1 - b.1).abs() <= POINTER_POSITION_EPSILON
+}
+
+/// Whether a queued command is already available to process before an early
+/// (zero-delay hover) tick. Any command pulled from `rx` is moved to
+/// `pending` so channel ordering is preserved.
+fn queued_command_ready(pending: &mut VecDeque<UiToEngine>, rx: &Receiver<UiToEngine>) -> bool {
+    if !pending.is_empty() {
+        return true;
+    }
+    match rx.try_recv() {
+        Ok(command) => {
+            pending.push_back(command);
+            true
+        }
+        Err(TryRecvError::Empty | TryRecvError::Disconnected) => false,
+    }
+}
+
+/// Whether a due tick is the periodic ~50 ms tick (rather than an early
+/// zero-delay hover wake). Periodic ticks are bounded even during continuous
+/// scrolling so JS timers/lifecycle work cannot starve.
+fn tick_is_periodic(now: Instant, last_tick: Option<Instant>) -> bool {
+    last_tick.is_none_or(|last| now.saturating_duration_since(last) >= TICK_INTERVAL)
+}
+
+/// Decide whether a due tick should run now or yield to queued commands.
+///
+/// Early hover wakes must not block queued `Scroll`/`PointerMove` commands;
+/// otherwise every wheel event pays a full hover style recomputation before
+/// the next scroll frame, or a pointer-move burst restyles between moves.
+/// Periodic ticks still run at their cadence so timers cannot starve.
+fn should_run_tick(
+    now: Instant,
+    deadline: Instant,
+    last_tick: Option<Instant>,
+    command_ready: bool,
+) -> bool {
+    if now < deadline {
+        return false;
+    }
+    tick_is_periodic(now, last_tick) || !command_ready
+}
+
 /// Merge consecutive queued `Scroll` commands into the first one. The first
 /// non-scroll command encountered is moved to `pending` so command ordering is
 /// preserved.
+///
+/// Stationary `PointerMove` commands interleaved with scrolls (matching the
+/// last pointer position already processed) are deferred after the merged
+/// scroll burst: the scroll target cannot change for an unchanged pointer and
+/// hover is refreshed once at the final offset instead of between every
+/// command. Any other command preserves exact ordering.
 fn merge_queued_scrolls(
     first: UiToEngine,
     rx: &Receiver<UiToEngine>,
     pending: &mut VecDeque<UiToEngine>,
+    last_pointer: Option<(f32, f32)>,
 ) -> UiToEngine {
     let UiToEngine::Scroll {
         tab_id,
@@ -300,6 +355,7 @@ fn merge_queued_scrolls(
     else {
         return first;
     };
+    let mut deferred_pointer: Option<UiToEngine> = None;
     loop {
         match rx.try_recv() {
             Ok(UiToEngine::Scroll {
@@ -310,11 +366,34 @@ fn merge_queued_scrolls(
                 total_x += delta_x;
                 total_y += delta_y;
             }
+            Ok(UiToEngine::PointerMove {
+                tab_id: next_tab,
+                x,
+                y,
+            }) if next_tab == tab_id
+                && x.is_finite()
+                && y.is_finite()
+                && last_pointer.is_some_and(|prev| pointer_position_matches(prev, (x, y))) =>
+            {
+                deferred_pointer = Some(UiToEngine::PointerMove {
+                    tab_id: next_tab,
+                    x,
+                    y,
+                });
+            }
             Ok(other) => {
+                if let Some(pointer) = deferred_pointer.take() {
+                    pending.push_back(pointer);
+                }
                 pending.push_back(other);
                 break;
             }
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
+                if let Some(pointer) = deferred_pointer.take() {
+                    pending.push_back(pointer);
+                }
+                break;
+            }
         }
     }
     UiToEngine::Scroll {
@@ -446,16 +525,24 @@ fn run_worker_loop(
     page.set_cancel_handle(Arc::clone(&cancel));
     let mut pending: VecDeque<UiToEngine> = VecDeque::new();
     let mut next_tick: Option<Instant> = Some(Instant::now() + TICK_INTERVAL);
+    let mut last_tick: Option<Instant> = None;
+    let mut last_pointer: Option<(f32, f32)> = None;
     loop {
+        let now = Instant::now();
         if let Some(deadline) = next_tick
-            && Instant::now() >= deadline
+            && now >= deadline
         {
-            if !tick_page(
-                tab_id, &live_cfg, &net, &storage, &cancel, &mut page, &tx, &wake,
-            ) {
-                break;
+            let command_ready =
+                !tick_is_periodic(now, last_tick) && queued_command_ready(&mut pending, &rx);
+            if should_run_tick(now, deadline, last_tick, command_ready) {
+                if !tick_page(
+                    tab_id, &live_cfg, &net, &storage, &cancel, &mut page, &tx, &wake,
+                ) {
+                    break;
+                }
+                last_tick = Some(Instant::now());
+                next_tick = page.next_wake_deadline();
             }
-            next_tick = page.next_wake_deadline();
         }
         let command = if let Some(command) = pending.pop_front() {
             command
@@ -484,7 +571,7 @@ fn run_worker_loop(
             break;
         }
         let command = if is_scroll_command(&command) {
-            merge_queued_scrolls(command, &rx, &mut pending)
+            merge_queued_scrolls(command, &rx, &mut pending, last_pointer)
         } else if is_resize_command(&command) {
             merge_queued_resizes(command, &rx, &mut pending)
         } else if is_pointer_move_command(&command) {
@@ -492,6 +579,12 @@ fn run_worker_loop(
         } else {
             command
         };
+        if let UiToEngine::PointerMove { x, y, .. } = &command
+            && x.is_finite()
+            && y.is_finite()
+        {
+            last_pointer = Some((*x, *y));
+        }
         if let UiToEngine::CaptureSnapshot { request_id, .. } = &command {
             let request_id = *request_id;
             let captured = catch_unwind(AssertUnwindSafe(|| page.snapshot())).ok();
@@ -560,7 +653,7 @@ mod tests {
 
         let first = rx.try_recv().unwrap();
         let mut pending = VecDeque::new();
-        let merged = merge_queued_scrolls(first, &rx, &mut pending);
+        let merged = merge_queued_scrolls(first, &rx, &mut pending, None);
         match merged {
             UiToEngine::Scroll {
                 tab_id,
@@ -627,12 +720,158 @@ mod tests {
     }
 
     #[test]
+    fn merge_queued_scrolls_coalesces_across_stationary_pointer_moves() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(scroll(1.0, 2.0)).unwrap();
+        tx.send(UiToEngine::PointerMove {
+            tab_id: TabId(1),
+            x: 10.0,
+            y: 20.0,
+        })
+        .unwrap();
+        tx.send(scroll(3.0, 4.0)).unwrap();
+        tx.send(UiToEngine::PointerMove {
+            tab_id: TabId(1),
+            x: 10.005,
+            y: 19.998,
+        })
+        .unwrap();
+        tx.send(scroll(5.0, 6.0)).unwrap();
+        tx.send(UiToEngine::SetZoom {
+            tab_id: TabId(1),
+            zoom: 1.5,
+        })
+        .unwrap();
+
+        let first = rx.try_recv().unwrap();
+        let mut pending = VecDeque::new();
+        let merged = merge_queued_scrolls(first, &rx, &mut pending, Some((10.0, 20.0)));
+        assert!(matches!(
+            merged,
+            UiToEngine::Scroll {
+                delta_x,
+                delta_y,
+                ..
+            } if (delta_x - 9.0).abs() < f32::EPSILON && (delta_y - 12.0).abs() < f32::EPSILON
+        ));
+        assert_eq!(pending.len(), 2);
+        assert!(matches!(
+            pending.front(),
+            Some(UiToEngine::PointerMove { x, y, .. })
+                if (*x - 10.005).abs() < f32::EPSILON && (*y - 19.998).abs() < f32::EPSILON
+        ));
+        assert!(matches!(
+            pending.get(1),
+            Some(UiToEngine::SetZoom { zoom, .. }) if (*zoom - 1.5).abs() < f32::EPSILON
+        ));
+    }
+
+    #[test]
+    fn merge_queued_scrolls_preserves_order_across_moved_pointer() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(scroll(1.0, 2.0)).unwrap();
+        tx.send(UiToEngine::PointerMove {
+            tab_id: TabId(1),
+            x: 30.0,
+            y: 40.0,
+        })
+        .unwrap();
+        tx.send(scroll(3.0, 4.0)).unwrap();
+        tx.send(UiToEngine::PointerDown {
+            tab_id: TabId(1),
+            x: 30.0,
+            y: 40.0,
+            button: browser_common::MouseButton::Left,
+            modifiers: browser_common::Modifiers::NONE,
+        })
+        .unwrap();
+
+        let first = rx.try_recv().unwrap();
+        let mut pending = VecDeque::new();
+        let merged = merge_queued_scrolls(first, &rx, &mut pending, Some((10.0, 20.0)));
+        assert!(matches!(
+            merged,
+            UiToEngine::Scroll {
+                delta_x,
+                delta_y,
+                ..
+            } if (delta_x - 1.0).abs() < f32::EPSILON && (delta_y - 2.0).abs() < f32::EPSILON
+        ));
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(
+            pending.front(),
+            Some(UiToEngine::PointerMove { x, y, .. }) if *x == 30.0 && *y == 40.0
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiToEngine::Scroll { delta_x, delta_y, .. })
+                if (delta_x - 3.0).abs() < f32::EPSILON && (delta_y - 4.0).abs() < f32::EPSILON
+        ));
+        assert!(matches!(rx.try_recv(), Ok(UiToEngine::PointerDown { .. })));
+    }
+
+    #[test]
+    fn queued_command_ready_preserves_order_without_consuming_when_pending() {
+        let (tx, rx) = mpsc::channel();
+        let mut pending = VecDeque::new();
+        assert!(!queued_command_ready(&mut pending, &rx));
+
+        tx.send(UiToEngine::SetZoom {
+            tab_id: TabId(1),
+            zoom: 1.25,
+        })
+        .unwrap();
+        tx.send(scroll(1.0, 2.0)).unwrap();
+        assert!(queued_command_ready(&mut pending, &rx));
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(pending.front(), Some(UiToEngine::SetZoom { .. })));
+        // While `pending` is non-empty no channel command is pulled out.
+        assert!(queued_command_ready(&mut pending, &rx));
+        assert_eq!(pending.len(), 1);
+        pending.pop_front();
+        assert!(queued_command_ready(&mut pending, &rx));
+        assert!(matches!(pending.front(), Some(UiToEngine::Scroll { .. })));
+        pending.pop_front();
+        assert!(!queued_command_ready(&mut pending, &rx));
+    }
+
+    #[test]
+    fn should_run_tick_yields_early_hover_to_queued_commands() {
+        let now = Instant::now();
+        let deadline = now;
+        let recent_tick = Some(now.checked_sub(Duration::from_millis(10)).unwrap());
+        assert!(
+            !should_run_tick(now, deadline, recent_tick, true),
+            "early hover tick must wait for queued commands"
+        );
+        assert!(should_run_tick(now, deadline, recent_tick, false));
+        assert!(
+            !should_run_tick(now, now + Duration::from_millis(1), recent_tick, false),
+            "not due yet"
+        );
+        let old_tick = Some(now.checked_sub(TICK_INTERVAL).unwrap());
+        assert!(
+            should_run_tick(now, deadline, old_tick, true),
+            "periodic ticks must still run during continuous commands"
+        );
+        assert!(should_run_tick(now, deadline, None, true));
+        assert!(!tick_is_periodic(
+            now,
+            Some(now.checked_sub(Duration::from_millis(49)).unwrap())
+        ));
+        assert!(tick_is_periodic(
+            now,
+            Some(now.checked_sub(Duration::from_millis(50)).unwrap())
+        ));
+    }
+
+    #[test]
     fn merge_queued_scrolls_handles_empty_queue() {
         let (tx, rx) = mpsc::channel::<UiToEngine>();
         tx.send(scroll(7.0, -3.0)).unwrap();
         let first = rx.try_recv().unwrap();
         let mut pending = VecDeque::new();
-        let merged = merge_queued_scrolls(first, &rx, &mut pending);
+        let merged = merge_queued_scrolls(first, &rx, &mut pending, None);
         assert!(pending.is_empty());
         assert!(matches!(
             merged,

@@ -140,10 +140,16 @@ impl EngineConfig {
     /// Build an engine configuration from the persistent browser config.
     pub fn from_config(config: Config) -> Self {
         let frame_js_max_heap_bytes = mib(config.javascript.frame_max_heap_mb.clamp(4, 8));
+        let user_agent = if config.general.user_agent.trim().is_empty() {
+            USER_AGENT.to_string()
+        } else {
+            config.general.user_agent.trim().to_string()
+        };
         Self {
             image_cache_bytes: mib(config.memory.image_cache_mb),
             glyph_cache_bytes: mib(config.memory.glyph_cache_mb),
             frame_js_max_heap_bytes,
+            user_agent,
             config,
             ..Self::default()
         }

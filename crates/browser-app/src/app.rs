@@ -65,6 +65,12 @@ const DOWNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const ACTIVE_POLL_MS: u64 = 16;
 /// Poll interval when only suspended tabs remain.
 const IDLE_POLL_MS: u64 = 100;
+/// Debounce before refreshing hover under a stationary cursor after a scroll
+/// burst settles. Keeps scrolling from paying a full style recomputation per
+/// wheel event while still updating hover once the content stops moving.
+const HOVER_REFRESH_DEBOUNCE: Duration = Duration::from_millis(100);
+/// Logical-pixel tolerance for treating two pointer positions as unchanged.
+const POINTER_MOVE_EPSILON: f32 = 0.01;
 
 /// Event sent from tab worker threads to wake the winit event loop when
 /// engine events are ready.
@@ -88,6 +94,7 @@ fn next_loop_wake(
     has_downloads: bool,
     has_loading_tabs: bool,
     has_background_workers: bool,
+    hover_refresh_due: Option<Instant>,
 ) -> Option<Instant> {
     let mut next_wake = session_due.map(|due| {
         if due <= now {
@@ -101,6 +108,12 @@ fn next_loop_wake(
         next_wake = Some(next_wake.map_or(due, |cur| cur.min(due)));
     } else if has_background_workers {
         let due = now + Duration::from_millis(IDLE_POLL_MS.max(1000));
+        next_wake = Some(next_wake.map_or(due, |cur| cur.min(due)));
+    }
+    if let Some(due) = hover_refresh_due {
+        // A deadline already due is handled at the start of `about_to_wait`;
+        // clamp defensively so a direct caller never waits on a past instant.
+        let due = due.max(now);
         next_wake = Some(next_wake.map_or(due, |cur| cur.min(due)));
     }
     next_wake
@@ -1168,6 +1181,89 @@ impl ScrollAccumulator {
     }
 }
 
+fn points_close(a: Point, b: Point) -> bool {
+    (a.x - b.x).abs() <= POINTER_MOVE_EPSILON && (a.y - b.y).abs() <= POINTER_MOVE_EPSILON
+}
+
+/// Tracks cursor movement and deferred hover refresh state for the real GUI.
+///
+/// macOS `winit` emits a `CursorMoved` event before every `MouseWheel` event
+/// (`scrollWheel:` calls `mouse_motion`) even though the physical cursor did
+/// not move. Forwarding those duplicate events to the engine makes it hit-test
+/// the scrolled content under the stationary cursor and run a full style
+/// recomputation per wheel event. This tracker deduplicates pointer moves and
+/// schedules one deferred hover refresh after a scroll burst settles.
+#[derive(Default)]
+struct PointerHoverTracker {
+    last_cursor: Option<Point>,
+    last_sent: Option<Point>,
+    refresh_due: Option<Instant>,
+}
+
+impl PointerHoverTracker {
+    /// Record a `CursorMoved` logical position. Returns `true` when it moved
+    /// beyond [`POINTER_MOVE_EPSILON`] and should be processed; a duplicate
+    /// returns `false` without cancelling a pending deferred hover refresh.
+    fn note_cursor(&mut self, point: Point) -> bool {
+        if self
+            .last_cursor
+            .is_some_and(|prev| points_close(prev, point))
+        {
+            return false;
+        }
+        self.last_cursor = Some(point);
+        self.refresh_due = None;
+        true
+    }
+
+    /// Returns `true` when a page-relative pointer position differs from the
+    /// last one sent to the active tab and should be forwarded.
+    fn should_send_page_pointer(&mut self, page_point: Point) -> bool {
+        if self
+            .last_sent
+            .is_some_and(|prev| points_close(prev, page_point))
+        {
+            return false;
+        }
+        self.last_sent = Some(page_point);
+        true
+    }
+
+    /// Record a page-relative pointer position forwarded by a deferred hover
+    /// refresh (which intentionally resends the same position after scrolling).
+    fn page_pointer_sent(&mut self, page_point: Point) {
+        self.last_sent = Some(page_point);
+    }
+
+    fn clear_page_pointer(&mut self) {
+        self.last_sent = None;
+    }
+
+    fn schedule_refresh(&mut self, now: Instant) {
+        self.refresh_due = Some(now + HOVER_REFRESH_DEBOUNCE);
+    }
+
+    fn refresh_deadline(&self) -> Option<Instant> {
+        self.refresh_due
+    }
+
+    /// Consume the deferred refresh deadline if it is due.
+    fn take_due_refresh(&mut self, now: Instant) -> bool {
+        if self.refresh_due.is_some_and(|due| now >= due) {
+            self.refresh_due = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.last_cursor = None;
+        self.last_sent = None;
+        self.refresh_due = None;
+    }
+}
+
 /// Per-worker cap on events drained per event-loop iteration.
 const WORKER_EVENT_DRAIN_CAP: usize = 64;
 /// Per-iteration cap on events drained across all workers.
@@ -1283,6 +1379,7 @@ struct App {
     cursor_pos: Option<Point>,
     cursor_in_chrome: bool,
     page_hover: bool,
+    pointer_hover: PointerHoverTracker,
     modifiers: Modifiers,
     page_pointer_down: bool,
     page_cursor: CursorIcon,
@@ -1427,6 +1524,7 @@ impl App {
             cursor_pos: None,
             cursor_in_chrome: false,
             page_hover: false,
+            pointer_hover: PointerHoverTracker::default(),
             modifiers: Modifiers::NONE,
             page_pointer_down: false,
             page_cursor: CursorIcon::Default,
@@ -1541,15 +1639,66 @@ impl App {
         let Some((tab_id, delta_x, delta_y)) = self.pending_scroll.take() else {
             return;
         };
-        if let Some(idx) = self.tabs.index_of(tab_id)
+        let sent_active = if let Some(idx) = self.tabs.index_of(tab_id)
             && let Some(slot) = self.tabs.slots.get(idx)
         {
-            let _ = slot.send(UiToEngine::Scroll {
+            let sent = slot.send(UiToEngine::Scroll {
                 tab_id,
                 delta_x,
                 delta_y,
             });
+            sent && idx == self.tabs.active
+        } else {
+            false
+        };
+        if sent_active {
+            self.schedule_hover_refresh();
         }
+    }
+
+    /// Whether the stationary cursor is over the page content (not chrome or
+    /// an overlay panel).
+    fn pointer_over_page(&self) -> bool {
+        self.cursor_pos
+            .is_some_and(|point| self.page_rect.contains(point) && !self.overlay_blocking())
+    }
+
+    /// Schedule one deferred hover refresh after scroll input stops.
+    fn schedule_hover_refresh(&mut self) {
+        if !self.pointer_over_page() {
+            return;
+        }
+        self.pointer_hover.schedule_refresh(Instant::now());
+    }
+
+    /// Fire the deferred hover refresh once the debounce deadline has passed.
+    fn flush_hover_refresh(&mut self, now: Instant) {
+        if !self.pointer_hover.take_due_refresh(now) {
+            return;
+        }
+        if !self.pointer_over_page() {
+            return;
+        }
+        let Some(point) = self.cursor_pos else {
+            return;
+        };
+        let page_point = Point::new(point.x - self.page_rect.x, point.y - self.page_rect.y);
+        let sent = self.tabs.slots.get(self.tabs.active).is_some_and(|slot| {
+            slot.send(UiToEngine::PointerMove {
+                tab_id: slot.id,
+                x: page_point.x,
+                y: page_point.y,
+            })
+        });
+        if sent {
+            self.pointer_hover.page_pointer_sent(page_point);
+        }
+    }
+
+    /// Forget pointer dedupe/deferred-hover state after a geometry, tab or
+    /// document change so the next cursor/scroll event refreshes hover.
+    fn invalidate_pointer_hover(&mut self) {
+        self.pointer_hover.invalidate();
     }
 
     /// Flush accumulated input/resize state before dispatching a new input
@@ -1681,6 +1830,7 @@ impl App {
         if send_resize {
             self.pending_resize = true;
         }
+        self.invalidate_pointer_hover();
         self.rebuild_chrome();
         self.request_redraw();
     }
@@ -1689,6 +1839,7 @@ impl App {
     ///
     /// Returns whether the find bar was open (so the page viewport changed).
     fn prepare_active_tab_change(&mut self) -> bool {
+        self.invalidate_pointer_hover();
         let had_find = self.ui_state.find.take().is_some();
         self.ui_state.status_url = None;
         self.ui_state.omnibox.focused = false;
@@ -1837,6 +1988,7 @@ impl App {
 
     fn navigate_active(&mut self, url: Url) {
         self.flush_pending_resize();
+        self.invalidate_pointer_hover();
         if self.tabs.slots.is_empty() {
             return;
         }
@@ -2159,6 +2311,7 @@ impl App {
                     slot.blocked_count = 0;
                 }
                 if is_active {
+                    self.invalidate_pointer_hover();
                     self.ui_state.status_url = None;
                 }
                 self.refresh_ui_from_active();
@@ -2199,6 +2352,13 @@ impl App {
                     slot.security = security;
                     slot.crashed = false;
                 }
+                if is_active {
+                    if same_document {
+                        self.schedule_hover_refresh();
+                    } else {
+                        self.invalidate_pointer_hover();
+                    }
+                }
                 if is_active && !same_document {
                     self.refresh_find_after_navigation();
                 }
@@ -2223,6 +2383,7 @@ impl App {
                     slot.crashed = crashed;
                 }
                 if is_active {
+                    self.invalidate_pointer_hover();
                     self.refresh_find_after_navigation();
                 }
                 self.refresh_ui_from_active();
@@ -2483,18 +2644,22 @@ impl App {
                 self.mark_session_dirty();
             }
             UiAction::Back => {
+                self.invalidate_pointer_hover();
                 self.send_active(|tab_id| UiToEngine::GoBack { tab_id });
             }
             UiAction::Forward => {
+                self.invalidate_pointer_hover();
                 self.send_active(|tab_id| UiToEngine::GoForward { tab_id });
             }
             UiAction::Reload => {
+                self.invalidate_pointer_hover();
                 self.send_active(|tab_id| UiToEngine::Reload {
                     tab_id,
                     bypass_cache: false,
                 });
             }
             UiAction::ReloadIgnoringCache => {
+                self.invalidate_pointer_hover();
                 self.send_active(|tab_id| UiToEngine::Reload {
                     tab_id,
                     bypass_cache: true,
@@ -2805,6 +2970,7 @@ impl App {
     }
 
     fn apply_zoom(&mut self, requested: f32) {
+        self.invalidate_pointer_hover();
         let next = sanitize_zoom(requested);
         if let Some(slot) = self.tabs.active_slot_mut() {
             slot.zoom = next;
@@ -3098,17 +3264,29 @@ impl App {
         let logical = position.to_logical::<f32>(f64::from(self.scale_factor));
         let point = Point::new(logical.x, logical.y);
         self.cursor_pos = Some(point);
+        // macOS winit emits a duplicate CursorMoved before every MouseWheel.
+        // Ignore unchanged positions so scrolling does not hit-test moving
+        // content and trigger a full hover style recomputation per event.
+        if !self.pointer_hover.note_cursor(point) {
+            return;
+        }
         let (_, chrome_changed) = self.ui.handle_pointer_move_ex(point, &mut self.ui_state);
         let page_hit = self.page_rect.contains(point) && !self.overlay_blocking();
         let in_chrome = self.point_in_chrome(point);
         let mut status_changed = false;
         if page_hit {
+            let was_page_hover = self.page_hover;
             self.page_hover = true;
             let x = point.x - self.page_rect.x;
             let y = point.y - self.page_rect.y;
-            self.send_active(|tab_id| UiToEngine::PointerMove { tab_id, x, y });
+            let page_point = Point::new(x, y);
+            let pointer_changed = self.pointer_hover.should_send_page_pointer(page_point);
+            if !was_page_hover || pointer_changed {
+                self.send_active(|tab_id| UiToEngine::PointerMove { tab_id, x, y });
+            }
             self.set_cursor_icon(map_cursor(self.page_cursor));
         } else {
+            self.pointer_hover.clear_page_pointer();
             if self.page_hover {
                 self.page_hover = false;
                 self.send_active(|tab_id| UiToEngine::PointerMove {
@@ -3514,6 +3692,7 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.flush_pending_input();
+                self.invalidate_pointer_hover();
                 self.cursor_pos = None;
                 self.page_pointer_down = false;
                 self.ui.handle_pointer_cancel();
@@ -3534,6 +3713,7 @@ impl ApplicationHandler<AppEvent> for App {
                 self.request_redraw();
             }
             WindowEvent::Focused(false) => {
+                self.invalidate_pointer_hover();
                 self.ui.handle_pointer_cancel();
                 self.rebuild_chrome();
                 self.request_redraw();
@@ -3580,6 +3760,7 @@ impl ApplicationHandler<AppEvent> for App {
         let now = Instant::now();
         self.register_worker_wakes();
         self.flush_pending_input();
+        self.flush_hover_refresh(now);
         let more_worker_events = self.drain_worker_events();
         self.poll_downloads(now);
         self.run_lifecycle(now);
@@ -3601,6 +3782,7 @@ impl ApplicationHandler<AppEvent> for App {
             has_downloads,
             has_loading_tabs,
             has_background_workers,
+            self.pointer_hover.refresh_deadline(),
         );
         if more_worker_events {
             // Caps stopped the drain with events still queued: re-poll
@@ -3671,7 +3853,7 @@ mod tests {
     fn next_loop_wake_is_wait_when_idle() {
         let now = Instant::now();
         assert_eq!(
-            next_loop_wake(now, None, false, false, false),
+            next_loop_wake(now, None, false, false, false, None),
             None,
             "idle active tab must block in ControlFlow::Wait"
         );
@@ -3681,39 +3863,107 @@ mod tests {
     fn next_loop_wake_schedules_polling_and_session_retries() {
         let now = Instant::now();
         assert_eq!(
-            next_loop_wake(now, None, true, false, false),
+            next_loop_wake(now, None, true, false, false, None),
             Some(now + Duration::from_millis(ACTIVE_POLL_MS))
         );
         assert_eq!(
-            next_loop_wake(now, None, false, true, false),
+            next_loop_wake(now, None, false, true, false, None),
             Some(now + Duration::from_millis(ACTIVE_POLL_MS))
         );
         assert_eq!(
-            next_loop_wake(now, None, false, false, true),
+            next_loop_wake(now, None, false, false, true, None),
             Some(now + Duration::from_millis(IDLE_POLL_MS.max(1000)))
         );
         let due = now + Duration::from_millis(50);
         assert_eq!(
-            next_loop_wake(now, Some(due), false, false, false),
+            next_loop_wake(now, Some(due), false, false, false, None),
             Some(due)
         );
         assert_eq!(
-            next_loop_wake(now, Some(due), false, false, true),
+            next_loop_wake(now, Some(due), false, false, true, None),
             Some(due),
             "earlier session deadline wins over background polling"
         );
         let past = now.checked_sub(Duration::from_secs(1)).unwrap();
         assert_eq!(
-            next_loop_wake(now, Some(past), false, false, false),
+            next_loop_wake(now, Some(past), false, false, false, None),
             Some(now + SESSION_DEBOUNCE),
             "past session deadline must retry after debounce, not spin"
         );
         let late = now + Duration::from_secs(10);
         assert_eq!(
-            next_loop_wake(now, Some(late), true, false, false),
+            next_loop_wake(now, Some(late), true, false, false, None),
             Some(now + Duration::from_millis(ACTIVE_POLL_MS)),
             "active polling wins over a later session deadline"
         );
+        let hover_due = now + HOVER_REFRESH_DEBOUNCE;
+        assert_eq!(
+            next_loop_wake(now, Some(late), false, false, false, Some(hover_due)),
+            Some(hover_due),
+            "deferred hover refresh must wake the loop via WaitUntil"
+        );
+        assert_eq!(
+            next_loop_wake(now, None, false, false, false, Some(now)),
+            Some(now),
+            "already-due hover deadline never becomes a past WaitUntil"
+        );
+    }
+
+    #[test]
+    fn pointer_hover_tracker_dedupes_stationary_cursor_and_page_pointer() {
+        let mut tracker = PointerHoverTracker::default();
+        let point = Point::new(100.0, 200.0);
+        assert!(tracker.note_cursor(point));
+        assert!(!tracker.note_cursor(point));
+        // Sub-epsilon jitter from winit scrollWheel CursorMoved duplicates is
+        // ignored; accumulated drift beyond epsilon is processed.
+        assert!(!tracker.note_cursor(Point::new(100.005, 199.995)));
+        assert!(tracker.note_cursor(Point::new(100.02, 200.0)));
+        assert!(tracker.note_cursor(point));
+
+        assert!(tracker.should_send_page_pointer(Point::new(10.0, 20.0)));
+        assert!(!tracker.should_send_page_pointer(Point::new(10.005, 20.0)));
+        assert!(tracker.should_send_page_pointer(Point::new(11.0, 20.0)));
+        tracker.clear_page_pointer();
+        assert!(tracker.should_send_page_pointer(Point::new(11.0, 20.0)));
+    }
+
+    #[test]
+    fn pointer_hover_tracker_debounces_refresh_and_cancels_on_movement() {
+        let mut tracker = PointerHoverTracker::default();
+        let now = Instant::now();
+        let point = Point::new(50.0, 60.0);
+        assert!(tracker.note_cursor(point));
+
+        tracker.schedule_refresh(now);
+        assert_eq!(
+            tracker.refresh_deadline(),
+            Some(now + HOVER_REFRESH_DEBOUNCE)
+        );
+        // A duplicate CursorMoved from a wheel event must not cancel the
+        // pending refresh; a real movement must.
+        assert!(!tracker.note_cursor(point));
+        assert!(tracker.refresh_deadline().is_some());
+        assert!(!tracker.take_due_refresh(now));
+        assert!(tracker.take_due_refresh(now + HOVER_REFRESH_DEBOUNCE));
+        assert!(!tracker.take_due_refresh(now + HOVER_REFRESH_DEBOUNCE));
+        assert_eq!(tracker.refresh_deadline(), None);
+
+        tracker.schedule_refresh(now);
+        assert!(tracker.note_cursor(Point::new(55.0, 60.0)));
+        assert_eq!(
+            tracker.refresh_deadline(),
+            None,
+            "real pointer movement cancels the deferred refresh"
+        );
+
+        // Invalidating tracking (tab switch, resize, navigation, leave) clears
+        // dedupe and refresh state so the next CursorMoved resends PointerMove.
+        tracker.schedule_refresh(now);
+        tracker.invalidate();
+        assert_eq!(tracker.refresh_deadline(), None);
+        assert!(tracker.note_cursor(Point::new(55.0, 60.0)));
+        assert!(tracker.should_send_page_pointer(Point::new(5.0, 6.0)));
     }
 
     #[test]

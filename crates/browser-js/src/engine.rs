@@ -110,6 +110,11 @@ pub trait JsEngine {
     /// Estimated JS heap usage in bytes (`0` for the no-op engine).
     fn memory_usage_bytes(&self) -> usize;
 
+    /// Current configured JS heap limit in bytes (`0` if unknown).
+    fn max_heap_bytes(&self) -> usize {
+        0
+    }
+
     /// Requests a garbage collection cycle.
     fn trigger_gc(&mut self);
 

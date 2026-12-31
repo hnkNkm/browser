@@ -358,6 +358,12 @@ const SCROLL_TILE_SPARE_ROWS: usize = 2;
 /// Maximum pixels rasterized in one missing-tile region call (16 MiPixels,
 /// 64 MiB temporary RGBA buffer). Larger missing regions are chunked.
 const SCROLL_TILE_REGION_MAX_PIXELS: usize = 16 * 1024 * 1024;
+/// Maximum number of freed tile pixel buffers retained for reuse (4 MiB).
+const SCROLL_TILE_FREE_BUFFERS_MAX: usize = 32;
+/// Maximum bytes of a reusable strip rasterization buffer (8 MiB, matching a
+/// 16K-wide 128 px strip). Larger missing regions drop their temporary buffer
+/// after slicing instead of retaining it.
+const SCROLL_STRIP_BUFFER_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Counters describing incremental scroll tile cache behaviour.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -542,6 +548,11 @@ pub(crate) struct ScrollTileCache {
     budget: usize,
     /// Reused horizontal tile-run descriptors for [`Self::assemble`].
     segments_scratch: Vec<(usize, usize, usize, usize)>,
+    /// Freed tile pixel buffers retained for the next missing-tile slice so
+    /// steady-state scrolling does not allocate/free 128 KiB buffers per tile.
+    free_buffers: Vec<Vec<u8>>,
+    /// Reusable strip rasterization buffer for missing-tile regions.
+    strip_buffer: Vec<u8>,
 }
 
 impl Default for ScrollTileCache {
@@ -554,6 +565,8 @@ impl Default for ScrollTileCache {
             bytes: 0,
             budget: SCROLL_TILE_BASE_BUDGET,
             segments_scratch: Vec::new(),
+            free_buffers: Vec::new(),
+            strip_buffer: Vec::new(),
         }
     }
 }
@@ -564,6 +577,39 @@ impl ScrollTileCache {
         self.order.clear();
         self.bytes = 0;
         self.key = None;
+        self.free_buffers.clear();
+        self.strip_buffer = Vec::new();
+    }
+
+    /// Take a recycled tile-sized pixel buffer, or an empty buffer to grow.
+    fn take_tile_buffer(&mut self) -> Vec<u8> {
+        self.free_buffers.pop().unwrap_or_default()
+    }
+
+    /// Retain a freed tile pixel buffer for reuse (bounded).
+    fn recycle_tile_buffer(&mut self, pixels: Vec<u8>) {
+        if pixels.len() == SCROLL_TILE_BYTES
+            && pixels.capacity() <= SCROLL_TILE_BYTES.saturating_add(64)
+            && self.free_buffers.len() < SCROLL_TILE_FREE_BUFFERS_MAX
+        {
+            self.free_buffers.push(pixels);
+        }
+    }
+
+    /// Take the reusable strip rasterization buffer (possibly empty or a
+    /// different size; the caller resizes it to the exact strip byte length).
+    fn take_strip_buffer(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.strip_buffer)
+    }
+
+    /// Retain a strip rasterization buffer for the next missing-tile region
+    /// when it is bounded in size.
+    fn recycle_strip_buffer(&mut self, pixels: Vec<u8>) {
+        if pixels.len() <= SCROLL_STRIP_BUFFER_MAX_BYTES
+            && pixels.capacity() <= SCROLL_STRIP_BUFFER_MAX_BYTES
+        {
+            self.strip_buffer = pixels;
+        }
     }
 
     /// Evict only cached tiles intersecting `content_rect` (unzoomed CSS px).
@@ -611,6 +657,7 @@ impl ScrollTileCache {
             for tx in tx0..=tx1 {
                 if let Some(removed) = self.tiles.remove(&(tx, ty)) {
                     self.bytes = self.bytes.saturating_sub(removed.frame.byte_len());
+                    self.recycle_tile_buffer(removed.frame.pixels);
                 }
             }
         }
@@ -651,10 +698,12 @@ impl ScrollTileCache {
             || frame.height != SCROLL_TILE_HEIGHT
             || !frame.is_valid()
         {
+            self.recycle_tile_buffer(frame.pixels);
             return;
         }
         if let Some(old) = self.tiles.remove(&coord) {
             self.bytes = self.bytes.saturating_sub(old.frame.byte_len());
+            self.recycle_tile_buffer(old.frame.pixels);
         }
         self.evict_until(self.budget.saturating_sub(bytes));
         let generation = self.next_generation;
@@ -677,6 +726,7 @@ impl ScrollTileCache {
                 && let Some(removed) = self.tiles.remove(&coord)
             {
                 self.bytes = self.bytes.saturating_sub(removed.frame.byte_len());
+                self.recycle_tile_buffer(removed.frame.pixels);
             }
         }
     }
@@ -714,6 +764,18 @@ impl ScrollTileCache {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<(usize, usize, usize, usize)>()),
             )
+            .saturating_add(
+                self.free_buffers
+                    .iter()
+                    .map(|buffer| buffer.capacity())
+                    .sum::<usize>(),
+            )
+            .saturating_add(
+                self.free_buffers
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Vec<u8>>()),
+            )
+            .saturating_add(self.strip_buffer.capacity())
     }
 
     /// Assemble a viewport-sized frame at the physical scroll translation
@@ -766,6 +828,19 @@ impl ScrollTileCache {
             x += run as u32;
         }
         let segments = &self.segments_scratch;
+        let row_bytes = (width as usize).checked_mul(4)?;
+        // Validate the run table once so the hot row loop can copy directly
+        // without per-segment bounds checks or checked arithmetic.
+        if segments
+            .iter()
+            .any(|&(col, lx_bytes, dst_offset, run_bytes)| {
+                col >= cols
+                    || lx_bytes.saturating_add(run_bytes) > tile_row_bytes
+                    || dst_offset.saturating_add(run_bytes) > row_bytes
+            })
+        {
+            return None;
+        }
 
         // Resolve all visible tile frames once instead of hashing per segment
         // per output row.
@@ -775,30 +850,37 @@ impl ScrollTileCache {
                 tile_frames.push(&self.tiles.get(&(tx, ty))?.frame);
             }
         }
+        if tile_frames.len() != cols.checked_mul(rows)? {
+            return None;
+        }
 
-        let row_bytes = (width as usize).checked_mul(4)?;
+        let start_row = (shift_y.div_euclid(tile_h) - i64::from(ty0)) as usize;
+        let start_local_y = shift_y.rem_euclid(tile_h) as usize;
+        let needed_rows = start_local_y
+            .checked_add(height as usize)?
+            .checked_add(tile_h_usize - 1)?
+            / tile_h_usize;
+        if start_row.checked_add(needed_rows)? > rows {
+            return None;
+        }
         let mut pixels = pool.take(byte_len);
         if pixels.len() != byte_len {
             return None;
         }
-        let mut tile_row = (shift_y.div_euclid(tile_h) - i64::from(ty0)) as usize;
-        let mut local_y = shift_y.rem_euclid(tile_h) as usize;
+        let mut row_base = start_row * cols;
+        let mut local_y = start_local_y;
         for dst_row in pixels.chunks_exact_mut(row_bytes) {
-            let row_base = tile_row.checked_mul(cols)?;
-            let row_offset = local_y.checked_mul(tile_row_bytes)?;
+            let row_offset = local_y * tile_row_bytes;
             for &(col, lx_bytes, dst_offset, run_bytes) in segments {
-                let frame = *tile_frames.get(row_base.checked_add(col)?)?;
-                let start = row_offset.checked_add(lx_bytes)?;
-                let end = start.checked_add(run_bytes)?;
-                let dst_end = dst_offset.checked_add(run_bytes)?;
-                dst_row
-                    .get_mut(dst_offset..dst_end)?
-                    .copy_from_slice(frame.pixels.get(start..end)?);
+                let frame = tile_frames[row_base + col];
+                let start = row_offset + lx_bytes;
+                let src = &frame.pixels[start..start + run_bytes];
+                dst_row[dst_offset..dst_offset + run_bytes].copy_from_slice(src);
             }
             local_y += 1;
             if local_y == tile_h_usize {
                 local_y = 0;
-                tile_row += 1;
+                row_base += cols;
             }
         }
         Some(RenderedFrame::new(width, height, scale, pixels))
@@ -875,6 +957,8 @@ pub struct PageEngine {
     overlay_layer: Option<OverlayLayer>,
     overlay_layer_key: Option<OverlayLayerKey>,
     pub(crate) images: FxHashMap<NodeId, (browser_common::ImageId, Size)>,
+    /// Per-node `<img>` load state for `naturalWidth`/`complete`/`currentSrc`.
+    pub(crate) image_states: FxHashMap<NodeId, crate::load::ImageState>,
     /// Decoded CSS background images keyed by absolute URL.
     pub(crate) url_images: FxHashMap<String, (ImageId, Size)>,
     /// Background URLs that already failed to fetch/decode for this document.
@@ -995,6 +1079,11 @@ pub struct PageEngine {
     pub(crate) pending_dynamic_scripts: Vec<NodeId>,
     /// Image elements that became connected or changed `src` and need loading.
     pub(crate) pending_dynamic_images: Vec<NodeId>,
+    /// Dynamic `<link rel="stylesheet">` nodes queued by JS.
+    pub(crate) pending_dynamic_stylesheets: Vec<NodeId>,
+    /// Last href successfully or unsuccessfully processed for a dynamic
+    /// stylesheet node, so repeated queueing does not refetch/duplicate CSS.
+    pub(crate) handled_dynamic_stylesheets: FxHashMap<NodeId, String>,
     /// Watchdog timeouts observed in the current document (to avoid letting a
     /// repeatedly timing-out page monopolize the tab).
     pub(crate) js_timeout_count: u32,
@@ -1096,6 +1185,7 @@ impl PageEngine {
             overlay_layer: None,
             overlay_layer_key: None,
             images: FxHashMap::default(),
+            image_states: FxHashMap::default(),
             url_images: FxHashMap::default(),
             failed_background_urls: FxHashSet::default(),
             next_image_id: 1,
@@ -1167,6 +1257,8 @@ impl PageEngine {
             handled_scripts: FxHashSet::default(),
             pending_dynamic_scripts: Vec::new(),
             pending_dynamic_images: Vec::new(),
+            pending_dynamic_stylesheets: Vec::new(),
+            handled_dynamic_stylesheets: FxHashMap::default(),
             js_timeout_count: 0,
             current_script: None,
             pending_frame_messages: Vec::new(),
@@ -1377,22 +1469,23 @@ impl PageEngine {
         if !self.pending_frame_messages.is_empty() || !self.pending_frame_navs.is_empty() {
             return true;
         }
+        // Queued image/style loads are drained without JS after a heap pause.
+        if !self.pending_dynamic_images.is_empty() || !self.pending_dynamic_stylesheets.is_empty() {
+            return true;
+        }
         let root_active = self.js.is_some() && self.js_enabled && !self.js_disabled_for_load;
         if root_active
             && (!self.pending_dynamic_scripts.is_empty()
-                || !self.pending_dynamic_images.is_empty()
                 || self.js.as_ref().is_some_and(|js| js.has_pending_work()))
         {
             return true;
         }
         self.frames.iter().any(|doc| {
-            (doc.js.is_some()
-                && !doc.js_disabled_for_load
-                && (doc.js.as_ref().is_some_and(|js| js.has_pending_work())
-                    || !doc.pending_dynamic_scripts.is_empty()
-                    || !doc.pending_dynamic_images.is_empty()))
-                || !doc.pending_dynamic_scripts.is_empty()
-                || !doc.pending_dynamic_images.is_empty()
+            !doc.pending_dynamic_images.is_empty()
+                || (doc.js.is_some()
+                    && !doc.js_disabled_for_load
+                    && (doc.js.as_ref().is_some_and(|js| js.has_pending_work())
+                        || !doc.pending_dynamic_scripts.is_empty()))
         })
     }
 
@@ -1404,7 +1497,7 @@ impl PageEngine {
         }
         let result = self.with_js_host(|js, host| js.run_observers(host));
         if let Some(Err(error)) = result {
-            self.note_js_error(error);
+            self.note_js_error_with_context(error, "observers");
         }
     }
 
@@ -1440,9 +1533,17 @@ impl PageEngine {
         if self.visible && !self.suspended && hover_pending {
             return Some(now);
         }
+        let js_active = self.js.is_some() && self.js_enabled && !self.js_disabled_for_load;
+        // Scrolling or DOM/layout changes can make IntersectionObserver /
+        // ResizeObserver targets cross the viewport; schedule a coalesced tick
+        // so lazy images get assigned even when no JS timer is pending.
+        if self.visible && js_active && self.last_observer_key != Some(self.observer_key()) {
+            return Some(now + std::time::Duration::from_millis(50));
+        }
         if self.pending_hover_generation.is_some()
             || !self.pending_dynamic_scripts.is_empty()
             || !self.pending_dynamic_images.is_empty()
+            || !self.pending_dynamic_stylesheets.is_empty()
             || !self.pending_frame_messages.is_empty()
             || !self.pending_events.is_empty()
             || !self.pending_inner_scroll_events.is_empty()
@@ -1475,9 +1576,13 @@ impl PageEngine {
                 min_ms = Some(min_ms.map_or(ms, |cur| cur.min(ms)));
             }
         }
+        let has_active_child_js = self
+            .frames
+            .iter()
+            .any(|doc| doc.js.is_some() && !doc.js_disabled_for_load);
         let delay_ms = match min_ms {
             Some(ms) => ms,
-            None if !self.frames.is_empty() => 2000,
+            None if has_active_child_js => 2000,
             None => return None,
         };
         let clamped = if self.visible {
@@ -1493,14 +1598,20 @@ impl PageEngine {
             if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
                 break;
             }
+            // Rebuild layout before notifying observers so newly inserted nodes
+            // have real geometry (an unlaid-out target must not look like a
+            // zero-area element intersecting at the viewport origin).
+            if self.dom.generation() != self.last_built_generation {
+                forms::ensure_form_states(&mut self.dom);
+                self.rebuild_styles();
+                self.rebuild_layout();
+                self.display_list_valid = false;
+            }
+            let generation = self.dom.generation();
             self.notify_js_observers();
-            if self.dom.generation() == self.last_built_generation {
+            if self.dom.generation() == generation {
                 break;
             }
-            forms::ensure_form_states(&mut self.dom);
-            self.rebuild_styles();
-            self.rebuild_layout();
-            self.display_list_valid = false;
         }
     }
 
@@ -1509,11 +1620,19 @@ impl PageEngine {
     pub(crate) fn settle_js(&mut self, max_ms: u64) {
         let root_active = self.js.is_some() && self.js_enabled && !self.js_disabled_for_load;
         let has_children = self.frames.iter().any(|doc| {
-            doc.js.as_ref().is_some_and(|js| js.has_pending_work())
-                || !doc.pending_dynamic_scripts.is_empty()
-                || !doc.pending_dynamic_images.is_empty()
+            !doc.pending_dynamic_images.is_empty()
+                || (doc.js.is_some()
+                    && !doc.js_disabled_for_load
+                    && (doc.js.as_ref().is_some_and(|js| js.has_pending_work())
+                        || !doc.pending_dynamic_scripts.is_empty()))
         });
-        if !root_active && !has_children && self.pending_frame_messages.is_empty() {
+        let root_has_image_work =
+            !self.pending_dynamic_images.is_empty() || !self.pending_dynamic_stylesheets.is_empty();
+        if !root_active
+            && !root_has_image_work
+            && !has_children
+            && self.pending_frame_messages.is_empty()
+        {
             return;
         }
         let base = self.timer_origin.unwrap_or_else(unix_now_ms);
@@ -1525,7 +1644,10 @@ impl PageEngine {
             }
             iterations += 1;
             let now = base.saturating_add(elapsed);
-            if self.js.is_some() && self.js_enabled && !self.js_disabled_for_load {
+            if root_active
+                || !self.pending_dynamic_images.is_empty()
+                || !self.pending_dynamic_stylesheets.is_empty()
+            {
                 let _ = self.run_tick_js(now);
                 let mut events = Vec::new();
                 let navigated = self.process_js_side_effects(&mut events);
@@ -1786,12 +1908,13 @@ impl PageEngine {
 
     pub(crate) fn rebuild_styles(&mut self) {
         let media = self.media_context();
-        let mut sheets = browser_css::build_document_stylesheets_with_bases(
+        let mut sheets = browser_css::build_document_stylesheets_with_bases_and_scripting(
             &self.dom,
             &self.external_css,
             &self.blocker_css,
             &media,
             Some(self.base_url.as_str()),
+            self.js_enabled,
         );
         if let Some(adopted) = self.adopted_stylesheets.get(&NodeId::ROOT) {
             for css in adopted {
@@ -2894,14 +3017,17 @@ impl PageEngine {
             viewport_height: self.viewport.height.to_bits(),
             scale_bits: scale.to_bits(),
             zoom_bits: self.zoom.to_bits(),
-            bounds,
+            bounds: bounds.clone(),
             signature,
         };
         if self.overlay_layer_key.as_ref() != Some(&key) {
-            let Some(layer) =
-                self.rasterizer
-                    .render_overlay_layer(overlay_list, self.viewport, scroll, scale)
-            else {
+            let Some(layer) = self.rasterizer.render_overlay_layer_with_bounds(
+                overlay_list,
+                self.viewport,
+                scroll,
+                scale,
+                bounds,
+            ) else {
                 self.tile_stats.overlay_cache_misses =
                     self.tile_stats.overlay_cache_misses.saturating_add(1);
                 return self.rasterizer.render_overlay_onto_opaque_frame(
@@ -3156,30 +3282,45 @@ impl PageEngine {
                     u32::try_from(i64::from(origin_ty).checked_mul(tile_h as i64)?).ok()?;
                 let region_w = u32::try_from(cols.checked_mul(tile_w)?).ok()?;
                 let region_h = u32::try_from(rows.checked_mul(tile_h)?).ok()?;
-                let frame = self.rasterizer.render_static_region_pixels(
+                let byte_len = (region_w as usize)
+                    .checked_mul(region_h as usize)?
+                    .checked_mul(4)?;
+                let mut scratch = self.scroll_tiles.take_strip_buffer();
+                if scratch.len() != byte_len {
+                    scratch.resize(byte_len, 0);
+                }
+                let mut frame = self.rasterizer.render_static_region_pixels_into(
                     &self.display_list,
                     (origin_x, origin_y),
                     (region_w, region_h),
                     Point::ZERO,
                     scale,
                     clear,
+                    scratch,
                 );
                 self.tile_stats.strip_renders = self.tile_stats.strip_renders.saturating_add(1);
                 if frame.width != region_w || frame.height != region_h || !frame.is_valid() {
                     return None;
                 }
-                for rr in 0..rows {
-                    for cc in 0..cols {
-                        let tile = slice_tile_frame(&frame, cc, rr, scale)?;
-                        let coord = (
-                            origin_tx.checked_add(i32::try_from(cc).ok()?)?,
-                            origin_ty.checked_add(i32::try_from(rr).ok()?)?,
-                        );
-                        self.scroll_tiles.insert(coord, tile);
-                        self.tile_stats.tiles_rendered =
-                            self.tile_stats.tiles_rendered.saturating_add(1);
+                let slice_result = (|| -> Option<()> {
+                    for rr in 0..rows {
+                        for cc in 0..cols {
+                            let coord = (
+                                origin_tx.checked_add(i32::try_from(cc).ok()?)?,
+                                origin_ty.checked_add(i32::try_from(rr).ok()?)?,
+                            );
+                            let buffer = self.scroll_tiles.take_tile_buffer();
+                            let tile = slice_tile_into(&frame, cc, rr, scale, buffer)?;
+                            self.scroll_tiles.insert(coord, tile);
+                            self.tile_stats.tiles_rendered =
+                                self.tile_stats.tiles_rendered.saturating_add(1);
+                        }
                     }
-                }
+                    Some(())
+                })();
+                let strip_pixels = std::mem::take(&mut frame.pixels);
+                self.scroll_tiles.recycle_strip_buffer(strip_pixels);
+                slice_result?;
                 col_off += cols;
             }
             row_off += rows;
@@ -3280,7 +3421,8 @@ impl PageEngine {
                 }
                 let src_x = (tx * tile_w - shift_x) as usize;
                 let src_y = (ty * tile_h - shift_y) as usize;
-                let Some(tile) = copy_tile_from_frame(frame, src_x, src_y, scale) else {
+                let buffer = self.scroll_tiles.take_tile_buffer();
+                let Some(tile) = copy_tile_into(frame, src_x, src_y, scale, buffer) else {
                     continue;
                 };
                 self.scroll_tiles.insert((tx32, ty32), tile);
@@ -3663,41 +3805,14 @@ enum ScrollTileFallback {
     Invalid,
 }
 
-fn slice_tile_frame(
-    frame: &RenderedFrame,
-    col: usize,
-    row: usize,
-    scale: f32,
-) -> Option<RenderedFrame> {
-    let tile_w = SCROLL_TILE_WIDTH as usize;
-    let tile_h = SCROLL_TILE_HEIGHT as usize;
-    let frame_w = frame.width as usize;
-    let frame_h = frame.height as usize;
-    let src_stride = frame_w.checked_mul(4)?;
-    let x0 = col.checked_mul(tile_w)?.checked_mul(4)?;
-    let y0 = row.checked_mul(tile_h)?;
-    if x0.checked_add(tile_w * 4)? > src_stride || y0.checked_add(tile_h)? > frame_h {
-        return None;
-    }
-    let mut pixels = Vec::with_capacity(SCROLL_TILE_BYTES);
-    for y in 0..tile_h {
-        let start = (y0 + y).checked_mul(src_stride)?.checked_add(x0)?;
-        let end = start.checked_add(tile_w * 4)?;
-        pixels.extend_from_slice(frame.pixels.get(start..end)?);
-    }
-    Some(RenderedFrame::new(
-        SCROLL_TILE_WIDTH,
-        SCROLL_TILE_HEIGHT,
-        scale,
-        pixels,
-    ))
-}
-
-fn copy_tile_from_frame(
+/// Copy a `SCROLL_TILE_WIDTH` x `SCROLL_TILE_HEIGHT` rectangle from `frame`
+/// into `pixels` (reusing a recycled buffer when its length already matches).
+fn copy_tile_region_into(
     frame: &RenderedFrame,
     src_x: usize,
     src_y: usize,
     scale: f32,
+    mut pixels: Vec<u8>,
 ) -> Option<RenderedFrame> {
     let tile_w = SCROLL_TILE_WIDTH as usize;
     let tile_h = SCROLL_TILE_HEIGHT as usize;
@@ -3708,11 +3823,23 @@ fn copy_tile_from_frame(
         return None;
     }
     let x0 = src_x.checked_mul(4)?;
-    let mut pixels = Vec::with_capacity(SCROLL_TILE_BYTES);
+    let row_bytes = tile_w.checked_mul(4)?;
+    let reuse = pixels.len() == SCROLL_TILE_BYTES;
+    if !reuse {
+        pixels = Vec::with_capacity(SCROLL_TILE_BYTES);
+    }
     for y in 0..tile_h {
         let start = (src_y + y).checked_mul(src_stride)?.checked_add(x0)?;
-        let end = start.checked_add(tile_w * 4)?;
-        pixels.extend_from_slice(frame.pixels.get(start..end)?);
+        let end = start.checked_add(row_bytes)?;
+        let row = frame.pixels.get(start..end)?;
+        if reuse {
+            let dst_start = y * row_bytes;
+            pixels
+                .get_mut(dst_start..dst_start + row_bytes)?
+                .copy_from_slice(row);
+        } else {
+            pixels.extend_from_slice(row);
+        }
     }
     Some(RenderedFrame::new(
         SCROLL_TILE_WIDTH,
@@ -3720,6 +3847,30 @@ fn copy_tile_from_frame(
         scale,
         pixels,
     ))
+}
+
+fn slice_tile_into(
+    frame: &RenderedFrame,
+    col: usize,
+    row: usize,
+    scale: f32,
+    pixels: Vec<u8>,
+) -> Option<RenderedFrame> {
+    let tile_w = SCROLL_TILE_WIDTH as usize;
+    let tile_h = SCROLL_TILE_HEIGHT as usize;
+    let src_x = col.checked_mul(tile_w)?;
+    let src_y = row.checked_mul(tile_h)?;
+    copy_tile_region_into(frame, src_x, src_y, scale, pixels)
+}
+
+fn copy_tile_into(
+    frame: &RenderedFrame,
+    src_x: usize,
+    src_y: usize,
+    scale: f32,
+    pixels: Vec<u8>,
+) -> Option<RenderedFrame> {
+    copy_tile_region_into(frame, src_x, src_y, scale, pixels)
 }
 
 fn computed_style_equal(a: &ComputedStyle, b: &ComputedStyle) -> bool {
@@ -4244,6 +4395,49 @@ mod tests {
         let guard = storage.lock().unwrap();
         let settings = guard.site_settings("closed.test").unwrap().unwrap();
         assert_eq!(settings.js_enabled, Some(false));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    fn next_wake_deadline_schedules_observer_tick_after_scroll() {
+        use browser_common::{Size, TabId};
+
+        let config = browser_storage::Config::default();
+        let net = browser_net::NetClient::new(
+            browser_net::NetConfig::from_config(&config).with_caches_disabled(),
+        )
+        .unwrap();
+        let cfg = EngineConfig::from_config(config).with_viewport(Size::new(240.0, 180.0));
+        let mut engine = PageEngine::new(TabId(1), cfg, net, None);
+        engine.js = Some(
+            browser_js::create_engine(browser_js::JsLimits::default()).expect("no-op JS engine"),
+        );
+        engine.js_enabled = true;
+        engine.last_observer_key = Some(engine.observer_key());
+        assert_eq!(
+            engine.next_wake_deadline(),
+            None,
+            "active JS with no pending observer changes or timers stays idle"
+        );
+
+        engine.scroll = Point::new(0.0, 10.0);
+        let before = Instant::now();
+        let deadline = engine.next_wake_deadline().expect("observer wake deadline");
+        let after = Instant::now();
+        let remaining = deadline.saturating_duration_since(after);
+        assert!(
+            remaining <= std::time::Duration::from_millis(50)
+                && deadline.saturating_duration_since(before)
+                    >= std::time::Duration::from_millis(1),
+            "scroll should schedule a coalesced observer tick, got {remaining:?}"
+        );
+
+        engine.visible = false;
+        assert_eq!(
+            engine.next_wake_deadline(),
+            None,
+            "hidden tabs defer observer notifications"
+        );
     }
 
     #[test]

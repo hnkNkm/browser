@@ -115,6 +115,8 @@
         proto = ProcessingInstruction.prototype;
       } else if (kind === 8) {
         proto = Comment.prototype;
+      } else if (kind === 10) {
+        proto = DocumentType.prototype;
       }
       node = Object.create(proto);
       defineHidden(node, '__nodeId', key, false);
@@ -335,6 +337,31 @@
     notifyAttributeMutation(id, key, old);
     callAttributeChanged(id, key, old, null);
     maybeScheduleSlotRefreshForKey(id, key);
+  }
+
+  // -------------------------------------------------------------------
+  // Namespaced attributes (approximate: the arena DOM stores qualified
+  // names without per-attribute namespace URIs). xlink/xml/xmlns prefixes
+  // are derived from the namespace URI so common SVG/XML calls work.
+  // -------------------------------------------------------------------
+  function namespacePrefixFor(namespace) {
+    const ns = namespace === undefined || namespace === null ? '' : String(namespace);
+    if (ns === 'http://www.w3.org/1999/xlink') return 'xlink';
+    if (ns === 'http://www.w3.org/XML/1998/namespace') return 'xml';
+    if (ns === 'http://www.w3.org/2000/xmlns/') return 'xmlns';
+    return '';
+  }
+
+  function namespaceLocalName(qualifiedName) {
+    const q = String(qualifiedName);
+    const idx = q.indexOf(':');
+    return idx >= 0 ? q.slice(idx + 1) : q;
+  }
+
+  function namespaceCandidateNames(namespace, localName) {
+    const local = String(localName);
+    const prefix = namespacePrefixFor(namespace);
+    return prefix ? [local, prefix + ':' + local] : [local];
   }
 
   function walkElements(rootId, includeSelf, visit) {
@@ -1358,6 +1385,182 @@
       this.lengthComputable = !!opts.lengthComputable;
       this.loaded = opts.loaded === undefined ? 0 : Number(opts.loaded) || 0;
       this.total = opts.total === undefined ? 0 : Number(opts.total) || 0;
+    }
+  }
+
+  class FocusEvent extends UIEvent {
+    constructor(type, init) {
+      super(type, init);
+      const opts = init && typeof init === 'object' ? init : {};
+      this.relatedTarget = opts.relatedTarget === undefined ? null : opts.relatedTarget;
+    }
+  }
+
+  class PointerEvent extends MouseEvent {
+    constructor(type, init) {
+      super(type, init);
+      const opts = init && typeof init === 'object' ? init : {};
+      this.pointerId = opts.pointerId === undefined ? 0 : Number(opts.pointerId) || 0;
+      this.width = opts.width === undefined ? 1 : Number(opts.width) || 0;
+      this.height = opts.height === undefined ? 1 : Number(opts.height) || 0;
+      this.pressure = opts.pressure === undefined ? 0 : Number(opts.pressure) || 0;
+      this.tangentialPressure = opts.tangentialPressure === undefined ? 0 : Number(opts.tangentialPressure) || 0;
+      this.tiltX = opts.tiltX === undefined ? 0 : Number(opts.tiltX) || 0;
+      this.tiltY = opts.tiltY === undefined ? 0 : Number(opts.tiltY) || 0;
+      this.twist = opts.twist === undefined ? 0 : Number(opts.twist) || 0;
+      this.pointerType = opts.pointerType === undefined ? '' : String(opts.pointerType);
+      this.isPrimary = !!opts.isPrimary;
+    }
+  }
+
+  class WheelEvent extends MouseEvent {
+    constructor(type, init) {
+      super(type, init);
+      const opts = init && typeof init === 'object' ? init : {};
+      this.deltaX = opts.deltaX === undefined ? 0 : Number(opts.deltaX) || 0;
+      this.deltaY = opts.deltaY === undefined ? 0 : Number(opts.deltaY) || 0;
+      this.deltaZ = opts.deltaZ === undefined ? 0 : Number(opts.deltaZ) || 0;
+      this.deltaMode = opts.deltaMode === undefined ? 0 : Number(opts.deltaMode) || 0;
+    }
+  }
+  WheelEvent.DOM_DELTA_PIXEL = 0;
+  WheelEvent.DOM_DELTA_LINE = 1;
+  WheelEvent.DOM_DELTA_PAGE = 2;
+
+  class InputEvent extends UIEvent {
+    constructor(type, init) {
+      super(type, init);
+      const opts = init && typeof init === 'object' ? init : {};
+      this.data = opts.data === undefined ? null : opts.data;
+      this.isComposing = !!opts.isComposing;
+      this.inputType = opts.inputType === undefined ? '' : String(opts.inputType);
+    }
+  }
+
+  class ClipboardEvent extends Event {
+    constructor(type, init) {
+      super(type, init);
+      const opts = init && typeof init === 'object' ? init : {};
+      this.clipboardData = opts.clipboardData === undefined ? null : opts.clipboardData;
+    }
+  }
+
+  class DragEvent extends MouseEvent {
+    constructor(type, init) {
+      super(type, init);
+      const opts = init && typeof init === 'object' ? init : {};
+      this.dataTransfer = opts.dataTransfer === undefined ? null : opts.dataTransfer;
+    }
+  }
+
+  class TouchEvent extends UIEvent {
+    constructor(type, init) {
+      super(type, init);
+      const opts = init && typeof init === 'object' ? init : {};
+      this.touches = Array.isArray(opts.touches) ? opts.touches.slice() : [];
+      this.targetTouches = Array.isArray(opts.targetTouches) ? opts.targetTouches.slice() : [];
+      this.changedTouches = Array.isArray(opts.changedTouches) ? opts.changedTouches.slice() : [];
+      this.altKey = !!opts.altKey;
+      this.ctrlKey = !!opts.ctrlKey;
+      this.shiftKey = !!opts.shiftKey;
+      this.metaKey = !!opts.metaKey;
+    }
+  }
+
+  class AnimationEvent extends Event {
+    constructor(type, init) {
+      super(type, init);
+      const opts = init && typeof init === 'object' ? init : {};
+      this.animationName = opts.animationName === undefined ? '' : String(opts.animationName);
+      this.elapsedTime = opts.elapsedTime === undefined ? 0 : Number(opts.elapsedTime) || 0;
+      this.pseudoElement = opts.pseudoElement === undefined ? '' : String(opts.pseudoElement);
+    }
+  }
+
+  class TransitionEvent extends Event {
+    constructor(type, init) {
+      super(type, init);
+      const opts = init && typeof init === 'object' ? init : {};
+      this.propertyName = opts.propertyName === undefined ? '' : String(opts.propertyName);
+      this.elapsedTime = opts.elapsedTime === undefined ? 0 : Number(opts.elapsedTime) || 0;
+      this.pseudoElement = opts.pseudoElement === undefined ? '' : String(opts.pseudoElement);
+    }
+  }
+
+  class SubmitEvent extends Event {
+    constructor(type, init) {
+      super(type, init);
+      const opts = init && typeof init === 'object' ? init : {};
+      this.submitter = opts.submitter === undefined ? null : opts.submitter;
+    }
+  }
+
+  class PopStateEvent extends Event {
+    constructor(type, init) {
+      super(type, init);
+      const opts = init && typeof init === 'object' ? init : {};
+      this.state = opts.state === undefined ? null : opts.state;
+    }
+  }
+
+  class HashChangeEvent extends Event {
+    constructor(type, init) {
+      super(type, init);
+      const opts = init && typeof init === 'object' ? init : {};
+      this.oldURL = opts.oldURL === undefined ? '' : String(opts.oldURL);
+      this.newURL = opts.newURL === undefined ? '' : String(opts.newURL);
+    }
+  }
+
+  class StorageEvent extends Event {
+    constructor(type, init) {
+      super(type, init);
+      const opts = init && typeof init === 'object' ? init : {};
+      this.key = opts.key === undefined ? null : opts.key;
+      this.oldValue = opts.oldValue === undefined ? null : opts.oldValue;
+      this.newValue = opts.newValue === undefined ? null : opts.newValue;
+      this.url = opts.url === undefined ? '' : String(opts.url);
+      this.storageArea = opts.storageArea === undefined ? null : opts.storageArea;
+    }
+  }
+
+  class BeforeUnloadEvent extends Event {
+    constructor(type, init) {
+      super(type, init);
+      this.returnValue = '';
+    }
+  }
+
+  class PageTransitionEvent extends Event {
+    constructor(type, init) {
+      super(type, init);
+      const opts = init && typeof init === 'object' ? init : {};
+      this.persisted = !!opts.persisted;
+    }
+  }
+
+  class MediaQueryListEvent extends Event {
+    constructor(type, init) {
+      super(type, init);
+      const opts = init && typeof init === 'object' ? init : {};
+      this.media = opts.media === undefined ? '' : String(opts.media);
+      this.matches = !!opts.matches;
+    }
+  }
+
+  class SecurityPolicyViolationEvent extends Event {
+    constructor(type, init) {
+      super(type, init);
+      const opts = init && typeof init === 'object' ? init : {};
+      this.documentURI = opts.documentURI === undefined ? '' : String(opts.documentURI);
+      this.referrer = opts.referrer === undefined ? '' : String(opts.referrer);
+      this.blockedURI = opts.blockedURI === undefined ? '' : String(opts.blockedURI);
+      this.violatedDirective = opts.violatedDirective === undefined ? '' : String(opts.violatedDirective);
+      this.effectiveDirective = opts.effectiveDirective === undefined ? '' : String(opts.effectiveDirective);
+      this.originalPolicy = opts.originalPolicy === undefined ? '' : String(opts.originalPolicy);
+      this.disposition = opts.disposition === undefined ? 'enforce' : String(opts.disposition);
+      this.statusCode = opts.statusCode === undefined ? 0 : Number(opts.statusCode) || 0;
+      this.sample = opts.sample === undefined ? '' : String(opts.sample);
     }
   }
 
@@ -2483,6 +2686,9 @@
     );
     const targetRect = target.getBoundingClientRect();
     const connected = target.isConnected !== false;
+    const hasBox = typeof __native.nodeHasBox === 'function'
+      ? !!__native.nodeHasBox(target.__nodeId)
+      : true;
     const x0 = Math.max(rootBounds.left, targetRect.left);
     const y0 = Math.max(rootBounds.top, targetRect.top);
     const x1 = Math.min(rootBounds.right, targetRect.right);
@@ -2491,7 +2697,7 @@
     const targetH = Math.max(0, targetRect.height);
     const rootW = Math.max(0, rootBounds.width);
     const rootH = Math.max(0, rootBounds.height);
-    const touching = connected && rootBounds.width >= 0 && rootBounds.height >= 0 &&
+    const touching = connected && hasBox && rootBounds.width >= 0 && rootBounds.height >= 0 &&
       targetRect.width >= 0 && targetRect.height >= 0 && x0 <= x1 && y0 <= y1;
     const iw = touching ? Math.max(0, x1 - x0) : 0;
     const ih = touching ? Math.max(0, y1 - y0) : 0;
@@ -2820,6 +3026,12 @@
       const id = nodeIdOf(this);
       if (!this.__style) defineHidden(this, '__style', makeStyle(id), true);
       return this.__style;
+    },
+    set style(value) {
+      const id = nodeIdOf(this);
+      const text = asString(value);
+      if (text === '') removeAttributeById(id, 'style');
+      else setAttributeById(id, 'style', text);
     },
     get dataset() {
       const id = nodeIdOf(this);
@@ -3223,6 +3435,44 @@
       }
       return element;
     },
+    hasChildNodes() {
+      const id = nodeIdOf(this);
+      return __native.childNodes(id).length > 0;
+    },
+    isSameNode(other) {
+      return other === this;
+    },
+    isEqualNode(other) {
+      if (!other || typeof other !== 'object' || typeof other.__nodeId !== 'number') return false;
+      if (other === this) return true;
+      const a = nodeIdOf(this);
+      const b = nodeIdOf(other);
+      const kind = nodeKindOf(a);
+      if (kind !== nodeKindOf(b)) return false;
+      if (kind === 1) {
+        const tagA = String(__native.tagName(a) || '').toLowerCase();
+        const tagB = String(__native.tagName(b) || '').toLowerCase();
+        if (tagA !== tagB) return false;
+        const namesA = __native.getAttributeNames(a);
+        const namesB = __native.getAttributeNames(b);
+        if (namesA.length !== namesB.length) return false;
+        for (let i = 0; i < namesA.length; i++) {
+          const name = String(namesA[i]);
+          if (attrOrNull(__native.getAttribute(a, name)) !== attrOrNull(__native.getAttribute(b, name))) return false;
+        }
+      } else if (kind === 3 || kind === 4 || kind === 7 || kind === 8) {
+        if ((this.nodeValue || '') !== (other.nodeValue || '')) return false;
+      } else if (kind === 10) {
+        if ((this.name || '') !== (other.name || '')) return false;
+      }
+      const kidsA = __native.childNodes(a);
+      const kidsB = __native.childNodes(b);
+      if (kidsA.length !== kidsB.length) return false;
+      for (let i = 0; i < kidsA.length; i++) {
+        if (!wrapNode(kidsA[i]).isEqualNode(wrapNode(kidsB[i]))) return false;
+      }
+      return true;
+    },
     contains(other) {
       if (other === null || other === undefined) return false;
       let cur = other;
@@ -3558,6 +3808,26 @@
   Object.defineProperty(Element.prototype, 'constructor', {
     value: Element, writable: true, enumerable: false, configurable: true,
   });
+  // Expose Element/ParentNode methods as own properties on Element.prototype
+  // (the Web IDL interface shape; ShadyDOM/ShadyCSS capture native methods
+  // with Object.getOwnPropertyDescriptor(Element.prototype, name)).
+  function installOwnDescriptors(target, source, names) {
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      if (Object.prototype.hasOwnProperty.call(target, name)) continue;
+      const desc = Object.getOwnPropertyDescriptor(source, name);
+      if (desc) Object.defineProperty(target, name, desc);
+    }
+  }
+  installOwnDescriptors(Element.prototype, NODE_PROTO, [
+    'getAttribute', 'getAttributeNames', 'setAttribute', 'removeAttribute',
+    'toggleAttribute', 'hasAttribute', 'append', 'prepend', 'replaceChildren',
+    'insertAdjacentHTML', 'insertAdjacentElement', 'querySelector',
+    'querySelectorAll', 'getElementsByTagName', 'getElementsByClassName',
+    'matches', 'closest', 'click', 'innerHTML', 'className', 'id', 'slot',
+    'children', 'firstElementChild', 'lastElementChild', 'childElementCount',
+    'previousElementSibling', 'nextElementSibling', 'style', 'dataset',
+  ]);
 
   function Attr() {
     throw new TypeError('Illegal constructor');
@@ -3919,6 +4189,13 @@
       return null;
     },
   });
+  if (!Object.prototype.hasOwnProperty.call(HTMLTemplateElement.prototype, 'innerHTML')) {
+    Object.defineProperty(
+      HTMLTemplateElement.prototype,
+      'innerHTML',
+      Object.getOwnPropertyDescriptor(NODE_PROTO, 'innerHTML')
+    );
+  }
   Object.defineProperties(HTMLDialogElement.prototype, {
     returnValue: {
       configurable: true, enumerable: true,
@@ -5094,6 +5371,35 @@
     value: ProcessingInstruction, writable: true, enumerable: false, configurable: true,
   });
 
+  function DocumentType() {
+    throw new TypeError('Illegal constructor');
+  }
+  DocumentType.prototype = Object.create(NODE_PROTO);
+  Object.defineProperty(DocumentType.prototype, 'constructor', {
+    value: DocumentType, writable: true, enumerable: false, configurable: true,
+  });
+  Object.defineProperties(DocumentType.prototype, {
+    name: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const id = nodeIdOf(this);
+        if (typeof __native.doctypeName === 'function') {
+          const value = __native.doctypeName(id);
+          if (value !== undefined && value !== null) return String(value);
+        }
+        return '';
+      },
+    },
+    publicId: {
+      configurable: true, enumerable: true,
+      get: function () { return ''; },
+    },
+    systemId: {
+      configurable: true, enumerable: true,
+      get: function () { return ''; },
+    },
+  });
+
   function Document() {
     throw new TypeError('Illegal constructor');
   }
@@ -5176,65 +5482,402 @@
     });
   }
 
-  [
-    'type', 'rel', 'alt', 'title', 'name', 'placeholder', 'media', 'target',
-    'download', 'integrity', 'charset', 'content', 'lang', 'dir', 'role',
-    'slot', 'srcset', 'method', 'enctype', 'accept', 'autocomplete', 'pattern',
-    'min', 'max', 'step', 'inputMode', 'enterKeyHint', 'as', 'sizes',
-    'referrerPolicy', 'loading', 'decoding', 'crossOrigin', 'htmlFor',
-  ].forEach(function (prop) {
-    let attr = prop.toLowerCase();
-    if (prop === 'htmlFor') attr = 'for';
-    if (prop === 'inputMode') attr = 'inputmode';
-    if (prop === 'enterKeyHint') attr = 'enterkeyhint';
-    if (prop === 'referrerPolicy') attr = 'referrerpolicy';
-    if (prop === 'crossOrigin') attr = 'crossorigin';
-    reflectString(HTMLElement.prototype, prop, attr);
-  });
-  reflectUrl(HTMLElement.prototype, 'href', 'href');
-  reflectUrl(HTMLElement.prototype, 'src', 'src');
-  reflectUrl(HTMLElement.prototype, 'action', 'action');
-  reflectUrl(HTMLElement.prototype, 'poster', 'poster');
-  [
-    'disabled', 'hidden', 'async', 'defer', 'multiple', 'selected', 'required',
-    'readOnly', 'autofocus', 'controls', 'autoplay', 'loop', 'muted', 'open',
-    'noValidate', 'formNoValidate', 'default', 'itemScope',
-  ].forEach(function (prop) {
-    let attr = prop.toLowerCase();
-    if (prop === 'noModule') attr = 'nomodule';
-    if (prop === 'readOnly') attr = 'readonly';
-    if (prop === 'noValidate') attr = 'novalidate';
-    if (prop === 'formNoValidate') attr = 'formnovalidate';
-    if (prop === 'itemScope') attr = 'itemscope';
-    reflectBool(HTMLElement.prototype, prop, attr);
-  });
-  reflectBool(HTMLElement.prototype, 'noModule', 'nomodule');
-  [
-    'width', 'height', 'tabIndex', 'cols', 'rows', 'size', 'maxLength',
-    'minLength', 'colSpan', 'rowSpan', 'start',
-  ].forEach(function (prop) {
-    let attr = prop.toLowerCase();
-    if (prop === 'tabIndex') attr = 'tabindex';
-    if (prop === 'maxLength') attr = 'maxlength';
-    if (prop === 'minLength') attr = 'minlength';
-    if (prop === 'colSpan') attr = 'colspan';
-    if (prop === 'rowSpan') attr = 'rowspan';
-    reflectNumber(HTMLElement.prototype, prop, attr);
-  });
-  Object.defineProperty(HTMLElement.prototype, 'naturalWidth', {
-    configurable: true, enumerable: true,
-    get() { return 0; },
-  });
-  Object.defineProperty(HTMLElement.prototype, 'naturalHeight', {
-    configurable: true, enumerable: true,
-    get() { return 0; },
-  });
-  Object.defineProperty(HTMLElement.prototype, 'complete', {
-    configurable: true, enumerable: true,
-    get() {
-      const id = nodeIdOf(this);
-      return !__native.hasAttribute(id, 'src');
+  function reflectedAttrName(prop) {
+    switch (prop) {
+      case 'htmlFor': return 'for';
+      case 'inputMode': return 'inputmode';
+      case 'enterKeyHint': return 'enterkeyhint';
+      case 'referrerPolicy': return 'referrerpolicy';
+      case 'crossOrigin': return 'crossorigin';
+      case 'readOnly': return 'readonly';
+      case 'noValidate': return 'novalidate';
+      case 'formNoValidate': return 'formnovalidate';
+      case 'itemScope': return 'itemscope';
+      case 'noModule': return 'nomodule';
+      case 'maxLength': return 'maxlength';
+      case 'minLength': return 'minlength';
+      case 'colSpan': return 'colspan';
+      case 'rowSpan': return 'rowspan';
+      case 'tabIndex': return 'tabindex';
+      default: return prop.toLowerCase();
+    }
+  }
+  function defineReflected(proto, kind, props) {
+    for (let i = 0; i < props.length; i++) {
+      const prop = props[i];
+      if (Object.prototype.hasOwnProperty.call(proto, prop)) continue;
+      const attr = reflectedAttrName(prop);
+      if (kind === 'string') reflectString(proto, prop, attr);
+      else if (kind === 'url') reflectUrl(proto, prop, attr);
+      else if (kind === 'bool') reflectBool(proto, prop, attr);
+      else if (kind === 'number') reflectNumber(proto, prop, attr);
+    }
+  }
+
+  // Only truly global HTML attributes belong on HTMLElement.prototype.
+  // Element-specific reflections live on their Web IDL interfaces so a
+  // Polymer/custom-element property named e.g. `async` or `as` is not
+  // hijacked by an inherited attribute setter (which caused either
+  // "Illegal invocation" or attributeChangedCallback recursion).
+  defineReflected(HTMLElement.prototype, 'string', ['title', 'lang', 'dir', 'role', 'slot']);
+  defineReflected(HTMLElement.prototype, 'bool', ['hidden', 'autofocus', 'itemScope']);
+  defineReflected(HTMLElement.prototype, 'number', ['tabIndex']);
+
+  defineReflected(HTMLAnchorElement.prototype, 'url', ['href']);
+  defineReflected(HTMLAnchorElement.prototype, 'string', ['rel', 'target', 'download', 'type', 'referrerPolicy']);
+  defineReflected(HTMLAreaElement.prototype, 'url', ['href']);
+  defineReflected(HTMLAreaElement.prototype, 'string', ['alt', 'rel', 'target', 'download', 'type', 'referrerPolicy']);
+  defineReflected(HTMLBaseElement.prototype, 'url', ['href']);
+  defineReflected(HTMLBaseElement.prototype, 'string', ['target']);
+  defineReflected(HTMLLinkElement.prototype, 'url', ['href']);
+  defineReflected(HTMLLinkElement.prototype, 'string', ['rel', 'type', 'media', 'as', 'sizes', 'integrity', 'charset', 'crossOrigin', 'referrerPolicy']);
+  defineReflected(HTMLLinkElement.prototype, 'bool', ['disabled']);
+  defineReflected(HTMLMetaElement.prototype, 'string', ['name', 'content', 'charset', 'media']);
+  defineReflected(HTMLScriptElement.prototype, 'url', ['src']);
+  defineReflected(HTMLScriptElement.prototype, 'string', ['type', 'charset', 'integrity', 'crossOrigin', 'referrerPolicy', 'event', 'htmlFor']);
+  defineReflected(HTMLScriptElement.prototype, 'bool', ['async', 'defer', 'noModule']);
+  defineReflected(HTMLImageElement.prototype, 'url', ['src']);
+  defineReflected(HTMLImageElement.prototype, 'string', ['alt', 'srcset', 'sizes', 'loading', 'decoding', 'crossOrigin', 'referrerPolicy']);
+
+  function imageDimensionsOf(el) {
+    const id = nodeIdOf(el);
+    if (id === undefined || id === null || typeof __native.imageDimensions !== 'function') return [0, 0];
+    const raw = __native.imageDimensions(id);
+    return raw && raw.length >= 2 ? raw : [0, 0];
+  }
+  Object.defineProperties(HTMLImageElement.prototype, {
+    width: {
+      configurable: true, enumerable: true,
+      get() {
+        const id = nodeIdOf(this);
+        const raw = __native.getAttribute(id, 'width');
+        if (raw !== null && raw !== undefined && String(raw).trim() !== '') {
+          const n = Number(raw);
+          return isFinite(n) ? n : 0;
+        }
+        return imageDimensionsOf(this)[0];
+      },
+      set(value) {
+        const n = Number(value);
+        setAttributeById(nodeIdOf(this), 'width', isFinite(n) ? String(n) : '0');
+      },
     },
+    height: {
+      configurable: true, enumerable: true,
+      get() {
+        const id = nodeIdOf(this);
+        const raw = __native.getAttribute(id, 'height');
+        if (raw !== null && raw !== undefined && String(raw).trim() !== '') {
+          const n = Number(raw);
+          return isFinite(n) ? n : 0;
+        }
+        return imageDimensionsOf(this)[1];
+      },
+      set(value) {
+        const n = Number(value);
+        setAttributeById(nodeIdOf(this), 'height', isFinite(n) ? String(n) : '0');
+      },
+    },
+    naturalWidth: {
+      configurable: true, enumerable: true,
+      get() { return imageDimensionsOf(this)[0]; },
+    },
+    naturalHeight: {
+      configurable: true, enumerable: true,
+      get() { return imageDimensionsOf(this)[1]; },
+    },
+    complete: {
+      configurable: true, enumerable: true,
+      get() {
+        const id = nodeIdOf(this);
+        if (typeof __native.imageComplete !== 'function') return true;
+        return !!__native.imageComplete(id);
+      },
+    },
+    currentSrc: {
+      configurable: true, enumerable: true,
+      get() {
+        const id = nodeIdOf(this);
+        if (typeof __native.imageCurrentSrc !== 'function') return '';
+        const src = __native.imageCurrentSrc(id);
+        return src === null || src === undefined ? '' : String(src);
+      },
+    },
+    decode: {
+      configurable: true, writable: true, enumerable: true,
+      value: function () {
+        const img = this;
+        return new Promise(function (resolve, reject) {
+          const fail = function () {
+            reject(new DOMException('The image could not be decoded.', 'EncodingError'));
+          };
+          const finish = function () {
+            if (img.naturalWidth > 0 || img.naturalHeight > 0) resolve();
+            else fail();
+          };
+          if (img.complete) { finish(); return; }
+          const cleanup = function () {
+            img.removeEventListener('load', onLoad);
+            img.removeEventListener('error', onError);
+          };
+          const onLoad = function () { cleanup(); resolve(); };
+          const onError = function () { cleanup(); fail(); };
+          img.addEventListener('load', onLoad, { once: true });
+          img.addEventListener('error', onError, { once: true });
+          if (img.complete) { cleanup(); finish(); }
+        });
+      },
+    },
+  });
+  defineReflected(HTMLIFrameElement.prototype, 'url', ['src']);
+  defineReflected(HTMLIFrameElement.prototype, 'string', ['name', 'loading', 'referrerPolicy']);
+  defineReflected(HTMLIFrameElement.prototype, 'number', ['width', 'height']);
+  defineReflected(HTMLEmbedElement.prototype, 'url', ['src']);
+  defineReflected(HTMLEmbedElement.prototype, 'string', ['type']);
+  defineReflected(HTMLEmbedElement.prototype, 'number', ['width', 'height']);
+  defineReflected(HTMLObjectElement.prototype, 'string', ['type', 'name']);
+  defineReflected(HTMLObjectElement.prototype, 'number', ['width', 'height']);
+  defineReflected(HTMLMediaElement.prototype, 'url', ['src', 'poster']);
+  defineReflected(HTMLMediaElement.prototype, 'string', ['preload', 'crossOrigin']);
+  defineReflected(HTMLMediaElement.prototype, 'bool', ['controls', 'autoplay', 'loop', 'muted']);
+  defineReflected(HTMLSourceElement.prototype, 'url', ['src']);
+  defineReflected(HTMLSourceElement.prototype, 'string', ['type', 'media', 'srcset', 'sizes']);
+  defineReflected(HTMLTrackElement.prototype, 'url', ['src']);
+  defineReflected(HTMLTrackElement.prototype, 'string', ['kind', 'srclang', 'label']);
+  defineReflected(HTMLTrackElement.prototype, 'bool', ['default']);
+  defineReflected(HTMLInputElement.prototype, 'string', ['name', 'placeholder', 'accept', 'autocomplete', 'pattern', 'min', 'max', 'step', 'inputMode', 'enterKeyHint', 'type']);
+  defineReflected(HTMLInputElement.prototype, 'bool', ['disabled', 'readOnly', 'required', 'multiple']);
+  defineReflected(HTMLInputElement.prototype, 'number', ['width', 'height', 'size', 'maxLength', 'minLength']);
+  defineReflected(HTMLButtonElement.prototype, 'string', ['type', 'name']);
+  defineReflected(HTMLButtonElement.prototype, 'bool', ['disabled', 'formNoValidate']);
+  defineReflected(HTMLSelectElement.prototype, 'string', ['name', 'autocomplete']);
+  defineReflected(HTMLSelectElement.prototype, 'bool', ['disabled', 'multiple', 'required']);
+  defineReflected(HTMLSelectElement.prototype, 'number', ['size']);
+  defineReflected(HTMLTextAreaElement.prototype, 'string', ['name', 'placeholder', 'autocomplete', 'wrap']);
+  defineReflected(HTMLTextAreaElement.prototype, 'bool', ['disabled', 'readOnly', 'required']);
+  defineReflected(HTMLTextAreaElement.prototype, 'number', ['rows', 'cols', 'maxLength', 'minLength']);
+  defineReflected(HTMLFormElement.prototype, 'url', ['action']);
+  defineReflected(HTMLFormElement.prototype, 'string', ['name', 'target', 'enctype', 'autocomplete', 'method']);
+  defineReflected(HTMLFormElement.prototype, 'bool', ['noValidate']);
+  defineReflected(HTMLOptionElement.prototype, 'bool', ['disabled', 'selected']);
+  defineReflected(HTMLDetailsElement.prototype, 'bool', ['open']);
+  defineReflected(HTMLDialogElement.prototype, 'bool', ['open']);
+  defineReflected(HTMLFieldSetElement.prototype, 'bool', ['disabled']);
+  defineReflected(HTMLFieldSetElement.prototype, 'string', ['name']);
+  defineReflected(HTMLTableCellElement.prototype, 'number', ['colSpan', 'rowSpan']);
+  defineReflected(HTMLOListElement.prototype, 'number', ['start']);
+  defineReflected(HTMLLabelElement.prototype, 'string', ['htmlFor']);
+  defineReflected(HTMLOutputElement.prototype, 'string', ['htmlFor', 'name']);
+  defineReflected(HTMLSlotElement.prototype, 'string', ['name']);
+  defineReflected(HTMLMapElement.prototype, 'string', ['name']);
+  defineReflected(HTMLStyleElement.prototype, 'string', ['media', 'type']);
+
+  // Element namespace attributes and hasAttributes (own on Element.prototype
+  // so ShadyDOM's native method capture sees them).
+  Object.defineProperties(Element.prototype, {
+    hasAttributes: {
+      configurable: true, writable: true, enumerable: true,
+      value: function () {
+        const id = nodeIdOf(this);
+        return __native.getAttributeNames(id).length > 0;
+      },
+    },
+    setAttributeNS: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (namespace, qualifiedName, value) {
+        if (qualifiedName === undefined || qualifiedName === null) {
+          throw new TypeError("Failed to execute 'setAttributeNS' on 'Element': 2 arguments required.");
+        }
+        const q = String(qualifiedName);
+        const key = q.indexOf(':') >= 0 ? q : namespaceLocalName(q);
+        setAttributeById(nodeIdOf(this), key, String(value));
+      },
+    },
+    getAttributeNS: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (namespace, localName) {
+        if (localName === undefined || localName === null) return null;
+        const id = nodeIdOf(this);
+        const names = namespaceCandidateNames(namespace, localName);
+        for (let i = 0; i < names.length; i++) {
+          const value = attrOrNull(__native.getAttribute(id, names[i]));
+          if (value !== null) return value;
+        }
+        return null;
+      },
+    },
+    removeAttributeNS: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (namespace, localName) {
+        if (localName === undefined || localName === null) return;
+        const id = nodeIdOf(this);
+        const names = namespaceCandidateNames(namespace, localName);
+        for (let i = 0; i < names.length; i++) {
+          if (attrOrNull(__native.getAttribute(id, names[i])) !== null) {
+            removeAttributeById(id, names[i]);
+            return;
+          }
+        }
+      },
+    },
+    hasAttributeNS: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (namespace, localName) {
+        if (localName === undefined || localName === null) return false;
+        const id = nodeIdOf(this);
+        const names = namespaceCandidateNames(namespace, localName);
+        for (let i = 0; i < names.length; i++) {
+          if (attrOrNull(__native.getAttribute(id, names[i])) !== null) return true;
+        }
+        return false;
+      },
+    },
+    getAttributeNodeNS: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (namespace, localName) {
+        if (localName === undefined || localName === null) return null;
+        const id = nodeIdOf(this);
+        const names = namespaceCandidateNames(namespace, localName);
+        for (let i = 0; i < names.length; i++) {
+          const value = attrOrNull(__native.getAttribute(id, names[i]));
+          if (value !== null) return makeAttrObject(id, names[i], value);
+        }
+        return null;
+      },
+    },
+    setAttributeNodeNS: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (attr) {
+        if (!attr || typeof attr.name !== 'string') {
+          throw new TypeError("Failed to execute 'setAttributeNodeNS' on 'Element': parameter 1 is not of type 'Attr'.");
+        }
+        setAttributeById(nodeIdOf(this), attr.name, attr.value === undefined ? '' : String(attr.value));
+        return null;
+      },
+    },
+  });
+
+  // Minimal media element API surface (video playback itself is out of scope;
+  // these prevent player initialization from crashing on missing methods).
+  Object.defineProperties(HTMLMediaElement.prototype, {
+    currentSrc: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const raw = this.getAttribute('src');
+        if (!raw) return '';
+        try { return new URL(raw, documentObj.baseURI || documentObj.URL).href; } catch (_e) { return String(raw); }
+      },
+    },
+    volume: {
+      configurable: true, enumerable: true,
+      get: function () { return this.__volume === undefined ? 1 : this.__volume; },
+      set: function (v) {
+        const n = Number(v);
+        if (!isFinite(n)) return;
+        this.__volume = Math.max(0, Math.min(1, n));
+      },
+    },
+    playbackRate: {
+      configurable: true, enumerable: true,
+      get: function () { return this.__playbackRate === undefined ? 1 : this.__playbackRate; },
+      set: function (v) {
+        const n = Number(v);
+        if (isFinite(n) && n > 0) this.__playbackRate = n;
+      },
+    },
+    defaultPlaybackRate: {
+      configurable: true, enumerable: true,
+      get: function () { return 1; },
+      set: function (_v) {},
+    },
+    currentTime: {
+      configurable: true, enumerable: true,
+      get: function () { return 0; },
+      set: function (_v) {},
+    },
+    duration: {
+      configurable: true, enumerable: true,
+      get: function () { return NaN; },
+    },
+    paused: {
+      configurable: true, enumerable: true,
+      get: function () { return true; },
+    },
+    ended: {
+      configurable: true, enumerable: true,
+      get: function () { return false; },
+    },
+    readyState: {
+      configurable: true, enumerable: true,
+      get: function () { return 0; },
+    },
+    networkState: {
+      configurable: true, enumerable: true,
+      get: function () { return 0; },
+    },
+    buffered: {
+      configurable: true, enumerable: true,
+      get: function () {
+        return {
+          length: 0,
+          start: function () { throw new DOMException('No buffered ranges', 'IndexSizeError'); },
+          end: function () { throw new DOMException('No buffered ranges', 'IndexSizeError'); },
+        };
+      },
+    },
+    played: {
+      configurable: true, enumerable: true,
+      get: function () { return { length: 0 }; },
+    },
+    seekable: {
+      configurable: true, enumerable: true,
+      get: function () { return { length: 0 }; },
+    },
+    error: {
+      configurable: true, enumerable: true,
+      get: function () { return null; },
+    },
+    canPlayType: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (_type) { return ''; },
+    },
+    load: {
+      configurable: true, writable: true, enumerable: true,
+      value: function () {},
+    },
+    play: {
+      configurable: true, writable: true, enumerable: true,
+      value: function () {
+        return Promise.reject(new DOMException('Media playback is not supported', 'NotSupportedError'));
+      },
+    },
+    pause: {
+      configurable: true, writable: true, enumerable: true,
+      value: function () {},
+    },
+    fastSeek: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (_time) {},
+    },
+    addTextTrack: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (kind, label, language) {
+        return {
+          kind: kind === undefined ? 'subtitles' : String(kind),
+          label: label === undefined ? '' : String(label),
+          language: language === undefined ? '' : String(language),
+          mode: 'disabled',
+          cues: [],
+          activeCues: null,
+          addCue: function () {},
+          removeCue: function () {},
+        };
+      },
+    },
+  });
+  Object.defineProperties(HTMLVideoElement.prototype, {
+    videoWidth: { configurable: true, enumerable: true, get: function () { return 0; } },
+    videoHeight: { configurable: true, enumerable: true, get: function () { return 0; } },
   });
 
   function DocumentFragment() {
@@ -5251,6 +5894,10 @@
   Object.defineProperty(DocumentFragment.prototype, 'constructor', {
     value: DocumentFragment, writable: true, enumerable: false, configurable: true,
   });
+  installOwnDescriptors(DocumentFragment.prototype, NODE_PROTO, [
+    'append', 'prepend', 'replaceChildren', 'children', 'firstElementChild',
+    'lastElementChild', 'childElementCount',
+  ]);
 
   function ShadowRoot() {
     throw new TypeError('Illegal constructor');
@@ -5336,6 +5983,31 @@
   Object.setPrototypeOf(Image, HTMLImageElement);
   Object.defineProperty(HTMLImageElement.prototype, 'constructor', {
     value: HTMLImageElement, writable: true, enumerable: false, configurable: true,
+  });
+
+  function Audio(src) {
+    const audio = documentObj.createElement('audio');
+    if (src !== undefined) audio.setAttribute('src', String(src));
+    return audio;
+  }
+  Audio.prototype = HTMLAudioElement.prototype;
+  Object.setPrototypeOf(Audio, HTMLAudioElement);
+  Object.defineProperty(HTMLAudioElement.prototype, 'constructor', {
+    value: HTMLAudioElement, writable: true, enumerable: false, configurable: true,
+  });
+
+  function Option(text, value, defaultSelected, selected) {
+    const option = documentObj.createElement('option');
+    if (text !== undefined) option.textContent = String(text);
+    if (value !== undefined) option.setAttribute('value', String(value));
+    if (defaultSelected) option.setAttribute('selected', '');
+    if (selected) option.setAttribute('selected', '');
+    return option;
+  }
+  Option.prototype = HTMLOptionElement.prototype;
+  Object.setPrototypeOf(Option, HTMLOptionElement);
+  Object.defineProperty(HTMLOptionElement.prototype, 'constructor', {
+    value: HTMLOptionElement, writable: true, enumerable: false, configurable: true,
   });
 
   // -------------------------------------------------------------------
@@ -7703,6 +8375,268 @@
   };
   NodeIterator.prototype.detach = function () {};
 
+  function TreeWalker() {
+    throw new TypeError('Illegal constructor');
+  }
+  TreeWalker.prototype = Object.create(Object.prototype);
+  Object.defineProperty(TreeWalker.prototype, 'constructor', {
+    value: TreeWalker, writable: true, enumerable: false, configurable: true,
+  });
+  function treeWalkerAccept(walker, node) {
+    if ((walker._whatToShow & nodeIteratorShowBit(node)) === 0) return NodeFilter.FILTER_SKIP;
+    if (!walker._filter) return NodeFilter.FILTER_ACCEPT;
+    let result;
+    if (typeof walker._filter === 'function') {
+      result = walker._filter(node);
+    } else if (typeof walker._filter.acceptNode === 'function') {
+      result = walker._filter.acceptNode(node);
+    } else {
+      return NodeFilter.FILTER_ACCEPT;
+    }
+    const code = Number(result);
+    if (code !== NodeFilter.FILTER_ACCEPT && code !== NodeFilter.FILTER_REJECT && code !== NodeFilter.FILTER_SKIP) {
+      throw new TypeError("Failed to execute 'TreeWalker': The filter returned an invalid value.");
+    }
+    return code;
+  }
+  function treeWalkerNextSkippingChildren(node, root) {
+    let cur = node;
+    let guard = 0;
+    while (cur && cur !== root && guard++ < 200000) {
+      const next = cur.nextSibling;
+      if (next) return next;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+  function treeWalkerLastVisibleInSubtree(walker, node) {
+    const result = treeWalkerAccept(walker, node);
+    if (result === NodeFilter.FILTER_REJECT) return null;
+    let child = node.lastChild;
+    while (child) {
+      const found = treeWalkerLastVisibleInSubtree(walker, child);
+      if (found) return found;
+      child = child.previousSibling;
+    }
+    return result === NodeFilter.FILTER_ACCEPT ? node : null;
+  }
+  function treeWalkerInRoot(node, root) {
+    let cur = node;
+    let guard = 0;
+    while (cur && guard++ < 200000) {
+      if (cur === root) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  function createTreeWalkerInternal(root, whatToShow, filter) {
+    const walker = Object.create(TreeWalker.prototype);
+    defineHidden(walker, '_root', root, false);
+    defineHidden(walker, '_current', root, true);
+    defineHidden(walker, '_whatToShow', (whatToShow === undefined || whatToShow === null ? 0xFFFFFFFF : Number(whatToShow)) >>> 0, false);
+    defineHidden(walker, '_filter', filter === undefined || filter === null ? null : filter, false);
+    return walker;
+  }
+  Object.defineProperties(TreeWalker.prototype, {
+    root: {
+      configurable: true, enumerable: true,
+      get: function () { return this._root; },
+    },
+    whatToShow: {
+      configurable: true, enumerable: true,
+      get: function () { return this._whatToShow; },
+    },
+    filter: {
+      configurable: true, enumerable: true,
+      get: function () { return this._filter; },
+    },
+    currentNode: {
+      configurable: true, enumerable: true,
+      get: function () { return this._current; },
+      set: function (value) {
+        if (!value || typeof value.__nodeId !== 'number') {
+          throw new TypeError("Failed to set the 'currentNode' property on 'TreeWalker': The provided value is not of type 'Node'.");
+        }
+        if (!treeWalkerInRoot(value, this._root)) {
+          throw new DOMException("Failed to set the 'currentNode' property on 'TreeWalker': The node is not in the root subtree.", 'InvalidStateError');
+        }
+        this._current = value;
+      },
+    },
+  });
+  TreeWalker.prototype.parentNode = function () {
+    let node = this._current;
+    let guard = 0;
+    while (node && node !== this._root && guard++ < 200000) {
+      node = node.parentNode;
+      if (!node) return null;
+      if (treeWalkerAccept(this, node) === NodeFilter.FILTER_ACCEPT) {
+        this._current = node;
+        return node;
+      }
+    }
+    return null;
+  };
+  TreeWalker.prototype.nextNode = function () {
+    let node = this._current;
+    let result = NodeFilter.FILTER_ACCEPT;
+    let guard = 0;
+    while (guard++ < 200000) {
+      let candidate;
+      if (node === this._root || result !== NodeFilter.FILTER_REJECT) {
+        candidate = nodeIteratorNextInOrder(node, this._root);
+      } else {
+        candidate = treeWalkerNextSkippingChildren(node, this._root);
+      }
+      if (!candidate) return null;
+      node = candidate;
+      result = treeWalkerAccept(this, node);
+      if (result === NodeFilter.FILTER_ACCEPT) {
+        this._current = node;
+        return node;
+      }
+    }
+    return null;
+  };
+  TreeWalker.prototype.previousNode = function () {
+    let node = this._current;
+    let guard = 0;
+    while (node && node !== this._root && guard++ < 200000) {
+      let sibling = node.previousSibling;
+      while (sibling) {
+        const found = treeWalkerLastVisibleInSubtree(this, sibling);
+        if (found) {
+          this._current = found;
+          return found;
+        }
+        sibling = sibling.previousSibling;
+      }
+      node = node.parentNode;
+      if (!node) return null;
+      if (treeWalkerAccept(this, node) === NodeFilter.FILTER_ACCEPT) {
+        this._current = node;
+        return node;
+      }
+    }
+    return null;
+  };
+  TreeWalker.prototype.firstChild = function () {
+    let node = this._current.firstChild;
+    let guard = 0;
+    while (node && guard++ < 200000) {
+      const result = treeWalkerAccept(this, node);
+      if (result === NodeFilter.FILTER_ACCEPT) {
+        this._current = node;
+        return node;
+      }
+      if (result === NodeFilter.FILTER_SKIP && node.firstChild) {
+        node = node.firstChild;
+        continue;
+      }
+      if (node.firstChild && result !== NodeFilter.FILTER_REJECT) {
+        node = node.firstChild;
+        continue;
+      }
+      while (node && node !== this._current && !node.nextSibling) node = node.parentNode;
+      if (!node || node === this._current) return null;
+      node = node.nextSibling;
+    }
+    return null;
+  };
+  TreeWalker.prototype.lastChild = function () {
+    let node = this._current.lastChild;
+    let guard = 0;
+    while (node && guard++ < 200000) {
+      const result = treeWalkerAccept(this, node);
+      if (result === NodeFilter.FILTER_ACCEPT) {
+        this._current = node;
+        return node;
+      }
+      if (node.lastChild && result !== NodeFilter.FILTER_REJECT) {
+        node = node.lastChild;
+        continue;
+      }
+      while (node && node !== this._current && !node.previousSibling) node = node.parentNode;
+      if (!node || node === this._current) return null;
+      node = node.previousSibling;
+    }
+    return null;
+  };
+  TreeWalker.prototype.previousSibling = function () {
+    let node = this._current;
+    let guard = 0;
+    while (node && node !== this._root && guard++ < 200000) {
+      let sib = node.previousSibling;
+      while (sib) {
+        const result = treeWalkerAccept(this, sib);
+        if (result === NodeFilter.FILTER_ACCEPT) {
+          this._current = sib;
+          return sib;
+        }
+        if (result === NodeFilter.FILTER_REJECT) {
+          sib = sib.previousSibling;
+          continue;
+        }
+        let last = sib.lastChild;
+        let sub = 0;
+        while (last && sub++ < 200000) {
+          const subResult = treeWalkerAccept(this, last);
+          if (subResult === NodeFilter.FILTER_ACCEPT) {
+            this._current = last;
+            return last;
+          }
+          if (subResult === NodeFilter.FILTER_SKIP) {
+            last = last.lastChild || (last === sib ? null : last.previousSibling);
+          } else {
+            last = last === sib ? null : last.previousSibling;
+          }
+        }
+        sib = sib.previousSibling;
+      }
+      node = node.parentNode;
+      if (!node || node === this._root) return null;
+      if (treeWalkerAccept(this, node) === NodeFilter.FILTER_ACCEPT) return null;
+    }
+    return null;
+  };
+  TreeWalker.prototype.nextSibling = function () {
+    let node = this._current;
+    let guard = 0;
+    while (node && node !== this._root && guard++ < 200000) {
+      let sib = node.nextSibling;
+      while (sib) {
+        const result = treeWalkerAccept(this, sib);
+        if (result === NodeFilter.FILTER_ACCEPT) {
+          this._current = sib;
+          return sib;
+        }
+        if (result === NodeFilter.FILTER_REJECT) {
+          sib = sib.nextSibling;
+          continue;
+        }
+        let first = sib.firstChild;
+        let sub = 0;
+        while (first && sub++ < 200000) {
+          const subResult = treeWalkerAccept(this, first);
+          if (subResult === NodeFilter.FILTER_ACCEPT) {
+            this._current = first;
+            return first;
+          }
+          if (subResult === NodeFilter.FILTER_SKIP) {
+            first = first.firstChild || (first === sib ? null : first.nextSibling);
+          } else {
+            first = first === sib ? null : first.nextSibling;
+          }
+        }
+        sib = sib.nextSibling;
+      }
+      node = node.parentNode;
+      if (!node || node === this._root) return null;
+      if (treeWalkerAccept(this, node) === NodeFilter.FILTER_ACCEPT) return null;
+    }
+    return null;
+  };
+
   function documentQuerySelectorIn(rootId, selector) {
     if (typeof __native.querySelectorIn === 'function') {
       const found = Number(__native.querySelectorIn(rootId, selector));
@@ -7984,6 +8918,12 @@
       }
       const show = whatToShow === undefined || whatToShow === null ? 0xFFFFFFFF : Number(whatToShow);
       return createNodeIteratorInternal(root, show, filter);
+    },
+    createTreeWalker(root, whatToShow, filter, _entityReferenceExpansion) {
+      if (!root || typeof root !== 'object' || typeof root.__nodeId !== 'number') {
+        throw new TypeError("Failed to execute 'createTreeWalker' on 'Document': parameter 1 is not of type 'Node'.");
+      }
+      return createTreeWalkerInternal(root, whatToShow, filter);
     },
     createRange() {
       return createRangeInternal();
@@ -8268,6 +9208,73 @@
     hasFocus() {
       return nodeIdOf(this) === DOCUMENT_TARGET;
     },
+    get scrollingElement() {
+      if (nodeIdOf(this) !== DOCUMENT_TARGET) return null;
+      return this.documentElement || this.body || null;
+    },
+    get doctype() {
+      const kids = this.childNodes;
+      for (let i = 0; i < kids.length; i++) {
+        if (kids[i].nodeType === 10) return kids[i];
+      }
+      return null;
+    },
+    elementFromPoint(x, y) {
+      if (typeof __native.elementFromPoint !== 'function') return null;
+      const px = Number(x);
+      const py = Number(y);
+      if (!isFinite(px) || !isFinite(py)) return null;
+      const found = Number(__native.elementFromPoint(px, py));
+      if (!(found >= 0)) return null;
+      let node = wrapNode(found);
+      if (!node) return null;
+      // Document-level hit testing retargets nodes inside shadow trees to
+      // their host (ShadowRoot.elementFromPoint returns inner nodes).
+      let guard = 0;
+      while (node && guard++ < 100) {
+        const rootId = treeRootId(node.__nodeId);
+        if (!isShadowRootId(rootId)) break;
+        const host = shadowHostId(rootId);
+        if (host < 0) break;
+        node = wrapNode(host);
+      }
+      return node && node.nodeType === 1 ? node : null;
+    },
+    elementsFromPoint(x, y) {
+      const out = [];
+      let node = this.elementFromPoint(x, y);
+      let guard = 0;
+      while (node && guard++ < 1000) {
+        if (out.indexOf(node) < 0) out.push(node);
+        node = node.parentElement;
+      }
+      Object.defineProperty(out, 'item', {
+        configurable: true, enumerable: false,
+        value: function (index) {
+          const i = Number(index);
+          return i >= 0 && i < this.length ? this[i] : null;
+        },
+      });
+      return out;
+    },
+    execCommand(_command, _showUI, _value) {
+      return false;
+    },
+    queryCommandSupported(_command) {
+      return false;
+    },
+    queryCommandEnabled(_command) {
+      return false;
+    },
+    queryCommandState(_command) {
+      return false;
+    },
+    queryCommandValue(_command) {
+      return '';
+    },
+    hasStorageAccess() {
+      return Promise.resolve(true);
+    },
     importNode(node, deep) {
       if (!node || typeof node !== 'object' || typeof node.__nodeId !== 'number') {
         throw new TypeError("Failed to execute 'importNode' on 'Document': parameter 1 is not of type 'Node'.");
@@ -8323,8 +9330,53 @@
     },
   };
   Object.defineProperties(Document.prototype, Object.getOwnPropertyDescriptors(documentMethods));
+  installOwnDescriptors(Document.prototype, NODE_PROTO, [
+    'append', 'prepend', 'replaceChildren', 'children', 'firstElementChild',
+    'lastElementChild', 'childElementCount',
+  ]);
   const documentObj = Object.create(Document.prototype);
   defineHidden(documentObj, '__nodeId', DOCUMENT_TARGET, false);
+
+  // Legacy `document.all`: an HTMLAllCollection-like object with Annex B
+  // [[IsHTMLDDA]] semantics (falsy, `typeof === "undefined"`, `== null`, but
+  // distinct from `undefined`). Polymer's sanitizer guard checks
+  // `value === document.all`, so leaving it undefined makes `undefined` values
+  // pass through the sanitizer and become innocuous strings.
+  const documentAll = {
+    get length() {
+      if (typeof __native.getElementsByTagName !== 'function') return 0;
+      return __native.getElementsByTagName('*').length;
+    },
+    item(index) {
+      if (typeof __native.getElementsByTagName !== 'function') return null;
+      const all = __native.getElementsByTagName('*');
+      const i = Number(index);
+      if (!isFinite(i) || i < 0 || i >= all.length) return null;
+      return wrapNode(all[Math.floor(i)]);
+    },
+    namedItem(name) {
+      const id = String(name);
+      const byId = typeof documentObj.getElementById === 'function' ? documentObj.getElementById(id) : null;
+      if (byId) return byId;
+      if (typeof __native.getElementsByTagName !== 'function') return null;
+      const all = __native.getElementsByTagName('*');
+      for (let i = 0; i < all.length; i++) {
+        const node = wrapNode(all[i]);
+        if (node && typeof node.getAttribute === 'function' && node.getAttribute('name') === id) return node;
+      }
+      return null;
+    },
+  };
+  try {
+    if (typeof __native.markHTMLDDA === 'function') __native.markHTMLDDA(documentAll);
+  } catch (_e) {
+    // Hosts without HTMLDDA support still get a distinct object.
+  }
+  Object.defineProperty(documentObj, 'all', {
+    configurable: true,
+    enumerable: true,
+    get: function () { return documentAll; },
+  });
 
   // -------------------------------------------------------------------
   // location / history / storage
@@ -8377,6 +9429,43 @@
     }
     return { protocol: '', host: '', hostname: '', port: '', pathname: s, search: '', hash: '', origin: 'null' };
   }
+
+  function anchorUrlFor(node) {
+    try {
+      const raw = node.getAttribute('href') || '';
+      const base = documentObj.baseURI || documentObj.URL || 'about:blank';
+      return new URL(raw, base);
+    } catch (_e) {
+      return null;
+    }
+  }
+  (function installAnchorUrlProperties() {
+    const props = ['protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin'];
+    const descriptors = {};
+    for (let i = 0; i < props.length; i++) {
+      const prop = props[i];
+      descriptors[prop] = {
+        configurable: true,
+        enumerable: true,
+        get: function () {
+          const url = anchorUrlFor(this);
+          if (!url) return '';
+          const value = url[prop];
+          return value === undefined || value === null ? '' : String(value);
+        },
+        set: function (value) {
+          const url = anchorUrlFor(this);
+          if (!url) return;
+          try {
+            url[prop] = String(value);
+            this.setAttribute('href', url.href);
+          } catch (_e) {}
+        },
+      };
+    }
+    Object.defineProperties(HTMLAnchorElement.prototype, descriptors);
+    Object.defineProperties(HTMLAreaElement.prototype, descriptors);
+  })();
 
   const locationObj = {
     get href() {
@@ -8925,6 +10014,11 @@
   };
 
   function findPerformanceMark(name) {
+    // Chromium treats the implicit navigationStart mark as time 0 even when
+    // it is not present in performance.getEntriesByType('mark').
+    if (name === 'navigationStart') {
+      return { entryType: 'mark', name: 'navigationStart', startTime: 0, duration: 0 };
+    }
     for (let i = perfEntries.length - 1; i >= 0; i--) {
       if (perfEntries[i].entryType === 'mark' && perfEntries[i].name === name) {
         return perfEntries[i];
@@ -8950,6 +10044,19 @@
       },
     };
   }
+
+  function PerformanceObserver(callback) {
+    if (!(this instanceof PerformanceObserver)) {
+      throw new TypeError("Failed to construct 'PerformanceObserver': Please use the 'new' operator.");
+    }
+    if (typeof callback !== 'function') {
+      throw new TypeError("Failed to construct 'PerformanceObserver': parameter 1 is not a function.");
+    }
+    this._callback = callback;
+  }
+  PerformanceObserver.prototype.observe = function () {};
+  PerformanceObserver.prototype.disconnect = function () {};
+  PerformanceObserver.prototype.takeRecords = function () { return []; };
 
   const performanceObj = {
     timeOrigin: perfTimeOriginWall,
@@ -10774,6 +11881,7 @@
     value: Window, writable: true, enumerable: false, configurable: true,
   });
   Object.setPrototypeOf(windowObj, Window.prototype);
+  windowObj.Window = Window;
 
   function windowAddEventListener(type, callback, options) {
     addListener(WINDOW_TARGET, String(type), callback, options);
@@ -12150,6 +13258,112 @@
     return resolved === undefined || resolved === null ? null : String(resolved);
   };
 
+  // Minimal Intl surface: QuickJS has no ICU Intl. YouTube and other sites
+  // feature-detect Intl but call NumberFormat/DateTimeFormat helpers; keep
+  // spec-shaped constructors so formatting does not throw.
+  if (typeof windowObj.Intl === 'undefined') {
+    const IntlShim = {};
+    function supportedLocalesOf(list) {
+      const out = [];
+      if (list && typeof list.length === 'number') {
+        for (let i = 0; i < list.length; i++) {
+          if (typeof list[i] === 'string' && list[i] !== '') out.push(list[i]);
+        }
+      } else if (typeof list === 'string' && list !== '') {
+        out.push(list);
+      }
+      return out;
+    }
+    IntlShim.NumberFormat = function NumberFormat(_locales, options) {
+      if (!(this instanceof IntlShim.NumberFormat)) {
+        return new IntlShim.NumberFormat(_locales, options);
+      }
+      const opts = options && typeof options === 'object' ? options : {};
+      this._minInt = Math.max(1, Math.min(21, Number(opts.minimumIntegerDigits) || 1));
+      this._minFrac = Math.max(0, Math.min(20, Number(opts.minimumFractionDigits) || 0));
+      this._maxFrac = Math.max(this._minFrac, Math.min(20, opts.maximumFractionDigits === undefined ? Math.max(3, this._minFrac) : Number(opts.maximumFractionDigits) || 0));
+      this._useGrouping = opts.useGrouping !== false;
+      this._locale = 'en-US';
+    };
+    IntlShim.NumberFormat.prototype.format = function (value) {
+      const n = Number(value);
+      if (!isFinite(n)) return String(n);
+      const negative = n < 0;
+      let abs = Math.abs(n);
+      let text = abs.toFixed(this._maxFrac);
+      if (this._maxFrac > this._minFrac && text.indexOf('.') >= 0) {
+        while (text.length > 0 && text.charAt(text.length - 1) === '0') text = text.slice(0, -1);
+        if (text.charAt(text.length - 1) === '.') text = text.slice(0, -1);
+      }
+      const parts = text.split('.');
+      let intPart = parts[0];
+      while (intPart.length < this._minInt) intPart = '0' + intPart;
+      if (this._useGrouping) intPart = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+      let frac = parts.length > 1 ? parts[1] : '';
+      while (frac.length < this._minFrac) frac += '0';
+      return (negative ? '-' : '') + intPart + (frac ? '.' + frac : '');
+    };
+    IntlShim.NumberFormat.prototype.formatToParts = function (value) {
+      const text = this.format(value);
+      return [{ type: 'literal', value: text }];
+    };
+    IntlShim.NumberFormat.prototype.resolvedOptions = function () {
+      return {
+        locale: this._locale,
+        numberingSystem: 'latn',
+        minimumIntegerDigits: this._minInt,
+        minimumFractionDigits: this._minFrac,
+        maximumFractionDigits: this._maxFrac,
+        useGrouping: this._useGrouping,
+      };
+    };
+    IntlShim.NumberFormat.supportedLocalesOf = supportedLocalesOf;
+
+    IntlShim.DateTimeFormat = function DateTimeFormat(_locales, options) {
+      if (!(this instanceof IntlShim.DateTimeFormat)) {
+        return new IntlShim.DateTimeFormat(_locales, options);
+      }
+      this._options = options && typeof options === 'object' ? options : {};
+      this._locale = 'en-US';
+      this._timeZone = 'UTC';
+    };
+    IntlShim.DateTimeFormat.prototype.format = function (date) {
+      const d = date === undefined ? new Date() : new Date(date);
+      return isNaN(d.getTime()) ? 'Invalid Date' : d.toISOString();
+    };
+    IntlShim.DateTimeFormat.prototype.formatToParts = function (date) {
+      return [{ type: 'literal', value: this.format(date) }];
+    };
+    IntlShim.DateTimeFormat.prototype.resolvedOptions = function () {
+      return { locale: this._locale, timeZone: this._timeZone, calendar: 'gregory', numberingSystem: 'latn' };
+    };
+    IntlShim.DateTimeFormat.supportedLocalesOf = supportedLocalesOf;
+
+    IntlShim.Segmenter = function Segmenter(_locales, options) {
+      if (!(this instanceof IntlShim.Segmenter)) {
+        return new IntlShim.Segmenter(_locales, options);
+      }
+      this._granularity = options && typeof options === 'object' && options.granularity
+        ? String(options.granularity)
+        : 'grapheme';
+    };
+    IntlShim.Segmenter.prototype.segment = function (input) {
+      const text = String(input);
+      const out = [];
+      for (let i = 0; i < text.length; i++) {
+        out.push({
+          segment: text[i],
+          index: i,
+          input: text,
+          isWordLike: /\w/.test(text[i]),
+        });
+      }
+      return out;
+    };
+    IntlShim.Segmenter.supportedLocalesOf = supportedLocalesOf;
+    windowObj.Intl = IntlShim;
+  }
+
   windowObj.customElements = customElementsObj;
   windowObj.CustomElementRegistry = CustomElementRegistry;
   windowObj.DOMParser = DOMParser;
@@ -12160,6 +13374,23 @@
   windowObj.UIEvent = UIEvent;
   windowObj.MouseEvent = MouseEvent;
   windowObj.KeyboardEvent = KeyboardEvent;
+  windowObj.FocusEvent = FocusEvent;
+  windowObj.PointerEvent = PointerEvent;
+  windowObj.WheelEvent = WheelEvent;
+  windowObj.InputEvent = InputEvent;
+  windowObj.ClipboardEvent = ClipboardEvent;
+  windowObj.DragEvent = DragEvent;
+  windowObj.TouchEvent = TouchEvent;
+  windowObj.AnimationEvent = AnimationEvent;
+  windowObj.TransitionEvent = TransitionEvent;
+  windowObj.SubmitEvent = SubmitEvent;
+  windowObj.PopStateEvent = PopStateEvent;
+  windowObj.HashChangeEvent = HashChangeEvent;
+  windowObj.StorageEvent = StorageEvent;
+  windowObj.BeforeUnloadEvent = BeforeUnloadEvent;
+  windowObj.PageTransitionEvent = PageTransitionEvent;
+  windowObj.MediaQueryListEvent = MediaQueryListEvent;
+  windowObj.SecurityPolicyViolationEvent = SecurityPolicyViolationEvent;
   windowObj.ErrorEvent = ErrorEvent;
   windowObj.PromiseRejectionEvent = PromiseRejectionEvent;
   windowObj.MessageEvent = MessageEvent;
@@ -12170,6 +13401,7 @@
   windowObj.Selection = Selection;
   windowObj.NodeFilter = NodeFilter;
   windowObj.NodeIterator = NodeIterator;
+  windowObj.TreeWalker = TreeWalker;
   windowObj.MutationObserver = MutationObserver;
   windowObj.ResizeObserver = ResizeObserver;
   windowObj.ResizeObserverEntry = ResizeObserverEntry;
@@ -12191,10 +13423,13 @@
   windowObj.CDATASection = CDATASection;
   windowObj.ProcessingInstruction = ProcessingInstruction;
   windowObj.Document = Document;
+  windowObj.DocumentType = DocumentType;
   windowObj.Attr = Attr;
   windowObj.DocumentFragment = DocumentFragment;
   windowObj.ShadowRoot = ShadowRoot;
   windowObj.Image = Image;
+  windowObj.Audio = Audio;
+  windowObj.Option = Option;
   for (let i = 0; i < HTML_TAG_CONSTRUCTORS.length; i++) {
     const ctor = HTML_TAG_CONSTRUCTORS[i][1];
     if (ctor && ctor.name) windowObj[ctor.name] = ctor;
@@ -12224,6 +13459,7 @@
   windowObj.Response = Response;
   windowObj.AbortController = AbortController;
   windowObj.AbortSignal = AbortSignal;
+  windowObj.PerformanceObserver = PerformanceObserver;
 
   windowObj.__browser_dispatch_message = function (dataJson, origin, sourceFrame) {
     let data = null;

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use browser_common::{
-    EngineToUi, KeyEvent, Modifiers, MouseButton, NodeId, Size, TabId, UiToEngine,
+    Color, EngineToUi, KeyEvent, Modifiers, MouseButton, NodeId, Size, TabId, UiToEngine,
 };
 use browser_engine::headless::{HeadlessOptions, dump_dom};
 use browser_engine::{EngineConfig, PageEngine};
@@ -17,7 +17,7 @@ use browser_layout::ScrollbarOwner;
 use browser_storage::{Config, JsMode};
 use support::{
     TestResponse, TestServer, fixture_path, fixture_text, has_event, last_frame, make_engine,
-    make_net, node_center,
+    make_net, node_center, pixel,
 };
 
 fn tab() -> TabId {
@@ -905,6 +905,145 @@ document.body.appendChild(inline);\
 }
 
 #[test]
+fn js_post_connect_script_src_and_dynamic_stylesheet_load_events() {
+    let server = TestServer::start(|request| match request.path() {
+        "/dyn2" => TestResponse::html(
+            "<!doctype html><title>Dyn2</title><head><link id='sheet' rel='stylesheet'></head>\
+<body><p id='status'>idle</p><p id='style-status'>idle</p><p id='out'>none</p><script>\
+var s = document.createElement('script');\
+s.onload = function() { document.getElementById('status').textContent = 'loaded'; };\
+document.head.appendChild(s);\
+s.setAttribute('src', '/dyn-b.js');\
+var l = document.getElementById('sheet');\
+l.onload = function() { document.getElementById('style-status').textContent = 'loaded'; };\
+l.setAttribute('href', '/dyn.css');\
+l.setAttribute('href', '/dyn.css');\
+</script></body>",
+        ),
+        "/dyn-b.js" => TestResponse::bytes(
+            b"document.getElementById('out').textContent = 'dyn-b';".to_vec(),
+            "text/javascript",
+        ),
+        "/dyn.css" => TestResponse::bytes(b"#out { color: rgb(1, 2, 3); }".to_vec(), "text/css"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = engine.navigate(server.url("/dyn2"), None);
+    let dom = engine.dump_dom();
+    assert!(dom.contains("id=\"status\">loaded<"), "{dom}");
+    assert!(dom.contains("id=\"style-status\">loaded<"), "{dom}");
+    assert!(dom.contains("id=\"out\">dyn-b<"), "{dom}");
+    assert_eq!(server.requests_for("/dyn-b.js").len(), 1);
+    assert_eq!(server.requests_for("/dyn.css").len(), 1);
+    let out = engine.dom().get_element_by_id("out").unwrap();
+    assert_eq!(
+        engine.styles().get(out).unwrap().color(),
+        Color::rgb(1, 2, 3)
+    );
+}
+
+#[test]
+fn js_noscript_is_hidden_with_scripting_and_shown_without() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><title>NoScript</title>\
+<noscript><p id='fallback'>NOJS-FALLBACK</p></noscript>\
+<p id='main'>MAIN</p>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut enabled = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = enabled.navigate(server.url("/page"), None);
+    let text = layout_text(&enabled);
+    assert!(text.contains("MAIN"), "{text}");
+    assert!(!text.contains("NOJS-FALLBACK"), "{text}");
+
+    let mut disabled = make_engine(js_config(JsMode::Disabled, 100));
+    let _ = disabled.navigate(server.url("/page"), None);
+    let text = layout_text(&disabled);
+    assert!(text.contains("MAIN"), "{text}");
+    assert!(text.contains("NOJS-FALLBACK"), "{text}");
+}
+
+#[test]
+fn js_csp_nonce_hash_all_headers_and_inline_precedence() {
+    let server = TestServer::start(|request| match request.path() {
+        "/csp" => TestResponse::html(
+            "<!doctype html><title>CSP</title><p id='out'>none</p>\
+<script nonce='good'>document.getElementById('out').textContent = 'nonce-ran';</script>\
+<script nonce='bad'>document.getElementById('out').textContent = 'bad-ran';</script>\
+<script>document.getElementById('out').textContent = 'inline-ran';</script>\
+<script src='/ok.js' nonce='good'></script>\
+<script src='/bad.js'></script>",
+        )
+        .with_header(
+            "Content-Security-Policy",
+            "require-trusted-types-for 'script'",
+        )
+        .with_header(
+            "Content-Security-Policy",
+            "script-src 'nonce-good' 'unsafe-inline'",
+        ),
+        "/ok.js" => TestResponse::bytes(
+            b"document.getElementById('out').textContent += '|ext-ok';".to_vec(),
+            "text/javascript",
+        ),
+        "/bad.js" => TestResponse::bytes(
+            b"document.getElementById('out').textContent += '|ext-bad';".to_vec(),
+            "text/javascript",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/csp"), None);
+    let dom = engine.dump_dom();
+    assert!(dom.contains("id=\"out\">nonce-ran|ext-ok<"), "{dom}");
+    assert_eq!(server.requests_for("/ok.js").len(), 1);
+    assert_eq!(server.requests_for("/bad.js").len(), 0);
+}
+
+#[test]
+fn js_user_agent_override_reaches_http_and_navigator() {
+    let server = TestServer::start(|request| match request.path() {
+        "/ua" => TestResponse::html(
+            "<!doctype html><title>init</title><p id='out'>none</p>\
+<script>document.title = navigator.userAgent; document.getElementById('out').textContent = navigator.userAgent;</script>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = js_config(JsMode::Enabled, 100);
+    config.general.user_agent = "BrowserTest/9.9".to_string();
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/ua"), None);
+    assert_eq!(engine.title(), "BrowserTest/9.9");
+    let requests = server.requests_for("/ua");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].header("user-agent"), Some("BrowserTest/9.9"));
+}
+
+#[test]
+fn js_element_from_point_and_document_doctype() {
+    let server = TestServer::start(|request| match request.path() {
+        "/hit" => TestResponse::html(
+            "<!doctype html><title>Hit</title>\
+<style>html,body{margin:0}#box{width:200px;height:100px;background:rgb(1,2,3)}</style>\
+<div id='box'></div><p id='out'>none</p>\
+<script type='module'>\
+const hit = document.elementFromPoint(50, 50);\
+const hits = document.elementsFromPoint(50, 50).map(e => e.id).filter(Boolean).join(',');\
+const dt = document.doctype;\
+document.getElementById('out').textContent = (dt && dt.name) + '|' + (hit && hit.id) + '|' + hits + '|' + (document.scrollingElement === document.documentElement);\
+</script>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/hit"), None);
+    let dom = engine.dump_dom();
+    assert!(dom.contains("id=\"out\">html|box|box|true<"), "{dom}");
+}
+
+#[test]
 fn js_dynamic_image_is_loaded_and_fires_load() {
     let png = std::fs::read(fixture_path("red.png")).unwrap();
     let server = TestServer::start(move |request| match request.path() {
@@ -926,6 +1065,129 @@ document.body.appendChild(img);\
     let dom = engine.dump_dom();
     assert!(dom.contains("id=\"status\">loaded:IMG:5<"), "{dom}");
     assert_eq!(server.requests_for("/red.png").len(), 1);
+}
+
+#[test]
+fn js_detached_image_preloader_loads_and_exposes_state() {
+    let png = std::fs::read(fixture_path("red.png")).unwrap();
+    let server = TestServer::start(move |request| match request.path() {
+        "/preload" => TestResponse::html(
+            "<!doctype html><title>Preload</title><body><img id='visible'><p id='status'>idle</p><script>\
+var pre = new Image();\
+var log = [];\
+log.push('init:' + pre.complete + ':' + pre.naturalWidth + ':' + JSON.stringify(pre.currentSrc));\
+pre.onload = function() {\
+  log.push('load:' + pre.complete + ':' + pre.naturalWidth + 'x' + pre.naturalHeight + ':' + pre.width + ':' + pre.currentSrc);\
+  var visible = document.getElementById('visible');\
+  visible.src = pre.src;\
+  document.getElementById('status').textContent = log.join('|');\
+  pre.decode().then(function() { document.getElementById('status').textContent = log.join('|') + '|decode:ok'; }, function() { document.getElementById('status').textContent = log.join('|') + '|decode:err'; });\
+};\
+pre.src = '/red.png';\
+</script></body>",
+        ),
+        "/red.png" => TestResponse::bytes(png.clone(), "image/png"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = engine.navigate(server.url("/preload"), None);
+    let dom = engine.dump_dom();
+    assert!(
+        dom.contains("id=\"status\">init:true:0:\"\"|load:true:2x2:2:"),
+        "{dom}"
+    );
+    assert!(dom.contains("|decode:ok"), "{dom}");
+    assert!(dom.contains("src=\""), "{dom}");
+    assert!(!server.requests_for("/red.png").is_empty());
+}
+
+#[test]
+fn js_pending_dynamic_images_load_after_heap_guard_pauses_js() {
+    let png = std::fs::read(fixture_path("red.png")).unwrap();
+    let server = TestServer::start(move |request| match request.path() {
+        "/heap" => TestResponse::html(
+            "<!doctype html><title>Heap</title><style>html,body{margin:0}</style><body>\
+             <div id='slot'></div><script>\
+             setTimeout(function() {\
+               var img = document.createElement('img');\
+               img.width = 20;\
+               img.height = 20;\
+               img.src = '/red.png';\
+               document.getElementById('slot').appendChild(img);\
+               window.hold = [];\
+               for (var i = 0; i < 200; i++) { window.hold.push('x'.repeat(16384)); }\
+             }, 10);\
+             </script></body>",
+        ),
+        "/red.png" => TestResponse::bytes(png.clone(), "image/png"),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = js_config(JsMode::Enabled, 1_000);
+    config.javascript.max_heap_mb = 4;
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/heap"), None);
+    assert!(server.requests_for("/red.png").is_empty());
+    let events = engine.tick(now_ms().saturating_add(100));
+    assert!(
+        engine.dump_dom().contains("<img"),
+        "timer must run before the heap guard pauses JS"
+    );
+    assert!(
+        !engine.js_enabled_for_current(),
+        "heap allocation must pause JS for the load"
+    );
+    assert_eq!(
+        server.requests_for("/red.png").len(),
+        1,
+        "queued image must still load after JS pauses"
+    );
+    let frame = last_frame(&events).expect("tick frame after image load");
+    assert_eq!(
+        pixel(&frame, 5, 5),
+        [255, 0, 0, 255],
+        "drained dynamic image must be laid out and painted"
+    );
+}
+
+#[test]
+fn js_intersection_observer_lazy_image_loads_after_scroll_tick() {
+    let png = std::fs::read(fixture_path("red.png")).unwrap();
+    let server = TestServer::start(move |request| match request.path() {
+        "/lazy" => TestResponse::html(
+            "<!doctype html><title>Lazy</title><style>html,body{margin:0}#spacer{height:800px}</style>\
+             <body><div id='spacer'></div><img id='lazy' width='20' height='20'><script>\
+             var img = document.getElementById('lazy');\
+             var io = new IntersectionObserver(function(entries) {\
+               for (var i = 0; i < entries.length; i++) {\
+                 if (entries[i].isIntersecting) { img.src = '/red.png'; io.disconnect(); }\
+               }\
+             });\
+             io.observe(img);\
+             </script></body>",
+        ),
+        "/red.png" => TestResponse::bytes(png.clone(), "image/png"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/lazy"), None);
+    assert!(server.requests_for("/red.png").is_empty());
+    let _ = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 900.0,
+    });
+    let events = engine.tick(now_ms().saturating_add(50));
+    assert_eq!(server.requests_for("/red.png").len(), 1);
+    let frame = last_frame(&events).expect("tick frame after lazy image load");
+    // The scroll clamps so the image's bottom edge sits at the viewport
+    // bottom; sample the middle of the painted image.
+    let y = engine.scroll().y;
+    let img_y = (800.0 - y + 10.0) as u32;
+    assert_eq!(
+        pixel(&frame, 5, img_y),
+        [255, 0, 0, 255],
+        "lazy image should paint after scroll tick (scroll y={y})"
+    );
 }
 
 #[test]
@@ -1967,6 +2229,34 @@ document.getElementById('out').textContent = value + '|' + helper + '|' + import
     assert!(dom.contains(&expected), "{dom}");
     assert_eq!(server.requests_for("/vendor/react.js").len(), 1);
     assert_eq!(server.requests_for("/vendor/pkg/helper.js").len(), 1);
+}
+
+#[test]
+fn js_importmap_resolves_relative_url_specifiers_against_referrer() {
+    let server = TestServer::start(|request| {
+        match request.path() {
+        "/app/page" => TestResponse::html(
+            r#"<!doctype html><title>UrlMap</title><p id="out">none</p>
+<script type="importmap">{"imports":{"./assets/chunk-a.js":"./assets/chunk-b.js"}}</script>
+<script type="module" src="/app/entry.js"></script>"#,
+        ),
+        "/app/entry.js" => TestResponse::bytes(
+            b"import { value } from './assets/chunk-a.js'; document.getElementById('out').textContent = value;".to_vec(),
+            "text/javascript",
+        ),
+        "/app/assets/chunk-b.js" => TestResponse::bytes(
+            b"export const value = 'relative-mapped';".to_vec(),
+            "text/javascript",
+        ),
+        _ => TestResponse::not_found(),
+    }
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/app/page"), None);
+    let dom = engine.dump_dom();
+    assert!(dom.contains("id=\"out\">relative-mapped<"), "{dom}");
+    assert_eq!(server.requests_for("/app/assets/chunk-b.js").len(), 1);
+    assert_eq!(server.requests_for("/app/assets/chunk-a.js").len(), 0);
 }
 
 #[test]
@@ -5020,4 +5310,110 @@ fn full_render(engine: &PageEngine) -> browser_common::RenderedFrame {
         scale,
         browser_common::Color::WHITE,
     )
+}
+
+#[test]
+fn js_document_all_has_html_dda_semantics() {
+    let server = TestServer::start(|request| match request.path() {
+        "/all" => TestResponse::html(
+            "<!doctype html><title>all</title><body><p id='out'>idle</p><script>\
+var all = document.all;\
+document.getElementById('out').textContent = [\
+  typeof document.all,\
+  Boolean(document.all),\
+  document.all === undefined,\
+  document.all == null,\
+  document.all === null,\
+  typeof all,\
+  all === document.all\
+].join('|');\
+</script></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = engine.navigate(server.url("/all"), None);
+    let dom = engine.dump_dom();
+    assert!(
+        dom.contains("id=\"out\">undefined|false|false|true|false|undefined|true<"),
+        "{dom}"
+    );
+}
+
+#[test]
+fn js_shadow_dom_and_static_images_load_and_dispatch() {
+    let png = std::fs::read(fixture_path("red.png")).unwrap();
+    let server = TestServer::start(move |request| match request.path() {
+        "/shadow" => TestResponse::html(
+            "<!doctype html><title>Shadow</title><body>\
+<div id='host'><template shadowrootmode='open'><img id='d' src='/red.png'></template></div>\
+<img id='s' src='/red.png'><p id='out'>idle</p><script>\
+var log = [];\
+function update() { if (log.length === 2) document.getElementById('out').textContent = log.sort().join('|'); }\
+var d = document.getElementById('host').shadowRoot.getElementById('d');\
+d.onload = function() { log.push('shadow:' + d.naturalWidth + ':' + d.complete); update(); };\
+var s = document.getElementById('s');\
+s.onload = function() { log.push('static:' + s.naturalWidth + ':' + s.complete); update(); };\
+</script></body>",
+        ),
+        "/red.png" => TestResponse::bytes(png.clone(), "image/png"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = engine.navigate(server.url("/shadow"), None);
+    let dom = engine.dump_dom();
+    assert!(
+        dom.contains("id=\"out\">shadow:2:true|static:2:true<"),
+        "{dom}"
+    );
+    assert!(!server.requests_for("/red.png").is_empty());
+}
+
+#[test]
+fn js_srcset_sizes_and_picture_select_sources() {
+    let png = std::fs::read(fixture_path("red.png")).unwrap();
+    let server = TestServer::start(move |request| match request.path() {
+        "/sources" => TestResponse::html(
+            "<!doctype html><title>Sources</title><body>\
+<img id='a' src='/fallback.png' srcset='/one.png 1x, /two.png 2x' sizes='800px'>\
+<picture><source srcset='/wide.png' media='(min-width: 600px)' type='image/png'><img id='b' src='/small.png'></picture>\
+<picture><source srcset='/avif.png' type='image/avif'><img id='c' src='/c.png'></picture>\
+<p id='out'>idle</p><script>\
+var picked = [];\
+function record(img) { picked.push(img.currentSrc.replace(/^.*\\//, '')); if (picked.length === 3) document.getElementById('out').textContent = picked.join('|'); }\
+['a', 'b', 'c'].forEach(function(id) { var img = document.getElementById(id); img.onload = function() { record(img); }; });\
+</script></body>",
+        ),
+        "/red.png" | "/one.png" | "/two.png" | "/wide.png" | "/small.png" | "/avif.png"
+        | "/c.png" => TestResponse::bytes(png.clone(), "image/png"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = engine.navigate(server.url("/sources"), None);
+    let dom = engine.dump_dom();
+    assert!(dom.contains("id=\"out\">one.png|wide.png|c.png<"), "{dom}");
+    assert!(!server.requests_for("/one.png").is_empty());
+    assert!(!server.requests_for("/wide.png").is_empty());
+    assert!(!server.requests_for("/c.png").is_empty());
+    assert!(server.requests_for("/fallback.png").is_empty());
+    assert!(server.requests_for("/small.png").is_empty());
+    assert!(server.requests_for("/avif.png").is_empty());
+    assert!(server.requests_for("/two.png").is_empty());
+}
+
+#[test]
+fn js_runaway_recursion_is_a_catchable_range_error() {
+    let server = TestServer::start(|request| match request.path() {
+        "/recurse" => TestResponse::html(
+            "<!doctype html><title>Recurse</title><body><p id='out'>idle</p><script>\
+function f(n) { return f(n + 1); }\
+try { f(0); } catch (e) { document.getElementById('out').textContent = e.name + ':' + (e.message.indexOf('stack') >= 0); }\
+</script></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = engine.navigate(server.url("/recurse"), None);
+    let dom = engine.dump_dom();
+    assert!(dom.contains("id=\"out\">RangeError:true<"), "{dom}");
 }

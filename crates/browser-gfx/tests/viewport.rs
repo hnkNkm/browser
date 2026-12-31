@@ -285,6 +285,150 @@ fn translucent_overlay_layer_caches_opaque_parts_and_direct_regions_with_parity(
 }
 
 #[test]
+fn static_region_render_into_matches_fresh_render_with_stale_buffer() {
+    let mut list = DisplayList::new();
+    list.push(fill(
+        Rect::new(0.0, 0.0, 160.0, 220.0),
+        Color::rgb(240, 244, 250),
+    ));
+    list.push(DisplayItem::FillRect {
+        rect: Rect::new(12.0, 20.0, 90.0, 70.0),
+        color: Color::rgba(40, 120, 200, 160),
+        border_radius: BorderRadii::uniform(10.0),
+    });
+    list.push(DisplayItem::PushSticky {
+        normal_rect: Rect::new(10.0, 120.0, 80.0, 24.0),
+        containing_rect: Rect::new(0.0, 0.0, 160.0, 220.0),
+        insets: StickyInsets {
+            top: Some(0.0),
+            right: None,
+            bottom: None,
+            left: None,
+        },
+        viewport: Size::new(160.0, 120.0),
+    });
+    list.push(fill(
+        Rect::new(10.0, 120.0, 80.0, 24.0),
+        Color::rgb(200, 30, 30),
+    ));
+    list.push(DisplayItem::PopSticky);
+    list.push(DisplayItem::PushFixed);
+    list.push(fill(
+        Rect::new(120.0, 96.0, 30.0, 18.0),
+        Color::rgba(20, 160, 60, 200),
+    ));
+    list.push(DisplayItem::PopFixed);
+
+    let mut raster = Rasterizer::new();
+    let origin = (4u32, 6u32);
+    let size = (150u32, 90u32);
+    let scroll = Point::new(0.0, 35.0);
+    let fresh = raster.render_static_region_pixels(&list, origin, size, scroll, 1.0, Color::WHITE);
+    let mut stale = vec![0xAAu8; size.0 as usize * size.1 as usize * 4];
+    let reused = raster.render_static_region_pixels_into(
+        &list,
+        origin,
+        size,
+        scroll,
+        1.0,
+        Color::WHITE,
+        std::mem::take(&mut stale),
+    );
+    assert_eq!(reused.width, fresh.width);
+    assert_eq!(reused.height, fresh.height);
+    assert_eq!(reused.pixels, fresh.pixels);
+
+    // A mismatched buffer is rejected instead of producing a corrupt frame.
+    let short = vec![0u8; 16];
+    let rejected = raster.render_static_region_pixels_into(
+        &list,
+        origin,
+        size,
+        scroll,
+        1.0,
+        Color::WHITE,
+        short,
+    );
+    assert_eq!(rejected.width, 0);
+    assert_eq!(rejected.height, 0);
+}
+
+#[test]
+fn overlay_bounds_signature_ignore_offscreen_sticky_motion() {
+    let mut list = DisplayList::new();
+    list.push(fill(
+        Rect::new(0.0, 0.0, 100.0, 1000.0),
+        Color::rgb(245, 245, 245),
+    ));
+    list.push(DisplayItem::PushSticky {
+        normal_rect: Rect::new(10.0, 500.0, 40.0, 20.0),
+        containing_rect: Rect::new(0.0, 0.0, 100.0, 1000.0),
+        insets: StickyInsets {
+            top: Some(0.0),
+            right: None,
+            bottom: None,
+            left: None,
+        },
+        viewport: Size::new(100.0, 100.0),
+    });
+    list.push(fill(
+        Rect::new(10.0, 500.0, 40.0, 20.0),
+        Color::rgb(200, 20, 20),
+    ));
+    list.push(DisplayItem::PopSticky);
+
+    let mut raster = Rasterizer::new();
+    let viewport = Size::new(100.0, 100.0);
+    // The sticky box is below the viewport while scrolling 0..=300: its raw
+    // content position moves, but it contributes no overlay pixels, so both
+    // bounds and signature must stay empty/stable.
+    for scroll in [Point::ZERO, Point::new(0.0, 100.0), Point::new(0.0, 300.0)] {
+        let (bounds, signature) = raster
+            .overlay_content_bounds_with_signature(&list, viewport, scroll, 1.0)
+            .unwrap();
+        assert!(
+            bounds.is_empty(),
+            "offscreen sticky has no bounds: {bounds:?}"
+        );
+        assert!(
+            signature.is_empty(),
+            "offscreen sticky must not churn signature: {signature:?}"
+        );
+    }
+    // Once it enters the viewport, bounds and signature appear and the
+    // scrolled overlay still matches a full render.
+    let scroll = Point::new(0.0, 450.0);
+    let (bounds, signature) = raster
+        .overlay_content_bounds_with_signature(&list, viewport, scroll, 1.0)
+        .unwrap();
+    assert_eq!(bounds.len(), 1);
+    assert_eq!(signature.len(), 1);
+    let full = raster.render(&list, viewport, scroll, 1.0, Color::WHITE);
+    let mut static_frame =
+        raster.render_static_region_pixels(&list, (0, 0), (100, 100), scroll, 1.0, Color::WHITE);
+    let layer = raster
+        .render_overlay_layer_with_bounds(&list, viewport, scroll, 1.0, bounds)
+        .unwrap();
+    assert!(raster.composite_overlay_layer_with_list(
+        &mut static_frame,
+        &layer,
+        &list,
+        viewport,
+        scroll,
+        1.0,
+    ));
+    for y in 0..100 {
+        for x in 0..100 {
+            assert_eq!(
+                pixel(&static_frame, x, y),
+                pixel(&full, x, y),
+                "offscreen sticky parity at ({x},{y})"
+            );
+        }
+    }
+}
+
+#[test]
 fn static_pass_skips_child_fixed_sticky_and_matches_overlay_layer() {
     let mut list = DisplayList::new();
     list.push(DisplayItem::PushClip {

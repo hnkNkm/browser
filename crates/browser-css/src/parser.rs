@@ -1558,8 +1558,39 @@ pub fn build_document_stylesheets_with_bases(
     media: &MediaContext,
     inline_base: Option<&str>,
 ) -> Vec<StyleSheet> {
+    // The legacy entry point keeps the historical sheet list (no extra
+    // scripting-disabled `<noscript>` rule); document loaders that know the
+    // scripting state call `build_document_stylesheets_with_bases_and_scripting`.
+    build_document_stylesheets_with_bases_and_scripting(
+        dom,
+        external_css,
+        blocker_css,
+        media,
+        inline_base,
+        true,
+    )
+}
+
+/// Like [`build_document_stylesheets_with_bases`], with scripting-aware UA
+/// rules: when scripting is disabled `<noscript>` fallback markup is shown;
+/// when scripting is enabled the parser stores its contents as raw text and
+/// the UA rule hides it (`display: none` in `ua.css`).
+pub fn build_document_stylesheets_with_bases_and_scripting(
+    dom: &DomTree,
+    external_css: &[(String, Origin, Option<String>)],
+    blocker_css: &str,
+    media: &MediaContext,
+    inline_base: Option<&str>,
+    scripting_enabled: bool,
+) -> Vec<StyleSheet> {
     let mut sheets = Vec::new();
     sheets.push(ua_stylesheet());
+    if !scripting_enabled {
+        sheets.push(parse_stylesheet(
+            "noscript { display: inline; }",
+            Origin::UserAgent,
+        ));
+    }
 
     // Blocker cosmetic sheet.
     if !blocker_css.trim().is_empty() {

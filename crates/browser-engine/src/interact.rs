@@ -191,7 +191,10 @@ impl PageEngine {
         if self.suspended {
             return events;
         }
-        if self.js.is_some() && self.js_enabled && !self.js_disabled_for_load {
+        let js_active = self.js.is_some() && self.js_enabled && !self.js_disabled_for_load;
+        let has_pending_image_work =
+            !self.pending_dynamic_images.is_empty() || !self.pending_dynamic_stylesheets.is_empty();
+        if js_active || has_pending_image_work {
             let mut js_events = self.run_tick_js(now_ms);
             events.append(&mut js_events);
             let mut side = Vec::new();
@@ -200,15 +203,29 @@ impl PageEngine {
             if navigated {
                 return events;
             }
-            let key = self.observer_key();
-            if self.last_observer_key != Some(key) {
-                self.notify_js_observers();
-                self.last_observer_key = Some(self.observer_key());
-                let mut observer_side = Vec::new();
-                let navigated = self.process_js_side_effects(&mut observer_side);
-                events.append(&mut observer_side);
-                if navigated {
-                    return events;
+            if self.js.is_some() && self.js_enabled && !self.js_disabled_for_load {
+                let key = self.observer_key();
+                if self.last_observer_key != Some(key) {
+                    self.notify_js_observers();
+                    self.last_observer_key = Some(self.observer_key());
+                    let mut observer_side = Vec::new();
+                    let navigated = self.process_js_side_effects(&mut observer_side);
+                    events.append(&mut observer_side);
+                    if navigated {
+                        return events;
+                    }
+                    if !self.pending_dynamic_images.is_empty()
+                        || !self.pending_dynamic_stylesheets.is_empty()
+                    {
+                        let final_url = self.url.clone();
+                        events.extend(self.load_dynamic_images(&final_url, None));
+                        let mut image_side = Vec::new();
+                        let navigated = self.process_js_side_effects(&mut image_side);
+                        events.append(&mut image_side);
+                        if navigated {
+                            return events;
+                        }
+                    }
                 }
             }
         }

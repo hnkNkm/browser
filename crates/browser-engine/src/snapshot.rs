@@ -162,6 +162,7 @@ impl PageEngine {
         self.blocker_css.clear();
         self.csp = None;
         self.images.clear();
+        self.image_states.clear();
         self.url_images.clear();
         self.failed_background_urls.clear();
         self.next_image_id = 1;

@@ -91,6 +91,11 @@ impl NetConfig {
             )
             .unwrap_or(DEFAULT_DISK_CACHE_BYTES),
             cache_dir: Some(Self::default_cache_dir()),
+            user_agent: if config.general.user_agent.trim().is_empty() {
+                USER_AGENT.to_string()
+            } else {
+                config.general.user_agent.trim().to_string()
+            },
             https_first: config.privacy.https_first,
             https_first_exempt_local: config.privacy.https_first_exempt_local,
             send_dnt: config.privacy.send_dnt,
@@ -150,6 +155,7 @@ mod tests {
         cfg.privacy.https_first_exempt_local = false;
         cfg.privacy.send_dnt = false;
         cfg.blocker.block_third_party_cookies = false;
+        cfg.general.user_agent = "  CustomUA/1.2  ".to_string();
         let net = NetConfig::from_config(&cfg);
         assert_eq!(net.memory_cache_bytes, 4 * 1024 * 1024);
         assert_eq!(net.disk_cache_bytes, 8 * 1024 * 1024);
@@ -157,6 +163,7 @@ mod tests {
         assert!(!net.https_first_exempt_local);
         assert!(!net.send_dnt);
         assert!(!net.block_third_party_cookies);
+        assert_eq!(net.user_agent, "CustomUA/1.2");
         assert_eq!(net.cache_dir, Some(NetConfig::default_cache_dir()));
     }
 }

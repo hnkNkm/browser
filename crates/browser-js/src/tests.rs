@@ -316,6 +316,13 @@ impl DomHostBridge for MockHost {
         self.dom.template_content(node)
     }
 
+    fn doctype_name(&mut self, node: NodeId) -> Option<String> {
+        match self.dom.node(node).map(|node| &node.data) {
+            Some(NodeData::Doctype { name }) => Some(name.clone()),
+            _ => None,
+        }
+    }
+
     fn attach_shadow(&mut self, host: NodeId, mode: &str) -> Option<NodeId> {
         let mode = match mode {
             "open" => browser_dom::ShadowRootMode::Open,
@@ -884,8 +891,8 @@ impl DomHostBridge for MockHost {
 #[test]
 fn limits_defaults_and_builders() {
     let limits = JsLimits::default();
-    assert_eq!(limits.max_heap_bytes, 32 * 1024 * 1024);
-    assert_eq!(limits.max_execution_ms, 100);
+    assert_eq!(limits.max_heap_bytes, 256 * 1024 * 1024);
+    assert_eq!(limits.max_execution_ms, 2_000);
     assert_eq!(limits.max_call_stack_depth, 256);
     let custom = JsLimits::new()
         .with_max_heap_bytes(1024)
@@ -1496,7 +1503,7 @@ localStorage.clear();
 console.log('ls5', localStorage.getItem('foo') === null ? 'cleared' : 'bad');
 sessionStorage.setItem('s', '1');
 console.log('ss', sessionStorage.getItem('s'), sessionStorage.getItem('none') === null ? 'null' : 'bad');
-console.log('ua', navigator.userAgent.indexOf('Browser') >= 0 ? 'has' : 'no');
+console.log('ua', navigator.userAgent.indexOf('Chrome') >= 0 ? 'has' : 'no');
 location.href = '/next';
 console.log('path', location.pathname, location.hostname);
 history.pushState({a:1}, '', '/pushed');
@@ -1776,6 +1783,11 @@ console.log('perf', typeof performance.now, performance.now() >= 0, typeof perfo
 performance.mark('a');
 performance.mark('b');
 const m = performance.measure('m', 'a', 'b');
+const nav = performance.measure('nav', 'navigationStart', 'b');
+const po = new PerformanceObserver(function () {});
+po.observe({ type: 'mark' });
+po.disconnect();
+console.log('perf2', nav.startTime === 0, typeof PerformanceObserver, po.takeRecords().length);
 console.log('marks', performance.getEntriesByName('a').length, performance.getEntriesByType('measure').length, m.name, m.duration >= 0);
 performance.clearMarks('a');
 console.log('cleared', performance.getEntriesByName('a').length, performance.getEntriesByName('b').length);
@@ -1806,7 +1818,8 @@ console.log('impl', document.implementation.hasFeature('HTML', '1.0'), document.
                 "img IMG 10 20 https://example.test/pic.png true true",
                 "ns http://www.w3.org/2000/svg http://www.w3.org/1999/xhtml",
                 "perf function true number number true",
-                "marks 1 1 m true",
+                "perf2 true function 0",
+                "marks 1 2 m true",
                 "cleared 0 1",
                 "impl true loaded",
                 "events dcl:interactive:true,load:complete:true complete number true",
@@ -2169,6 +2182,185 @@ console.log('iter', first && first.tagName, second === null, back === first, t1 
             )
             .unwrap();
         assert_eq!(host.messages(), vec!["iter SPAN true true one two 1 4"]);
+    }
+
+    #[test]
+    fn web_apis_reflection_prototypes_treewalker_and_missing_globals() {
+        let mut host = MockHost::with_html(
+            "<body><div id='root'><p id='p1'>one</p><span id='s1'>two</span></div><a id='a1' href='/path/x?q=1#h'>link</a></body>",
+        );
+        let mut engine = new_engine(JsLimits::default());
+        engine
+            .eval_script(
+                r#"
+const out = [];
+const div = document.createElement('div');
+const script = document.createElement('script');
+const link = document.createElement('link');
+const img = document.createElement('img');
+out.push('refl', typeof div.async, typeof div.as, typeof div.src, typeof script.async, typeof link.as, typeof img.src);
+script.async = true; script.src = '/a.js';
+link.as = 'script'; link.href = '/a.css';
+img.src = '/x.png';
+out.push('attrs', script.getAttribute('async'), script.getAttribute('src'), link.getAttribute('as'), img.getAttribute('src'));
+const styled = document.createElement('div');
+styled.style = 'color: red';
+out.push('style', styled.getAttribute('style'));
+out.push('own', Element.prototype.hasOwnProperty('setAttribute'), DocumentFragmentCheck(), HTMLTemplateElement.prototype.hasOwnProperty('innerHTML'));
+function DocumentFragmentCheck() { return DocumentFragment.prototype.hasOwnProperty('append'); }
+const ns = document.createElement('svg');
+ns.setAttributeNS('http://www.w3.org/1999/xlink', 'href', '#icon');
+out.push('ns', ns.getAttributeNS('http://www.w3.org/1999/xlink', 'href'), ns.hasAttributeNS('http://www.w3.org/1999/xlink', 'href'));
+ns.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+out.push('ns2', ns.hasAttributeNS('http://www.w3.org/1999/xlink', 'href'));
+const attrs = document.createElement('div'); attrs.setAttribute('data-x', '1');
+out.push('hasAttrs', div.hasAttributes(), attrs.hasAttributes());
+const a = document.getElementById('a1');
+out.push('anchor', a.pathname, a.search, a.hash, a.hostname, a.protocol, a.origin);
+const root = document.getElementById('root');
+const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
+  acceptNode: function (n) { return n.id === 's1' ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT; }
+});
+const n1 = walker.nextNode();
+const n2 = walker.nextNode();
+const n3 = walker.nextNode();
+out.push('walker', n1 && n1.id, n2 && n2.id, n3 === null, walker.currentNode === root, walker.root === root);
+walker.currentNode = document.getElementById('s1');
+out.push('walkerCurrent', walker.currentNode.id);
+try { walker.currentNode = document.createElement('div'); out.push('walkerBad', 'no'); } catch (e) { out.push('walkerBad', e.name); }
+const filtered = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+const t1 = filtered.nextNode();
+const t2 = filtered.nextNode();
+out.push('walkerText', t1 && t1.textContent, t2 && t2.textContent);
+out.push('globals', typeof Window, window instanceof Window, typeof DocumentType, typeof FocusEvent, typeof WheelEvent, typeof AnimationEvent, typeof Audio, typeof Option, typeof Intl, typeof Intl.NumberFormat, typeof Intl.DateTimeFormat);
+out.push('events', new FocusEvent('focus', { bubbles: false }).type, WheelEvent.DOM_DELTA_LINE, new WheelEvent('wheel', { deltaY: 3 }).deltaY, new AnimationEvent('animationend', { animationName: 'a' }).animationName);
+out.push('intl', new Intl.NumberFormat('en-u-nu-latn').format(1234), Intl.NumberFormat.supportedLocalesOf(['en-US']).length, new Intl.DateTimeFormat().resolvedOptions().timeZone);
+const opt = new Option('Label', 'v');
+const audio = new Audio('/x.mp3');
+const video = document.createElement('video');
+out.push('constructors', opt.tagName, opt.getAttribute('value'), audio.tagName, audio.getAttribute('src'), typeof video.canPlayType, video.canPlayType('video/mp4'), typeof video.play, typeof video.load);
+out.push('doc', document.scrollingElement === document.documentElement, typeof document.elementFromPoint, document.execCommand('bold'), document.queryCommandSupported('copy'));
+console.log(out.join('|'));
+"#,
+                "apis.js",
+                &mut host,
+            )
+            .unwrap();
+        let expected = "refl|undefined|undefined|undefined|boolean|string|string|attrs||/a.js|script|/x.png|style|color: red|own|true|true|true|ns|#icon|true|ns2|false|hasAttrs|false|true|anchor|/path/x|?q=1|#h|example.test|https:|https://example.test|walker|p1||true|false|true|walkerCurrent|s1|walkerBad|InvalidStateError|walkerText|one|two|globals|function|true|function|function|function|function|function|function|object|function|function|events|focus|1|3|a|intl|1,234|1|UTC|constructors|OPTION|v|AUDIO|/x.mp3|function||function|function|doc|true|function|false|false";
+        assert_eq!(host.messages(), vec![expected]);
+    }
+
+    #[test]
+    fn treewalker_traversal_semantics() {
+        let mut host = MockHost::with_html(
+            "<body><div id='root'><p id='a'><span id='a1'>A1</span><b id='a2'>A2</b></p><div id='b'><i id='b1'>B1</i></div><p id='c'>C</p></div></body>",
+        );
+        let mut engine = new_engine(JsLimits::default());
+        engine
+            .eval_script(
+                r#"
+const root = document.getElementById('root');
+function mk1() {
+  return document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, { acceptNode(n) {
+    if (n.id === 'a') return NodeFilter.FILTER_SKIP;
+    if (n.id === 'b') return NodeFilter.FILTER_REJECT;
+    if (n.id === 'a1') return NodeFilter.FILTER_REJECT;
+    return NodeFilter.FILTER_ACCEPT;
+  }});
+}
+function mk2() {
+  return document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, { acceptNode(n) {
+    return n.id === 'b' ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+  }});
+}
+const w1 = mk1();
+const next = [];
+let n;
+while ((n = w1.nextNode())) next.push(n.id);
+const w2 = mk1();
+w2.currentNode = document.getElementById('c');
+const prev = [];
+while ((n = w2.previousNode())) prev.push(n.id);
+const w3 = mk1();
+w3.currentNode = document.getElementById('a2');
+const nsNode = w3.nextSibling();
+const nsSkip = nsNode && nsNode.id;
+const w4 = mk1();
+const fcNode = w4.firstChild();
+const fc = fcNode && fcNode.id;
+const w5 = mk1();
+w5.currentNode = document.getElementById('root');
+const lcNode = w5.lastChild();
+const lc = lcNode && lcNode.id;
+const w6 = mk2();
+w6.currentNode = document.getElementById('a2');
+const nsAcceptedParent = w6.nextSibling();
+const w7 = mk2();
+w7.currentNode = document.getElementById('b1');
+const psNode = w7.previousSibling();
+const psRejectedParent = psNode && psNode.id;
+const w8 = mk2();
+w8.currentNode = document.getElementById('a2');
+const parentNode = w8.parentNode();
+const parent = parentNode && parentNode.id;
+const w9 = mk2();
+w9.currentNode = document.getElementById('a');
+const rootParentNode = w9.parentNode();
+const rootParent = rootParentNode && rootParentNode.id;
+const w10 = mk2();
+w10.currentNode = document.getElementById('a');
+const rootPrevNode = w10.previousNode();
+const rootPrev = rootPrevNode && rootPrevNode.id;
+console.log('tw', next.join(','), prev.join(','), nsSkip, nsAcceptedParent === null, fc, lc,
+  psRejectedParent, parent, rootParent, rootPrev);
+"#,
+                "treewalker.js",
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(
+            host.messages(),
+            vec!["tw a2,c a2,root c true a2 c a a root root"]
+        );
+    }
+
+    #[test]
+    fn document_doctype_point_stub_and_callable_intl() {
+        let mut host = MockHost::with_html("<!doctype html><body><div id='box'>box</div></body>");
+        let mut engine = new_engine(JsLimits::default());
+        engine
+            .eval_script(
+                r#"
+const dt = document.doctype;
+console.log('doc',
+  dt && dt.nodeType,
+  dt && dt.name,
+  dt instanceof DocumentType,
+  document.elementFromPoint(1, 2),
+  document.elementsFromPoint(1, 2).length,
+  document.scrollingElement === document.documentElement);
+console.log('child', document.body.hasChildNodes(), document.createElement('div').hasChildNodes());
+const eqA = document.createElement('div'); eqA.setAttribute('class', 'x'); eqA.appendChild(document.createElement('span'));
+const eqB = document.createElement('div'); eqB.setAttribute('class', 'x'); eqB.appendChild(document.createElement('span'));
+const eqC = document.createElement('div'); eqC.setAttribute('class', 'y'); eqC.appendChild(document.createElement('span'));
+console.log('eq', eqA.isSameNode(eqA), eqA.isSameNode(eqB), eqA.isEqualNode(eqB), eqA.isEqualNode(eqC));
+console.log('intl',
+  Intl.NumberFormat('en-US', { minimumIntegerDigits: 2 }).format(5),
+  Intl.DateTimeFormat('en-US').format(0));
+"#,
+                "doc.js",
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(
+            host.messages(),
+            vec![
+                "doc 10 html true null 0 true",
+                "child true false",
+                "eq true false true false",
+                "intl 05 1970-01-01T00:00:00.000Z"
+            ]
+        );
     }
 
     #[test]

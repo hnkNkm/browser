@@ -799,6 +799,23 @@ impl<'a> LayoutState<'a> {
         if b.bfc_root || b.clips {
             return false;
         }
+        // Percentage padding (for example the aspect-ratio `:before`
+        // `padding-top: 56.11%` used by YouTube thumbnails) is still 0 in
+        // `b.padding` before the child is laid out, so inspect the computed
+        // lengths as well; otherwise a pseudo-element with padding is treated
+        // as margin-empty and its height is dropped from the parent.
+        let pad_lengths = b.style.padding();
+        if [
+            &pad_lengths.top,
+            &pad_lengths.right,
+            &pad_lengths.bottom,
+            &pad_lengths.left,
+        ]
+        .iter()
+        .any(|len| len.resolve_px(1.0).is_some_and(|v| v.abs() > 0.001))
+        {
+            return false;
+        }
         if b.padding.top > 0.0
             || b.padding.bottom > 0.0
             || b.padding.left > 0.0

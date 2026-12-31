@@ -112,6 +112,9 @@ pub struct GeneralConfig {
     pub theme: ThemeMode,
     /// Allow web fonts (`@font-face`); disable to use system fonts only.
     pub load_web_fonts: bool,
+    /// Optional HTTP User-Agent override; empty uses the built-in modern
+    /// Chrome-compatible default.
+    pub user_agent: String,
 }
 
 impl Default for GeneralConfig {
@@ -123,6 +126,7 @@ impl Default for GeneralConfig {
             download_dir: String::new(),
             theme: ThemeMode::System,
             load_web_fonts: true,
+            user_agent: String::new(),
         }
     }
 }
@@ -216,8 +220,8 @@ impl Default for JavascriptConfig {
     fn default() -> Self {
         Self {
             mode: JsMode::Allowlist,
-            max_heap_mb: 32,
-            max_execution_ms: 100,
+            max_heap_mb: 256,
+            max_execution_ms: 2_000,
             frame_max_heap_mb: 4,
         }
     }
@@ -411,8 +415,8 @@ mod tests {
         );
 
         assert_eq!(config.javascript.mode, JsMode::Allowlist);
-        assert_eq!(config.javascript.max_heap_mb, 32);
-        assert_eq!(config.javascript.max_execution_ms, 100);
+        assert_eq!(config.javascript.max_heap_mb, 256);
+        assert_eq!(config.javascript.max_execution_ms, 2_000);
 
         assert!(config.privacy.https_first);
         assert!(config.privacy.https_first_exempt_local);
@@ -447,7 +451,7 @@ mod tests {
         assert_eq!(parsed.memory.soft_limit_mb, 512);
         assert_eq!(parsed.memory.tab_suspend_after_secs, 300);
         assert_eq!(parsed.javascript.mode, JsMode::Enabled);
-        assert_eq!(parsed.javascript.max_heap_mb, 32);
+        assert_eq!(parsed.javascript.max_heap_mb, 256);
         assert_eq!(parsed.privacy, defaults.privacy);
         assert_eq!(parsed.blocker, defaults.blocker);
     }

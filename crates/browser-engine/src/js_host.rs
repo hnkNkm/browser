@@ -91,6 +91,28 @@ impl ImportMap {
         Some(target.to_string())
     }
 
+    fn is_url_like(spec: &str) -> bool {
+        Url::parse(spec).is_ok()
+            || spec.starts_with('/')
+            || spec.starts_with("./")
+            || spec.starts_with("../")
+    }
+
+    fn resolve_specifier_url(spec: &str, base: &str) -> Option<String> {
+        let spec = spec.trim();
+        if spec.is_empty() {
+            return None;
+        }
+        if let Ok(url) = Url::parse(spec) {
+            return Some(url.to_string());
+        }
+        if Self::is_url_like(spec) {
+            let base = Url::parse(base).ok()?;
+            return base.join(spec).ok().map(|url| url.to_string());
+        }
+        None
+    }
+
     fn parse_entries(
         map: &serde_json::Map<String, serde_json::Value>,
         base: &Url,
@@ -107,7 +129,16 @@ impl ImportMap {
             let Some(target) = Self::resolve_map_url(raw_target, base, key.ends_with('/')) else {
                 continue;
             };
-            out.push((key.to_string(), target));
+            // URL-like import-map keys are normalized against the document
+            // base URL (e.g. "./assets/a.js" and an absolute URL compare
+            // equal after resolution); bare specifiers stay verbatim.
+            let normalized_key = if Self::is_url_like(key) {
+                Self::resolve_map_url(key, base, key.ends_with('/'))
+                    .unwrap_or_else(|| key.to_string())
+            } else {
+                key.to_string()
+            };
+            out.push((normalized_key, target));
         }
         out
     }
@@ -198,6 +229,16 @@ impl ImportMap {
             return None;
         }
         let ref_norm = Self::normalize_referrer(referrer);
+        // Import maps match URL-like specifiers after resolving them against
+        // the referrer (the X/Vite case: an entry module imports
+        // "./assets/chunk.js" while the map keys the absolute chunk URL).
+        // Bare specifiers are matched verbatim.
+        let resolved = if !ref_norm.is_empty() {
+            Self::resolve_specifier_url(spec, &ref_norm)
+        } else {
+            None
+        };
+        let lookup = resolved.as_deref().unwrap_or(spec);
         if !ref_norm.is_empty() {
             let mut matching: Vec<&(String, Vec<(String, String)>)> = self
                 .scopes
@@ -208,12 +249,21 @@ impl ImportMap {
                 .collect();
             matching.sort_by_key(|(key, _)| std::cmp::Reverse(key.len()));
             for (_, entries) in matching {
-                if let Some(target) = Self::resolve_entries(entries, spec) {
+                if let Some(target) = Self::resolve_entries(entries, lookup) {
+                    return Some(target);
+                }
+                if lookup != spec
+                    && let Some(target) = Self::resolve_entries(entries, spec)
+                {
                     return Some(target);
                 }
             }
         }
-        Self::resolve_entries(&self.entries, spec)
+        Self::resolve_entries(&self.entries, lookup).or_else(|| {
+            (lookup != spec)
+                .then(|| Self::resolve_entries(&self.entries, spec))
+                .flatten()
+        })
     }
 }
 
@@ -234,6 +284,7 @@ pub(crate) struct JsHost<'a> {
     pub import_map: &'a ImportMap,
     pub layout: &'a LayoutTree,
     pub styles: &'a StyleTree,
+    pub image_states: &'a mut FxHashMap<NodeId, crate::load::ImageState>,
     pub csp: Option<CspPolicy>,
     pub cancellation: Option<browser_net::CancellationToken>,
     pub viewport: Size,
@@ -253,6 +304,8 @@ pub(crate) struct JsHost<'a> {
     pub dynamic_scripts: Vec<NodeId>,
     /// Image elements that became connected or had `src` updated.
     pub dynamic_images: Vec<NodeId>,
+    /// `<link rel="stylesheet">` elements that became connected or changed.
+    pub dynamic_stylesheets: Vec<NodeId>,
     /// Canvas pixel buffers flushed by the JS runtime this turn.
     pub canvas_commits: Vec<(NodeId, u32, u32, Vec<u8>)>,
     /// Current session history length at host creation time.
@@ -1921,6 +1974,7 @@ impl JsHost<'_> {
         }
         let mut scripts = Vec::new();
         let mut images = Vec::new();
+        let mut stylesheets = Vec::new();
         let mut stack = vec![root];
         let mut guard = 0usize;
         while let Some(node) = stack.pop() {
@@ -1930,6 +1984,8 @@ impl JsHost<'_> {
             guard += 1;
             if self.tag_is(node, "script") {
                 scripts.push(node);
+            } else if self.tag_is(node, "link") && self.link_is_stylesheet(node) {
+                stylesheets.push(node);
             } else if self.tag_is(node, "img")
                 || self.tag_is(node, "svg")
                 || self.tag_is(node, "canvas")
@@ -1945,6 +2001,14 @@ impl JsHost<'_> {
         }
         self.dynamic_scripts.extend(scripts);
         self.dynamic_images.extend(images);
+        self.dynamic_stylesheets.extend(stylesheets);
+    }
+
+    fn link_is_stylesheet(&self, node: NodeId) -> bool {
+        self.dom.get_attribute(node, "rel").is_some_and(|rel| {
+            rel.split_whitespace()
+                .any(|part| part.eq_ignore_ascii_case("stylesheet"))
+        })
     }
 
     /// Keep the DOM `<title>` element in sync with `document.title` so that
@@ -2023,6 +2087,56 @@ fn write_style_attribute(host: &mut JsHost<'_>, node: NodeId, declarations: &[(S
     host.dom.set_attribute(node, "style", &joined);
 }
 
+impl JsHost<'_> {
+    /// Drops cached image state when an `<img>` element's effective source
+    /// changes so `naturalWidth`/`complete`/`currentSrc` reflect the new load.
+    fn clear_image_state_if_changed(&mut self, node: NodeId) {
+        if !self.tag_is(node, "img") {
+            return;
+        }
+        let current = crate::load::image_source_attribute(
+            self.dom,
+            node,
+            self.viewport.width,
+            self.viewport.height,
+            self.scale_factor,
+        )
+        .and_then(|src| {
+            Url::parse(&self.base_url)
+                .ok()
+                .and_then(|base| crate::load::resolve_url(&base, &src))
+        })
+        .map(|abs| abs.as_str().to_string());
+        let matches = match (self.image_states.get(&node), current) {
+            (Some(state), Some(current)) => state.src == current,
+            (None, None) => true,
+            _ => false,
+        };
+        if !matches {
+            self.image_states.remove(&node);
+        }
+    }
+
+    /// Queues the owning `<picture>`'s `<img>` when a `<source>` changes.
+    fn queue_picture_images_for_source(&mut self, node: NodeId) {
+        if !self.tag_is(node, "source") {
+            return;
+        }
+        let Some(parent) = self.dom.parent(node) else {
+            return;
+        };
+        if !self.tag_is(parent, "picture") {
+            return;
+        }
+        for child in self.dom.child_ids(parent) {
+            if self.tag_is(child, "img") {
+                self.clear_image_state_if_changed(child);
+                self.dynamic_images.push(child);
+            }
+        }
+    }
+}
+
 impl DomHostBridge for JsHost<'_> {
     fn get_element_by_id(&mut self, id: &str) -> Option<NodeId> {
         self.dom.get_element_by_id(id)
@@ -2064,6 +2178,12 @@ impl DomHostBridge for JsHost<'_> {
             rect.width,
             rect.height,
         ))
+    }
+
+    fn node_has_box(&mut self, node: NodeId) -> bool {
+        self.dom.node(node).is_some()
+            && self.is_connected(node)
+            && self.layout.node_rect(node).is_some()
     }
 
     fn node_content_rect(&mut self, node: NodeId) -> Option<Rect> {
@@ -2405,6 +2525,34 @@ impl DomHostBridge for JsHost<'_> {
         }
     }
 
+    fn doctype_name(&mut self, node: NodeId) -> Option<String> {
+        match self.dom.node(node).map(|n| &n.data) {
+            Some(NodeData::Doctype { name }) => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    fn element_from_point(&mut self, x: f32, y: f32) -> Option<NodeId> {
+        if !self.layout_valid || !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let zoom = if self.zoom.is_finite() && self.zoom > 0.0 {
+            self.zoom
+        } else {
+            1.0
+        };
+        let hit = self
+            .layout
+            .hit_test(Point::new(x * zoom, y * zoom), self.scroll)?;
+        let mut node = hit;
+        let mut guard = 0usize;
+        while !self.dom.is_element(node) && guard < 100_000 {
+            node = self.dom.parent(node)?;
+            guard += 1;
+        }
+        self.dom.is_element(node).then_some(node)
+    }
+
     fn is_defined(&mut self, node: NodeId) -> bool {
         self.dom.is_defined(node)
     }
@@ -2730,13 +2878,79 @@ impl DomHostBridge for JsHost<'_> {
             .collect()
     }
 
+    fn image_dimensions(&mut self, node: NodeId) -> Option<(u32, u32)> {
+        self.image_states
+            .get(&node)
+            .filter(|state| state.loaded)
+            .map(|state| (state.width, state.height))
+    }
+
+    fn image_complete(&mut self, node: NodeId) -> bool {
+        if !self.tag_is(node, "img") {
+            return true;
+        }
+        let Some(src) = crate::load::image_source_attribute(
+            self.dom,
+            node,
+            self.viewport.width,
+            self.viewport.height,
+            self.scale_factor,
+        ) else {
+            return true;
+        };
+        let Some(abs) = Url::parse(&self.base_url)
+            .ok()
+            .and_then(|base| crate::load::resolve_url(&base, &src))
+        else {
+            return true;
+        };
+        self.image_states
+            .get(&node)
+            .is_some_and(|state| state.src == abs.as_str())
+    }
+
+    fn image_current_src(&mut self, node: NodeId) -> Option<String> {
+        self.image_states.get(&node).map(|state| state.src.clone())
+    }
+
     fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) -> bool {
         if !self.dom.is_element(node) {
             return false;
         }
         self.dom.set_attribute(node, name, value);
-        if name.eq_ignore_ascii_case("src") && self.tag_is(node, "img") && self.is_connected(node) {
+        if self.tag_is(node, "img")
+            && (name.eq_ignore_ascii_case("src")
+                || name.eq_ignore_ascii_case("srcset")
+                || name.eq_ignore_ascii_case("sizes"))
+        {
+            self.clear_image_state_if_changed(node);
+            // Queue both connected and detached images: `new Image()` preloaders
+            // must load and fire `load`/`error` before sites swap in the visible src.
             self.dynamic_images.push(node);
+        }
+        if self.tag_is(node, "source")
+            && (name.eq_ignore_ascii_case("srcset")
+                || name.eq_ignore_ascii_case("src")
+                || name.eq_ignore_ascii_case("sizes")
+                || name.eq_ignore_ascii_case("media")
+                || name.eq_ignore_ascii_case("type"))
+        {
+            self.queue_picture_images_for_source(node);
+        }
+        if name.eq_ignore_ascii_case("src")
+            && self.tag_is(node, "script")
+            && self.is_connected(node)
+        {
+            self.dynamic_scripts.push(node);
+        }
+        if self.tag_is(node, "link")
+            && (name.eq_ignore_ascii_case("href")
+                || name.eq_ignore_ascii_case("rel")
+                || name.eq_ignore_ascii_case("media"))
+            && self.is_connected(node)
+            && self.link_is_stylesheet(node)
+        {
+            self.dynamic_stylesheets.push(node);
         }
         if self.tag_is(node, "canvas")
             && (name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height"))
@@ -2752,6 +2966,23 @@ impl DomHostBridge for JsHost<'_> {
             return false;
         }
         self.dom.remove_attribute(node, name);
+        if self.tag_is(node, "img")
+            && (name.eq_ignore_ascii_case("src")
+                || name.eq_ignore_ascii_case("srcset")
+                || name.eq_ignore_ascii_case("sizes"))
+        {
+            self.clear_image_state_if_changed(node);
+            self.dynamic_images.push(node);
+        }
+        if self.tag_is(node, "source")
+            && (name.eq_ignore_ascii_case("srcset")
+                || name.eq_ignore_ascii_case("src")
+                || name.eq_ignore_ascii_case("sizes")
+                || name.eq_ignore_ascii_case("media")
+                || name.eq_ignore_ascii_case("type"))
+        {
+            self.queue_picture_images_for_source(node);
+        }
         if self.tag_is(node, "canvas")
             && (name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height"))
             && self.is_connected(node)

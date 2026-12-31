@@ -1,8 +1,11 @@
 //! Basic `Content-Security-Policy` parsing and URL matching (docs/07 §4.3).
 //!
-//! Only the first policy in a header value is parsed. Supported directives:
-//! `default-src`, `script-src`, `style-src`, `img-src`, `connect-src`,
-//! `font-src`, `frame-src`, `child-src` and `frame-ancestors`.
+//! All `Content-Security-Policy` headers and all comma-separated policies
+//! within a header are parsed; every policy must allow an action. Supported
+//! directives: `default-src`, `script-src`, `style-src`, `img-src`,
+//! `connect-src`, `font-src`, `frame-src`, `child-src` and `frame-ancestors`.
+//! Inline scripts honor `'unsafe-inline'`, `'nonce-...'` and
+//! `'sha256-...'`/`'sha384-...'`/`'sha512-...'` sources.
 
 use browser_common::url::origin_of;
 use browser_common::{ResourceType, Url};
@@ -66,20 +69,17 @@ pub struct CspPolicy {
     pub child_src: Option<Vec<CspSource>>,
     /// `frame-ancestors`.
     pub frame_ancestors: Option<Vec<CspSource>>,
+    /// Additional policies that must also allow an action (comma-separated
+    /// policies in one header or multiple CSP response headers).
+    extra: Vec<CspPolicy>,
 }
 
 impl CspPolicy {
-    /// Parse a `Content-Security-Policy` header value. Returns `None` when the
-    /// value is empty or contains no recognized directive.
-    pub fn parse_header(value: &str) -> Option<Self> {
-        let first_policy = value
-            .split(',')
-            .map(str::trim)
-            .find(|policy| !policy.is_empty())?;
+    fn parse_single(value: &str) -> Option<Self> {
         let mut policy = Self::default();
         let mut recognized = 0usize;
 
-        for directive in first_policy.split(';') {
+        for directive in value.split(';') {
             let mut tokens = directive.split_whitespace();
             let Some(name) = tokens.next() else {
                 continue;
@@ -106,6 +106,48 @@ impl CspPolicy {
         if recognized == 0 { None } else { Some(policy) }
     }
 
+    fn parse_values<'a>(values: impl IntoIterator<Item = &'a str>) -> Option<Self> {
+        let mut policies = Vec::new();
+        for value in values {
+            for raw in value.split(',') {
+                let raw = raw.trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                if let Some(policy) = Self::parse_single(raw) {
+                    policies.push(policy);
+                }
+            }
+        }
+        let mut iter = policies.into_iter();
+        let mut primary = iter.next()?;
+        primary.extra = iter.collect();
+        Some(primary)
+    }
+
+    /// Parse a `Content-Security-Policy` header value. Returns `None` when the
+    /// value is empty or contains no recognized directive. Comma-separated
+    /// policies in the value are all enforced.
+    pub fn parse_header(value: &str) -> Option<Self> {
+        Self::parse_values(std::iter::once(value))
+    }
+
+    /// Parse all `Content-Security-Policy` header values (multiple headers
+    /// and comma-separated policies are all enforced).
+    pub fn parse_headers<'a>(values: impl IntoIterator<Item = &'a str>) -> Option<Self> {
+        Self::parse_values(values)
+    }
+
+    /// Parse every `Content-Security-Policy` header from a wire response.
+    pub fn from_response_headers(headers: &[(String, String)]) -> Option<Self> {
+        Self::parse_headers(
+            headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("content-security-policy"))
+                .map(|(_, value)| value.as_str()),
+        )
+    }
+
     /// Whether `url` may be loaded for `resource_type` by a document at
     /// `source_url`.
     pub fn allows(&self, resource_type: ResourceType, url: &Url, source_url: &Url) -> bool {
@@ -121,51 +163,111 @@ impl CspPolicy {
                 .as_ref_or(self.child_src.as_ref_or(self.default_src.as_ref())),
             ResourceType::Document | ResourceType::Other => self.default_src.as_ref(),
         };
+        let primary_allows = match sources {
+            None => true,
+            Some(sources) if sources.is_empty() => false,
+            Some(sources) => sources
+                .iter()
+                .any(|source| source_matches(source, url, source_url)),
+        };
+        primary_allows
+            && self
+                .extra
+                .iter()
+                .all(|policy| policy.allows(resource_type, url, source_url))
+    }
+
+    /// Whether an external script URL is permitted, taking an optional HTML
+    /// `nonce` attribute into account. Every policy must allow the script.
+    pub fn allows_script(&self, url: &Url, source_url: &Url, nonce: Option<&str>) -> bool {
+        let allows_one = |policy: &CspPolicy| {
+            let sources = policy.script_src.as_ref_or(policy.default_src.as_ref());
+            let Some(sources) = sources else {
+                return true;
+            };
+            if sources.is_empty() {
+                return false;
+            }
+            if sources
+                .iter()
+                .any(|source| source_matches(source, url, source_url))
+            {
+                return true;
+            }
+            nonce.is_some_and(|value| {
+                sources
+                    .iter()
+                    .any(|source| matches!(source, CspSource::Nonce(expected) if expected == value))
+            })
+        };
+        allows_one(self) && self.extra.iter().all(allows_one)
+    }
+
+    fn allows_inline_one(policy: &CspPolicy, nonce: Option<&str>, source: &str) -> bool {
+        let sources = policy.script_src.as_ref_or(policy.default_src.as_ref());
         let Some(sources) = sources else {
             return true;
         };
         if sources.is_empty() {
             return false;
         }
-        sources
+        // Per CSP, a nonce/hash source makes 'unsafe-inline' ineffective.
+        let has_nonce_or_hash = sources
             .iter()
-            .any(|source| source_matches(source, url, source_url))
+            .any(|source| matches!(source, CspSource::Nonce(_) | CspSource::Hash(_)));
+        sources.iter().any(|source_expr| match source_expr {
+            CspSource::UnsafeInline => !has_nonce_or_hash,
+            CspSource::Nonce(expected) => nonce.is_some_and(|value| value == expected),
+            CspSource::Hash(expected) => hash_matches_source(expected, source),
+            _ => false,
+        })
     }
 
-    /// Whether an inline `<script>` is permitted by `script-src`/`default-src`.
-    pub fn allows_inline_script(&self) -> bool {
-        let sources = self.script_src.as_ref_or(self.default_src.as_ref());
-        match sources {
-            Some(sources) => sources
+    /// Whether an inline `<script>` with `nonce` and `source` is permitted by
+    /// `script-src`/`default-src`. Every policy must allow it.
+    pub fn allows_inline_script_with(&self, nonce: Option<&str>, source: &str) -> bool {
+        Self::allows_inline_one(self, nonce, source)
+            && self
+                .extra
                 .iter()
-                .any(|source| matches!(source, CspSource::UnsafeInline)),
-            None => true,
-        }
+                .all(|policy| Self::allows_inline_one(policy, nonce, source))
+    }
+
+    /// Whether an inline `<script>` is permitted by `script-src`/`default-src`
+    /// without a nonce or source hash.
+    pub fn allows_inline_script(&self) -> bool {
+        self.allows_inline_script_with(None, "")
     }
 
     /// Whether inline style attributes/`<style>` are permitted.
     pub fn allows_inline_style(&self) -> bool {
-        let sources = self.style_src.as_ref_or(self.default_src.as_ref());
-        match sources {
-            Some(sources) => sources
-                .iter()
-                .any(|source| matches!(source, CspSource::UnsafeInline)),
-            None => true,
-        }
+        let allows_one = |policy: &CspPolicy| {
+            let sources = policy.style_src.as_ref_or(policy.default_src.as_ref());
+            match sources {
+                Some(sources) => sources
+                    .iter()
+                    .any(|source| matches!(source, CspSource::UnsafeInline)),
+                None => true,
+            }
+        };
+        allows_one(self) && self.extra.iter().all(allows_one)
     }
 
     /// Whether `ancestor_url` is allowed to embed a document at `document_url`
     /// according to `frame-ancestors`.
     pub fn allows_frame_ancestor(&self, ancestor_url: &Url, document_url: &Url) -> bool {
-        let Some(sources) = &self.frame_ancestors else {
-            return true;
+        let allows_one = |policy: &CspPolicy| {
+            let Some(sources) = &policy.frame_ancestors else {
+                return true;
+            };
+            if sources.is_empty() {
+                return false;
+            }
+            sources
+                .iter()
+                .any(|source| source_matches(source, ancestor_url, document_url))
         };
-        if sources.is_empty() {
-            return false;
-        }
-        sources
-            .iter()
-            .any(|source| source_matches(source, ancestor_url, document_url))
+        allows_one(self) && self.extra.iter().all(allows_one)
     }
 }
 
@@ -177,6 +279,43 @@ impl<T> OptionAsRefExt<T> for Option<Vec<T>> {
     fn as_ref_or<'a>(&'a self, fallback: Option<&'a Vec<T>>) -> Option<&'a Vec<T>> {
         self.as_ref().or(fallback)
     }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map(u32::from);
+        let b2 = chunk.get(2).copied().map(u32::from);
+        let n = (b0 << 16) | (b1.unwrap_or(0) << 8) | b2.unwrap_or(0);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if b1.is_some() {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if b2.is_some() {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn hash_matches_source(expected: &str, source: &str) -> bool {
+    let Some((algorithm, encoded)) = expected.split_once('-') else {
+        return false;
+    };
+    let digest = match algorithm {
+        "sha256" => ring::digest::digest(&ring::digest::SHA256, source.as_bytes()),
+        "sha384" => ring::digest::digest(&ring::digest::SHA384, source.as_bytes()),
+        "sha512" => ring::digest::digest(&ring::digest::SHA512, source.as_bytes()),
+        _ => return false,
+    };
+    base64_encode(digest.as_ref()) == encoded
 }
 
 fn source_matches(source: &CspSource, url: &Url, source_url: &Url) -> bool {
@@ -281,18 +420,18 @@ fn parse_source(token: &str) -> CspSource {
         "'unsafe-eval'" => return CspSource::UnsafeEval,
         _ => {}
     }
-    if let Some(inner) = lower
-        .strip_prefix("'nonce-")
-        .and_then(|rest| rest.strip_suffix('\''))
-    {
-        return CspSource::Nonce(inner.to_string());
+    // Nonces and hashes are case-sensitive base64 values; match the prefix
+    // case-insensitively but preserve the original value bytes.
+    if lower.starts_with("'nonce-") && lower.ends_with('\'') && token.len() >= 8 {
+        return CspSource::Nonce(token[7..token.len() - 1].to_string());
     }
-    for prefix in ["'sha256-", "'sha384-", "'sha512-"] {
-        if let Some(inner) = lower
-            .strip_prefix(prefix)
-            .and_then(|rest| rest.strip_suffix('\''))
-        {
-            return CspSource::Hash(inner.to_string());
+    for (lower_prefix, len) in [("'sha256-", 8usize), ("'sha384-", 8), ("'sha512-", 8)] {
+        if lower.starts_with(lower_prefix) && lower.ends_with('\'') && token.len() > len + 1 {
+            return CspSource::Hash(format!(
+                "{}-{}",
+                &lower[1..len - 1],
+                &token[len..token.len() - 1]
+            ));
         }
     }
     if let Some(scheme) = lower.strip_suffix(':')
@@ -608,5 +747,104 @@ mod tests {
             &url("https://example.com/x.js"),
             &url(PAGE)
         ));
+    }
+
+    #[test]
+    fn nonce_or_hash_disables_unsafe_inline() {
+        let policy = CspPolicy::parse_header("script-src 'nonce-abc' 'unsafe-inline'").unwrap();
+        assert!(!policy.allows_inline_script_with(None, "x"));
+        assert!(!policy.allows_inline_script_with(Some("wrong"), "x"));
+        assert!(policy.allows_inline_script_with(Some("abc"), "x"));
+        let hash_policy = CspPolicy::parse_header(
+            "script-src 'sha256-LPJNul+wow4m6DsqxINc2Bo/0yQhD4i3/2Gm/1/8=' 'unsafe-inline'",
+        )
+        .unwrap();
+        assert!(!hash_policy.allows_inline_script_with(None, "unmatched"));
+    }
+
+    #[test]
+    fn inline_nonce_and_hash_matching() {
+        let policy = CspPolicy::parse_header("script-src 'nonce-AbC123'").unwrap();
+        assert!(!policy.allows_inline_script());
+        assert!(policy.allows_inline_script_with(Some("AbC123"), "x"));
+        assert!(!policy.allows_inline_script_with(Some("abc123"), "x"));
+        assert!(!policy.allows_inline_script_with(None, "x"));
+
+        let source = "document.title='ok';";
+        for (alg, digest) in [
+            ("sha256", "lDfK4barWErLZA/AddRRMhh6DZ0Jqh4uGyzKZ3IMR8U="),
+            (
+                "sha384",
+                "iCEu1l0gIrrLMme/iedQNtOxM2Bg8Lv+YjdFvZsOSMzrAHgRqqsPltZaHcXp2FDP",
+            ),
+            (
+                "sha512",
+                "79Z3g1I6GT/e0bO/lrOTkmxEwVrgTJ7wHCphS7UguwIRbI9eGUWCUGu+LCpn97C50QO2jbH+5KniAQZOw7KU9g==",
+            ),
+        ] {
+            let policy = CspPolicy::parse_header(&format!("script-src '{alg}-{digest}'")).unwrap();
+            assert!(policy.allows_inline_script_with(None, source), "{alg}");
+            assert!(!policy.allows_inline_script_with(None, "other"), "{alg}");
+        }
+
+        // External script nonce allows a script URL not matched by host sources.
+        let policy = CspPolicy::parse_header("script-src 'nonce-AbC123'").unwrap();
+        assert!(!policy.allows(
+            ResourceType::Script,
+            &url("https://example.com/x.js"),
+            &url(PAGE)
+        ));
+        assert!(policy.allows_script(&url("https://example.com/x.js"), &url(PAGE), Some("AbC123")));
+        assert!(!policy.allows_script(&url("https://example.com/x.js"), &url(PAGE), Some("wrong")));
+    }
+
+    #[test]
+    fn multiple_headers_and_policies_all_enforced() {
+        // Multiple CSP response headers: every policy must allow.
+        let policy = CspPolicy::parse_headers([
+            "require-trusted-types-for 'script'",
+            "script-src 'self' 'unsafe-inline'",
+        ])
+        .unwrap();
+        assert!(policy.allows_inline_script());
+        assert!(policy.allows_script(&url("https://example.com/x.js"), &url(PAGE), None));
+
+        let policy =
+            CspPolicy::parse_headers(["script-src 'unsafe-inline'", "script-src 'none'"]).unwrap();
+        assert!(!policy.allows_inline_script());
+        assert!(!policy.allows_script(&url("https://example.com/x.js"), &url(PAGE), None));
+
+        // Comma-separated policies in one header are also all enforced.
+        let policy =
+            CspPolicy::parse_header("script-src 'unsafe-inline', script-src 'none'").unwrap();
+        assert!(!policy.allows_inline_script());
+        let policy = CspPolicy::parse_header("script-src 'unsafe-inline', img-src data:").unwrap();
+        assert!(policy.allows_inline_script());
+        assert!(!policy.allows(
+            ResourceType::Image,
+            &url("https://example.com/x.png"),
+            &url(PAGE)
+        ));
+        assert!(policy.allows(
+            ResourceType::Image,
+            &url("data:image/png;base64,AAAA"),
+            &url(PAGE)
+        ));
+
+        // from_response_headers reads every CSP header and ignores unrelated headers.
+        let headers = vec![
+            ("content-type".to_string(), "text/html".to_string()),
+            (
+                "Content-Security-Policy".to_string(),
+                "require-trusted-types-for 'script'".to_string(),
+            ),
+            (
+                "content-security-policy".to_string(),
+                "script-src 'nonce-abc'".to_string(),
+            ),
+        ];
+        let policy = CspPolicy::from_response_headers(&headers).unwrap();
+        assert!(policy.allows_inline_script_with(Some("abc"), "x"));
+        assert!(!policy.allows_inline_script());
     }
 }

@@ -29,6 +29,9 @@ use crate::util::{
 pub(crate) const MAX_STYLESHEET_BYTES: usize = 10 * 1024 * 1024;
 const MAX_IMPORT_DEPTH: usize = 8;
 pub(crate) const MAX_IMAGES: usize = 500;
+/// Upper bound on per-node `<img>` load state entries (connected document
+/// images plus detached `new Image()` preloaders).
+const MAX_IMAGE_STATES: usize = 1024;
 pub(crate) const MAX_BACKGROUND_IMAGES: usize = 200;
 const MAX_JS_DEPTH: usize = 256;
 /// A single script may time out (watchdog) without discarding the runtime;
@@ -405,6 +408,8 @@ impl PageEngine {
         self.handled_scripts.clear();
         self.pending_dynamic_scripts.clear();
         self.pending_dynamic_images.clear();
+        self.pending_dynamic_stylesheets.clear();
+        self.handled_dynamic_stylesheets.clear();
         self.pending_frame_messages.clear();
         self.pending_frame_navs.clear();
         self.pending_frame_focus.clear();
@@ -558,11 +563,10 @@ impl PageEngine {
         self.has_base_element = false;
         self.security = security;
         self.favicon_png = None;
-        self.csp = response
-            .header("content-security-policy")
-            .and_then(browser_net::CspPolicy::parse_header);
+        self.csp = browser_net::CspPolicy::from_response_headers(&response.headers);
         self.images.clear();
         self.url_images.clear();
+        self.image_states.clear();
         self.failed_background_urls.clear();
         self.next_image_id = 1;
         self.external_css.clear();
@@ -665,6 +669,7 @@ impl PageEngine {
                 max_heap_bytes: crate::config::mib(self.cfg.config.javascript.max_heap_mb),
                 max_execution_ms: self.cfg.config.javascript.max_execution_ms,
                 max_call_stack_depth: MAX_JS_DEPTH,
+                user_agent: self.cfg.user_agent.clone(),
             };
             match browser_js::create_engine(limits) {
                 Ok(engine) => {
@@ -673,8 +678,7 @@ impl PageEngine {
                 }
                 Err(error) => {
                     tracing::warn!(%error, "failed to create JavaScript engine; running without JS");
-                    self.js = None;
-                    self.js_disabled_for_load = true;
+                    self.disable_js_for_load();
                 }
             }
         }
@@ -724,7 +728,7 @@ impl PageEngine {
                 js.dispatch_lifecycle(LifecyclePhase::InteractiveReady, host)
             });
             if let Some(Err(error)) = ready {
-                self.note_js_error(error);
+                self.note_js_error_with_context(error, "lifecycle interactive-ready");
             }
             if !deferred_scripts.is_empty() {
                 js_events.extend(self.run_deferred_document_scripts(
@@ -748,14 +752,14 @@ impl PageEngine {
             let interactive = self
                 .with_js_host(|js, host| js.dispatch_lifecycle(LifecyclePhase::Interactive, host));
             if let Some(Err(error)) = interactive {
-                self.note_js_error(error);
+                self.note_js_error_with_context(error, "lifecycle interactive");
             }
             js_events.extend(self.drain_dynamic_scripts(&final_url, Some(&token)));
             js_events.extend(self.load_dynamic_images(&final_url, Some(&token)));
             if self.js.is_some() && !self.js_disabled_for_load {
                 let micro = self.with_js_host(|js, host| js.run_microtasks(host));
                 if let Some(Err(error)) = micro {
-                    self.note_js_error(error);
+                    self.note_js_error_with_context(error, "microtasks");
                 }
             }
             if let Some(script_title) = self.pending_js_title.take() {
@@ -773,14 +777,14 @@ impl PageEngine {
                 let complete = self
                     .with_js_host(|js, host| js.dispatch_lifecycle(LifecyclePhase::Complete, host));
                 if let Some(Err(error)) = complete {
-                    self.note_js_error(error);
+                    self.note_js_error_with_context(error, "lifecycle complete");
                 }
                 js_events.extend(self.drain_dynamic_scripts(&final_url, Some(&token)));
                 js_events.extend(self.load_dynamic_images(&final_url, Some(&token)));
                 if self.js.is_some() && !self.js_disabled_for_load {
                     let micro = self.with_js_host(|js, host| js.run_microtasks(host));
                     if let Some(Err(error)) = micro {
-                        self.note_js_error(error);
+                        self.note_js_error_with_context(error, "microtasks");
                     }
                 }
                 if let Some(script_title) = self.pending_js_title.take() {
@@ -789,6 +793,9 @@ impl PageEngine {
                 script_navs.extend(std::mem::take(&mut self.pending_js_nav));
             }
         }
+        // Drain image/style work queued by lifecycle scripts even if the
+        // runtime was paused or disabled during them.
+        js_events.extend(self.load_dynamic_images(&final_url, Some(&token)));
         self.settle_js_observers(3);
         if self.dom.generation() != self.last_built_generation {
             forms::ensure_form_states(&mut self.dom);
@@ -1072,7 +1079,9 @@ impl PageEngine {
             blocked_count: &mut self.blocked_count,
             images: &mut self.images,
             url_images: &mut self.url_images,
+            image_states: &mut self.image_states,
             failed_background_urls: &mut self.failed_background_urls,
+            device_pixel_ratio: self.scale_factor,
         }
     }
 
@@ -1155,7 +1164,17 @@ impl PageEngine {
     }
 
     fn load_document_images(&mut self, doc_url: &Url, token: &CancellationToken) {
-        self.image_loader(doc_url, Some(token)).load_images();
+        let outcomes = self.image_loader(doc_url, Some(token)).load_images();
+        for (node, loaded) in outcomes {
+            if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
+                break;
+            }
+            let mut event = DomEvent::new(if loaded { "load" } else { "error" });
+            event.bubbles = false;
+            event.cancelable = false;
+            event.target = node;
+            let _ = self.dispatch_js_event_queued(node, &event);
+        }
     }
 
     /// Fetch and decode unique CSS `background-image: url(...)` resources
@@ -1169,6 +1188,7 @@ impl PageEngine {
         doc_url: &Url,
         token: Option<&CancellationToken>,
     ) -> Vec<EngineToUi> {
+        self.load_dynamic_stylesheets(doc_url, token);
         let mut seen = rustc_hash::FxHashSet::default();
         let mut budget = 200u32;
         let mut svg_styles_refreshed = false;
@@ -1178,19 +1198,61 @@ impl PageEngine {
             }
             let queued = std::mem::take(&mut self.pending_dynamic_images);
             for node in queued {
-                if !seen.insert(node) {
-                    continue;
-                }
                 if budget == 0 {
                     break;
                 }
-                budget -= 1;
-                if self.dom.node(node).is_none() || !self.is_node_connected(node) {
+                if self.dom.node(node).is_none() {
                     continue;
                 }
+                if self.tag_is_node(node, "img") {
+                    // Detached `new Image()` preloaders load and fire
+                    // load/error just like connected images; sites commonly
+                    // wait for that event before assigning the visible src.
+                    // Images are fetched/decoded without JS, so this must run
+                    // even after the heap guard paused the runtime.
+                    budget -= 1;
+                    let connected = self.is_node_connected(node);
+                    let outcome = {
+                        let mut loader = self.image_loader(doc_url, token);
+                        loader.load_image_element(node)
+                    };
+                    match outcome {
+                        ImageLoadOutcome::Loaded | ImageLoadOutcome::Failed => {
+                            if connected {
+                                // Intrinsic size/paint may have changed; mark
+                                // layout dirty so the next paint includes it.
+                                self.dom.bump_generation();
+                            }
+                            let loaded = outcome == ImageLoadOutcome::Loaded;
+                            let mut event = DomEvent::new(if loaded { "load" } else { "error" });
+                            event.bubbles = false;
+                            event.cancelable = false;
+                            event.target = node;
+                            let _ = self.dispatch_js_event_queued(node, &event);
+                        }
+                        ImageLoadOutcome::NoSource => {
+                            if connected {
+                                self.image_loader(doc_url, token).clear_image_element(node);
+                                self.dom.bump_generation();
+                            } else {
+                                self.image_loader(doc_url, token).clear_image_element(node);
+                            }
+                        }
+                        ImageLoadOutcome::AlreadyAttempted => {}
+                    }
+                    continue;
+                }
+                if !seen.insert(node) || !self.is_node_connected(node) {
+                    continue;
+                }
+                budget -= 1;
                 if self.tag_is_node(node, "canvas") {
-                    self.image_loader(doc_url, token)
+                    let changed = self
+                        .image_loader(doc_url, token)
                         .ensure_canvas_image(node, false);
+                    if changed {
+                        self.dom.bump_generation();
+                    }
                     continue;
                 }
                 if self.tag_is_node(node, "svg") {
@@ -1201,25 +1263,102 @@ impl PageEngine {
                         self.rebuild_styles();
                         svg_styles_refreshed = true;
                     }
-                    if !self.images.contains_key(&node) {
-                        let _ = self
+                    if !self.images.contains_key(&node)
+                        && self
                             .image_loader(doc_url, token)
-                            .load_inline_svg_element(node);
+                            .load_inline_svg_element(node)
+                            .is_some()
+                    {
+                        self.dom.bump_generation();
                     }
                     continue;
                 }
-                if !self.tag_is_node(node, "img") {
+            }
+        }
+        self.load_dynamic_stylesheets(doc_url, token);
+        Vec::new()
+    }
+
+    fn load_dynamic_stylesheets(&mut self, doc_url: &Url, token: Option<&CancellationToken>) {
+        let mut budget = 32u32;
+        while !self.pending_dynamic_stylesheets.is_empty() && budget > 0 {
+            let queued = std::mem::take(&mut self.pending_dynamic_stylesheets);
+            for node in queued {
+                if budget == 0 {
+                    break;
+                }
+                if self.dom.node(node).is_none() || !self.is_node_connected(node) {
                     continue;
                 }
-                if self.images.contains_key(&node) {
+                if !self.tag_is_node(node, "link") {
                     continue;
                 }
-                let Some(loaded) = ({
-                    let mut loader = self.image_loader(doc_url, token);
-                    loader.load_image_element(node)
-                }) else {
+                let rel = self.dom.get_attribute(node, "rel").unwrap_or("");
+                if !rel
+                    .split_whitespace()
+                    .any(|part| part.eq_ignore_ascii_case("stylesheet"))
+                {
+                    continue;
+                }
+                let Some(href) = self.dom.get_attribute(node, "href") else {
                     continue;
                 };
+                if href.trim().is_empty() {
+                    continue;
+                }
+                let Some(abs) = resolve_url(&self.base_url, href) else {
+                    continue;
+                };
+                let abs_str = abs.to_string();
+                if self
+                    .handled_dynamic_stylesheets
+                    .get(&node)
+                    .is_some_and(|previous| previous == &abs_str)
+                {
+                    continue;
+                }
+                budget -= 1;
+                self.handled_dynamic_stylesheets
+                    .insert(node, abs_str.clone());
+                let mut loaded = false;
+                let csp_blocked = self
+                    .csp
+                    .as_ref()
+                    .is_some_and(|csp| !csp.allows(ResourceType::Stylesheet, &abs, doc_url));
+                if csp_blocked {
+                    tracing::warn!(url = %abs, "dynamic stylesheet blocked by CSP");
+                } else {
+                    let mut request = FetchRequest::document(abs.clone())
+                        .with_resource_type(ResourceType::Stylesheet)
+                        .with_source_url(doc_url.clone());
+                    if let Some(token) = token {
+                        request = request.with_cancellation(token.clone());
+                    }
+                    match self.net.fetch_blocking(request) {
+                        Ok(response) if (200..300).contains(&response.status) => {
+                            let css =
+                                decode_text_bytes(&response.body, response.charset.as_deref());
+                            if !css.trim().is_empty() {
+                                self.external_css.push((css, Origin::Author, Some(abs_str)));
+                                self.cached_stylesheet_generation = None;
+                                self.dom.bump_stylesheet_generation();
+                                // Restyle/repaint on the next tick even if the
+                                // stylesheet loaded after the DOM mutation was
+                                // already built (for example after a JS pause).
+                                self.dom.bump_generation();
+                                self.display_list_valid = false;
+                            }
+                            loaded = true;
+                        }
+                        Ok(_) => {}
+                        Err(NetError::Blocked { .. }) => {
+                            self.blocked_count = self.blocked_count.saturating_add(1);
+                        }
+                        Err(error) => {
+                            tracing::debug!(url = %abs, %error, "dynamic stylesheet fetch failed");
+                        }
+                    }
+                }
                 let mut event = DomEvent::new(if loaded { "load" } else { "error" });
                 event.bubbles = false;
                 event.cancelable = false;
@@ -1227,7 +1366,6 @@ impl PageEngine {
                 let _ = self.dispatch_js_event_queued(node, &event);
             }
         }
-        Vec::new()
     }
 
     fn load_favicon(
@@ -1434,6 +1572,8 @@ impl PageEngine {
         self.handled_scripts.clear();
         self.pending_dynamic_scripts.clear();
         self.pending_dynamic_images.clear();
+        self.pending_dynamic_stylesheets.clear();
+        self.handled_dynamic_stylesheets.clear();
         self.js_timeout_count = 0;
         self.current_script = None;
         self.loading = false;
@@ -1450,6 +1590,7 @@ impl PageEngine {
         self.blocker_css.clear();
         self.images.clear();
         self.url_images.clear();
+        self.image_states.clear();
         self.failed_background_urls.clear();
         self.next_image_id = 1;
         self.title = title.to_string();
@@ -1630,6 +1771,7 @@ impl PageEngine {
             import_map: &self.import_map,
             layout: &self.layout,
             styles: &self.styles,
+            image_states: &mut self.image_states,
             csp: self.csp.clone(),
             cancellation: self.cancellation.clone(),
             viewport: self.viewport,
@@ -1643,6 +1785,7 @@ impl PageEngine {
             scroll_requests: Vec::new(),
             dynamic_scripts: Vec::new(),
             dynamic_images: Vec::new(),
+            dynamic_stylesheets: Vec::new(),
             canvas_commits: Vec::new(),
             history_length: self.history.len(),
             history_state,
@@ -1681,6 +1824,7 @@ impl PageEngine {
         let title = host.title.take();
         let dynamic_scripts = std::mem::take(&mut host.dynamic_scripts);
         let dynamic_images = std::mem::take(&mut host.dynamic_images);
+        let dynamic_stylesheets = std::mem::take(&mut host.dynamic_stylesheets);
         let scroll_requests = std::mem::take(&mut host.scroll_requests);
         let canvas_commits = std::mem::take(&mut host.canvas_commits);
         drop(host);
@@ -1779,12 +1923,17 @@ impl PageEngine {
         }
         self.pending_dynamic_scripts.extend(dynamic_scripts);
         self.pending_dynamic_images.extend(dynamic_images);
+        self.pending_dynamic_stylesheets.extend(dynamic_stylesheets);
         self.pending_js_scroll.extend(scroll_requests);
         Some(result)
     }
 
     pub(crate) fn note_js_error(&mut self, error: JsError) {
-        tracing::warn!(%error, "JavaScript error");
+        self.note_js_error_with_context(error, "js");
+    }
+
+    pub(crate) fn note_js_error_with_context(&mut self, error: JsError, context: &str) {
+        tracing::warn!(%error, context, "JavaScript error");
         match error {
             JsError::Timeout => {
                 self.js_timeout_count = self.js_timeout_count.saturating_add(1);
@@ -1793,32 +1942,18 @@ impl PageEngine {
                         "disabling JavaScript for this load after {} timeouts",
                         self.js_timeout_count
                     );
-                    self.js_disabled_for_load = true;
-                    self.js = None;
+                    self.disable_js_for_load();
                 }
             }
             JsError::OutOfMemory => {
-                self.js_disabled_for_load = true;
-                self.js = None;
+                self.disable_js_for_load();
             }
             _ => {}
         }
     }
 
     fn is_node_connected(&self, node: NodeId) -> bool {
-        let mut current = node;
-        let mut guard = 0usize;
-        while guard < 512 {
-            if current == NodeId::ROOT {
-                return true;
-            }
-            match self.dom.parent(current) {
-                Some(parent) => current = parent,
-                None => return false,
-            }
-            guard += 1;
-        }
-        false
+        self.dom.is_connected(node)
     }
 
     fn tag_is_node(&self, node: NodeId, want: &str) -> bool {
@@ -1868,11 +2003,13 @@ impl PageEngine {
             .map(str::trim)
             .filter(|src| !src.is_empty())
             .map(str::to_string);
+        let nonce = self.dom.get_attribute(node, "nonce").map(str::to_string);
         if let Some(src) = src {
             let abs = resolve_url(&self.base_url, &src).ok_or(())?;
             if let Some(csp) = &self.csp
-                && !csp.allows(ResourceType::Script, &abs, final_url)
+                && !csp.allows_script(&abs, final_url, nonce.as_deref())
             {
+                tracing::warn!(url = %abs, "script blocked by CSP");
                 return Err(());
             }
             let mut request = FetchRequest::document(abs.clone())
@@ -1894,12 +2031,16 @@ impl PageEngine {
                 Err(_) => Err(()),
             }
         } else {
+            let text = self.dom.text_content(node);
             if let Some(csp) = &self.csp
-                && !csp.allows_inline_script()
+                && !csp.allows_inline_script_with(nonce.as_deref(), &text)
             {
+                tracing::warn!(
+                    inline = inline_index,
+                    "inline script blocked by CSP (missing unsafe-inline/nonce/hash match)"
+                );
                 return Err(());
             }
-            let text = self.dom.text_content(node);
             Ok((text, format!("{final_url}#inline-{inline_index}")))
         }
     }
@@ -1951,7 +2092,7 @@ impl PageEngine {
         }
         let result = self.eval_script_source(&source, &filename, is_module, Some(node));
         if let Err(error) = result {
-            self.note_js_error(error);
+            self.note_js_error_with_context(error, &format!("script {filename}"));
         }
     }
 
@@ -2017,7 +2158,7 @@ impl PageEngine {
                 if let Err(error) =
                     self.eval_script_source(&source, &filename, is_module, Some(node))
                 {
-                    self.note_js_error(error);
+                    self.note_js_error_with_context(error, &format!("dynamic script {filename}"));
                 }
                 events.extend(self.dispatch_script_event(node, "load"));
             }
@@ -2030,7 +2171,7 @@ impl PageEngine {
         if self.js.is_some() && !self.js_disabled_for_load {
             let micro = self.with_js_host(|js, host| js.run_microtasks(host));
             if let Some(Err(error)) = micro {
-                self.note_js_error(error);
+                self.note_js_error_with_context(error, "microtasks");
             }
             events.extend(self.drain_dynamic_scripts(final_url, Some(token)));
         }
@@ -2201,7 +2342,7 @@ impl PageEngine {
         match result {
             Some(Ok(prevented)) => prevented,
             Some(Err(error)) => {
-                self.note_js_error(error);
+                self.note_js_error_with_context(error, &format!("event {}", event.event_type));
                 false
             }
             None => false,
@@ -2222,7 +2363,7 @@ impl PageEngine {
         let prevented = match result {
             Some(Ok(prevented)) => prevented,
             Some(Err(error)) => {
-                self.note_js_error(error);
+                self.note_js_error_with_context(error, &format!("event {}", event.event_type));
                 false
             }
             None => false,
@@ -2240,9 +2381,17 @@ impl PageEngine {
         event: &DomEvent,
     ) -> (bool, Vec<EngineToUi>) {
         let (prevented, mut events) = self.dispatch_js_event_raw(target, event);
-        if self.js.is_some() && self.js_enabled && !self.js_disabled_for_load {
-            let final_url = self.url.clone();
+        let final_url = self.url.clone();
+        let js_active = self.js.is_some() && self.js_enabled && !self.js_disabled_for_load;
+        if js_active {
             events.extend(self.drain_dynamic_scripts(&final_url, None));
+        } else {
+            self.pending_dynamic_scripts.clear();
+        }
+        if js_active
+            || !self.pending_dynamic_images.is_empty()
+            || !self.pending_dynamic_stylesheets.is_empty()
+        {
             events.extend(self.load_dynamic_images(&final_url, None));
             self.process_js_side_effects(&mut events);
         }
@@ -2254,11 +2403,63 @@ impl PageEngine {
         (prevented, events)
     }
 
+    /// Disables the root JS runtime for the remainder of this load while
+    /// preserving the DOM. Pending scripts can no longer execute and are
+    /// dropped; queued images are still loaded by [`Self::load_dynamic_images`].
+    fn disable_js_for_load(&mut self) {
+        self.js_disabled_for_load = true;
+        self.js = None;
+        self.pending_dynamic_scripts.clear();
+    }
+
+    /// Stops JavaScript gracefully before QuickJS hits its hard heap limit.
+    ///
+    /// Large SPA hydration (for example YouTube watch pages) can approach the
+    /// configured cap; disabling JS for this load preserves the DOM/content
+    /// rendered so far instead of tripping an OOM and leaving an unusable tab.
+    pub(crate) fn guard_js_heap_pressure(&mut self) {
+        if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
+            return;
+        }
+        let limit = self.js.as_ref().map_or(0, |js| js.max_heap_bytes());
+        if limit == 0 {
+            return;
+        }
+        let used = self.js.as_ref().map_or(0, |js| js.memory_usage_bytes());
+        if used.saturating_mul(100) < limit.saturating_mul(85) {
+            return;
+        }
+        if let Some(js) = self.js.as_mut() {
+            js.trigger_gc();
+        }
+        let used = self.js.as_ref().map_or(0, |js| js.memory_usage_bytes());
+        if used.saturating_mul(100) < limit.saturating_mul(85) {
+            return;
+        }
+        tracing::warn!(
+            used,
+            limit,
+            "pausing JavaScript for this load to stay below the heap limit"
+        );
+        self.disable_js_for_load();
+    }
+
     /// Run microtasks and due timers for `now_ms` (Unix epoch milliseconds),
     /// then process dynamic scripts/images queued by timers or handlers.
+    ///
+    /// Image fetches/decodes do not need JavaScript, so queued
+    /// `pending_dynamic_images` are still drained when the runtime is paused
+    /// (heap-pressure guard, OOM or watchdog) or absent.
     pub(crate) fn run_tick_js(&mut self, now_ms: u64) -> Vec<EngineToUi> {
         let mut events = Vec::new();
         if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
+            self.pending_dynamic_scripts.clear();
+            if !self.pending_dynamic_images.is_empty()
+                || !self.pending_dynamic_stylesheets.is_empty()
+            {
+                let final_url = self.url.clone();
+                events.extend(self.load_dynamic_images(&final_url, None));
+            }
             return events;
         }
         let origin = match self.timer_origin {
@@ -2271,26 +2472,42 @@ impl PageEngine {
         let relative = now_ms.saturating_sub(origin);
         let micro = self.with_js_host(|js, host| js.run_microtasks(host));
         if let Some(Err(error)) = micro {
-            self.note_js_error(error);
+            self.note_js_error_with_context(error, "microtasks");
         }
+        self.guard_js_heap_pressure();
         if self.js.is_some() && !self.js_disabled_for_load {
             let timers = self.with_js_host(|js, host| js.run_due_timers(relative, host));
             if let Some(Err(error)) = timers {
-                self.note_js_error(error);
+                self.note_js_error_with_context(error, "timers");
             }
         }
+        self.guard_js_heap_pressure();
         if self.js.is_some() && !self.js_disabled_for_load {
             let final_url = self.url.clone();
             events.extend(self.drain_dynamic_scripts(&final_url, None));
             events.extend(self.load_dynamic_images(&final_url, None));
-            let micro = self.with_js_host(|js, host| js.run_microtasks(host));
-            if let Some(Err(error)) = micro {
-                self.note_js_error(error);
+            self.guard_js_heap_pressure();
+            if self.js.is_some() && !self.js_disabled_for_load {
+                let micro = self.with_js_host(|js, host| js.run_microtasks(host));
+                if let Some(Err(error)) = micro {
+                    self.note_js_error_with_context(error, "microtasks");
+                }
+                self.guard_js_heap_pressure();
             }
             if self.js.is_some() && !self.js_disabled_for_load {
                 events.extend(self.drain_dynamic_scripts(&final_url, None));
                 events.extend(self.load_dynamic_images(&final_url, None));
             }
+        }
+        self.guard_js_heap_pressure();
+        if self.js.is_none() || self.js_disabled_for_load {
+            self.pending_dynamic_scripts.clear();
+        }
+        // A heap-pressure pause above (or a load handler during the drain)
+        // must not strand queued/visible images: load them without JS.
+        if !self.pending_dynamic_images.is_empty() || !self.pending_dynamic_stylesheets.is_empty() {
+            let final_url = self.url.clone();
+            events.extend(self.load_dynamic_images(&final_url, None));
         }
         events
     }
@@ -2751,6 +2968,25 @@ pub(crate) fn load_document_web_fonts_into(input: WebFontLoadInput<'_>) {
     }
 }
 
+/// Per-node `<img>` load state exposed to `naturalWidth`/`complete`/
+/// `currentSrc` and used to avoid re-fetching an unchanged source.
+#[derive(Debug, Clone)]
+pub(crate) struct ImageState {
+    pub src: String,
+    pub loaded: bool,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Result of attempting to load one `<img>` element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageLoadOutcome {
+    Loaded,
+    Failed,
+    AlreadyAttempted,
+    NoSource,
+}
+
 /// Shared image/background loader for a document (root or child frame).
 pub(crate) struct DocumentImageLoader<'a> {
     pub dom: &'a DomTree,
@@ -2770,7 +3006,9 @@ pub(crate) struct DocumentImageLoader<'a> {
     pub blocked_count: &'a mut u32,
     pub images: &'a mut FxHashMap<NodeId, (ImageId, Size)>,
     pub url_images: &'a mut FxHashMap<String, (ImageId, Size)>,
+    pub image_states: &'a mut FxHashMap<NodeId, ImageState>,
     pub failed_background_urls: &'a mut FxHashSet<String>,
+    pub device_pixel_ratio: f32,
 }
 
 impl DocumentImageLoader<'_> {
@@ -2781,30 +3019,65 @@ impl DocumentImageLoader<'_> {
     }
 
     fn image_src_for_node(&self, node: NodeId) -> Option<String> {
-        self.dom
-            .get_attribute(node, "src")
-            .map(str::trim)
-            .filter(|src| !src.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                self.dom
-                    .get_attribute(node, "srcset")
-                    .and_then(first_srcset_url)
-            })
+        image_source_attribute(
+            self.dom,
+            node,
+            self.media.viewport_width,
+            self.media.viewport_height,
+            self.device_pixel_ratio,
+        )
     }
 
-    pub(crate) fn load_image_element(&mut self, node: NodeId) -> Option<bool> {
-        let src = self.image_src_for_node(node)?;
+    fn record_image_failure(&mut self, node: NodeId, src: String) {
+        if let Some((id, _)) = self.images.remove(&node) {
+            self.rasterizer.image_cache_mut().remove(id);
+        }
+        self.image_states.insert(
+            node,
+            ImageState {
+                src,
+                loaded: false,
+                width: 0,
+                height: 0,
+            },
+        );
+    }
+
+    pub(crate) fn clear_image_element(&mut self, node: NodeId) {
+        if let Some((id, _)) = self.images.remove(&node) {
+            self.rasterizer.image_cache_mut().remove(id);
+        }
+        self.image_states.remove(&node);
+    }
+
+    pub(crate) fn load_image_element(&mut self, node: NodeId) -> ImageLoadOutcome {
+        let Some(src) = self.image_src_for_node(node) else {
+            return ImageLoadOutcome::NoSource;
+        };
         if src.to_ascii_lowercase().starts_with("javascript:") {
-            return Some(false);
+            self.record_image_failure(node, src);
+            return ImageLoadOutcome::Failed;
         }
         let Some(abs) = resolve_url(self.base_url, &src) else {
-            return Some(false);
+            self.record_image_failure(node, src);
+            return ImageLoadOutcome::Failed;
         };
+        let abs_str = abs.as_str().to_string();
+        if self
+            .image_states
+            .get(&node)
+            .is_some_and(|state| state.src == abs_str)
+        {
+            return ImageLoadOutcome::AlreadyAttempted;
+        }
+        if !self.image_states.contains_key(&node) && self.image_states.len() >= MAX_IMAGE_STATES {
+            return ImageLoadOutcome::Failed;
+        }
         if let Some(csp) = self.csp
             && !csp.allows(ResourceType::Image, &abs, self.doc_url)
         {
-            return Some(false);
+            self.record_image_failure(node, abs_str);
+            return ImageLoadOutcome::Failed;
         }
         let mut request = FetchRequest::document(abs.clone())
             .with_resource_type(ResourceType::Image)
@@ -2824,21 +3097,45 @@ impl DocumentImageLoader<'_> {
                 };
                 match decoded {
                     Ok(image) => {
-                        let id = ImageId((*self.next_image_id).max(1));
-                        *self.next_image_id = id.0.wrapping_add(1).max(1);
-                        let size = Size::new(image.width as f32, image.height as f32);
+                        let id = match self.images.get(&node) {
+                            Some((id, _)) => *id,
+                            None => {
+                                let id = ImageId((*self.next_image_id).max(1));
+                                *self.next_image_id = id.0.wrapping_add(1).max(1);
+                                id
+                            }
+                        };
+                        let width = image.width;
+                        let height = image.height;
+                        let size = Size::new(width as f32, height as f32);
                         self.rasterizer.insert_image(id, image);
                         self.images.insert(node, (id, size));
-                        Some(true)
+                        self.image_states.insert(
+                            node,
+                            ImageState {
+                                src: abs_str,
+                                loaded: true,
+                                width,
+                                height,
+                            },
+                        );
+                        ImageLoadOutcome::Loaded
                     }
-                    Err(_) => Some(false),
+                    Err(_) => {
+                        self.record_image_failure(node, abs_str);
+                        ImageLoadOutcome::Failed
+                    }
                 }
             }
             Err(NetError::Blocked { .. }) => {
                 *self.blocked_count = self.blocked_count.saturating_add(1);
-                Some(false)
+                self.record_image_failure(node, abs_str);
+                ImageLoadOutcome::Failed
             }
-            Err(_) => Some(false),
+            Err(_) => {
+                self.record_image_failure(node, abs_str);
+                ImageLoadOutcome::Failed
+            }
         }
     }
 
@@ -3021,10 +3318,12 @@ impl DocumentImageLoader<'_> {
         true
     }
 
-    pub(crate) fn load_images(&mut self) {
-        let nodes: Vec<NodeId> = self
-            .dom
-            .descendants(NodeId::ROOT)
+    /// Loads document images (including images inside shadow trees) and
+    /// returns `(node, loaded)` outcomes for newly attempted `<img>` elements
+    /// so callers can dispatch static `load`/`error` events.
+    pub(crate) fn load_images(&mut self) -> Vec<(NodeId, bool)> {
+        let mut outcomes = Vec::new();
+        let nodes: Vec<NodeId> = collect_nodes_with_shadows(self.dom, NodeId::ROOT)
             .into_iter()
             .filter(|node| {
                 self.dom.tag_name(*node).is_some_and(|tag| {
@@ -3050,7 +3349,7 @@ impl DocumentImageLoader<'_> {
                 }
                 continue;
             }
-            if self.images.contains_key(&node) {
+            if self.image_states.contains_key(&node) {
                 continue;
             }
             let is_svg = self
@@ -3069,8 +3368,13 @@ impl DocumentImageLoader<'_> {
                 continue;
             }
             count += 1;
-            let _ = self.load_image_element(node);
+            match self.load_image_element(node) {
+                ImageLoadOutcome::Loaded => outcomes.push((node, true)),
+                ImageLoadOutcome::Failed => outcomes.push((node, false)),
+                ImageLoadOutcome::AlreadyAttempted | ImageLoadOutcome::NoSource => {}
+            }
         }
+        outcomes
     }
 
     pub(crate) fn load_backgrounds(&mut self) {
@@ -3347,14 +3651,309 @@ pub(crate) fn resolve_url(base: &Url, raw: &str) -> Option<Url> {
     base.join(raw).ok()
 }
 
-fn first_srcset_url(srcset: &str) -> Option<String> {
-    let first = srcset.split(',').next()?.trim();
-    let url = first.split_whitespace().next()?.trim();
-    if url.is_empty() {
-        None
-    } else {
-        Some(url.to_string())
+/// Collects descendants of `root` in preorder, including nodes inside
+/// shadow roots (light children plus shadow trees).
+fn collect_nodes_with_shadows(dom: &DomTree, root: NodeId) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let max = dom.len().saturating_mul(2).saturating_add(16);
+    let mut stack: Vec<NodeId> = dom.child_ids(root);
+    stack.reverse();
+    while let Some(cur) = stack.pop() {
+        if out.len() >= max {
+            break;
+        }
+        out.push(cur);
+        if let Some(shadow) = dom.shadow_root(cur) {
+            let mut shadow_children = dom.child_ids(shadow);
+            shadow_children.reverse();
+            stack.extend(shadow_children);
+        }
+        let mut children = dom.child_ids(cur);
+        children.reverse();
+        stack.extend(children);
     }
+    out
+}
+
+/// One parsed `srcset` candidate.
+#[derive(Debug, Clone)]
+struct SrcsetCandidate {
+    url: String,
+    width: Option<f32>,
+    density: Option<f32>,
+}
+
+/// Parses a `srcset` attribute without splitting inside `data:` URLs.
+fn parse_srcset(srcset: &str) -> Vec<SrcsetCandidate> {
+    let bytes = srcset.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < len && out.len() < 64 {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let start = i;
+        let is_data = srcset[start..]
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"));
+        if is_data {
+            while i < len && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        } else {
+            while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b',' {
+                i += 1;
+            }
+        }
+        let mut url = &srcset[start..i];
+        while url.ends_with(',') {
+            url = &url[..url.len() - 1];
+        }
+        if url.is_empty() {
+            continue;
+        }
+        let desc_start = i;
+        while i < len && bytes[i] != b',' {
+            i += 1;
+        }
+        let desc = &srcset[desc_start..i];
+        if i < len && bytes[i] == b',' {
+            i += 1;
+        }
+        let mut width = None;
+        let mut density = None;
+        for token in desc.split_whitespace() {
+            if let Some(raw) = token.strip_suffix('w')
+                && let Ok(w) = raw.parse::<f32>()
+                && w > 0.0
+                && w.is_finite()
+            {
+                width = Some(w);
+            } else if let Some(raw) = token.strip_suffix('x')
+                && let Ok(x) = raw.parse::<f32>()
+                && x > 0.0
+                && x.is_finite()
+            {
+                density = Some(x);
+            }
+        }
+        out.push(SrcsetCandidate {
+            url: url.to_string(),
+            width,
+            density,
+        });
+    }
+    out
+}
+
+fn parse_css_length_px(token: &str, viewport_width: f32, viewport_height: f32) -> Option<f32> {
+    let token = token.trim();
+    let parse = |raw: &str| {
+        raw.trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|value| *value > 0.0 && value.is_finite())
+    };
+    if let Some(raw) = token.strip_suffix("px") {
+        return parse(raw);
+    }
+    if let Some(raw) = token.strip_suffix("vw") {
+        return parse(raw).map(|v| v * viewport_width / 100.0);
+    }
+    if let Some(raw) = token.strip_suffix("vh") {
+        return parse(raw).map(|v| v * viewport_height / 100.0);
+    }
+    if let Some(raw) = token
+        .strip_suffix("rem")
+        .or_else(|| token.strip_suffix("em"))
+    {
+        return parse(raw).map(|v| v * 16.0);
+    }
+    parse(token)
+}
+
+/// Extracts a viewport width hint from a `sizes` attribute, honoring simple
+/// `(max-width: Npx)` / `(min-width: Npx)` conditions.
+fn parse_sizes_px(sizes: &str, viewport_width: f32, viewport_height: f32) -> Option<f32> {
+    let mut fallback = None;
+    for part in sizes.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(last) = trimmed.split_whitespace().last() else {
+            continue;
+        };
+        let Some(px) = parse_css_length_px(last, viewport_width, viewport_height) else {
+            continue;
+        };
+        let lower = trimmed.to_ascii_lowercase();
+        let mut matches = true;
+        if let Some(rest) = lower.split("max-width:").nth(1)
+            && let Some(num) = rest
+                .split(')')
+                .next()
+                .and_then(|v| v.trim().strip_suffix("px"))
+                .and_then(|v| v.trim().parse::<f32>().ok())
+            && viewport_width > num
+        {
+            matches = false;
+        }
+        if let Some(rest) = lower.split("min-width:").nth(1)
+            && let Some(num) = rest
+                .split(')')
+                .next()
+                .and_then(|v| v.trim().strip_suffix("px"))
+                .and_then(|v| v.trim().parse::<f32>().ok())
+            && viewport_width < num
+        {
+            matches = false;
+        }
+        if matches {
+            return Some(px);
+        }
+        if fallback.is_none() {
+            fallback = Some(px);
+        }
+    }
+    fallback
+}
+
+/// Chooses the best `srcset` candidate for the given slot width and DPR:
+/// the smallest density at or above the target, otherwise the largest.
+fn select_srcset_url(
+    srcset: &str,
+    sizes: Option<&str>,
+    viewport_width: f32,
+    viewport_height: f32,
+    dpr: f32,
+) -> Option<String> {
+    let candidates = parse_srcset(srcset);
+    if candidates.is_empty() {
+        return None;
+    }
+    let slot = sizes
+        .and_then(|value| parse_sizes_px(value, viewport_width, viewport_height))
+        .unwrap_or(viewport_width)
+        .max(1.0);
+    let dpr = if dpr.is_finite() && dpr > 0.0 {
+        dpr
+    } else {
+        1.0
+    };
+    let mut chosen: Option<(&str, f32)> = None;
+    let mut fallback: Option<(&str, f32)> = None;
+    for candidate in &candidates {
+        let density = if let Some(density) = candidate.density {
+            density
+        } else if let Some(width) = candidate.width {
+            width / slot
+        } else {
+            1.0
+        };
+        if density >= dpr && chosen.is_none_or(|(_, best)| density < best) {
+            chosen = Some((candidate.url.as_str(), density));
+        }
+        if fallback.is_none_or(|(_, best)| density > best) {
+            fallback = Some((candidate.url.as_str(), density));
+        }
+    }
+    chosen.or(fallback).map(|(url, _)| url.to_string())
+}
+
+fn media_matches_width_simple(media: &str, viewport_width: f32) -> bool {
+    let lower = media.to_ascii_lowercase();
+    if let Some(rest) = lower.split("max-width:").nth(1)
+        && let Some(num) = rest
+            .split(')')
+            .next()
+            .and_then(|v| v.trim().strip_suffix("px"))
+            .and_then(|v| v.trim().parse::<f32>().ok())
+        && viewport_width > num
+    {
+        return false;
+    }
+    if let Some(rest) = lower.split("min-width:").nth(1)
+        && let Some(num) = rest
+            .split(')')
+            .next()
+            .and_then(|v| v.trim().strip_suffix("px"))
+            .and_then(|v| v.trim().parse::<f32>().ok())
+        && viewport_width < num
+    {
+        return false;
+    }
+    true
+}
+
+/// Resolves the image URL for an `<img>`: `<picture><source>` candidates
+/// first, then the element's `srcset` (selected by DPR/sizes), then `src`.
+pub(crate) fn image_source_attribute(
+    dom: &DomTree,
+    node: NodeId,
+    viewport_width: f32,
+    viewport_height: f32,
+    dpr: f32,
+) -> Option<String> {
+    if let Some(parent) = dom.parent(node)
+        && dom
+            .tag_name(parent)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("picture"))
+    {
+        for child in dom.child_ids(parent) {
+            if child == node {
+                break;
+            }
+            if !dom
+                .tag_name(child)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("source"))
+            {
+                continue;
+            }
+            if let Some(media) = dom.get_attribute(child, "media")
+                && !media.trim().is_empty()
+                && !media_matches_width_simple(media, viewport_width)
+            {
+                continue;
+            }
+            if let Some(kind) = dom.get_attribute(child, "type") {
+                let kind = kind.trim().to_ascii_lowercase();
+                let supported = kind.is_empty()
+                    || kind.contains("png")
+                    || kind.contains("jpeg")
+                    || kind.contains("jpg")
+                    || kind.contains("webp")
+                    || kind.contains("gif")
+                    || kind.contains("svg");
+                if !supported {
+                    continue;
+                }
+            }
+            let Some(srcset) = dom.get_attribute(child, "srcset") else {
+                continue;
+            };
+            let sizes = dom.get_attribute(child, "sizes");
+            if let Some(url) =
+                select_srcset_url(srcset, sizes, viewport_width, viewport_height, dpr)
+            {
+                return Some(url);
+            }
+        }
+    }
+    if let Some(srcset) = dom.get_attribute(node, "srcset") {
+        let sizes = dom.get_attribute(node, "sizes");
+        if let Some(url) = select_srcset_url(srcset, sizes, viewport_width, viewport_height, dpr) {
+            return Some(url);
+        }
+    }
+    dom.get_attribute(node, "src")
+        .map(str::trim)
+        .filter(|src| !src.is_empty())
+        .map(str::to_string)
 }
 
 fn web_font_format_supported(format: Option<&str>, _raw_url: &str) -> bool {
@@ -3510,5 +4109,47 @@ mod tests {
         );
         assert_eq!(engine.url(), &replaced);
         assert_eq!(engine.snapshot().history_stack.len(), 1);
+    }
+    #[test]
+    fn srcset_parser_handles_data_urls_and_dpr_selection() {
+        let candidates = parse_srcset("data:image/png;base64,AAAA,BBBB 1x, /img/two.png 2x");
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].url, "data:image/png;base64,AAAA,BBBB");
+        assert_eq!(candidates[0].density, Some(1.0));
+        assert_eq!(candidates[1].url, "/img/two.png");
+        assert_eq!(candidates[1].density, Some(2.0));
+        assert_eq!(
+            select_srcset_url(
+                "data:image/png;base64,AAAA,BBBB 1x, /img/two.png 2x",
+                None,
+                1024.0,
+                768.0,
+                1.0
+            )
+            .as_deref(),
+            Some("data:image/png;base64,AAAA,BBBB")
+        );
+        assert_eq!(
+            select_srcset_url(
+                "/img/small.png 320w, /img/large.png 1280w",
+                Some("640px"),
+                1024.0,
+                768.0,
+                1.0
+            )
+            .as_deref(),
+            Some("/img/large.png")
+        );
+        assert_eq!(
+            select_srcset_url(
+                "/img/small.png 320w, /img/large.png 1280w",
+                Some("(max-width: 600px) 100vw, 640px"),
+                1024.0,
+                768.0,
+                1.0
+            )
+            .as_deref(),
+            Some("/img/large.png")
+        );
     }
 }

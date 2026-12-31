@@ -15,5 +15,8 @@ pub const APP_ID: &str = "dev.local.browser";
 /// Directory name under XDG / macOS / Windows application data roots.
 pub const DIR_NAME: &str = "browser";
 
-/// Default HTTP User-Agent: concise and free of OS version fingerprints.
-pub const USER_AGENT: &str = "Mozilla/5.0 (compatible; Browser/0.1)";
+/// Default HTTP User-Agent: a modern Chrome-compatible string so sites serve
+/// their standard HTML/JS bundles instead of legacy or anti-bot variants.
+/// OS version details are deliberately omitted; users can override this in
+/// `config.toml` under `[general] user_agent`.
+pub const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";

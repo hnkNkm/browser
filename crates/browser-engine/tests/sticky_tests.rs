@@ -302,6 +302,68 @@ html,body{margin:0;padding:0;background:#ffffff}
 }
 
 #[test]
+fn offscreen_sticky_motion_keeps_overlay_cache_hits_and_parity() {
+    let html = r##"<!doctype html><title>Offscreen Sticky</title><style>
+html,body{margin:0;padding:0;background:#ffffff}
+#content{height:2000px;background:#f4f4f4}
+#late{position:sticky;top:0;height:40px;background:#00aa00}
+#tail{height:400px;background:#dddddd}
+</style></head><body>
+<div id="content"></div>
+<div id="late"></div>
+<div id="tail"></div>
+</body></html>"##
+        .to_string();
+    let server = TestServer::start(move |request| match request.path() {
+        "/offscreen-sticky" => TestResponse::html(html.clone()),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Size::new(400.0, 300.0), 1.0, 1.0);
+    let events = engine.navigate(server.url("/offscreen-sticky"), None);
+    assert!(last_frame(&events).is_some());
+    assert!(engine.layout().has_overlay());
+
+    // The sticky box's normal position is y = 2000, below the 300 px viewport
+    // for the first 10 scroll steps (scroll 1000 -> visual y = 1000). Its raw
+    // bounds move with content, but it renders no overlay pixels, so the
+    // cached empty overlay layer must be reused after the first frame.
+    for (index, dy) in [100.0_f32; 10].into_iter().enumerate() {
+        let events = scroll_by(&mut engine, dy);
+        let frame = last_frame(&events).expect("scroll frame");
+        let stats = engine.scroll_tile_stats();
+        assert_eq!(stats.fallback_frames, 0, "step {index}");
+        assert_frames_equal(&engine, &frame, &format!("offscreen sticky step {index}"));
+    }
+    let stats = engine.scroll_tile_stats();
+    assert_eq!(
+        stats.overlay_cache_misses, 1,
+        "offscreen sticky must not invalidate the cached overlay layer: {stats:?}"
+    );
+    assert!(
+        stats.overlay_cache_hits >= 8,
+        "offscreen sticky frames should hit the overlay cache: {stats:?}"
+    );
+
+    // Scrolling it into the viewport changes the bounds/signature and renders
+    // the sticky overlay with exact parity.
+    let events = scroll_by(&mut engine, 900.0);
+    let frame = last_frame(&events).expect("visible sticky frame");
+    let stats = engine.scroll_tile_stats();
+    assert!(
+        stats.overlay_cache_misses >= 2,
+        "sticky entering the viewport must rebuild the overlay layer: {stats:?}"
+    );
+    assert_frames_equal(&engine, &frame, "visible sticky");
+    // Scroll 1900: normal-flow position 2000 minus scroll 1900 -> y 100..140.
+    assert_eq!(pixel(&frame, 200, 120), [0, 0xaa, 0, 255]);
+    // Scroll 2000: sticky offset reaches zero and pins at viewport y 0..40.
+    let events = scroll_by(&mut engine, 100.0);
+    let frame = last_frame(&events).expect("stuck sticky frame");
+    assert_frames_equal(&engine, &frame, "stuck sticky");
+    assert_eq!(pixel(&frame, 200, 20), [0, 0xaa, 0, 255]);
+}
+
+#[test]
 fn sticky_overlay_renders_at_4k_physical_frame() {
     let server = sticky_server();
     // 1920x1080 at scale 2 -> 3840x2160 physical pixels.

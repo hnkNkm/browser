@@ -33,6 +33,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::config::{EngineConfig, HARD_MAX_FRAME_COUNT};
 use crate::forms;
 use crate::js_host::{HostWorld, ImportMap, JsHost, NavRequest, RootDocRefs, ScrollRequest};
+use crate::load::{DocumentImageLoader, ImageLoadOutcome};
 use crate::page::{LoadMode, LoadedWebFont, PostRequest};
 use crate::util::unix_now_ms;
 
@@ -298,6 +299,7 @@ pub struct FrameDocument {
     pub display_list_valid: bool,
     pub generation: u64,
     pub images: FxHashMap<NodeId, (ImageId, Size)>,
+    pub(crate) image_states: FxHashMap<NodeId, crate::load::ImageState>,
     pub url_images: FxHashMap<String, (ImageId, Size)>,
     pub failed_background_urls: FxHashSet<String>,
     pub external_css: Vec<(String, Origin, Option<String>)>,
@@ -1094,6 +1096,7 @@ fn placeholder_document(
         display_list_valid: false,
         generation,
         images: FxHashMap::default(),
+        image_states: FxHashMap::default(),
         url_images: FxHashMap::default(),
         failed_background_urls: FxHashSet::default(),
         external_css: Vec::new(),
@@ -1189,13 +1192,15 @@ fn compute_frame_sheets_and_styles(
     media: &MediaContext,
     base_url: &Url,
     container_sizes: Option<&ContainerSizeMap>,
+    scripting_enabled: bool,
 ) -> (Vec<StyleSheet>, StyleIndex, StyleTree) {
-    let mut sheets = browser_css::build_document_stylesheets_with_bases(
+    let mut sheets = browser_css::build_document_stylesheets_with_bases_and_scripting(
         dom,
         external_css,
         blocker_css,
         media,
         Some(base_url.as_str()),
+        scripting_enabled,
     );
     sheets.extend(browser_css::build_shadow_stylesheets(
         dom,
@@ -1352,6 +1357,7 @@ pub(crate) fn relayout_frame_document(
             } else {
                 Some(&doc.container_sizes)
             },
+            doc.js_enabled,
         );
         doc.sheets = Some(sheets);
         doc.style_index = Some(index);
@@ -2124,9 +2130,7 @@ fn build_frame_document(
                 prefers_dark,
             );
         }
-        let child_csp = response
-            .header("content-security-policy")
-            .and_then(CspPolicy::parse_header);
+        let child_csp = CspPolicy::from_response_headers(&response.headers);
         if let Some(policy) = &child_csp {
             for ancestor in &parent.ancestors {
                 if !policy.allows_frame_ancestor(ancestor, &final_url) {
@@ -2309,9 +2313,17 @@ fn build_frame_document(
         faces,
     });
 
-    let (sheets, style_index, mut styles) =
-        compute_frame_sheets_and_styles(&dom, &external_css, &blocker_css, &media, &base_url, None);
+    let (sheets, style_index, mut styles) = compute_frame_sheets_and_styles(
+        &dom,
+        &external_css,
+        &blocker_css,
+        &media,
+        &base_url,
+        None,
+        js_enabled,
+    );
     let mut images = FxHashMap::default();
+    let mut image_states = FxHashMap::default();
     let mut url_images = FxHashMap::default();
     let mut failed_background_urls = FxHashSet::default();
     {
@@ -2330,9 +2342,11 @@ fn build_frame_document(
             blocked_count: &mut *services.blocked_count,
             images: &mut images,
             url_images: &mut url_images,
+            image_states: &mut image_states,
             failed_background_urls: &mut failed_background_urls,
+            device_pixel_ratio: services.cfg.scale_factor,
         };
-        loader.load_images();
+        let _ = loader.load_images();
         loader.load_backgrounds();
     }
 
@@ -2374,6 +2388,7 @@ fn build_frame_document(
                 &media,
                 &base_url,
                 Some(&sizes),
+                js_enabled,
             );
             styles = restyled;
             layout = layout_frame_document_inner(
@@ -2451,6 +2466,7 @@ fn build_frame_document(
         display_list_valid: true,
         generation,
         images,
+        image_states,
         url_images,
         failed_background_urls,
         external_css,
@@ -3026,6 +3042,7 @@ impl crate::page::PageEngine {
                     } else {
                         Some(&doc.container_sizes)
                     },
+                    doc.js_enabled,
                 );
                 doc.sheets = Some(sheets);
                 doc.style_index = Some(index);
@@ -5610,11 +5627,13 @@ fn child_load_script_source(
         .map(str::trim)
         .filter(|src| !src.is_empty())
         .map(str::to_string);
+    let nonce = doc.dom.get_attribute(node, "nonce").map(str::to_string);
     if let Some(src) = src {
         let abs = crate::load::resolve_url(&doc.base_url, &src).ok_or(())?;
         if let Some(csp) = &doc.csp
-            && !csp.allows(ResourceType::Script, &abs, &doc.url)
+            && !csp.allows_script(&abs, &doc.url, nonce.as_deref())
         {
+            tracing::warn!(url = %abs, frame = doc.id.raw(), "child frame script blocked by CSP");
             return Err(());
         }
         let request = FetchRequest::document(abs.clone())
@@ -5634,12 +5653,17 @@ fn child_load_script_source(
             Err(_) => Err(()),
         }
     } else {
+        let text = doc.dom.text_content(node);
         if let Some(csp) = &doc.csp
-            && !csp.allows_inline_script()
+            && !csp.allows_inline_script_with(nonce.as_deref(), &text)
         {
+            tracing::warn!(
+                inline = inline_index,
+                frame = doc.id.raw(),
+                "child frame inline script blocked by CSP"
+            );
             return Err(());
         }
-        let text = doc.dom.text_content(node);
         Ok((text, format!("{}#inline-{inline_index}", doc.url)))
     }
 }
@@ -5652,11 +5676,13 @@ fn child_note_js_error(doc: &mut FrameDocument, error: JsError) {
             if doc.js_timeout_count >= 3 {
                 doc.js_disabled_for_load = true;
                 doc.js = None;
+                doc.pending_dynamic_scripts.clear();
             }
         }
         JsError::OutOfMemory => {
             doc.js_disabled_for_load = true;
             doc.js = None;
+            doc.pending_dynamic_scripts.clear();
         }
         _ => {}
     }
@@ -5710,6 +5736,7 @@ impl crate::page::PageEngine {
             current_script,
             pending_dynamic_scripts,
             pending_dynamic_images,
+            image_states,
             ..
         } = doc;
         let js = js.as_mut()?;
@@ -5753,6 +5780,7 @@ impl crate::page::PageEngine {
             import_map,
             layout,
             styles,
+            image_states,
             csp: csp.clone(),
             cancellation,
             viewport: viewport_value,
@@ -5766,6 +5794,7 @@ impl crate::page::PageEngine {
             scroll_requests: Vec::new(),
             dynamic_scripts: Vec::new(),
             dynamic_images: Vec::new(),
+            dynamic_stylesheets: Vec::new(),
             canvas_commits: Vec::new(),
             history_length: 1,
             history_state: history_state_value,
@@ -5830,6 +5859,7 @@ impl crate::page::PageEngine {
         let scroll_requests = std::mem::take(&mut host.scroll_requests);
         let dynamic_scripts = std::mem::take(&mut host.dynamic_scripts);
         let dynamic_images = std::mem::take(&mut host.dynamic_images);
+        let _dynamic_stylesheets = std::mem::take(&mut host.dynamic_stylesheets);
         let canvas_commits = std::mem::take(&mut host.canvas_commits);
         let title_update = host.title.take();
         let active = host.active;
@@ -6293,8 +6323,13 @@ impl crate::page::PageEngine {
         self.child_eval_script(doc, tree, &source, &filename, is_module, Some(node), state);
     }
 
-    fn child_refresh_images(&mut self, doc: &mut FrameDocument, token: Option<&CancellationToken>) {
-        let mut loader = crate::load::DocumentImageLoader {
+    fn with_child_image_loader<R>(
+        &mut self,
+        doc: &mut FrameDocument,
+        token: Option<&CancellationToken>,
+        f: impl FnOnce(&mut DocumentImageLoader<'_>) -> R,
+    ) -> R {
+        let mut loader = DocumentImageLoader {
             dom: &doc.dom,
             styles: &doc.styles,
             sheets: doc.sheets.as_deref(),
@@ -6309,10 +6344,135 @@ impl crate::page::PageEngine {
             blocked_count: &mut self.blocked_count,
             images: &mut doc.images,
             url_images: &mut doc.url_images,
+            image_states: &mut doc.image_states,
             failed_background_urls: &mut doc.failed_background_urls,
+            device_pixel_ratio: self.cfg.scale_factor,
         };
-        loader.load_images();
-        loader.load_backgrounds();
+        f(&mut loader)
+    }
+
+    fn child_refresh_images(&mut self, doc: &mut FrameDocument, token: Option<&CancellationToken>) {
+        self.with_child_image_loader(doc, token, |loader| {
+            let _ = loader.load_images();
+            loader.load_backgrounds();
+        });
+    }
+
+    /// Drains queued child-frame `<img>` work (including detached
+    /// `new Image()` preloaders) even after the child runtime was paused.
+    /// Load events are dispatched only while child JS is active.
+    fn child_load_dynamic_images(
+        &mut self,
+        doc: &mut FrameDocument,
+        tree: &mut FrameTree,
+        token: Option<&CancellationToken>,
+        state: &mut ChildJsState,
+    ) {
+        let mut budget = 200u32;
+        let mut dispatched: Vec<(NodeId, bool)> = Vec::new();
+        let mut mutated = false;
+        loop {
+            if doc.pending_dynamic_images.is_empty() || budget == 0 {
+                break;
+            }
+            let queued = std::mem::take(&mut doc.pending_dynamic_images);
+            for node in queued {
+                if budget == 0 {
+                    break;
+                }
+                if doc.dom.node(node).is_none() {
+                    continue;
+                }
+                if child_tag_is(&doc.dom, node, "img") {
+                    budget -= 1;
+                    let connected = child_is_connected(&doc.dom, node);
+                    let outcome = self.with_child_image_loader(doc, token, |loader| {
+                        loader.load_image_element(node)
+                    });
+                    match outcome {
+                        ImageLoadOutcome::Loaded | ImageLoadOutcome::Failed => {
+                            if connected {
+                                doc.dom.bump_generation();
+                                doc.display_list_valid = false;
+                                mutated = true;
+                            }
+                            dispatched.push((node, outcome == ImageLoadOutcome::Loaded));
+                        }
+                        ImageLoadOutcome::NoSource => {
+                            self.with_child_image_loader(doc, token, |loader| {
+                                loader.clear_image_element(node);
+                            });
+                            if connected {
+                                doc.dom.bump_generation();
+                                doc.display_list_valid = false;
+                                mutated = true;
+                            }
+                        }
+                        ImageLoadOutcome::AlreadyAttempted => {}
+                    }
+                    continue;
+                }
+                if !child_is_connected(&doc.dom, node) {
+                    continue;
+                }
+                budget -= 1;
+                if child_tag_is(&doc.dom, node, "canvas") {
+                    let changed = self.with_child_image_loader(doc, token, |loader| {
+                        loader.ensure_canvas_image(node, false)
+                    });
+                    if changed {
+                        doc.dom.bump_generation();
+                        doc.display_list_valid = false;
+                        mutated = true;
+                    }
+                    continue;
+                }
+                if child_tag_is(&doc.dom, node, "svg") {
+                    let has_ancestor = self.with_child_image_loader(doc, token, |loader| {
+                        loader.has_svg_ancestor(node)
+                    });
+                    if has_ancestor {
+                        continue;
+                    }
+                    if !doc.images.contains_key(&node) {
+                        let loaded = self.with_child_image_loader(doc, token, |loader| {
+                            loader.load_inline_svg_element(node).is_some()
+                        });
+                        if loaded {
+                            doc.dom.bump_generation();
+                            doc.display_list_valid = false;
+                            mutated = true;
+                        }
+                    }
+                    continue;
+                }
+            }
+            if !dispatched.is_empty() {
+                let events = std::mem::take(&mut dispatched);
+                for (node, loaded) in events {
+                    if doc.js.is_none() || doc.js_disabled_for_load {
+                        break;
+                    }
+                    let mut event =
+                        browser_js::DomEvent::new(if loaded { "load" } else { "error" });
+                    event.bubbles = false;
+                    event.cancelable = false;
+                    event.target = node;
+                    let outcome = self.with_child_host(doc, tree, |js, host| {
+                        js.dispatch_event(node, &event, host)
+                    });
+                    if let Some((result, effects)) = outcome {
+                        self.apply_child_effects(doc, effects, state);
+                        if let Err(error) = result {
+                            child_note_js_error(doc, error);
+                        }
+                    }
+                }
+            }
+        }
+        if mutated {
+            state.dom_mutated = true;
+        }
     }
 
     fn child_relayout_after_js(&mut self, doc: &mut FrameDocument) {
@@ -6354,6 +6514,7 @@ impl crate::page::PageEngine {
             self.child_execute_initial_script(doc, tree, node, &token, index, is_module, state);
         }
         self.child_drain_script_work(doc, tree, &token, state);
+        self.child_load_dynamic_images(doc, tree, Some(&token), state);
         if doc.dom.generation() != doc.generation {
             state.dom_mutated = true;
             self.child_relayout_after_js(doc);
@@ -6380,6 +6541,7 @@ impl crate::page::PageEngine {
                     );
                 }
                 self.child_drain_script_work(doc, tree, &token, state);
+                self.child_load_dynamic_images(doc, tree, Some(&token), state);
                 if doc.dom.generation() != doc.generation {
                     state.dom_mutated = true;
                     self.child_relayout_after_js(doc);
@@ -6396,6 +6558,7 @@ impl crate::page::PageEngine {
                 }
             }
             self.child_drain_script_work(doc, tree, &token, state);
+            self.child_load_dynamic_images(doc, tree, Some(&token), state);
             if doc.js.is_some() && !doc.js_disabled_for_load {
                 self.child_run_microtasks(doc, tree, state);
             }
@@ -6415,6 +6578,7 @@ impl crate::page::PageEngine {
                     }
                 }
                 self.child_drain_script_work(doc, tree, &token, state);
+                self.child_load_dynamic_images(doc, tree, Some(&token), state);
                 if doc.js.is_some() && !doc.js_disabled_for_load {
                     self.child_run_microtasks(doc, tree, state);
                 }
@@ -6439,6 +6603,7 @@ impl crate::page::PageEngine {
             state.dom_mutated = true;
             self.child_relayout_after_js(doc);
         }
+        self.child_load_dynamic_images(doc, tree, Some(&token), state);
         if doc.dom.generation() != doc.generation {
             state.dom_mutated = true;
             self.child_relayout_after_js(doc);
@@ -6492,6 +6657,7 @@ impl crate::page::PageEngine {
                 max_heap_bytes: child_heap,
                 max_execution_ms: self.cfg.config.javascript.max_execution_ms,
                 max_call_stack_depth: 256,
+                user_agent: self.cfg.user_agent.clone(),
             };
             match browser_js::create_engine(limits) {
                 Ok(engine) => {
@@ -6766,6 +6932,7 @@ impl crate::page::PageEngine {
         let token = self.cancellation.clone().unwrap_or_default();
         self.child_drain_script_work(&mut doc, &mut tree, &token, &mut state);
         self.child_run_microtasks(&mut doc, &mut tree, &mut state);
+        self.child_load_dynamic_images(&mut doc, &mut tree, Some(&token), &mut state);
         let mut mutated = false;
         if doc.dom.generation() != doc.generation {
             mutated = true;
@@ -6884,6 +7051,7 @@ impl crate::page::PageEngine {
         };
         let mut state = ChildJsState::default();
         let mut mutated = false;
+        let token = self.cancellation.clone().unwrap_or_default();
         if doc.js.is_some() && !doc.js_disabled_for_load && doc.load == FrameLoadState::Loaded {
             let outcome = self.with_child_host(&mut doc, &mut tree, |js, host| {
                 js.dispatch_event(target, event, host)
@@ -6895,13 +7063,19 @@ impl crate::page::PageEngine {
                     Err(error) => child_note_js_error(&mut doc, error),
                 }
             }
-            let token = self.cancellation.clone().unwrap_or_default();
             self.child_drain_script_work(&mut doc, &mut tree, &token, &mut state);
             self.child_run_microtasks(&mut doc, &mut tree, &mut state);
             if doc.dom.generation() != doc.generation {
                 mutated = true;
                 self.child_relayout_after_js(&mut doc);
                 self.child_refresh_images(&mut doc, Some(&token));
+            }
+        }
+        if doc.load == FrameLoadState::Loaded {
+            self.child_load_dynamic_images(&mut doc, &mut tree, Some(&token), &mut state);
+            if doc.dom.generation() != doc.generation {
+                mutated = true;
+                self.child_relayout_after_js(&mut doc);
             }
         }
         let source_url = doc.url.clone();
@@ -6995,10 +7169,18 @@ impl crate::page::PageEngine {
         let mut realm_dropped = false;
         let tick_start = Instant::now();
         for id in ids {
+            let loaded = tree
+                .get(id)
+                .is_some_and(|doc| doc.load == FrameLoadState::Loaded);
             let active = tree.get(id).is_some_and(|doc| {
                 doc.load == FrameLoadState::Loaded && doc.js.is_some() && !doc.js_disabled_for_load
             });
-            if !active {
+            let has_pending_work = loaded
+                && tree.get(id).is_some_and(|doc| {
+                    !doc.pending_dynamic_images.is_empty()
+                        || !doc.pending_dynamic_scripts.is_empty()
+                });
+            if !active && !has_pending_work {
                 continue;
             }
             if tick_start.elapsed() >= Duration::from_millis(16) {
@@ -7009,54 +7191,66 @@ impl crate::page::PageEngine {
             };
             let mut state = ChildJsState::default();
             let mut doc_mutated = false;
-            let origin = match doc.timer_origin {
-                Some(origin) if now_ms >= origin => origin,
-                _ => {
-                    doc.timer_origin = Some(now_ms);
-                    now_ms
-                }
-            };
-            let relative = now_ms.saturating_sub(origin);
-            self.child_run_microtasks(&mut doc, &mut tree, &mut state);
-            if doc.js.is_some() && !doc.js_disabled_for_load {
-                let outcome = self.with_child_host(&mut doc, &mut tree, |js, host| {
-                    js.run_due_timers(relative, host)
-                });
-                if let Some((result, effects)) = outcome {
-                    self.apply_child_effects(&mut doc, effects, &mut state);
-                    if let Err(error) = result {
-                        child_note_js_error(&mut doc, error);
+            let token = self.cancellation.clone().unwrap_or_default();
+            if active {
+                let origin = match doc.timer_origin {
+                    Some(origin) if now_ms >= origin => origin,
+                    _ => {
+                        doc.timer_origin = Some(now_ms);
+                        now_ms
                     }
-                }
-            }
-            if doc.js.is_some() && !doc.js_disabled_for_load {
-                let token = self.cancellation.clone().unwrap_or_default();
-                self.child_drain_dynamic_scripts(&mut doc, &mut tree, &token, &mut state);
+                };
+                let relative = now_ms.saturating_sub(origin);
                 self.child_run_microtasks(&mut doc, &mut tree, &mut state);
-                self.child_drain_dynamic_scripts(&mut doc, &mut tree, &token, &mut state);
-                if doc.dom.generation() != doc.generation {
-                    any_mutated = true;
-                    doc_mutated = true;
-                    self.child_relayout_after_js(&mut doc);
-                    self.child_refresh_images(&mut doc, Some(&token));
-                }
-                // Observer callbacks.
-                let before = doc.dom.generation();
-                let outcome =
-                    self.with_child_host(&mut doc, &mut tree, |js, host| js.run_observers(host));
-                if let Some((result, effects)) = outcome {
-                    self.apply_child_effects(&mut doc, effects, &mut state);
-                    if let Err(error) = result {
-                        child_note_js_error(&mut doc, error);
+                if doc.js.is_some() && !doc.js_disabled_for_load {
+                    let outcome = self.with_child_host(&mut doc, &mut tree, |js, host| {
+                        js.run_due_timers(relative, host)
+                    });
+                    if let Some((result, effects)) = outcome {
+                        self.apply_child_effects(&mut doc, effects, &mut state);
+                        if let Err(error) = result {
+                            child_note_js_error(&mut doc, error);
+                        }
                     }
                 }
-                if doc.dom.generation() != before {
-                    any_mutated = true;
-                    doc_mutated = true;
-                    self.child_relayout_after_js(&mut doc);
+                if doc.js.is_some() && !doc.js_disabled_for_load {
+                    self.child_drain_dynamic_scripts(&mut doc, &mut tree, &token, &mut state);
+                    self.child_run_microtasks(&mut doc, &mut tree, &mut state);
+                    self.child_drain_dynamic_scripts(&mut doc, &mut tree, &token, &mut state);
+                    if doc.dom.generation() != doc.generation {
+                        any_mutated = true;
+                        doc_mutated = true;
+                        self.child_relayout_after_js(&mut doc);
+                        self.child_refresh_images(&mut doc, Some(&token));
+                    }
+                    // Observer callbacks.
+                    let before = doc.dom.generation();
+                    let outcome = self
+                        .with_child_host(&mut doc, &mut tree, |js, host| js.run_observers(host));
+                    if let Some((result, effects)) = outcome {
+                        self.apply_child_effects(&mut doc, effects, &mut state);
+                        if let Err(error) = result {
+                            child_note_js_error(&mut doc, error);
+                        }
+                    }
+                    if doc.dom.generation() != before {
+                        any_mutated = true;
+                        doc_mutated = true;
+                        self.child_relayout_after_js(&mut doc);
+                    }
                 }
+            } else {
+                doc.pending_dynamic_scripts.clear();
             }
-            if doc.js.is_none() || doc.js_disabled_for_load {
+            // Image work queued before a child heap pause/timeout must still
+            // load; dispatch events only while the child runtime is alive.
+            self.child_load_dynamic_images(&mut doc, &mut tree, Some(&token), &mut state);
+            if doc.dom.generation() != doc.generation {
+                any_mutated = true;
+                doc_mutated = true;
+                self.child_relayout_after_js(&mut doc);
+            }
+            if active && (doc.js.is_none() || doc.js_disabled_for_load) {
                 realm_dropped = true;
             }
             let source_url = doc.url.clone();

@@ -595,6 +595,7 @@ impl Rasterizer {
             scale_factor,
             clear_color,
             RenderPass::All,
+            None,
         )
     }
 
@@ -621,6 +622,37 @@ impl Rasterizer {
             scale_factor,
             clear_color,
             RenderPass::StaticOnly,
+            None,
+        )
+    }
+
+    /// Like [`Rasterizer::render_static_region_pixels`] but renders into a
+    /// caller-supplied pixel buffer so repeated strip renders can reuse an
+    /// allocation instead of allocating and freeing a full strip frame.
+    ///
+    /// `pixels` must have exactly `size.0 * size.1 * 4` bytes; a mismatched
+    /// buffer yields a valid zero-sized blank frame. Every byte is overwritten
+    /// by the clear color and drawing pass, so stale buffer contents are safe.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_static_region_pixels_into(
+        &mut self,
+        list: &DisplayList,
+        origin: (u32, u32),
+        size: (u32, u32),
+        scroll: Point,
+        scale_factor: f32,
+        clear_color: Color,
+        pixels: Vec<u8>,
+    ) -> RenderedFrame {
+        self.render_region_pixels_pass(
+            list,
+            origin,
+            size,
+            scroll,
+            scale_factor,
+            clear_color,
+            RenderPass::StaticOnly,
+            Some(pixels),
         )
     }
 
@@ -706,6 +738,7 @@ impl Rasterizer {
                            scope_raw_bounds: &mut Option<Rect>,
                            out: &mut Vec<(u32, u32, u32, u32)>,
                            signature: &mut Vec<(i64, i64, i64, i64)>| {
+            let mut visible = false;
             if let Some(bounds) = scope_bounds.take()
                 && bounds.x.is_finite()
                 && bounds.y.is_finite()
@@ -718,7 +751,16 @@ impl Rasterizer {
                 let y1 = (bounds.bottom() + 2.0).ceil().clamp(0.0, height as f32);
                 if x1 > x0 && y1 > y0 {
                     out.push((x0 as u32, y0 as u32, x1 as u32, y1 as u32));
+                    visible = true;
                 }
+            }
+            // Offscreen scopes contribute no overlay pixels; omit them from
+            // the signature so their motion does not invalidate the cached
+            // overlay layer. When a scope enters the viewport both `out` and
+            // `signature` gain an entry, changing the cache key.
+            if !visible {
+                let _ = scope_raw_bounds.take();
+                return;
             }
             let raw = match scope_raw_bounds.take() {
                 Some(raw)
@@ -1308,8 +1350,22 @@ impl Rasterizer {
         scroll: Point,
         scale_factor: f32,
     ) -> Option<OverlayLayer> {
-        let scale = sanitize_scale(scale_factor);
         let bounds = self.overlay_content_bounds(list, viewport, scroll, scale_factor)?;
+        self.render_overlay_layer_with_bounds(list, viewport, scroll, scale_factor, bounds)
+    }
+
+    /// Like [`Rasterizer::render_overlay_layer`] with bounds already computed
+    /// by [`Rasterizer::overlay_content_bounds`] (avoids a second overlay-list
+    /// traversal when the caller already has them).
+    pub fn render_overlay_layer_with_bounds(
+        &mut self,
+        list: &DisplayList,
+        viewport: Size,
+        scroll: Point,
+        scale_factor: f32,
+        bounds: Vec<(u32, u32, u32, u32)>,
+    ) -> Option<OverlayLayer> {
+        let scale = sanitize_scale(scale_factor);
         let width_f = (viewport.width * scale).ceil();
         let height_f = (viewport.height * scale).ceil();
         if width_f < 1.0
@@ -1618,6 +1674,7 @@ impl Rasterizer {
         scale_factor: f32,
         clear_color: Color,
         pass: RenderPass,
+        pixels: Option<Vec<u8>>,
     ) -> RenderedFrame {
         let scale = sanitize_scale(scale_factor);
         let (width, height) = size;
@@ -1648,7 +1705,7 @@ impl Rasterizer {
             clear_color,
             false,
             pass,
-            None,
+            pixels,
         )
     }
 
@@ -3876,18 +3933,26 @@ fn fill_axis_aligned_rect(
             continue;
         }
         let row_start = y as usize * stride * 4;
-        if effective_alpha == 255 && cy >= 1.0 {
+        if cy >= 1.0 {
             if full_x0 < full_x1 {
                 let span_start = row_start + full_x0 as usize * 4;
                 let span_end = row_start + full_x1 as usize * 4;
-                for pixel in data[span_start..span_end].as_chunks_mut::<4>().0 {
-                    pixel[0] = color.r;
-                    pixel[1] = color.g;
-                    pixel[2] = color.b;
-                    pixel[3] = 255;
+                if effective_alpha == 255 {
+                    let color_px = [color.r, color.g, color.b, 255];
+                    for pixel in data[span_start..span_end].as_chunks_mut::<4>().0 {
+                        *pixel = color_px;
+                    }
+                } else {
+                    let inv = 255 - effective_alpha;
+                    for pixel in data[span_start..span_end].as_chunks_mut::<4>().0 {
+                        pixel[0] = sr.saturating_add(premultiply_u8(pixel[0], inv));
+                        pixel[1] = sg.saturating_add(premultiply_u8(pixel[1], inv));
+                        pixel[2] = sb.saturating_add(premultiply_u8(pixel[2], inv));
+                        pixel[3] = effective_alpha.saturating_add(premultiply_u8(pixel[3], inv));
+                    }
                 }
             }
-            for x in ix0..full_x0 {
+            for x in (ix0..full_x0).chain(full_x1..ix1) {
                 let cx = (px1.min(x as f32 + 1.0) - px0.max(x as f32)).clamp(0.0, 1.0);
                 let cov = (cx * 255.0).round().clamp(0.0, 255.0) as u8;
                 if cov == 0 {
@@ -3901,25 +3966,7 @@ fn fill_axis_aligned_rect(
                     sr,
                     sg,
                     sb,
-                    255,
-                    cov,
-                );
-            }
-            for x in full_x1..ix1 {
-                let cx = (px1.min(x as f32 + 1.0) - px0.max(x as f32)).clamp(0.0, 1.0);
-                let cov = (cx * 255.0).round().clamp(0.0, 255.0) as u8;
-                if cov == 0 {
-                    continue;
-                }
-                blend_axis_pixel(
-                    &mut data[row_start + x as usize * 4..row_start + x as usize * 4 + 4],
-                    color.r,
-                    color.g,
-                    color.b,
-                    sr,
-                    sg,
-                    sb,
-                    255,
+                    effective_alpha,
                     cov,
                 );
             }
@@ -4435,6 +4482,26 @@ fn bounds_intersect_viewport(
         // Let the draw path perform its own validation.
         return true;
     }
+    let pad = if pad_physical.is_finite() {
+        pad_physical.max(0.0)
+    } else {
+        0.0
+    };
+    if transform.b == 0.0 && transform.c == 0.0 {
+        // Axis-aligned culling is the common case for scrolled content; skip
+        // the four-corner transform_rect path and its extra validation.
+        let x0 = transform.a * rect.x + transform.e;
+        let x1 = transform.a * rect.right() + transform.e;
+        let y0 = transform.d * rect.y + transform.f;
+        let y1 = transform.d * rect.bottom() + transform.f;
+        if !x0.is_finite() || !x1.is_finite() || !y0.is_finite() || !y1.is_finite() {
+            return true;
+        }
+        return x0.max(x1) > -pad
+            && x0.min(x1) < width as f32 + pad
+            && y0.max(y1) > -pad
+            && y0.min(y1) < height as f32 + pad;
+    }
     let transformed = transform.transform_rect(rect);
     if !transformed.x.is_finite()
         || !transformed.y.is_finite()
@@ -4443,11 +4510,6 @@ fn bounds_intersect_viewport(
     {
         return true;
     }
-    let pad = if pad_physical.is_finite() {
-        pad_physical.max(0.0)
-    } else {
-        0.0
-    };
     let max_x = width as f32 + pad;
     let max_y = height as f32 + pad;
     transformed.right() > -pad

@@ -10,7 +10,7 @@ use crate::{
     LifecyclePhase,
 };
 use browser_common::url::origin_of;
-use browser_common::{MouseButton, NodeId, Url, app_info};
+use browser_common::{MouseButton, NodeId, Url};
 use rquickjs::context::EvalOptions;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{
@@ -24,6 +24,17 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 const BOOTSTRAP_JS: &str = include_str!("bootstrap.js");
+
+/// Refreshes QuickJS's native stack base so deep JS recursion throws a
+/// catchable stack overflow instead of overflowing the OS thread stack.
+/// rquickjs only calls `JS_UpdateStackTop` automatically with its `parallel`
+/// feature, which this workspace does not enable.
+fn refresh_stack_top(ctx: &Ctx<'_>) {
+    // SAFETY: `ctx` is a live QuickJS context for the duration of the call.
+    unsafe {
+        qjs::JS_UpdateStackTop(qjs::JS_GetRuntime(ctx.as_raw().as_ptr()));
+    }
+}
 
 /// Precompiled QuickJS bytecode for `BOOTSTRAP_JS`, built once per process.
 ///
@@ -229,13 +240,17 @@ fn ids(list: Vec<NodeId>) -> Vec<u32> {
 ///   default.
 ///   The embedding engine keeps the runtime alive after a single timeout and
 ///   disables it after repeated timeouts; heap-limit errors still discard it.
+///   The engine also pauses JS gracefully at 85% heap usage to preserve the
+///   rendered DOM instead of tripping QuickJS's hard OOM limit.
 /// - The bootstrap API surface may use up to 8 MiB while initializing; the
 ///   configured `max_heap_bytes` is applied once bootstrap completes.
 /// - Timer scheduling is driven by the caller-provided `now_ms` passed to
 ///   [`JsEngine::run_due_timers`]; timers scheduled between calls are relative
 ///   to the previous `now_ms` (0 before the first call).
-/// - `max_call_stack_depth` is mapped to QuickJS's stack byte budget at
-///   roughly 1 KiB per frame.
+/// - The QuickJS native stack guard is fixed at 1 MiB (`JS_UpdateStackTop` is
+///   refreshed at every JS entry point) so runaway recursion throws a
+///   catchable `RangeError` before the 2 MiB test-thread / 8 MiB worker-thread
+///   stack overflows; `max_call_stack_depth` remains the logical depth budget.
 /// - `eval_script` performs a microtask checkpoint after successful script
 ///   evaluation; `dispatch_event` and `run_due_timers` leave promise jobs for
 ///   [`JsEngine::run_microtasks`].
@@ -261,11 +276,12 @@ impl QuickJsEngine {
         // then constrains page scripts.
         const BOOTSTRAP_HEAP_FLOOR: usize = 8 * 1024 * 1024;
         runtime.set_memory_limit(limits.max_heap_bytes.max(BOOTSTRAP_HEAP_FLOOR));
-        let stack_bytes = limits
-            .max_call_stack_depth
-            .saturating_mul(1024)
-            .max(2 * 1024 * 1024);
-        runtime.set_max_stack_size(stack_bytes);
+        // QuickJS allocates each JS frame's locals/operand stack on the C
+        // stack via alloca; keep the guard at 1 MiB so deep recursion throws a
+        // catchable RangeError before the 2 MiB test-thread / 8 MiB worker and
+        // main-thread stacks overflow.
+        const QUICKJS_STACK_BYTES: usize = 1024 * 1024;
+        runtime.set_max_stack_size(QUICKJS_STACK_BYTES);
         runtime.set_loader(BrowserModuleResolver, BrowserModuleLoader);
         let context = Context::full(&runtime).map_err(map_setup_error)?;
 
@@ -333,6 +349,7 @@ impl QuickJsEngine {
         let canvas_dirty = self.canvas_dirty.clone();
         let next_timer_due_ms = self.next_timer_due_ms.clone();
         context.with(|ctx| {
+            refresh_stack_top(&ctx);
             let native = Object::new(ctx.clone()).map_err(map_setup_error)?;
             register_native(
                 &ctx,
@@ -347,7 +364,7 @@ impl QuickJsEngine {
                 .set("__browser_native", native)
                 .map_err(map_setup_error)?;
             globals
-                .set("__browser_user_agent", app_info::USER_AGENT)
+                .set("__browser_user_agent", self.limits.user_agent.as_str())
                 .map_err(map_setup_error)?;
             globals
                 .set("__browser_platform", platform_string())
@@ -745,6 +762,7 @@ impl JsEngine for QuickJsEngine {
         let canvas_dirty = self.canvas_dirty.clone();
         let context = self.context.clone();
         let result = context.with(|ctx| {
+            refresh_stack_top(&ctx);
             let mut options = EvalOptions::default();
             options.global = true;
             options.strict = false;
@@ -773,6 +791,7 @@ impl JsEngine for QuickJsEngine {
         let context = self.context.clone();
         let patched = prepend_module_meta(filename, source);
         let result = context.with(|ctx| {
+            refresh_stack_top(&ctx);
             let module = match Module::declare(ctx.clone(), filename, patched) {
                 Ok(module) => module,
                 Err(err) => return Err(map_eval_error(&ctx, err, interrupted.get())),
@@ -809,6 +828,7 @@ impl JsEngine for QuickJsEngine {
         let canvas_dirty = self.canvas_dirty.clone();
         let context = self.context.clone();
         let result = context.with(|ctx| {
+            refresh_stack_top(&ctx);
             let hook: Function = ctx
                 .globals()
                 .get("__browser_lifecycle")
@@ -827,6 +847,7 @@ impl JsEngine for QuickJsEngine {
     fn has_pending_work(&self) -> bool {
         let context = self.context.clone();
         context.with(|ctx| {
+            refresh_stack_top(&ctx);
             let hook: Function = match ctx.globals().get("__browser_has_pending_work") {
                 Ok(hook) => hook,
                 Err(_) => return false,
@@ -853,6 +874,7 @@ impl JsEngine for QuickJsEngine {
         let canvas_dirty = self.canvas_dirty.clone();
         let context = self.context.clone();
         context.with(|ctx| {
+            refresh_stack_top(&ctx);
             let hook: Function = match ctx.globals().get("__browser_run_observers") {
                 Ok(hook) => hook,
                 Err(_) => return Ok(()),
@@ -878,6 +900,7 @@ impl JsEngine for QuickJsEngine {
         let canvas_dirty = self.canvas_dirty.clone();
         let context = self.context.clone();
         context.with(|ctx| {
+            refresh_stack_top(&ctx);
             let hook: Function = ctx
                 .globals()
                 .get("__browser_dispatch")
@@ -904,6 +927,7 @@ impl JsEngine for QuickJsEngine {
         let canvas_dirty = self.canvas_dirty.clone();
         let context = self.context.clone();
         context.with(|ctx| {
+            refresh_stack_top(&ctx);
             drain_jobs(&ctx, &interrupted)?;
             flush_canvas_hook(&ctx, &interrupted, &canvas_dirty)
         })
@@ -917,6 +941,7 @@ impl JsEngine for QuickJsEngine {
         let canvas_dirty = self.canvas_dirty.clone();
         let context = self.context.clone();
         context.with(|ctx| {
+            refresh_stack_top(&ctx);
             let hook: Function = ctx
                 .globals()
                 .get("__browser_run_timers")
@@ -925,6 +950,10 @@ impl JsEngine for QuickJsEngine {
                 .map_err(|err| map_eval_error(&ctx, err, interrupted.get()))?;
             flush_canvas_hook(&ctx, &interrupted, &canvas_dirty)
         })
+    }
+
+    fn max_heap_bytes(&self) -> usize {
+        self.limits.max_heap_bytes
     }
 
     fn memory_usage_bytes(&self) -> usize {
@@ -960,6 +989,7 @@ impl JsEngine for QuickJsEngine {
         let _scope = HostScope::new(host);
         let _guard = self.begin_execution_with_extra(script_extra_budget(data_json.len()));
         let result = self.context.with(|ctx| {
+            refresh_stack_top(&ctx);
             let globals = ctx.globals();
             let Ok(func) = globals.get::<_, Function>("__browser_dispatch_message") else {
                 return Ok(());
@@ -1266,6 +1296,14 @@ fn register_native<'js>(
     })?;
     native.set("documentNode", f)?;
 
+    let f = Function::new(ctx.clone(), |ctx: Ctx, obj: Object| -> bool {
+        // SAFETY: `ctx` is live and `obj` is a valid JS object owned by it.
+        // Marks `document.all` with the Annex B [[IsHTMLDDA]] exotic behavior.
+        unsafe { qjs::JS_SetIsHTMLDDA(ctx.as_raw().as_ptr(), obj.as_raw()) };
+        true
+    })?;
+    native.set("markHTMLDDA", f)?;
+
     let f = Function::new(
         ctx.clone(),
         |frame: u32, op: String, args: String| -> String {
@@ -1405,6 +1443,23 @@ fn register_native<'js>(
     })?;
     native.set("getAttributeNames", f)?;
 
+    let f = Function::new(ctx.clone(), |node: u32| -> Vec<f64> {
+        host_or(None, |h| h.image_dimensions(node_id(node)))
+            .map(|(width, height)| vec![f64::from(width), f64::from(height)])
+            .unwrap_or_default()
+    })?;
+    native.set("imageDimensions", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> bool {
+        host_or(true, |h| h.image_complete(node_id(node)))
+    })?;
+    native.set("imageComplete", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> Option<String> {
+        host_or(None, |h| h.image_current_src(node_id(node)))
+    })?;
+    native.set("imageCurrentSrc", f)?;
+
     let f = Function::new(
         ctx.clone(),
         |node: u32, name: String, value: String| -> bool {
@@ -1467,6 +1522,11 @@ fn register_native<'js>(
         })
     })?;
     native.set("nodeRect", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> bool {
+        host_or(false, |h| h.node_has_box(node_id(node)))
+    })?;
+    native.set("nodeHasBox", f)?;
 
     let f = Function::new(ctx.clone(), |node: u32| -> Vec<f64> {
         host_or(Vec::new(), |h| {
@@ -1722,6 +1782,13 @@ fn register_native<'js>(
     })?;
     native.set("viewportHeight", f)?;
 
+    let f = Function::new(ctx.clone(), |x: f64, y: f64| -> i32 {
+        host_or(-1, |h| {
+            id_or_none_opt(h.element_from_point(x as f32, y as f32))
+        })
+    })?;
+    native.set("elementFromPoint", f)?;
+
     let f = Function::new(ctx.clone(), || -> f64 {
         host_or(0.0, |h| f64::from(h.scroll_offset().0))
     })?;
@@ -1828,6 +1895,11 @@ fn register_native<'js>(
         host_or(None, |h| h.namespace_uri(node_id(node)))
     })?;
     native.set("namespaceURI", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> Option<String> {
+        host_or(None, |h| h.doctype_name(node_id(node)))
+    })?;
+    native.set("doctypeName", f)?;
 
     let f = Function::new(
         ctx.clone(),

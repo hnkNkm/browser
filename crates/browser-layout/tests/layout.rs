@@ -2553,3 +2553,27 @@ fn shadow_root_slots_fallback_and_flat_layout_order() {
     assert!(layout.node_rect(fallback).is_some());
     let _ = root;
 }
+
+#[test]
+fn percentage_padding_pseudo_element_contributes_to_parent_height() {
+    let f = make(
+        "<div id='e'></div><div id='t'><span>x</span></div>",
+        "#e,#t{display:block;width:400px}#e:before,#t:before{display:block;content:\"\";padding-top:50%}",
+        800.0,
+        600.0,
+    );
+    let e = f.dom.get_element_by_id("e").unwrap();
+    let e_rect = f.layout.node_rect(e).unwrap();
+    assert!(
+        (e_rect.height - 200.0).abs() < 0.5,
+        "empty pseudo padding box height {}",
+        e_rect.height
+    );
+    let t = f.dom.get_element_by_id("t").unwrap();
+    let t_rect = f.layout.node_rect(t).unwrap();
+    assert!(
+        t_rect.height > 210.0 && t_rect.height < 230.0,
+        "pseudo padding plus line height {}",
+        t_rect.height
+    );
+}

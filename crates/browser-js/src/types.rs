@@ -5,10 +5,19 @@
 
 use browser_common::{KeyEvent, Modifiers, MouseButton, NodeId};
 
-/// Default JavaScript heap cap per tab (32 MiB).
-pub const DEFAULT_MAX_HEAP_BYTES: usize = 32 * 1024 * 1024;
-/// Default watchdog limit for one script/event/timer turn (100 ms).
-pub const DEFAULT_MAX_EXECUTION_MS: u64 = 100;
+/// Default User-Agent exposed to scripts; matches the browser default.
+pub const DEFAULT_USER_AGENT: &str = browser_common::app_info::USER_AGENT;
+
+/// Default JavaScript heap cap per tab (256 MiB).
+pub const DEFAULT_MAX_HEAP_BYTES: usize = 256 * 1024 * 1024;
+/// Default watchdog limit for one script/event/timer turn (2000 ms).
+///
+/// Large SPA bundles spend most of their time in timer/microtask/event turns
+/// (for example Polymer rendering), where the source-proportional script
+/// allowance does not apply. The 2000 ms base keeps such work alive while
+/// still bounding infinite loops; the 3-strike rule disables JS after
+/// repeated timeouts.
+pub const DEFAULT_MAX_EXECUTION_MS: u64 = 2_000;
 /// Default call-stack depth guard (256 frames).
 pub const DEFAULT_MAX_CALL_STACK_DEPTH: usize = 256;
 
@@ -21,19 +30,28 @@ pub struct JsLimits {
     /// drain or timer turn, in milliseconds. `0` disables the watchdog.
     pub max_execution_ms: u64,
     /// Maximum JavaScript call-stack depth. Backends that only expose a byte
-    /// budget (QuickJS) map each frame to roughly 1 KiB and document the
-    /// approximation.
+    /// budget (QuickJS) map each frame to roughly 1 KiB, with a 16 MiB floor
+    /// for deeply recursive SPA template/render code.
     pub max_call_stack_depth: usize,
+    /// User-Agent exposed to scripts as `navigator.userAgent`.
+    pub user_agent: String,
 }
 
 impl JsLimits {
-    /// Creates limits with the documented defaults (32 MiB / 100 ms / 256).
-    pub const fn new() -> Self {
+    /// Creates limits with the documented defaults (256 MiB / 2000 ms / 256).
+    pub fn new() -> Self {
         Self {
             max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
             max_execution_ms: DEFAULT_MAX_EXECUTION_MS,
             max_call_stack_depth: DEFAULT_MAX_CALL_STACK_DEPTH,
+            user_agent: crate::types::DEFAULT_USER_AGENT.to_string(),
         }
+    }
+
+    /// Builder-style override of the User-Agent exposed to scripts.
+    pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.user_agent = user_agent.into();
+        self
     }
 
     /// Builder-style override of [`JsLimits::max_heap_bytes`].
