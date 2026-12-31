@@ -1,8 +1,21 @@
 //! CSS value primitives: lengths, `calc()`, colors, keywords and token helpers.
 
+use std::borrow::Cow;
+
 use browser_common::Color;
 
 use crate::tokenizer::Token;
+
+/// Borrow `s` unchanged when it is already ASCII lowercase, otherwise allocate
+/// the lowercased copy. Avoids a heap allocation on every case-insensitive
+/// keyword/unit/color comparison for the common already-lowercase CSS tokens.
+pub(crate) fn ascii_lower_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
 
 /// A parsed CSS length with its unit.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -54,7 +67,7 @@ pub enum LengthUnit {
 impl LengthUnit {
     /// Parse a unit identifier (case-insensitive).
     pub fn parse(unit: &str) -> Option<Self> {
-        Some(match unit.to_ascii_lowercase().as_str() {
+        Some(match ascii_lower_cow(unit).as_ref() {
             "px" => Self::Px,
             "em" => Self::Em,
             "rem" => Self::Rem,
@@ -598,8 +611,8 @@ fn length_token_expr(l: CssLength, ctx: &ResolveContext) -> Option<MathExpr> {
 }
 
 fn parse_math_function(name: &str, inner: &[Token], ctx: &ResolveContext) -> Option<MathExpr> {
-    let lname = name.to_ascii_lowercase();
-    match lname.as_str() {
+    let lname = ascii_lower_cow(name);
+    match lname.as_ref() {
         "calc" => parse_math_tokens(inner, ctx),
         "min" | "max" => {
             let args = split_commas(inner);
@@ -610,7 +623,7 @@ fn parse_math_function(name: &str, inner: &[Token], ctx: &ResolveContext) -> Opt
             for a in args {
                 exprs.push(parse_length_expr(a, ctx)?);
             }
-            Some(fold_min_max(lname == "min", exprs))
+            Some(fold_min_max(lname.as_ref() == "min", exprs))
         }
         "clamp" => {
             let args = split_commas(inner);
@@ -869,8 +882,11 @@ impl MathParser<'_> {
 
     fn parse_factor(&mut self) -> Option<MathExpr> {
         self.skip_ws();
-        let tok = self.peek()?.clone();
-        match tok {
+        // Copy the slice reference out so matching a token borrows the token
+        // slice (lifetime `'a`) instead of `self`, avoiding a per-factor
+        // `Token::clone()` allocation.
+        let toks = self.toks;
+        match toks.get(self.pos)? {
             Token::LParen => {
                 self.pos += 1;
                 let v = self.parse_expr()?;
@@ -882,13 +898,14 @@ impl MathParser<'_> {
                 Some(v)
             }
             Token::Function(name) => {
-                let end = find_matching_rparen(self.toks, self.pos + 1)?;
-                let inner = &self.toks[self.pos + 1..end];
-                let expr = parse_math_function(&name, inner, self.ctx)?;
+                let end = find_matching_rparen(toks, self.pos + 1)?;
+                let inner = &toks[self.pos + 1..end];
+                let expr = parse_math_function(name, inner, self.ctx)?;
                 self.pos = end + 1;
                 Some(expr)
             }
             Token::Number(n) => {
+                let n = *n;
                 self.pos += 1;
                 Some(MathExpr::Linear(CalcValue {
                     px: n,
@@ -905,7 +922,7 @@ impl MathParser<'_> {
                 self.parse_factor()
             }
             other => {
-                let l = parse_length_token(&other)?;
+                let l = parse_length_token(other)?;
                 self.pos += 1;
                 length_token_expr(l, self.ctx)
             }
@@ -1032,8 +1049,8 @@ fn parse_color_function_depth(
     }
     let inner = &toks[1..toks.len() - 1];
     let args = split_commas(inner);
-    let lname = name.to_ascii_lowercase();
-    match lname.as_str() {
+    let lname = ascii_lower_cow(name);
+    match lname.as_ref() {
         "color-mix" => parse_color_mix(inner, current_color, depth + 1),
         "rgb" | "rgba" => {
             if args.len() < 3 {
@@ -1127,7 +1144,7 @@ fn parse_color_mix(inner: &[Token], current_color: Option<Color>, depth: u32) ->
         return None;
     }
     let space = match trim_ws(space_parts[1]) {
-        [Token::Ident(space)] => space.to_ascii_lowercase(),
+        [Token::Ident(space)] => ascii_lower_cow(space).into_owned(),
         _ => return None,
     };
     let linear = match space.as_str() {
@@ -1263,7 +1280,7 @@ fn parse_angle(toks: &[Token]) -> Option<(f32, bool)> {
     match &toks[0] {
         Token::Number(n) => Some((*n, false)),
         Token::Dimension(n, u) => {
-            let v = match u.to_ascii_lowercase().as_str() {
+            let v = match ascii_lower_cow(u).as_ref() {
                 "deg" => *n,
                 "rad" => *n * 180.0 / std::f32::consts::PI,
                 "grad" => *n * 0.9,
@@ -1303,8 +1320,8 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
 
 /// Parse a named CSS color (lowercase names). Includes the common CSS palette.
 pub fn parse_named_color(name: &str) -> Option<Color> {
-    let name = name.to_ascii_lowercase();
-    let c = match name.as_str() {
+    let name = ascii_lower_cow(name);
+    let c = match name.as_ref() {
         "transparent" => return Some(Color::TRANSPARENT),
         "black" => Color::rgb(0, 0, 0),
         "silver" => Color::rgb(192, 192, 192),

@@ -832,6 +832,10 @@ pub struct PageEngine {
     pub(crate) cached_sheets: Option<Vec<StyleSheet>>,
     /// Compiled selector/property index for `cached_sheets`.
     pub(crate) cached_style_index: Option<browser_css::StyleIndex>,
+    /// DOM stylesheet generation when `cached_sheets`/`cached_style_index`
+    /// were built. When it still matches, DOM mutations can restyle from the
+    /// cached sheets without re-parsing `<style>`/`<link>` content.
+    pub(crate) cached_stylesheet_generation: Option<u64>,
     /// Whether `cached_sheets` contains any `:focus`/`:focus-visible` selector.
     cached_sheets_use_focus: bool,
     /// Laid-out query-container content sizes from the last layout pass.
@@ -1061,6 +1065,7 @@ impl PageEngine {
             styles,
             cached_sheets: None,
             cached_style_index: None,
+            cached_stylesheet_generation: None,
             cached_sheets_use_focus: false,
             container_sizes: browser_css::ContainerSizeMap::default(),
             layout,
@@ -1821,6 +1826,7 @@ impl PageEngine {
         self.cached_sheets_use_focus = sheets_use_focus(&sheets);
         self.cached_sheets = Some(sheets);
         self.cached_style_index = Some(index);
+        self.cached_stylesheet_generation = Some(self.dom.stylesheet_generation());
         self.pending_hover_generation = None;
         self.pending_focus_generation = None;
     }
@@ -1836,6 +1842,7 @@ impl PageEngine {
     pub(crate) fn restyle_for_geometry(&mut self) {
         let cache_valid = self.cached_sheets.is_some()
             && self.cached_style_index.is_some()
+            && self.cached_stylesheet_generation == Some(self.dom.stylesheet_generation())
             && self.dom.generation() == self.last_built_generation
             && !self.has_media_style_elements();
         if !cache_valid {
@@ -1870,6 +1877,48 @@ impl PageEngine {
         );
         self.cached_sheets = Some(sheets);
         self.cached_style_index = Some(index);
+        self.pending_hover_generation = None;
+        self.pending_focus_generation = None;
+    }
+
+    /// Recompute root styles for a DOM mutation, reusing the cached parsed
+    /// stylesheets and equal computed-style allocations when the stylesheet
+    /// sources (`<style>`/`<link>`/adopted sheets) have not changed since the
+    /// last full rebuild. Falls back to [`Self::rebuild_styles`] otherwise.
+    pub(crate) fn restyle_for_dom_mutation(&mut self) {
+        let cache_valid = self.cached_sheets.is_some()
+            && self.cached_style_index.is_some()
+            && self.cached_stylesheet_generation == Some(self.dom.stylesheet_generation());
+        if !cache_valid {
+            self.rebuild_styles();
+            return;
+        }
+        let media = self.media_context();
+        let Some(sheets) = self.cached_sheets.take() else {
+            self.rebuild_styles();
+            return;
+        };
+        let Some(index) = self.cached_style_index.take() else {
+            self.cached_sheets = Some(sheets);
+            self.rebuild_styles();
+            return;
+        };
+        let container_sizes = if self.container_sizes.is_empty() {
+            None
+        } else {
+            Some(&self.container_sizes)
+        };
+        let styles = browser_css::compute_styles_reusing(
+            &self.dom,
+            &sheets,
+            &media,
+            &index,
+            container_sizes,
+            &self.styles,
+        );
+        self.cached_sheets = Some(sheets);
+        self.cached_style_index = Some(index);
+        self.styles = styles;
         self.pending_hover_generation = None;
         self.pending_focus_generation = None;
     }
@@ -3227,6 +3276,7 @@ impl PageEngine {
                 .any(|(_, style)| style.container_type() != browser_css::ContainerType::Normal);
         let cache_valid = self.cached_sheets.is_some()
             && self.cached_style_index.is_some()
+            && self.cached_stylesheet_generation == Some(self.dom.stylesheet_generation())
             && self.dom.generation() == self.last_built_generation
             && !self.has_media_style_elements();
         if uses_container && cache_valid && !self.container_sizes.is_empty() {

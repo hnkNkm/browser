@@ -7,8 +7,9 @@ use crate::parser::Declaration;
 use crate::style::*;
 use crate::tokenizer::{Token, tokenize};
 use crate::values::{
-    LengthValue, ResolveContext, component_boundary, parse_color_tokens_with_current,
-    parse_length_value, split_commas, split_whitespace, tokens_to_string, trim_ws,
+    LengthValue, ResolveContext, ascii_lower_cow, component_boundary,
+    parse_color_tokens_with_current, parse_length_value, split_commas, split_whitespace,
+    tokens_to_string, trim_ws,
 };
 
 /// CSS-wide keyword.
@@ -25,7 +26,7 @@ pub(crate) fn wide_keyword(toks: &[Token]) -> Option<Wide> {
     let [Token::Ident(s)] = toks else {
         return None;
     };
-    match s.to_ascii_lowercase().as_str() {
+    match ascii_lower_cow(s).as_ref() {
         "inherit" => Some(Wide::Inherit),
         "initial" => Some(Wide::Initial),
         "unset" | "revert" => Some(Wide::Unset),
@@ -329,7 +330,7 @@ pub(crate) fn parse_font_size(toks: &[Token], ctx: &ResolveContext) -> Option<f3
     let parent_font_size = ctx.font_size;
     let toks = trim_ws(toks);
     if let [Token::Ident(s)] = toks {
-        let v = match s.to_ascii_lowercase().as_str() {
+        let v = match ascii_lower_cow(s).as_ref() {
             "xx-small" => Some(9.0),
             "x-small" => Some(10.0),
             "small" => Some(13.0),
@@ -374,11 +375,11 @@ fn parse_len_auto(toks: &[Token], ctx: &ResolveContext) -> Option<LengthValue> {
 fn parse_len_sizing(toks: &[Token], ctx: &ResolveContext) -> Option<LengthValue> {
     let t = trim_ws(toks);
     if let [Token::Ident(s)] = t {
-        let lower = s.to_ascii_lowercase();
-        match lower.as_str() {
+        let lower = ascii_lower_cow(s);
+        match lower.as_ref() {
             "auto" => return Some(LengthValue::Auto),
             "none" | "min-content" | "max-content" | "fit-content" => {
-                return Some(LengthValue::Keyword(lower));
+                return Some(LengthValue::Keyword(lower.into_owned()));
             }
             _ => return None,
         }
@@ -425,7 +426,7 @@ fn parse_border_style(toks: &[Token]) -> Option<BorderStyle> {
     let [Token::Ident(s)] = toks else {
         return None;
     };
-    Some(match s.to_ascii_lowercase().as_str() {
+    Some(match ascii_lower_cow(s).as_ref() {
         "none" => BorderStyle::None,
         "hidden" => BorderStyle::Hidden,
         "solid" => BorderStyle::Solid,
@@ -443,7 +444,7 @@ fn parse_border_style(toks: &[Token]) -> Option<BorderStyle> {
 fn parse_border_width(toks: &[Token], ctx: &ResolveContext) -> Option<f32> {
     let toks = trim_ws(toks);
     if let [Token::Ident(s)] = toks {
-        return match s.to_ascii_lowercase().as_str() {
+        return match ascii_lower_cow(s).as_ref() {
             "thin" => Some(1.0),
             "medium" => Some(3.0),
             "thick" => Some(5.0),
@@ -461,7 +462,7 @@ fn parse_display(toks: &[Token]) -> Option<Display> {
     let [Token::Ident(s)] = toks else {
         return None;
     };
-    Some(match s.to_ascii_lowercase().as_str() {
+    Some(match ascii_lower_cow(s).as_ref() {
         "block" => Display::Block,
         "inline" => Display::Inline,
         "inline-block" => Display::InlineBlock,
@@ -492,7 +493,7 @@ fn parse_overflow(toks: &[Token]) -> Option<Overflow> {
     let [Token::Ident(s)] = toks else {
         return None;
     };
-    Some(match s.to_ascii_lowercase().as_str() {
+    Some(match ascii_lower_cow(s).as_ref() {
         "visible" => Overflow::Visible,
         "hidden" => Overflow::Hidden,
         "scroll" => Overflow::Scroll,
@@ -617,7 +618,7 @@ fn parse_aspect_ratio(toks: &[Token]) -> Option<Option<f32>> {
         return None;
     }
     if let [Token::Ident(s)] = t {
-        let lower = s.to_ascii_lowercase();
+        let lower = ascii_lower_cow(s);
         if lower == "auto" || lower == "none" {
             return Some(None);
         }
@@ -1040,7 +1041,7 @@ fn parse_one_track(toks: &[Token], pos: usize, ctx: &ResolveContext) -> Option<(
             }
         }
         Token::Ident(s) => {
-            let t = match s.to_ascii_lowercase().as_str() {
+            let t = match ascii_lower_cow(s).as_ref() {
                 "auto" => GridTrack::Auto,
                 "min-content" => GridTrack::MinContent,
                 "max-content" => GridTrack::MaxContent,
@@ -1130,7 +1131,7 @@ pub(crate) fn apply_property(
         }
         "position" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                box_m.position = match s.to_ascii_lowercase().as_str() {
+                box_m.position = match ascii_lower_cow(s).as_ref() {
                     "static" => Position::Static,
                     "relative" => Position::Relative,
                     "absolute" => Position::Absolute,
@@ -1142,7 +1143,7 @@ pub(crate) fn apply_property(
         }
         "float" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                box_m.float = match s.to_ascii_lowercase().as_str() {
+                box_m.float = match ascii_lower_cow(s).as_ref() {
                     "left" | "inline-start" => Float::Left,
                     "right" | "inline-end" => Float::Right,
                     "none" => Float::None,
@@ -1152,7 +1153,7 @@ pub(crate) fn apply_property(
         }
         "clear" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                box_m.clear = match s.to_ascii_lowercase().as_str() {
+                box_m.clear = match ascii_lower_cow(s).as_ref() {
                     "none" => Clear::None,
                     "left" => Clear::Left,
                     "right" => Clear::Right,
@@ -1428,7 +1429,7 @@ pub(crate) fn apply_property(
         }
         "box-sizing" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                match s.to_ascii_lowercase().as_str() {
+                match ascii_lower_cow(s).as_ref() {
                     "content-box" => box_m.box_sizing = BoxSizing::ContentBox,
                     "border-box" => box_m.box_sizing = BoxSizing::BorderBox,
                     _ => {}
@@ -1568,7 +1569,7 @@ pub(crate) fn apply_property(
         "font-weight" => {
             let t = trim_ws(value);
             match t {
-                [Token::Ident(s)] => match s.to_ascii_lowercase().as_str() {
+                [Token::Ident(s)] => match ascii_lower_cow(s).as_ref() {
                     "normal" => inherited.font_weight = 400,
                     "bold" => inherited.font_weight = 700,
                     "bolder" => {
@@ -1589,7 +1590,7 @@ pub(crate) fn apply_property(
         }
         "font-style" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                match s.to_ascii_lowercase().as_str() {
+                match ascii_lower_cow(s).as_ref() {
                     "normal" => inherited.font_style = FontStyle::Normal,
                     "italic" => inherited.font_style = FontStyle::Italic,
                     "oblique" => inherited.font_style = FontStyle::Oblique,
@@ -1608,7 +1609,7 @@ pub(crate) fn apply_property(
         }
         "text-align" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                inherited.text_align = match s.to_ascii_lowercase().as_str() {
+                inherited.text_align = match ascii_lower_cow(s).as_ref() {
                     "left" | "-webkit-left" | "-moz-left" => TextAlign::Left,
                     "right" | "-webkit-right" | "-moz-right" => TextAlign::Right,
                     "center" => TextAlign::Center,
@@ -1627,7 +1628,7 @@ pub(crate) fn apply_property(
         }
         "white-space" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                inherited.white_space = match s.to_ascii_lowercase().as_str() {
+                inherited.white_space = match ascii_lower_cow(s).as_ref() {
                     "normal" => WhiteSpace::Normal,
                     "nowrap" => WhiteSpace::Nowrap,
                     "pre" => WhiteSpace::Pre,
@@ -1661,7 +1662,7 @@ pub(crate) fn apply_property(
             let mut recognized = false;
             for part in split_whitespace(value) {
                 if let [Token::Ident(s)] = part {
-                    match s.to_ascii_lowercase().as_str() {
+                    match ascii_lower_cow(s).as_ref() {
                         "none" => {
                             dec = TextDecoration::NONE;
                             recognized = true;
@@ -1689,7 +1690,7 @@ pub(crate) fn apply_property(
         }
         "text-transform" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                match s.to_ascii_lowercase().as_str() {
+                match ascii_lower_cow(s).as_ref() {
                     "none" => inherited.text_transform = TextTransform::None,
                     "uppercase" => inherited.text_transform = TextTransform::Uppercase,
                     "lowercase" => inherited.text_transform = TextTransform::Lowercase,
@@ -1700,7 +1701,7 @@ pub(crate) fn apply_property(
         }
         "visibility" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                match s.to_ascii_lowercase().as_str() {
+                match ascii_lower_cow(s).as_ref() {
                     "visible" => inherited.visibility = Visibility::Visible,
                     "hidden" => inherited.visibility = Visibility::Hidden,
                     "collapse" => inherited.visibility = Visibility::Collapse,
@@ -1723,7 +1724,7 @@ pub(crate) fn apply_property(
         }
         "cursor" => {
             if let [Token::Ident(s)] = trim_ws(value)
-                && let Some(cursor) = parse_cursor(&s.to_ascii_lowercase())
+                && let Some(cursor) = parse_cursor(ascii_lower_cow(s).as_ref())
             {
                 inherited.cursor = cursor;
             }
@@ -1739,7 +1740,7 @@ pub(crate) fn apply_property(
         }
         "pointer-events" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                match s.to_ascii_lowercase().as_str() {
+                match ascii_lower_cow(s).as_ref() {
                     "none" => box_m.pointer_events = PointerEvents::None,
                     "auto" => box_m.pointer_events = PointerEvents::Auto,
                     _ => {}
@@ -1758,7 +1759,7 @@ pub(crate) fn apply_property(
         }
         "border-collapse" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                match s.to_ascii_lowercase().as_str() {
+                match ascii_lower_cow(s).as_ref() {
                     "collapse" => box_m.border_collapse = BorderCollapse::Collapse,
                     "separate" => box_m.border_collapse = BorderCollapse::Separate,
                     _ => {}
@@ -1780,7 +1781,7 @@ pub(crate) fn apply_property(
         }
         "table-layout" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                match s.to_ascii_lowercase().as_str() {
+                match ascii_lower_cow(s).as_ref() {
                     "fixed" => box_m.table_layout = TableLayout::Fixed,
                     "auto" => box_m.table_layout = TableLayout::Auto,
                     _ => {}
@@ -1823,7 +1824,7 @@ pub(crate) fn apply_property(
         }
         "container-type" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                box_m.container_type = match s.to_ascii_lowercase().as_str() {
+                box_m.container_type = match ascii_lower_cow(s).as_ref() {
                     "normal" => ContainerType::Normal,
                     "inline-size" => ContainerType::InlineSize,
                     "size" => ContainerType::Size,
@@ -1895,7 +1896,7 @@ pub(crate) fn apply_property(
         }
         "object-fit" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                box_m.object_fit = match s.to_ascii_lowercase().as_str() {
+                box_m.object_fit = match ascii_lower_cow(s).as_ref() {
                     "fill" => ObjectFit::Fill,
                     "contain" => ObjectFit::Contain,
                     "cover" => ObjectFit::Cover,
@@ -1907,7 +1908,7 @@ pub(crate) fn apply_property(
         }
         "text-overflow" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                box_m.text_overflow = match s.to_ascii_lowercase().as_str() {
+                box_m.text_overflow = match ascii_lower_cow(s).as_ref() {
                     "clip" => TextOverflow::Clip,
                     "ellipsis" => TextOverflow::Ellipsis,
                     _ => return,
@@ -1928,7 +1929,7 @@ pub(crate) fn apply_property(
                 let [Token::Ident(s)] = part else {
                     return;
                 };
-                match s.to_ascii_lowercase().as_str() {
+                match ascii_lower_cow(s).as_ref() {
                     "row" => {
                         if saw_direction {
                             return;
@@ -1986,7 +1987,7 @@ pub(crate) fn apply_property(
         }
         "flex-direction" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                flex.direction = match s.to_ascii_lowercase().as_str() {
+                flex.direction = match ascii_lower_cow(s).as_ref() {
                     "row" => FlexDirection::Row,
                     "row-reverse" => FlexDirection::RowReverse,
                     "column" => FlexDirection::Column,
@@ -1997,7 +1998,7 @@ pub(crate) fn apply_property(
         }
         "flex-wrap" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                flex.wrap = match s.to_ascii_lowercase().as_str() {
+                flex.wrap = match ascii_lower_cow(s).as_ref() {
                     "nowrap" => FlexWrap::Nowrap,
                     "wrap" => FlexWrap::Wrap,
                     "wrap-reverse" => FlexWrap::WrapReverse,
@@ -2007,7 +2008,7 @@ pub(crate) fn apply_property(
         }
         "justify-content" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                flex.justify_content = match s.to_ascii_lowercase().as_str() {
+                flex.justify_content = match ascii_lower_cow(s).as_ref() {
                     "flex-start" | "start" | "normal" => JustifyContent::FlexStart,
                     "flex-end" | "end" => JustifyContent::FlexEnd,
                     "center" => JustifyContent::Center,
@@ -2022,7 +2023,7 @@ pub(crate) fn apply_property(
         }
         "align-items" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                flex.align_items = match s.to_ascii_lowercase().as_str() {
+                flex.align_items = match ascii_lower_cow(s).as_ref() {
                     "stretch" | "normal" => AlignItems::Stretch,
                     "flex-start" => AlignItems::FlexStart,
                     "flex-end" => AlignItems::FlexEnd,
@@ -2038,7 +2039,7 @@ pub(crate) fn apply_property(
         }
         "align-self" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                flex.align_self = match s.to_ascii_lowercase().as_str() {
+                flex.align_self = match ascii_lower_cow(s).as_ref() {
                     "auto" => AlignSelf::Auto,
                     "stretch" => AlignSelf::Stretch,
                     "flex-start" => AlignSelf::FlexStart,
@@ -2053,7 +2054,7 @@ pub(crate) fn apply_property(
         }
         "align-content" => {
             if let [Token::Ident(s)] = trim_ws(value) {
-                flex.align_content = match s.to_ascii_lowercase().as_str() {
+                flex.align_content = match ascii_lower_cow(s).as_ref() {
                     "stretch" | "normal" => AlignContent::Stretch,
                     "flex-start" | "start" => AlignContent::FlexStart,
                     "flex-end" | "end" => AlignContent::FlexEnd,
@@ -2255,7 +2256,7 @@ pub(crate) fn apply_property(
             let mut any = false;
             for part in split_whitespace(value) {
                 if let [Token::Ident(s)] = part {
-                    match s.to_ascii_lowercase().as_str() {
+                    match ascii_lower_cow(s).as_ref() {
                         "row" => {
                             column = false;
                             any = true;
@@ -2289,7 +2290,7 @@ pub(crate) fn apply_property(
 }
 
 fn inherited_vertical(box_m: &mut BoxModelStyle, s: &str) {
-    box_m.vertical_align = match s.to_ascii_lowercase().as_str() {
+    box_m.vertical_align = match ascii_lower_cow(s).as_ref() {
         "baseline" => VerticalAlign::Baseline,
         "top" => VerticalAlign::Top,
         "middle" => VerticalAlign::Middle,
@@ -2408,7 +2409,7 @@ fn parse_background_image(
                 return None;
             }
             let inner = &t[1..end];
-            let lname = name.to_ascii_lowercase();
+            let lname = ascii_lower_cow(name);
             if lname == "url" {
                 let arg = trim_ws(inner);
                 let url = match arg {
@@ -2519,7 +2520,7 @@ fn parse_gradient(
 fn parse_linear_direction(toks: &[Token]) -> Option<f32> {
     let t = trim_ws(toks);
     if let [Token::Dimension(n, unit)] = t {
-        return match unit.to_ascii_lowercase().as_str() {
+        return match ascii_lower_cow(unit).as_ref() {
             "deg" => Some(*n),
             "rad" => Some(n.to_degrees()),
             "grad" => Some(*n * 0.9),
@@ -2624,7 +2625,7 @@ fn parse_radial_preamble(
     while idx < parts.len() {
         let part = trim_ws(parts[idx]);
         if let [Token::Ident(s)] = part {
-            match s.to_ascii_lowercase().as_str() {
+            match ascii_lower_cow(s).as_ref() {
                 "circle" => {
                     *shape = RadialShape::Circle;
                     idx += 1;
@@ -2687,7 +2688,7 @@ enum PosAxis {
 fn parse_pos_term(toks: &[Token], ctx: &ResolveContext) -> Option<(LengthValue, PosAxis)> {
     let t = trim_ws(toks);
     if let [Token::Ident(s)] = t {
-        match s.to_ascii_lowercase().as_str() {
+        match ascii_lower_cow(s).as_ref() {
             "left" => return Some((LengthValue::Percent(0.0), PosAxis::X)),
             "right" => return Some((LengthValue::Percent(100.0), PosAxis::X)),
             "top" => return Some((LengthValue::Percent(0.0), PosAxis::Y)),
@@ -2753,7 +2754,7 @@ fn parse_bg_size_value(toks: &[Token], ctx: &ResolveContext) -> Option<LengthVal
 fn parse_background_size(toks: &[Token], ctx: &ResolveContext) -> Option<BackgroundSize> {
     let t = trim_ws(toks);
     if let [Token::Ident(s)] = t {
-        match s.to_ascii_lowercase().as_str() {
+        match ascii_lower_cow(s).as_ref() {
             "auto" => return Some(BackgroundSize::Auto),
             "cover" => return Some(BackgroundSize::Cover),
             "contain" => return Some(BackgroundSize::Contain),
@@ -2787,7 +2788,7 @@ fn parse_repeat_token(toks: &[Token]) -> Option<BackgroundRepeat> {
     let [Token::Ident(s)] = trim_ws(toks) else {
         return None;
     };
-    Some(match s.to_ascii_lowercase().as_str() {
+    Some(match ascii_lower_cow(s).as_ref() {
         "repeat" => BackgroundRepeat::Repeat,
         "repeat-x" => BackgroundRepeat::RepeatX,
         "repeat-y" => BackgroundRepeat::RepeatY,
@@ -3279,7 +3280,7 @@ fn parse_transform_number(toks: &[Token]) -> Option<f32> {
 fn parse_transform_angle(toks: &[Token]) -> Option<f32> {
     let t = trim_ws(toks);
     match t {
-        [Token::Dimension(v, unit)] if v.is_finite() => match unit.to_ascii_lowercase().as_str() {
+        [Token::Dimension(v, unit)] if v.is_finite() => match ascii_lower_cow(unit).as_ref() {
             "deg" => Some(v.to_radians()),
             "rad" => Some(*v),
             "grad" => Some(*v * std::f32::consts::PI / 200.0),
@@ -3297,9 +3298,9 @@ fn parse_transform_function(
     ctx: &ResolveContext,
 ) -> Option<TransformFunction> {
     let parts = split_transform_args(args);
-    let lower = name.to_ascii_lowercase();
+    let lower = ascii_lower_cow(name);
     let length = |part: &[Token]| parse_length_value(part, ctx);
-    match lower.as_str() {
+    match lower.as_ref() {
         "translatex" if parts.len() == 1 => Some(TransformFunction::TranslateX(length(&parts[0])?)),
         "translatey" if parts.len() == 1 => Some(TransformFunction::TranslateY(length(&parts[0])?)),
         "translate" if parts.len() == 1 || parts.len() == 2 => {
@@ -3391,18 +3392,18 @@ fn parse_transform_origin_axis(
 ) -> Option<LengthValue> {
     let t = trim_ws(toks);
     if let [Token::Ident(s)] = t {
-        let lower = s.to_ascii_lowercase();
+        let lower = ascii_lower_cow(s);
         if lower == "center" {
             return Some(LengthValue::Percent(50.0));
         }
         if horizontal {
-            return match lower.as_str() {
+            return match lower.as_ref() {
                 "left" => Some(LengthValue::Px(0.0)),
                 "right" => Some(LengthValue::Percent(100.0)),
                 _ => None,
             };
         }
-        return match lower.as_str() {
+        return match lower.as_ref() {
             "top" => Some(LengthValue::Px(0.0)),
             "bottom" => Some(LengthValue::Percent(100.0)),
             _ => None,
@@ -3417,7 +3418,7 @@ fn parse_transform_origin(toks: &[Token], ctx: &ResolveContext) -> Option<Transf
         1 => {
             let t = trim_ws(&parts[0]);
             if let [Token::Ident(s)] = t {
-                let lower = s.to_ascii_lowercase();
+                let lower = ascii_lower_cow(s);
                 if lower == "top" || lower == "bottom" {
                     let y = if lower == "top" {
                         LengthValue::Px(0.0)
@@ -3450,7 +3451,7 @@ fn parse_list_style_type(toks: &[Token]) -> Option<ListStyleType> {
     let [Token::Ident(s)] = t else {
         return None;
     };
-    Some(match s.to_ascii_lowercase().as_str() {
+    Some(match ascii_lower_cow(s).as_ref() {
         "disc" => ListStyleType::Disc,
         "circle" => ListStyleType::Circle,
         "square" => ListStyleType::Square,
@@ -3505,7 +3506,7 @@ fn split_on_slash(toks: &[Token]) -> Vec<&[Token]> {
 fn apply_flex_shorthand(toks: &[Token], flex: &mut FlexStyle, ctx: &ResolveContext) {
     let t = trim_ws(toks);
     if let [Token::Ident(s)] = t {
-        match s.to_ascii_lowercase().as_str() {
+        match ascii_lower_cow(s).as_ref() {
             "none" => {
                 flex.grow = 0.0;
                 flex.shrink = 0.0;
@@ -3592,8 +3593,8 @@ pub(crate) fn apply_font_shorthand(
         pos = skip_ws(toks, pos);
         match toks.get(pos) {
             Some(Token::Ident(s)) => {
-                let lower = s.to_ascii_lowercase();
-                let next = match lower.as_str() {
+                let lower = ascii_lower_cow(s);
+                let next = match lower.as_ref() {
                     "italic" => {
                         style = FontStyle::Italic;
                         true
@@ -3766,7 +3767,13 @@ pub(crate) fn presentational_hints(dom: &DomTree, node: NodeId) -> Vec<Declarati
     let Some(tag) = dom.tag_name(node) else {
         return Vec::new();
     };
-    let tag = tag.to_ascii_lowercase();
+    let tag_lower;
+    let tag = if tag.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        tag_lower = tag.to_ascii_lowercase();
+        tag_lower.as_str()
+    } else {
+        tag
+    };
     let mut out = Vec::new();
     let mut push = |name: &str, value: Vec<Token>| {
         if !value.is_empty() {
@@ -3783,7 +3790,7 @@ pub(crate) fn presentational_hints(dom: &DomTree, node: NodeId) -> Vec<Declarati
     }
 
     let sized_tags = matches!(
-        tag.as_str(),
+        tag,
         "img"
             | "table"
             | "td"
@@ -3811,7 +3818,7 @@ pub(crate) fn presentational_hints(dom: &DomTree, node: NodeId) -> Vec<Declarati
         }
     }
 
-    let bgcolor_tags = matches!(tag.as_str(), "body" | "table" | "tr" | "td" | "th");
+    let bgcolor_tags = matches!(tag, "body" | "table" | "tr" | "td" | "th");
     if bgcolor_tags
         && let Some(bg) = dom.get_attribute(node, "bgcolor")
         && let Some(toks) = color_attr_tokens(bg)
@@ -3871,7 +3878,7 @@ pub(crate) fn presentational_hints(dom: &DomTree, node: NodeId) -> Vec<Declarati
         }
     }
 
-    if matches!(tag.as_str(), "table" | "td" | "th")
+    if matches!(tag, "table" | "td" | "th")
         && let Some(border) = dom.get_attribute(node, "border")
     {
         let trimmed = border.trim();
@@ -3890,7 +3897,7 @@ pub(crate) fn presentational_hints(dom: &DomTree, node: NodeId) -> Vec<Declarati
         push("border-spacing", toks);
     }
 
-    if matches!(tag.as_str(), "td" | "th") {
+    if matches!(tag, "td" | "th") {
         if let Some(table) = nearest_table_ancestor(dom, node)
             && let Some(padding) = dom.get_attribute(table, "cellpadding")
             && let Some(toks) = dimension_attr_value(padding)
@@ -3902,14 +3909,12 @@ pub(crate) fn presentational_hints(dom: &DomTree, node: NodeId) -> Vec<Declarati
         }
     }
 
-    if matches!(
-        tag.as_str(),
-        "td" | "th" | "tr" | "thead" | "tbody" | "tfoot"
-    ) && let Some(valign) = dom.get_attribute(node, "valign")
+    if matches!(tag, "td" | "th" | "tr" | "thead" | "tbody" | "tfoot")
+        && let Some(valign) = dom.get_attribute(node, "valign")
     {
-        let lower = valign.to_ascii_lowercase();
-        if matches!(lower.as_str(), "top" | "middle" | "bottom" | "baseline") {
-            push("vertical-align", vec![Token::Ident(lower)]);
+        let lower = ascii_lower_cow(valign);
+        if matches!(lower.as_ref(), "top" | "middle" | "bottom" | "baseline") {
+            push("vertical-align", vec![Token::Ident(lower.into_owned())]);
         }
     }
 

@@ -446,33 +446,42 @@ impl PageEngine {
             doc.display_list_valid = false;
         }
         let rebuild = root_inner_changed || child_changed || lazy_changed;
-        let frame = if self.dom.generation() != self.last_built_generation {
-            self.relayout_and_paint()
-        } else if rebuild {
-            let mut root_nodes: Vec<NodeId> = Vec::new();
-            let mut child_frames: Vec<FrameId> = Vec::new();
-            if let Some((frame, node)) = changed_inner {
-                if frame == FrameId::ROOT {
-                    root_nodes.push(node);
-                } else {
-                    child_frames.push(frame);
-                }
-            }
-            if let Some(frame) = changed_page
-                && frame != FrameId::ROOT
-                && !child_frames.contains(&frame)
-            {
-                child_frames.push(frame);
-            }
+        let events = if self.dom.generation() != self.last_built_generation {
             for &frame in &lazy_frames {
-                if frame != FrameId::ROOT && !child_frames.contains(&frame) {
+                self.invalidate_child_display_list(frame);
+            }
+            self.finish_root_dom_mutation(Some(&[]), false, true, false)
+        } else {
+            let frame = if rebuild {
+                let mut root_nodes: Vec<NodeId> = Vec::new();
+                let mut child_frames: Vec<FrameId> = Vec::new();
+                if let Some((frame, node)) = changed_inner {
+                    if frame == FrameId::ROOT {
+                        root_nodes.push(node);
+                    } else {
+                        child_frames.push(frame);
+                    }
+                }
+                if let Some(frame) = changed_page
+                    && frame != FrameId::ROOT
+                    && !child_frames.contains(&frame)
+                {
                     child_frames.push(frame);
                 }
-            }
-            self.rebuild_display_list_for_scroll_changes(&root_nodes, &child_frames, false);
-            self.paint_scroll_frame()
-        } else {
-            self.paint_scroll_frame()
+                for &frame in &lazy_frames {
+                    if frame != FrameId::ROOT && !child_frames.contains(&frame) {
+                        child_frames.push(frame);
+                    }
+                }
+                self.rebuild_display_list_for_scroll_changes(&root_nodes, &child_frames, false);
+                self.paint_scroll_frame()
+            } else {
+                self.paint_scroll_frame()
+            };
+            vec![EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            }]
         };
         if let Some((frame_id, node)) = changed_inner {
             self.queue_inner_scroll_event(frame_id, node);
@@ -480,9 +489,6 @@ impl PageEngine {
         if let Some(frame_id) = changed_page {
             self.queue_page_scroll_event(frame_id);
         }
-        vec![EngineToUi::FrameReady {
-            tab_id: self.tab_id,
-            frame,
-        }]
+        events
     }
 }

@@ -928,7 +928,7 @@ impl TextEngine {
 
     fn snapshot_shaped_text(&self) -> Option<ShapedText> {
         let state = self.state.as_deref()?;
-        let mut runs = Vec::new();
+        let mut runs = Vec::with_capacity(state.buffer.lines.len());
         for run in state.buffer.layout_runs() {
             let mut glyphs = Vec::with_capacity(run.glyphs.len());
             for glyph in run.glyphs {
@@ -1140,22 +1140,23 @@ impl TextEngine {
         if !state.has_fonts {
             return false;
         }
-        let resolved = Arc::clone(&state.resolved);
-        let family_name = resolve_family_name(&state.available_families, style, &resolved);
-        let family = match family_name.as_deref() {
+        let FontState {
+            font_system,
+            buffer,
+            available_families,
+            resolved,
+            ..
+        } = state;
+        let family = match resolve_family_name(available_families, style, resolved.as_ref()) {
             Some(name) => Family::Name(name),
             None => Family::SansSerif,
         };
         let attrs = build_attrs(style, font_size, family);
-        state
-            .buffer
-            .set_metrics(Metrics::new(font_size, line_height_for(font_size)));
-        state.buffer.set_wrap(wrap);
-        state.buffer.set_size(max_width, None);
-        state.buffer.set_text(text, &attrs, Shaping::Advanced, None);
-        state
-            .buffer
-            .shape_until_scroll(&mut state.font_system, false);
+        buffer.set_metrics(Metrics::new(font_size, line_height_for(font_size)));
+        buffer.set_wrap(wrap);
+        buffer.set_size(max_width, None);
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(font_system, false);
         true
     }
 }
@@ -1164,50 +1165,68 @@ fn family_key(name: &str) -> String {
     name.trim().trim_matches(['"', '\'']).to_ascii_lowercase()
 }
 
-fn resolve_family_name(
-    available_families: &FxHashMap<String, String>,
+fn resolve_family_name<'a>(
+    available_families: &'a FxHashMap<String, String>,
     style: &TextStyle,
-    resolved: &ResolvedFamilies,
-) -> Option<String> {
+    resolved: &'a ResolvedFamilies,
+) -> Option<&'a str> {
     for raw in style.font_family.iter() {
         let name = raw.trim().trim_matches(['"', '\'']);
         if name.is_empty() {
             continue;
         }
-        let lower = name.to_ascii_lowercase();
-        let generic = match lower.as_str() {
-            "sans-serif" | "system-ui" | "ui-sans-serif" | "-apple-system" => {
-                resolved.sans_serif.as_ref()
+        if ["sans-serif", "system-ui", "ui-sans-serif", "-apple-system"]
+            .iter()
+            .any(|generic| name.eq_ignore_ascii_case(generic))
+        {
+            // A generic entry with no resolved family: keep looking in case
+            // a later concrete family exists.
+            if let Some(found) = resolved.sans_serif.as_deref() {
+                return Some(found);
             }
-            "serif" | "ui-serif" => resolved.serif.as_ref(),
-            "monospace" | "ui-monospace" => resolved.monospace.as_ref(),
-            "cursive" => resolved.cursive.as_ref(),
-            "fantasy" => resolved.fantasy.as_ref(),
-            _ => {
-                if let Some(actual) = available_families.get(&lower) {
-                    return Some(actual.clone());
-                }
-                None
+            continue;
+        }
+        let generic = if name.eq_ignore_ascii_case("serif") || name.eq_ignore_ascii_case("ui-serif")
+        {
+            resolved.serif.as_deref()
+        } else if name.eq_ignore_ascii_case("monospace")
+            || name.eq_ignore_ascii_case("ui-monospace")
+        {
+            resolved.monospace.as_deref()
+        } else if name.eq_ignore_ascii_case("cursive") {
+            resolved.cursive.as_deref()
+        } else if name.eq_ignore_ascii_case("fantasy") {
+            resolved.fantasy.as_deref()
+        } else {
+            if let Some(actual) = lookup_available_family(available_families, name) {
+                return Some(actual);
             }
+            continue;
         };
         if let Some(found) = generic {
-            return Some(found.clone());
-        }
-        if matches!(
-            lower.as_str(),
-            "sans-serif" | "system-ui" | "ui-sans-serif" | "-apple-system"
-        ) {
-            // A generic entry with no resolved family: keep looking in
-            // case a later concrete family exists.
-            continue;
+            return Some(found);
         }
     }
     resolved
         .sans_serif
-        .clone()
-        .or_else(|| resolved.serif.clone())
-        .or_else(|| resolved.monospace.clone())
-        .or_else(|| available_families.values().next().cloned())
+        .as_deref()
+        .or(resolved.serif.as_deref())
+        .or(resolved.monospace.as_deref())
+        .or_else(|| available_families.values().next().map(String::as_str))
+}
+
+fn lookup_available_family<'a>(
+    available_families: &'a FxHashMap<String, String>,
+    name: &str,
+) -> Option<&'a str> {
+    if let Some(actual) = available_families.get(name) {
+        return Some(actual);
+    }
+    if !name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    available_families.get(&lower).map(String::as_str)
 }
 
 fn collect_families(
@@ -1780,7 +1799,8 @@ mod tests {
 
     #[test]
     fn family_resolution_maps_generics() {
-        let available: FxHashMap<String, String> = FxHashMap::default();
+        let mut available: FxHashMap<String, String> = FxHashMap::default();
+        available.insert("installed family".into(), "Installed Family".into());
         let resolved = ResolvedFamilies {
             sans_serif: Some("Test Sans".into()),
             serif: Some("Test Serif".into()),
@@ -1791,18 +1811,42 @@ mod tests {
         let mut style = TextStyle::default();
         style.font_family = vec!["monospace".into()].into();
         assert_eq!(
-            resolve_family_name(&available, &style, &resolved).as_deref(),
+            resolve_family_name(&available, &style, &resolved),
             Some("Test Mono")
+        );
+        style.font_family = vec!["SANS-SERIF".into()].into();
+        assert_eq!(
+            resolve_family_name(&available, &style, &resolved),
+            Some("Test Sans")
+        );
+        style.font_family = vec!["Installed Family".into()].into();
+        assert_eq!(
+            resolve_family_name(&available, &style, &resolved),
+            Some("Installed Family")
+        );
+        style.font_family = vec!["INSTALLED FAMILY".into()].into();
+        assert_eq!(
+            resolve_family_name(&available, &style, &resolved),
+            Some("Installed Family")
         );
         style.font_family = vec!["definitely-not-installed-xyz".into(), "serif".into()].into();
         assert_eq!(
-            resolve_family_name(&available, &style, &resolved).as_deref(),
+            resolve_family_name(&available, &style, &resolved),
             Some("Test Serif")
         );
         style.font_family = vec!["definitely-not-installed-xyz".into()].into();
         assert_eq!(
-            resolve_family_name(&available, &style, &resolved).as_deref(),
+            resolve_family_name(&available, &style, &resolved),
             Some("Test Sans")
+        );
+        let no_mono = ResolvedFamilies {
+            monospace: None,
+            ..resolved.clone()
+        };
+        style.font_family = vec!["monospace".into(), "serif".into()].into();
+        assert_eq!(
+            resolve_family_name(&available, &style, &no_mono),
+            Some("Test Serif")
         );
     }
 }

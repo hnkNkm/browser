@@ -1440,12 +1440,16 @@ impl LayoutTree {
     }
 
     /// Visual invalidation rectangles covering every pixel that can differ
-    /// between this layout pass and `other` after a style-only change (for
-    /// example a layout-affecting `:focus` rule) without a DOM mutation.
+    /// between this layout pass and `other` after a style-only or root DOM
+    /// mutation (for example a layout-affecting `:focus` rule, style/class/
+    /// attribute change or text update).
     ///
     /// Returns `Some(rects)` in unzoomed root visual content coordinates
     /// (inner-scroll adjusted, transforms and sticky/fixed applied) when both
-    /// trees have identical box structure. Returns `None` when the trees are
+    /// trees have identical box kind/parent/children structure. Boxes whose
+    /// node id, style, geometry, text/fragments, form widget or image changed
+    /// are bounded as changed boxes (including replaced text/element nodes
+    /// that preserve box structure). Returns `None` when the trees are
     /// structurally different, contain canvas boxes, exceed the defensive box
     /// cap, or bounds cannot be resolved safely; callers must then fall back
     /// to a full tile reset.
@@ -1466,7 +1470,6 @@ impl LayoutTree {
         let mut changed: Vec<usize> = Vec::new();
         for (idx, (a, b)) in self.boxes.iter().zip(other.boxes.iter()).enumerate() {
             if a.laid_out != b.laid_out
-                || a.node != b.node
                 || a.kind != b.kind
                 || a.parent != b.parent
                 || a.children != b.children
@@ -1488,6 +1491,12 @@ impl LayoutTree {
                 (Some(ma), Some(mb)) => ma.text != mb.text || ma.rect != mb.rect,
                 _ => true,
             };
+            let content_changed = a.node != b.node
+                || a.tag != b.tag
+                || a.form != b.form
+                || a.image != b.image
+                || a.background_images != b.background_images
+                || a.disabled != b.disabled;
             let fragments_changed =
                 a.frag_indices
                     .iter()
@@ -1504,8 +1513,14 @@ impl LayoutTree {
                             || fa.baseline != fb.baseline
                             || fa.visible != fb.visible
                             || !Arc::ptr_eq(&fa.style, &fb.style)
+                                && !text_style_eq(&fa.style, &fb.style)
                     });
-            if !(style_changed || geometry_changed || marker_changed || fragments_changed) {
+            if !(style_changed
+                || geometry_changed
+                || marker_changed
+                || fragments_changed
+                || content_changed)
+            {
                 continue;
             }
             if changed.len() >= MAX_CHANGED_BOXES {
@@ -2042,6 +2057,16 @@ impl MemoryUsage for LayoutTree {
     fn estimated_bytes(&self) -> usize {
         LayoutTree::estimated_bytes(self)
     }
+}
+
+fn text_style_eq(a: &TextStyle, b: &TextStyle) -> bool {
+    (Arc::ptr_eq(&a.font_family, &b.font_family) || a.font_family == b.font_family)
+        && a.font_size == b.font_size
+        && a.font_weight == b.font_weight
+        && a.italic == b.italic
+        && a.color == b.color
+        && a.letter_spacing == b.letter_spacing
+        && a.decoration == b.decoration
 }
 
 fn is_canvas_box(b: &boxtree::LayoutBox) -> bool {

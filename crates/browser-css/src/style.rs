@@ -61,7 +61,7 @@ use crate::selector::{
     matches_complex_state,
 };
 use crate::tokenizer::Token;
-use crate::values::{LengthValue, ResolveContext, trim_ws};
+use crate::values::{LengthValue, ResolveContext, ascii_lower_cow, trim_ws};
 
 /// Pseudo-element kind for generated boxes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -1755,13 +1755,58 @@ fn tier_for(origin: Origin, important: bool) -> u8 {
 type DeclTokens<'a> = std::borrow::Cow<'a, [Token]>;
 type PropName<'a> = std::borrow::Cow<'a, str>;
 
+type Decl<'a> = (Priority, DeclTokens<'a>, Option<&'a str>);
+
 /// Per-property cascade candidates sorted from highest to lowest priority.
 ///
-/// Keeping all candidates (not just the raw-priority winner) lets the style
-/// resolver fall back to an earlier valid declaration when a higher-priority
-/// declaration is syntactically invalid for the property, as CSS requires
-/// parse-time invalid declarations to be ignored before the cascade.
-type PropMap<'a> = FxHashMap<PropName<'a>, Vec<(Priority, DeclTokens<'a>, Option<&'a str>)>>;
+/// The winning declaration is stored inline; only properties with multiple
+/// competing declarations touch the heap. Keeping all candidates (not just the
+/// raw-priority winner) lets the style resolver fall back to an earlier valid
+/// declaration when a higher-priority declaration is syntactically invalid for
+/// the property, as CSS requires parse-time invalid declarations to be ignored
+/// before the cascade.
+#[derive(Clone, Debug, Default)]
+struct DeclList<'a> {
+    first: Option<Decl<'a>>,
+    rest: Vec<Decl<'a>>,
+}
+
+impl<'a> DeclList<'a> {
+    fn first(&self) -> Option<&Decl<'a>> {
+        self.first.as_ref()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Decl<'a>> {
+        self.first.iter().chain(self.rest.iter())
+    }
+
+    fn insert(&mut self, priority: Priority, value: DeclTokens<'a>, source_base: Option<&'a str>) {
+        // A later declaration at the exact same priority replaces the earlier one.
+        if self.first.as_ref().is_some_and(|entry| entry.0 == priority) {
+            self.first = None;
+        }
+        self.rest.retain(|entry| entry.0 != priority);
+        let decl = (priority, value, source_base);
+        let Some(first) = self.first.take() else {
+            self.first = Some(decl);
+            return;
+        };
+        if priority > first.0 {
+            self.rest.insert(0, first);
+            self.first = Some(decl);
+        } else {
+            self.first = Some(first);
+            let pos = self
+                .rest
+                .iter()
+                .position(|entry| priority > entry.0)
+                .unwrap_or(self.rest.len());
+            self.rest.insert(pos, decl);
+        }
+    }
+}
+
+type PropMap<'a> = FxHashMap<PropName<'a>, DeclList<'a>>;
 
 fn tokens_have_var(toks: &[Token]) -> bool {
     toks.iter()
@@ -2027,14 +2072,9 @@ fn insert_decl<'a>(
     value: DeclTokens<'a>,
     source_base: Option<&'a str>,
 ) {
-    let entries = map.entry(name).or_default();
-    // A later declaration at the exact same priority replaces the earlier one.
-    entries.retain(|entry| entry.0 != priority);
-    let pos = entries
-        .iter()
-        .position(|entry| priority > entry.0)
-        .unwrap_or(entries.len());
-    entries.insert(pos, (priority, value, source_base));
+    map.entry(name)
+        .or_default()
+        .insert(priority, value, source_base);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2085,12 +2125,16 @@ fn cascade_element<'a>(
     containers: &[ContainerInfo],
     match_state: &mut MatchState,
     candidates_buf: &mut Vec<&'a Candidate>,
-) -> (PropMap<'a>, FxHashMap<PseudoElement, PropMap<'a>>) {
-    let mut prop_map: PropMap<'a> = FxHashMap::default();
-    let mut pseudo_maps: FxHashMap<PseudoElement, PropMap<'a>> = FxHashMap::default();
+    prop_map: &mut PropMap<'a>,
+    pseudo_maps: &mut FxHashMap<PseudoElement, PropMap<'a>>,
+) {
+    prop_map.clear();
+    for map in pseudo_maps.values_mut() {
+        map.clear();
+    }
 
     let Some(elem) = dom.element_data(node) else {
-        return (prop_map, pseudo_maps);
+        return;
     };
     let node_flags = dom.flags(node).unwrap_or_default();
     let has_shadow = dom.has_shadow_roots();
@@ -2215,7 +2259,7 @@ fn cascade_element<'a>(
             let source_base = sheet.base_url.as_deref();
             match cand.pseudo {
                 None => insert_decl(
-                    &mut prop_map,
+                    prop_map,
                     std::borrow::Cow::Borrowed(decl.name.as_str()),
                     priority,
                     std::borrow::Cow::Borrowed(decl.value.as_slice()),
@@ -2245,7 +2289,7 @@ fn cascade_element<'a>(
             source_order: i as u64 & 0xFFFF,
         };
         insert_decl(
-            &mut prop_map,
+            prop_map,
             std::borrow::Cow::Owned(decl.name),
             priority,
             std::borrow::Cow::Owned(decl.value),
@@ -2274,7 +2318,7 @@ fn cascade_element<'a>(
                 source_order: (base << 16) | (i as u64 & 0xFFFF),
             };
             insert_decl(
-                &mut prop_map,
+                prop_map,
                 std::borrow::Cow::Owned(decl.name),
                 priority,
                 std::borrow::Cow::Owned(decl.value),
@@ -2282,8 +2326,6 @@ fn cascade_element<'a>(
             );
         }
     }
-
-    (prop_map, pseudo_maps)
 }
 
 // ---------------------------------------------------------------------------
@@ -2428,7 +2470,7 @@ fn custom_wide(raw: &[Token]) -> Option<CustomWide> {
     let [Token::Ident(s)] = trim_ws(raw) else {
         return None;
     };
-    match s.to_ascii_lowercase().as_str() {
+    match ascii_lower_cow(s).as_ref() {
         "initial" => Some(CustomWide::Initial),
         "inherit" => Some(CustomWide::Inherit),
         "unset" | "revert" => Some(CustomWide::Unset),
@@ -2554,7 +2596,7 @@ fn compute_style_from_decls<'a>(
         if name.starts_with("--") {
             continue;
         }
-        for (priority, raw, base) in entries {
+        for (priority, raw, base) in entries.iter() {
             let raw = trim_ws(raw.as_ref());
             if raw.is_empty() {
                 continue;
@@ -2569,7 +2611,7 @@ fn compute_style_from_decls<'a>(
                 continue;
             }
             // CSS-wide keywords must be preserved for property handling.
-            if matches!(raw, [Token::Ident(s)] if matches!(s.to_ascii_lowercase().as_str(), "inherit" | "initial" | "unset" | "revert"))
+            if matches!(raw, [Token::Ident(s)] if matches!(ascii_lower_cow(s).as_ref(), "inherit" | "initial" | "unset" | "revert"))
             {
                 resolved.push((
                     *priority,
@@ -3047,90 +3089,98 @@ fn compute_styles_inner<'a>(
     let mut root_font_size = 16.0f32;
     let mut match_state = MatchState::new();
     let mut candidates_buf: Vec<&'a Candidate> = Vec::new();
+    let mut prop_map: PropMap<'a> = PropMap::default();
+    let mut pseudo_maps: FxHashMap<PseudoElement, PropMap<'a>> = FxHashMap::default();
     let mut container_map: FxHashMap<NodeId, Vec<ContainerInfo>> = FxHashMap::default();
     let has_shadow = dom.has_shadow_roots();
 
-    let compute_node = |node: NodeId,
-                        parent_node: Option<NodeId>,
-                        tree: &mut StyleTree,
-                        container_map: &mut FxHashMap<NodeId, Vec<ContainerInfo>>,
-                        root_font_size: &mut f32,
-                        match_state: &mut MatchState,
-                        candidates_buf: &mut Vec<&'a Candidate>| {
-        let parent_style = parent_node.and_then(|p| tree.get(p).map(Arc::clone));
-        let is_root = parent_style.is_none();
-        let containers = parent_node
-            .and_then(|p| container_map.get(&p).cloned())
-            .unwrap_or_default();
-        let (container_width, container_height) = container_dimensions(&containers, media);
-        let env = ComputeEnv {
-            parent: parent_style.as_deref(),
-            root_font_size: *root_font_size,
-            is_root,
-            viewport_width: media.viewport_width,
-            viewport_height: media.viewport_height,
-            container_width,
-            container_height,
-        };
-        let (prop_map, pseudo_maps) = cascade_element(
-            dom,
-            node,
-            sheets,
-            &index.index,
-            &rule_media_active,
-            media,
-            &containers,
-            match_state,
-            candidates_buf,
-        );
-        let computed = compute_style_from_decls(&prop_map, &env, &registrations, None);
-        let style = previous
-            .and_then(|prev| prev.get(node))
-            .filter(|prev| computed_style_eq(prev, &computed))
-            .cloned()
-            .unwrap_or_else(|| Arc::new(computed));
-        if is_root {
-            *root_font_size = style.inherited.font_size;
-        }
-        let mut self_containers = containers;
-        if style.container_type() != ContainerType::Normal {
-            self_containers.insert(
-                0,
-                ContainerInfo {
-                    container_type: style.container_type(),
-                    names: style.container_name().to_vec(),
-                    size: container_sizes.and_then(|sizes| sizes.get(&node).copied()),
-                },
+    let compute_node =
+        |node: NodeId,
+         parent_node: Option<NodeId>,
+         tree: &mut StyleTree,
+         container_map: &mut FxHashMap<NodeId, Vec<ContainerInfo>>,
+         root_font_size: &mut f32,
+         match_state: &mut MatchState,
+         candidates_buf: &mut Vec<&'a Candidate>,
+         prop_map: &mut PropMap<'a>,
+         pseudo_maps: &mut FxHashMap<PseudoElement, PropMap<'a>>| {
+            let parent_style = parent_node.and_then(|p| tree.get(p).map(Arc::clone));
+            let is_root = parent_style.is_none();
+            let containers = parent_node
+                .and_then(|p| container_map.get(&p).cloned())
+                .unwrap_or_default();
+            let (container_width, container_height) = container_dimensions(&containers, media);
+            let env = ComputeEnv {
+                parent: parent_style.as_deref(),
+                root_font_size: *root_font_size,
+                is_root,
+                viewport_width: media.viewport_width,
+                viewport_height: media.viewport_height,
+                container_width,
+                container_height,
+            };
+            cascade_element(
+                dom,
+                node,
+                sheets,
+                &index.index,
+                &rule_media_active,
+                media,
+                &containers,
+                match_state,
+                candidates_buf,
+                prop_map,
+                pseudo_maps,
             );
-        }
-        let elem_style_ref = Some(&*style);
-        let (pseudo_cw, pseudo_ch) = container_dimensions(&self_containers, media);
-        let env_pseudo = ComputeEnv {
-            parent: elem_style_ref,
-            root_font_size: *root_font_size,
-            is_root: false,
-            viewport_width: media.viewport_width,
-            viewport_height: media.viewport_height,
-            container_width: pseudo_cw,
-            container_height: pseudo_ch,
-        };
-        for (pe, pmap) in &pseudo_maps {
-            if pmap.is_empty() {
-                continue;
-            }
-            let computed = compute_style_from_decls(pmap, &env_pseudo, &registrations, Some(*pe));
-            let pstyle = previous
-                .and_then(|prev| prev.get_pseudo(node, *pe))
+            let computed = compute_style_from_decls(prop_map, &env, &registrations, None);
+            let style = previous
+                .and_then(|prev| prev.get(node))
                 .filter(|prev| computed_style_eq(prev, &computed))
                 .cloned()
                 .unwrap_or_else(|| Arc::new(computed));
-            tree.set_pseudo(node, *pe, pstyle);
-        }
-        if !self_containers.is_empty() {
-            container_map.insert(node, self_containers);
-        }
-        tree.set(node, style);
-    };
+            if is_root {
+                *root_font_size = style.inherited.font_size;
+            }
+            let mut self_containers = containers;
+            if style.container_type() != ContainerType::Normal {
+                self_containers.insert(
+                    0,
+                    ContainerInfo {
+                        container_type: style.container_type(),
+                        names: style.container_name().to_vec(),
+                        size: container_sizes.and_then(|sizes| sizes.get(&node).copied()),
+                    },
+                );
+            }
+            let elem_style_ref = Some(&*style);
+            let (pseudo_cw, pseudo_ch) = container_dimensions(&self_containers, media);
+            let env_pseudo = ComputeEnv {
+                parent: elem_style_ref,
+                root_font_size: *root_font_size,
+                is_root: false,
+                viewport_width: media.viewport_width,
+                viewport_height: media.viewport_height,
+                container_width: pseudo_cw,
+                container_height: pseudo_ch,
+            };
+            for (pe, pmap) in pseudo_maps.iter() {
+                if pmap.is_empty() {
+                    continue;
+                }
+                let computed =
+                    compute_style_from_decls(pmap, &env_pseudo, &registrations, Some(*pe));
+                let pstyle = previous
+                    .and_then(|prev| prev.get_pseudo(node, *pe))
+                    .filter(|prev| computed_style_eq(prev, &computed))
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(computed));
+                tree.set_pseudo(node, *pe, pstyle);
+            }
+            if !self_containers.is_empty() {
+                container_map.insert(node, self_containers);
+            }
+            tree.set(node, style);
+        };
 
     let mut visited: FxHashSet<NodeId> = FxHashSet::default();
     if !has_shadow {
@@ -3163,6 +3213,8 @@ fn compute_styles_inner<'a>(
                         &mut root_font_size,
                         &mut match_state,
                         &mut candidates_buf,
+                        &mut prop_map,
+                        &mut pseudo_maps,
                     );
                     let mut child_bloom = parent_bloom;
                     if let Some(elem) = dom.element_data(node) {
@@ -3216,6 +3268,8 @@ fn compute_styles_inner<'a>(
                 &mut root_font_size,
                 &mut match_state,
                 &mut candidates_buf,
+                &mut prop_map,
+                &mut pseudo_maps,
             );
             let children = dom.flat_child_ids(node);
             for child in children.into_iter().rev() {
@@ -3245,6 +3299,8 @@ fn compute_styles_inner<'a>(
                     &mut root_font_size,
                     &mut match_state,
                     &mut candidates_buf,
+                    &mut prop_map,
+                    &mut pseudo_maps,
                 );
             }
             if let Some(root) = dom.shadow_root(node) {

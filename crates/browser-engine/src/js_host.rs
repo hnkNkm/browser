@@ -2388,6 +2388,7 @@ impl DomHostBridge for JsHost<'_> {
         } else {
             self.adopted_stylesheets.insert(scope, sheets);
         }
+        self.dom.bump_stylesheet_generation();
         self.dom.bump_generation();
         true
     }

@@ -47,6 +47,12 @@ pub const LAZY_FRAME_MARGIN: f32 = 300.0;
 /// Offscreen duration after which a child display list is trimmed.
 pub const OFFSCREEN_FRAME_TRIM_SECS: u64 = 10;
 
+fn has_navigation_event(events: &[EngineToUi]) -> bool {
+    events
+        .iter()
+        .any(|event| matches!(event, EngineToUi::LoadStarted { .. }))
+}
+
 /// Effective per-tab frame limits derived from [`EngineConfig`] with hard
 /// caps applied.
 #[derive(Debug, Clone, Copy)]
@@ -284,6 +290,8 @@ pub struct FrameDocument {
     pub styles: StyleTree,
     pub sheets: Option<Vec<StyleSheet>>,
     pub style_index: Option<StyleIndex>,
+    /// DOM stylesheet generation when `sheets`/`style_index` were built.
+    pub sheets_generation: Option<u64>,
     pub container_sizes: ContainerSizeMap,
     pub layout: LayoutTree,
     pub display_list: Arc<DisplayList>,
@@ -1079,6 +1087,7 @@ fn placeholder_document(
         styles,
         sheets: None,
         style_index: None,
+        sheets_generation: None,
         container_sizes: ContainerSizeMap::default(),
         layout,
         display_list: Arc::new(DisplayList::new()),
@@ -1326,8 +1335,12 @@ pub(crate) fn relayout_frame_document(
     if has_media_style {
         doc.sheets = None;
         doc.style_index = None;
+        doc.sheets_generation = None;
     }
-    if doc.sheets.is_none() || doc.style_index.is_none() {
+    if doc.sheets.is_none()
+        || doc.style_index.is_none()
+        || doc.sheets_generation != Some(doc.dom.stylesheet_generation())
+    {
         let (sheets, index, styles) = compute_frame_sheets_and_styles(
             &doc.dom,
             &doc.external_css,
@@ -1342,6 +1355,7 @@ pub(crate) fn relayout_frame_document(
         );
         doc.sheets = Some(sheets);
         doc.style_index = Some(index);
+        doc.sheets_generation = Some(doc.dom.stylesheet_generation());
         doc.styles = styles;
     } else {
         let use_container = styles_use_container(&doc.styles, doc.style_index.as_ref());
@@ -1351,13 +1365,15 @@ pub(crate) fn relayout_frame_document(
             None
         };
         if let (Some(sheets), Some(index)) = (doc.sheets.as_ref(), doc.style_index.as_ref()) {
-            doc.styles = browser_css::compute_styles_with_index_and_container_sizes(
+            let styles = browser_css::compute_styles_reusing(
                 &doc.dom,
                 sheets,
                 &media,
                 index,
                 container_sizes,
+                &doc.styles,
             );
+            doc.styles = styles;
         }
     }
     let mut layout = layout_frame_document_inner(
@@ -2406,6 +2422,7 @@ fn build_frame_document(
         );
     }
     let generation = dom.generation();
+    let sheets_generation = Some(dom.stylesheet_generation());
     let last_visible = Some(Instant::now());
     FrameDocument {
         id: meta.id,
@@ -2427,6 +2444,7 @@ fn build_frame_document(
         styles,
         sheets: Some(sheets),
         style_index: Some(style_index),
+        sheets_generation,
         container_sizes,
         layout,
         display_list: compress_frame_display_list(display_list),
@@ -2992,7 +3010,10 @@ impl crate::page::PageEngine {
             if doc.load != FrameLoadState::Loaded || doc.display_list_valid {
                 continue;
             }
-            if doc.sheets.is_none() || doc.style_index.is_none() {
+            if doc.sheets.is_none()
+                || doc.style_index.is_none()
+                || doc.sheets_generation != Some(doc.dom.stylesheet_generation())
+            {
                 let media = media_context_for(doc.viewport, self.cfg.prefers_dark);
                 let (sheets, index, styles) = compute_frame_sheets_and_styles(
                     &doc.dom,
@@ -3008,6 +3029,7 @@ impl crate::page::PageEngine {
                 );
                 doc.sheets = Some(sheets);
                 doc.style_index = Some(index);
+                doc.sheets_generation = Some(doc.dom.stylesheet_generation());
                 doc.styles = styles;
             }
             let selection = child_selection_highlight(doc);
@@ -3613,6 +3635,61 @@ impl crate::page::PageEngine {
         events: &mut Vec<EngineToUi>,
     ) {
         self.apply_rect_composition(&[], changes, events);
+    }
+
+    /// Apply partial display-list/tile invalidation for child frames whose DOM
+    /// was mutated and relayouted by child JS while the root document/layout
+    /// stayed unchanged. Returns true when the partial composition painted a
+    /// frame into `events`; false means the caller must fall back to a full
+    /// root composition reset (root generation is bumped to schedule it).
+    pub(crate) fn apply_child_dom_composition(
+        &mut self,
+        frames: &[FrameId],
+        events: &mut Vec<EngineToUi>,
+    ) -> bool {
+        let mut changed: Vec<FrameId> = Vec::new();
+        for &frame in frames {
+            if frame != FrameId::ROOT
+                && self.frames.get(frame).is_some()
+                && !changed.contains(&frame)
+            {
+                changed.push(frame);
+            }
+        }
+        if changed.is_empty() {
+            return false;
+        }
+        if self.visible
+            && self.display_list_valid
+            && self.dom.generation() == self.last_built_generation
+            && self.find_query.is_empty()
+            && !events
+                .iter()
+                .any(|event| matches!(event, EngineToUi::LoadStarted { .. }))
+        {
+            // Child DOM mutations can add/remove nested frames; resync the
+            // frame tree (and load newly discovered frames) without
+            // relayouting the root document.
+            self.sync_frames_after_layout();
+            if self.dom.generation() != self.last_built_generation {
+                // A nested child script mutated the root during sync.
+                self.display_list_valid = false;
+                self.invalidate_frame_composition();
+                return false;
+            }
+            let changes: Vec<ChildRectChange> = changed
+                .into_iter()
+                .map(|frame| ChildRectChange { frame, rects: None })
+                .collect();
+            let mut out = Vec::new();
+            self.apply_rect_composition(&[], &changes, &mut out);
+            events.extend(out);
+            return true;
+        }
+        self.dom.bump_generation();
+        self.display_list_valid = false;
+        self.invalidate_frame_composition();
+        false
     }
 
     /// Apply partial display-list/tile invalidation for root-content rects
@@ -5463,7 +5540,11 @@ impl crate::page::PageEngine {
 struct ChildHostEffects {
     navs: Vec<NavRequest>,
     canvas_commits: Vec<(NodeId, u32, u32, Vec<u8>)>,
-    dirty_root: bool,
+    /// The child script mutated the root document through a same-origin
+    /// remote DOM proxy (root DOM generation was bumped by the mutation).
+    root_dom_mutated: bool,
+    /// The child script changed a root page or inner scroll offset.
+    root_scrolled: bool,
     dirty_frames: Vec<FrameId>,
     /// Frames whose own scroll offsets changed (no DOM/layout mutation);
     /// eligible for partial display-list/tile invalidation.
@@ -5584,7 +5665,8 @@ fn child_note_js_error(doc: &mut FrameDocument, error: JsError) {
 #[derive(Default)]
 struct ChildJsState {
     navs: Vec<NavRequest>,
-    dirty_root: bool,
+    root_dom_mutated: bool,
+    root_scrolled: bool,
     dirty_frames: Vec<FrameId>,
     scrolled_frames: Vec<FrameId>,
     dom_mutated: bool,
@@ -5860,6 +5942,7 @@ impl crate::page::PageEngine {
                 }
             }
             if page_changed {
+                *display_list_valid = false;
                 self.queue_page_scroll_event(frame_id);
                 if !scrolled_frames.contains(&frame_id) {
                     scrolled_frames.push(frame_id);
@@ -5872,7 +5955,8 @@ impl crate::page::PageEngine {
         let mut effects = ChildHostEffects {
             navs,
             canvas_commits,
-            dirty_root: root_scrolled,
+            root_dom_mutated: false,
+            root_scrolled,
             dirty_frames: Vec::new(),
             scrolled_frames,
             scrolled,
@@ -5890,11 +5974,11 @@ impl crate::page::PageEngine {
             self.pending_frame_messages.extend(messages);
             self.pending_frame_navs.extend(remote_navs);
             self.pending_frame_focus.extend(focus_requests);
-            effects.dirty_root = effects.dirty_root || dirty_root;
+            effects.root_dom_mutated = effects.root_dom_mutated || dirty_root;
             effects.dirty_frames = dirty_frames;
             for (frame, node) in inner_scroll_events {
                 if frame == FrameId::ROOT {
-                    effects.dirty_root = true;
+                    effects.root_scrolled = true;
                 } else {
                     if frame == frame_id {
                         *display_list_valid = false;
@@ -5939,7 +6023,7 @@ impl crate::page::PageEngine {
                     }
                 }
                 if root_changed {
-                    effects.dirty_root = true;
+                    effects.root_scrolled = true;
                 }
             }
         }
@@ -5953,8 +6037,11 @@ impl crate::page::PageEngine {
         state: &mut ChildJsState,
     ) {
         state.navs.extend(effects.navs);
-        if effects.dirty_root {
-            state.dirty_root = true;
+        if effects.root_dom_mutated {
+            state.root_dom_mutated = true;
+        }
+        if effects.root_scrolled {
+            state.root_scrolled = true;
         }
         if effects.scrolled {
             state.scrolled = true;
@@ -6376,7 +6463,6 @@ impl crate::page::PageEngine {
             .frame_js_max_heap_bytes
             .clamp(4 * 1024 * 1024, 8 * 1024 * 1024);
         let mut pending_navs: Vec<(FrameId, Url, Vec<NavRequest>)> = Vec::new();
-        let mut dirty_root = false;
         let mut dirty_frames: Vec<FrameId> = Vec::new();
         let mut any_child_mutated = false;
         for id in ids {
@@ -6423,8 +6509,8 @@ impl crate::page::PageEngine {
             let mut state = ChildJsState::default();
             let source_url = doc.url.clone();
             self.run_child_document_js(&mut doc, &mut tree, &mut state);
-            if state.dirty_root {
-                dirty_root = true;
+            if state.root_dom_mutated || state.root_scrolled {
+                any_child_mutated = true;
             }
             if state.scrolled {
                 any_child_mutated = true;
@@ -6456,15 +6542,10 @@ impl crate::page::PageEngine {
                 any_child_mutated = true;
             }
         }
-        if dirty_root {
-            self.display_list_valid = false;
-            self.invalidate_frame_composition();
-            any_child_mutated = true;
-        }
         if any_child_mutated {
+            // Signal a root recomposition pass; the caller's generation check
+            // (or the next tick/partial path) applies the full fallback.
             self.dom.bump_generation();
-            self.display_list_valid = false;
-            self.invalidate_frame_composition();
         }
         self.process_pending_frame_focus();
         if !pending_navs.is_empty() {
@@ -6693,40 +6774,52 @@ impl crate::page::PageEngine {
         }
         let source_url = doc.url.clone();
         let navs = std::mem::take(&mut state.navs);
-        let dirty_root = state.dirty_root;
+        let root_dom_mutated = state.root_dom_mutated;
+        let root_scrolled = state.root_scrolled;
         let dirty_frames = std::mem::take(&mut state.dirty_frames);
         let scrolled_frames = std::mem::take(&mut state.scrolled_frames);
         let dropped = doc.js.is_none() || doc.js_disabled_for_load;
         let scroll_only = state.scrolled
             && !mutated
-            && !dirty_root
+            && !root_dom_mutated
+            && !root_scrolled
             && dirty_frames.is_empty()
-            && navs.is_empty()
             && doc.dom.generation() == doc.generation
             && self.dom.generation() == self.last_built_generation;
-        if state.scrolled || !dirty_frames.is_empty() || dirty_root {
-            mutated = true;
-        }
         tree.frames.insert(target, doc);
         self.frames = tree;
         if dropped {
             self.update_root_js_budget();
         }
+        let mut child_frames: Vec<FrameId> = Vec::new();
+        if mutated && !child_frames.contains(&target) {
+            child_frames.push(target);
+        }
         for frame in dirty_frames {
             if frame != FrameId::ROOT && self.frames.get(frame).is_some() {
                 self.relayout_child_frame(frame);
+                if !child_frames.contains(&frame) {
+                    child_frames.push(frame);
+                }
             }
         }
-        if mutated {
+        if root_scrolled {
             self.dom.bump_generation();
             self.display_list_valid = false;
             self.invalidate_frame_composition();
-        } else if scroll_only {
-            self.apply_child_scroll_composition(&scrolled_frames, events);
+        } else if root_dom_mutated {
+            self.dom.bump_generation();
         }
         if !navs.is_empty() {
             let mut produced = self.process_child_js_navs(vec![(target, source_url, navs)]);
             events.append(&mut produced);
+        }
+        if !root_scrolled && !root_dom_mutated && !has_navigation_event(events) {
+            if !child_frames.is_empty() {
+                self.apply_child_dom_composition(&child_frames, events);
+            } else if scroll_only {
+                self.apply_child_scroll_composition(&scrolled_frames, events);
+            }
         }
         if self.title != title_before {
             events.push(EngineToUi::TitleChanged {
@@ -6813,13 +6906,15 @@ impl crate::page::PageEngine {
         }
         let source_url = doc.url.clone();
         let navs = std::mem::take(&mut state.navs);
-        let dirty_root = state.dirty_root;
+        let root_dom_mutated = state.root_dom_mutated;
+        let root_scrolled = state.root_scrolled;
         let dirty_frames = std::mem::take(&mut state.dirty_frames);
         let scrolled_frames = std::mem::take(&mut state.scrolled_frames);
         let dropped = doc.js.is_none() || doc.js_disabled_for_load;
         let scroll_only = state.scrolled
             && !mutated
-            && !dirty_root
+            && !root_dom_mutated
+            && !root_scrolled
             && dirty_frames.is_empty()
             && navs.is_empty()
             && doc.dom.generation() == doc.generation
@@ -6832,20 +6927,25 @@ impl crate::page::PageEngine {
         if dropped {
             self.update_root_js_budget();
         }
+        let mut child_frames: Vec<FrameId> = Vec::new();
+        if mutated && !child_frames.contains(&frame) {
+            child_frames.push(frame);
+        }
         for frame_id in dirty_frames {
             if frame_id != FrameId::ROOT && self.frames.get(frame_id).is_some() {
                 self.relayout_child_frame(frame_id);
                 mutated = true;
+                if !child_frames.contains(&frame_id) {
+                    child_frames.push(frame_id);
+                }
             }
         }
-        if dirty_root {
+        if root_scrolled {
+            self.dom.bump_generation();
             self.display_list_valid = false;
             self.invalidate_frame_composition();
-            mutated = true;
-        }
-        if mutated {
-            self.display_list_valid = false;
-            self.invalidate_frame_composition();
+        } else if root_dom_mutated {
+            self.dom.bump_generation();
         }
         if !navs.is_empty() {
             let mut produced = self.process_child_js_navs(vec![(frame, source_url, navs)]);
@@ -6858,6 +6958,12 @@ impl crate::page::PageEngine {
         self.process_pending_frame_focus();
         if scroll_only && !mutated {
             self.apply_child_scroll_composition(&scrolled_frames, &mut events);
+        } else if !root_scrolled
+            && !root_dom_mutated
+            && !child_frames.is_empty()
+            && !has_navigation_event(&events)
+        {
+            self.apply_child_dom_composition(&child_frames, &mut events);
         }
         if self.title != title_before {
             events.push(EngineToUi::TitleChanged {
@@ -6880,8 +6986,10 @@ impl crate::page::PageEngine {
         let mut tree = std::mem::take(&mut self.frames);
         let ids = tree.document_order();
         let mut pending_navs: Vec<(FrameId, Url, Vec<NavRequest>)> = Vec::new();
-        let mut dirty_root = false;
+        let mut root_dom_mutated = false;
+        let mut root_scrolled = false;
         let mut dirty_frames: Vec<FrameId> = Vec::new();
+        let mut mutated_frames: Vec<FrameId> = Vec::new();
         let mut scrolled_frames: Vec<FrameId> = Vec::new();
         let mut any_mutated = false;
         let mut realm_dropped = false;
@@ -6900,6 +7008,7 @@ impl crate::page::PageEngine {
                 continue;
             };
             let mut state = ChildJsState::default();
+            let mut doc_mutated = false;
             let origin = match doc.timer_origin {
                 Some(origin) if now_ms >= origin => origin,
                 _ => {
@@ -6927,6 +7036,7 @@ impl crate::page::PageEngine {
                 self.child_drain_dynamic_scripts(&mut doc, &mut tree, &token, &mut state);
                 if doc.dom.generation() != doc.generation {
                     any_mutated = true;
+                    doc_mutated = true;
                     self.child_relayout_after_js(&mut doc);
                     self.child_refresh_images(&mut doc, Some(&token));
                 }
@@ -6942,6 +7052,7 @@ impl crate::page::PageEngine {
                 }
                 if doc.dom.generation() != before {
                     any_mutated = true;
+                    doc_mutated = true;
                     self.child_relayout_after_js(&mut doc);
                 }
             }
@@ -6949,11 +7060,18 @@ impl crate::page::PageEngine {
                 realm_dropped = true;
             }
             let source_url = doc.url.clone();
-            if state.dirty_root {
-                dirty_root = true;
+            if state.root_dom_mutated {
+                root_dom_mutated = true;
+            }
+            if state.root_scrolled {
+                root_scrolled = true;
             }
             if state.dom_mutated {
                 any_mutated = true;
+                doc_mutated = true;
+            }
+            if doc_mutated && !mutated_frames.contains(&id) {
+                mutated_frames.push(id);
             }
             for frame in state.scrolled_frames {
                 if !scrolled_frames.contains(&frame) {
@@ -6978,12 +7096,17 @@ impl crate::page::PageEngine {
             if frame != FrameId::ROOT && self.frames.get(frame).is_some() {
                 self.relayout_child_frame(frame);
                 any_mutated = true;
+                if !mutated_frames.contains(&frame) {
+                    mutated_frames.push(frame);
+                }
             }
         }
-        if dirty_root {
+        if root_scrolled {
+            self.dom.bump_generation();
             self.display_list_valid = false;
             self.invalidate_frame_composition();
-            any_mutated = true;
+        } else if root_dom_mutated {
+            self.dom.bump_generation();
         }
         let had_navs = !pending_navs.is_empty();
         if had_navs {
@@ -6995,13 +7118,14 @@ impl crate::page::PageEngine {
         events.append(&mut remote_nav_events);
         let mut message_events = self.deliver_pending_frame_messages();
         events.append(&mut message_events);
-        if any_mutated {
-            // Ensure the root's tick detects the change even when only a child
-            // document was mutated by its script.
-            self.dom.bump_generation();
-            self.display_list_valid = false;
-            self.invalidate_frame_composition();
-        } else if !had_navs && !scrolled_frames.is_empty() {
+        if root_scrolled || root_dom_mutated {
+            // The root tick's generation check (or settle/load path) handles
+            // the root change; child frames stay invalid for that pass.
+        } else if any_mutated && !mutated_frames.is_empty() {
+            if !has_navigation_event(&events) {
+                self.apply_child_dom_composition(&mutated_frames, &mut events);
+            }
+        } else if !has_navigation_event(&events) && !scrolled_frames.is_empty() {
             self.apply_child_scroll_composition(&scrolled_frames, &mut events);
         }
         if self.title != title_before {

@@ -3983,6 +3983,292 @@ fn js_child_local_scroll_under_root_transform_preserves_unaffected_tiles() {
 }
 
 #[test]
+fn js_child_dom_mutation_preserves_root_tiles_and_parity() {
+    let server = TestServer::start(|request| match request.path() {
+        "/" => TestResponse::html(
+            "<!doctype html><title>ChildDomMutation</title><style>\
+             html,body{margin:0;padding:0;background:#fff}\
+             iframe{display:block;width:280px;height:140px;border:0}\
+             #tall{height:2200px;background:#fff}</style>\
+             <iframe name=\"child\" src=\"/child\"></iframe><div id=\"tall\"></div>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><title>Child</title><style>\
+             html,body{margin:0;padding:0;background:#fff}\
+             #box{width:80px;height:40px;background:#00ff00}\
+             #box.changed{width:120px;height:60px}</style>\
+             <body><div id=\"box\"></div><div style=\"height:800px\"></div>\
+             <script type=\"module\">\
+             setTimeout(function(){ document.getElementById('box').style.backgroundColor = '#ff0000'; }, 10);\
+             setTimeout(function(){ document.getElementById('box').className = 'changed'; }, 500);\
+             setTimeout(function(){ document.getElementById('box').style.backgroundColor = ''; document.querySelector('style').textContent = 'html,body{margin:0;padding:0;background:#fff}#box{width:120px;height:60px;background:#0000ff}'; }, 1000);\
+             </script></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let load = engine.navigate(server.url("/"), None);
+    assert!(last_frame(&load).is_some());
+    let child_id = engine
+        .frames()
+        .document_order()
+        .into_iter()
+        .find(|id| engine.frame_document(*id).unwrap().name == "child")
+        .expect("child frame");
+    let box_node = engine
+        .frame_document(child_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("box")
+        .unwrap();
+
+    // Populate offscreen root tiles.
+    let down = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(last_frame(&up).is_some());
+    let before = engine.scroll_tile_stats();
+    let root_epoch = engine.layout().layout_epoch();
+    let child_epoch = engine
+        .frame_document(child_id)
+        .unwrap()
+        .layout
+        .layout_epoch();
+    let base = now_ms();
+
+    // Paint-only child style mutation.
+    let style_tick = engine.tick(base.saturating_add(50));
+    let frame = last_frame(&style_tick).expect("child style mutation frame");
+    assert_eq!(engine.layout().layout_epoch(), root_epoch);
+    assert_ne!(
+        engine
+            .frame_document(child_id)
+            .unwrap()
+            .layout
+            .layout_epoch(),
+        child_epoch
+    );
+    assert_eq!(support::pixel(&frame, 20, 20), [255, 0, 0, 255]);
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "child style mutation frame must match full render"
+    );
+    let after_style = engine.scroll_tile_stats();
+    assert_eq!(after_style.tiles_seeded, before.tiles_seeded);
+    assert_eq!(after_style.fallback_frames, before.fallback_frames);
+    let rendered = after_style.tiles_rendered - before.tiles_rendered;
+    assert!(
+        (1..=4).contains(&rendered),
+        "child style mutation should only re-render the child viewport tiles, got {rendered}"
+    );
+
+    // Layout-affecting child class mutation.
+    let class_tick = engine.tick(base.saturating_add(600));
+    let frame = last_frame(&class_tick).expect("child class mutation frame");
+    assert_eq!(engine.layout().layout_epoch(), root_epoch);
+    let rect = engine
+        .frame_document(child_id)
+        .unwrap()
+        .layout
+        .node_rect(box_node)
+        .unwrap();
+    assert!((rect.width - 120.0).abs() < 0.5, "{rect:?}");
+    assert!((rect.height - 60.0).abs() < 0.5, "{rect:?}");
+    assert_eq!(support::pixel(&frame, 20, 20), [255, 0, 0, 255]);
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "child class mutation frame must match full render"
+    );
+    let after_class = engine.scroll_tile_stats();
+    assert_eq!(after_class.tiles_seeded, before.tiles_seeded);
+    assert_eq!(after_class.fallback_frames, before.fallback_frames);
+    let rendered = after_class.tiles_rendered - after_style.tiles_rendered;
+    assert!(
+        (1..=4).contains(&rendered),
+        "child class mutation should only re-render the child viewport tiles, got {rendered}"
+    );
+
+    // Child <style> text mutation must rebuild cached child stylesheets.
+    let sheet_tick = engine.tick(base.saturating_add(1100));
+    let frame = last_frame(&sheet_tick).expect("child style sheet mutation frame");
+    assert_eq!(engine.layout().layout_epoch(), root_epoch);
+    let child_doc = engine.frame_document(child_id).unwrap();
+    let style_node = child_doc
+        .dom
+        .descendants(NodeId::ROOT)
+        .into_iter()
+        .find(|node| {
+            child_doc
+                .dom
+                .tag_name(*node)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("style"))
+        })
+        .expect("child style element");
+    assert!(
+        child_doc.dom.text_content(style_node).contains("0000ff"),
+        "child style text: {}",
+        child_doc.dom.text_content(style_node)
+    );
+    assert_eq!(
+        child_doc
+            .styles
+            .get(box_node)
+            .map(|style| style.background_color()),
+        Some(browser_common::Color::rgb(0, 0, 255))
+    );
+    assert_eq!(support::pixel(&frame, 20, 20), [0, 0, 255, 255]);
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "child style sheet mutation frame must match full render"
+    );
+    let after_sheet = engine.scroll_tile_stats();
+    assert_eq!(after_sheet.tiles_seeded, before.tiles_seeded);
+    assert_eq!(after_sheet.fallback_frames, before.fallback_frames);
+    let rendered = after_sheet.tiles_rendered - after_class.tiles_rendered;
+    assert!(
+        (1..=4).contains(&rendered),
+        "child style sheet mutation should only re-render the child viewport tiles, got {rendered}"
+    );
+
+    // Offscreen root tiles outside the child frame stay cached.
+    let down_again = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    let frame = last_frame(&down_again).expect("scroll after child DOM mutations");
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "scroll after child DOM mutations must match full render"
+    );
+    let after_scroll = engine.scroll_tile_stats();
+    assert!(
+        after_scroll.tile_hits > after_sheet.tile_hits,
+        "child DOM mutations must preserve offscreen root tiles: {after_sheet:?} -> {after_scroll:?}"
+    );
+    let rendered = after_scroll.tiles_rendered - after_sheet.tiles_rendered;
+    assert!(
+        rendered <= 8,
+        "child DOM mutations should not re-render offscreen root tiles, got {rendered}"
+    );
+}
+
+#[test]
+fn js_root_script_child_dom_mutation_preserves_root_tiles_and_parity() {
+    let server = TestServer::start(|request| match request.path() {
+        "/" => TestResponse::html(
+            "<!doctype html><title>RootChildDomMutation</title><style>\
+             html,body{margin:0;padding:0;background:#fff}\
+             iframe{display:block;width:280px;height:140px;border:0}\
+             #tall{height:2200px;background:#fff}</style>\
+             <iframe id=\"f\" name=\"child\" src=\"/child\"></iframe><div id=\"tall\"></div>\
+             <script type=\"module\">\
+             setTimeout(function(){\
+               var c = document.getElementById('f').contentDocument;\
+               if (c) { c.getElementById('box').style.backgroundColor = '#ff0000'; }\
+             }, 10);\
+             </script>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><title>Child</title><style>\
+             html,body{margin:0;padding:0;background:#fff}\
+             #box{width:80px;height:40px;background:#00ff00}</style>\
+             <body><div id=\"box\"></div><div style=\"height:800px\"></div></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let load = engine.navigate(server.url("/"), None);
+    assert!(last_frame(&load).is_some());
+    let child_id = engine
+        .frames()
+        .document_order()
+        .into_iter()
+        .find(|id| engine.frame_document(*id).unwrap().name == "child")
+        .expect("child frame");
+
+    let down = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(last_frame(&up).is_some());
+    let before = engine.scroll_tile_stats();
+
+    let events = engine.tick(now_ms().saturating_add(50));
+    let frame = last_frame(&events).expect("root script child mutation frame");
+    let box_node = engine
+        .frame_document(child_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("box")
+        .unwrap();
+    assert_eq!(
+        engine
+            .frame_document(child_id)
+            .unwrap()
+            .styles
+            .get(box_node)
+            .map(|style| style.background_color()),
+        Some(browser_common::Color::rgb(255, 0, 0))
+    );
+    assert_eq!(support::pixel(&frame, 20, 20), [255, 0, 0, 255]);
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "root script child mutation frame must match full render"
+    );
+    let after = engine.scroll_tile_stats();
+    assert_eq!(after.tiles_seeded, before.tiles_seeded);
+    assert_eq!(after.fallback_frames, before.fallback_frames);
+    let rendered = after.tiles_rendered - before.tiles_rendered;
+    assert!(
+        (1..=4).contains(&rendered),
+        "root script child mutation should only re-render the child viewport tiles, got {rendered}"
+    );
+
+    let down_again = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    let frame = last_frame(&down_again).expect("scroll after root script child mutation");
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "scroll after root script child mutation must match full render"
+    );
+    let after_scroll = engine.scroll_tile_stats();
+    assert!(
+        after_scroll.tile_hits > after.tile_hits,
+        "root script child mutation must preserve offscreen root tiles: {after:?} -> {after_scroll:?}"
+    );
+    let rendered = after_scroll.tiles_rendered - after.tiles_rendered;
+    assert!(
+        rendered <= 8,
+        "root script child mutation should not re-render offscreen root tiles, got {rendered}"
+    );
+}
+
+#[test]
 fn js_root_focus_change_preserves_root_tiles_and_parity() {
     let html = r#"<!doctype html><title>JsFocusTiles</title><style>
 html,body{margin:0;padding:0;background:#fff}
@@ -4048,6 +4334,627 @@ html,body{margin:0;padding:0;background:#fff}
     assert!(
         after_down.tile_hits > after_focus.tile_hits,
         "JS focus must preserve offscreen tiles: {after_focus:?} -> {after_down:?}"
+    );
+}
+
+#[test]
+fn js_root_dom_mutation_preserves_tiles_and_matches_full_render() {
+    let html = r#"<!doctype html><title>JsMutationTiles</title><style>
+html,body{margin:0;padding:0;background:#fff}
+#x{position:absolute;left:20px;top:20px;width:100px;height:60px;background:#00ff00}
+#x.changed{width:140px;height:80px}
+#tall{position:absolute;left:0;top:300px;width:1024px;height:2400px;background:#eeeeee}
+</style><body><div id="x">A</div><div id="tall"></div>
+<script type="module">
+setTimeout(function () { document.getElementById('x').style.backgroundColor = '#ff0000'; }, 10);
+setTimeout(function () { document.getElementById('x').className = 'changed'; }, 500);
+setTimeout(function () { document.getElementById('x').textContent = 'M'; }, 1000);
+</script></body>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let load = engine.navigate(server.url("/js"), None);
+    assert!(last_frame(&load).is_some());
+
+    // Populate offscreen tiles before the mutations.
+    let down = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(last_frame(&up).is_some());
+    let base = now_ms();
+    let before = engine.scroll_tile_stats();
+
+    // Style (paint-only) mutation.
+    let style_tick = engine.tick(base.saturating_add(50));
+    let frame = last_frame(&style_tick).expect("JS style mutation frame");
+    let x = engine.dom().get_element_by_id("x").unwrap();
+    let rect = engine.layout().node_rect(x).unwrap();
+    assert!((rect.width - 100.0).abs() < 0.5, "{rect:?}");
+    assert_eq!(support::pixel(&frame, 70, 50), [255, 0, 0, 255]);
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "style mutation frame must match full render"
+    );
+    let after_style = engine.scroll_tile_stats();
+    assert_eq!(after_style.tiles_seeded, before.tiles_seeded);
+    assert_eq!(after_style.fallback_frames, before.fallback_frames);
+    let rendered = after_style.tiles_rendered - before.tiles_rendered;
+    assert!(
+        (1..=2).contains(&rendered),
+        "style mutation should only re-render the changed tile, got {rendered}"
+    );
+
+    // Class (layout-affecting) mutation.
+    let class_tick = engine.tick(base.saturating_add(600));
+    let frame = last_frame(&class_tick).expect("JS class mutation frame");
+    let rect = engine.layout().node_rect(x).unwrap();
+    assert!((rect.width - 140.0).abs() < 0.5, "{rect:?}");
+    assert!((rect.height - 80.0).abs() < 0.5, "{rect:?}");
+    assert_eq!(support::pixel(&frame, 70, 50), [255, 0, 0, 255]);
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "class mutation frame must match full render"
+    );
+    let after_class = engine.scroll_tile_stats();
+    assert_eq!(after_class.tiles_seeded, before.tiles_seeded);
+    assert_eq!(after_class.fallback_frames, before.fallback_frames);
+    let rendered = after_class.tiles_rendered - after_style.tiles_rendered;
+    assert!(
+        (1..=2).contains(&rendered),
+        "class mutation should only re-render the changed tile, got {rendered}"
+    );
+
+    // Text mutation.
+    let text_tick = engine.tick(base.saturating_add(1100));
+    let frame = last_frame(&text_tick).expect("JS text mutation frame");
+    assert!(layout_text(&engine).contains('M'));
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "text mutation frame must match full render"
+    );
+    let after_text = engine.scroll_tile_stats();
+    assert_eq!(after_text.tiles_seeded, before.tiles_seeded);
+    assert_eq!(after_text.fallback_frames, before.fallback_frames);
+    let rendered = after_text.tiles_rendered - after_class.tiles_rendered;
+    assert!(
+        (1..=2).contains(&rendered),
+        "text mutation should only re-render the changed tile, got {rendered}"
+    );
+
+    // Offscreen tiles survive all three mutations.
+    let down_again = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    let frame = last_frame(&down_again).expect("scroll after JS mutations");
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "scroll after JS mutations must match full render"
+    );
+    let after_scroll = engine.scroll_tile_stats();
+    assert!(
+        after_scroll.tile_hits > after_text.tile_hits,
+        "JS DOM mutations must preserve offscreen tiles: {after_text:?} -> {after_scroll:?}"
+    );
+    let rendered = after_scroll.tiles_rendered - after_text.tiles_rendered;
+    assert!(
+        rendered <= 4,
+        "JS DOM mutations should not re-render offscreen tiles, got {rendered}"
+    );
+}
+
+#[test]
+fn js_root_style_sheet_mutation_preserves_tiles_and_matches_full_render() {
+    let html = r#"<!doctype html><title>JsStyleSheetTiles</title><style id="s">
+html,body{margin:0;padding:0;background:#fff}
+#y{position:absolute;left:20px;top:20px;width:50px;height:30px;background:#00ff00}
+#tall{position:absolute;left:0;top:300px;width:1024px;height:2400px;background:#eeeeee}
+</style><body><div id="y"></div><div id="tall"></div>
+<script type="module">
+setTimeout(function () {
+  document.getElementById('s').textContent =
+    'html,body{margin:0;padding:0;background:#fff}' +
+    '#y{position:absolute;left:20px;top:20px;width:50px;height:30px;background:#0000ff}' +
+    '#tall{position:absolute;left:0;top:300px;width:1024px;height:2400px;background:#eeeeee}';
+}, 10);
+</script></body>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let load = engine.navigate(server.url("/js"), None);
+    assert!(last_frame(&load).is_some());
+    let down = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(last_frame(&up).is_some());
+    let before = engine.scroll_tile_stats();
+
+    let events = engine.tick(now_ms().saturating_add(50));
+    let frame = last_frame(&events).expect("style sheet mutation frame");
+    assert_eq!(support::pixel(&frame, 30, 30), [0, 0, 255, 255]);
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "style sheet mutation frame must match full render"
+    );
+    let after = engine.scroll_tile_stats();
+    assert_eq!(after.tiles_seeded, before.tiles_seeded);
+    assert_eq!(after.fallback_frames, before.fallback_frames);
+    let rendered = after.tiles_rendered - before.tiles_rendered;
+    assert!(
+        (1..=2).contains(&rendered),
+        "style sheet mutation should only re-render the changed tile, got {rendered}"
+    );
+
+    let down_again = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    let frame = last_frame(&down_again).expect("scroll after style sheet mutation");
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "scroll after style sheet mutation must match full render"
+    );
+    let after_scroll = engine.scroll_tile_stats();
+    assert!(
+        after_scroll.tile_hits > after.tile_hits,
+        "style sheet mutation must preserve offscreen tiles: {after:?} -> {after_scroll:?}"
+    );
+    let rendered = after_scroll.tiles_rendered - after.tiles_rendered;
+    assert!(
+        rendered <= 4,
+        "style sheet mutation should not re-render offscreen tiles, got {rendered}"
+    );
+}
+
+#[test]
+fn js_structural_dom_mutation_falls_back_full_and_matches_render() {
+    let html = r#"<!doctype html><title>JsStructuralFallback</title><style>
+html,body{margin:0;padding:0;background:#fff}
+#x{height:60px;background:#00ff00}
+#tall{height:2400px;background:#eeeeee}
+</style><body><div id="x"></div><div id="tall"></div>
+<script type="module">
+setTimeout(function () {
+  var d = document.createElement('div');
+  d.id = 'added';
+  d.style.cssText = 'height:40px;background:#0000ff';
+  document.body.insertBefore(d, document.body.firstChild);
+}, 10);
+</script></body>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let load = engine.navigate(server.url("/js"), None);
+    assert!(last_frame(&load).is_some());
+    let before = engine.scroll_tile_stats();
+
+    let events = engine.tick(now_ms().saturating_add(50));
+    let frame = last_frame(&events).expect("structural mutation frame");
+    let added = engine.dom().get_element_by_id("added").unwrap();
+    let rect = engine.layout().node_rect(added).unwrap();
+    assert!((rect.y - 0.0).abs() < 0.5, "{rect:?}");
+    assert_eq!(support::pixel(&frame, 10, 10), [0, 0, 255, 255]);
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "structural mutation frame must match full render"
+    );
+    let after = engine.scroll_tile_stats();
+    assert_eq!(
+        after.tiles_seeded, before.tiles_seeded,
+        "full fallback repaint must not seed tiles"
+    );
+
+    // Structural fallback resets the tile cache: the next scroll must render
+    // every visible tile from scratch.
+    let scrolled = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 200.0,
+    });
+    let scroll_frame = last_frame(&scrolled).expect("scroll after structural mutation");
+    assert_eq!(
+        scroll_frame.pixels,
+        full_render(&engine).pixels,
+        "scroll after structural mutation must match full render"
+    );
+    let after_scroll = engine.scroll_tile_stats();
+    let rendered = after_scroll.tiles_rendered - after.tiles_rendered;
+    assert!(
+        rendered >= 24,
+        "structural fallback must reset cached tiles; rendered {rendered} tiles"
+    );
+}
+
+#[test]
+fn js_empty_form_reset_click_emits_frame_with_unchanged_generation() {
+    let html = r#"<!doctype html><title>EmptyReset</title><style>
+html,body{margin:0;padding:0;background:#fff}
+#reset{display:block;width:100px;height:40px}
+#tall{height:1600px;background:#eeeeee}
+</style><body><form id="f"><button id="reset" type="reset">Reset</button></form>
+<div id="tall"></div></body>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    assert!(last_frame(&engine.navigate(server.url("/js"), None)).is_some());
+    let reset = engine.dom().get_element_by_id("reset").unwrap();
+    // First click focuses the button (bumping the DOM generation).
+    let first = click_node(&mut engine, reset);
+    assert!(last_frame(&first).is_some());
+    let generation_before = engine.dom().generation();
+    // Second click has no focus or form-state mutation; the helper is reached
+    // with equal generations and must still emit a frame like the old path.
+    let second = click_node(&mut engine, reset);
+    let frame = last_frame(&second).expect("empty reset click frame");
+    assert_eq!(
+        engine.dom().generation(),
+        generation_before,
+        "empty form reset should not bump the DOM generation"
+    );
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "empty reset click frame must match full render"
+    );
+}
+
+#[test]
+fn js_observer_title_and_navigation_side_effects_processed_in_partial_tick() {
+    let server = TestServer::start(|request| match request.path() {
+        "/title" => TestResponse::html(
+            "<!doctype html><title>ObserverTitle</title><style>\
+             html,body{margin:0;padding:0;background:#fff}\
+             #x{width:80px;height:40px;background:#00ff00}\
+             #x.wide{width:200px}</style>\
+             <body><div id=\"x\"></div>\
+             <script type=\"module\">\
+             const x = document.getElementById('x');\
+             new ResizeObserver(function(entries){\
+               if (entries[0].contentRect.width > 150) document.title = 'observer-title';\
+             }).observe(x);\
+             setTimeout(function(){ x.className = 'wide'; }, 10);\
+             </script></body>",
+        ),
+        "/nav" => TestResponse::html(
+            "<!doctype html><title>ObserverNav</title><style>\
+             html,body{margin:0;padding:0;background:#fff}\
+             #x{width:80px;height:40px;background:#00ff00}\
+             #x.wide{width:200px}</style>\
+             <body><div id=\"x\"></div>\
+             <script type=\"module\">\
+             const x = document.getElementById('x');\
+             new ResizeObserver(function(entries){\
+               if (entries[0].contentRect.width > 150) location.href = '/next';\
+             }).observe(x);\
+             setTimeout(function(){ x.className = 'wide'; }, 10);\
+             </script></body>",
+        ),
+        "/next" => TestResponse::html(
+            "<!doctype html><title>Next</title><style>html,body{margin:0;background:#fff}</style>\
+             <body><p id=\"next\">next page</p></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    assert!(last_frame(&engine.navigate(server.url("/title"), None)).is_some());
+    let events = engine.tick(now_ms().saturating_add(50));
+    assert_eq!(engine.title(), "observer-title");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            EngineToUi::TitleChanged { title, .. } if title == "observer-title"
+        )),
+        "observer title side effect must be emitted in the same tick: {events:?}"
+    );
+    assert!(last_frame(&events).is_some());
+
+    let mut nav_engine = make_engine(js_config(JsMode::Enabled, 200));
+    assert!(last_frame(&nav_engine.navigate(server.url("/nav"), None)).is_some());
+    let events = nav_engine.tick(now_ms().saturating_add(50));
+    assert_eq!(nav_engine.url().path(), "/next");
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, EngineToUi::LoadFinished { .. })),
+        "observer navigation must complete in the same tick: {events:?}"
+    );
+}
+
+#[test]
+fn js_child_dom_mutation_with_active_find_falls_back_and_matches_render() {
+    let server = TestServer::start(|request| match request.path() {
+        "/" => TestResponse::html(
+            "<!doctype html><title>ChildFind</title><style>\
+             html,body{margin:0;padding:0;background:#fff}\
+             iframe{display:block;width:280px;height:140px;border:0}\
+             #tall{height:1600px;background:#fff}</style>\
+             <iframe name=\"child\" src=\"/child\"></iframe>\
+             <div id=\"tall\">root needle text</div>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><title>Child</title><style>\
+             html,body{margin:0;padding:0;background:#fff}\
+             #box{width:80px;height:40px;background:#00ff00}</style>\
+             <body><div id=\"box\"></div><div style=\"height:600px\"></div>\
+             <script type=\"module\">\
+             setTimeout(function(){ document.getElementById('box').style.backgroundColor = '#ff0000'; }, 10);\
+             </script></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    assert!(last_frame(&engine.navigate(server.url("/"), None)).is_some());
+    let find = engine.handle_command(UiToEngine::FindInPage {
+        tab_id: tab(),
+        query: "needle".to_string(),
+        case_sensitive: false,
+    });
+    assert!(last_frame(&find).is_some());
+    let events = engine.tick(now_ms().saturating_add(50));
+    let frame = last_frame(&events).expect("child mutation with find active frame");
+    assert_eq!(support::pixel(&frame, 20, 20), [255, 0, 0, 255]);
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "child mutation with active find must match full render"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, EngineToUi::FindResults { .. })),
+        "find results must still be emitted: {events:?}"
+    );
+}
+
+#[test]
+fn js_root_click_handler_child_dom_mutation_preserves_root_tiles_and_parity() {
+    let server = TestServer::start(|request| match request.path() {
+        "/" => TestResponse::html(
+            "<!doctype html><title>RootClickChildMutation</title><style>\
+             html,body{margin:0;padding:0;background:#fff}\
+             iframe{display:block;width:280px;height:140px;border:0}\
+             #btn{position:absolute;left:300px;top:10px;width:80px;height:30px}\
+             #tall{height:2200px;background:#fff}</style>\
+             <iframe id=\"f\" name=\"child\" src=\"/child\"></iframe>\
+             <button id=\"btn\">go</button><div id=\"tall\"></div>\
+             <script type=\"module\">\
+             document.getElementById('btn').addEventListener('click', function(){\
+               var c = document.getElementById('f').contentDocument;\
+               if (c) c.getElementById('box').style.backgroundColor = '#ff0000';\
+             });\
+             </script>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><title>Child</title><style>\
+             html,body{margin:0;padding:0;background:#fff}\
+             #box{width:80px;height:40px;background:#00ff00}</style>\
+             <body><div id=\"box\"></div><div style=\"height:800px\"></div></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    assert!(last_frame(&engine.navigate(server.url("/"), None)).is_some());
+    let child_id = engine
+        .frames()
+        .document_order()
+        .into_iter()
+        .find(|id| engine.frame_document(*id).unwrap().name == "child")
+        .expect("child frame");
+    let down = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(last_frame(&up).is_some());
+    let before = engine.scroll_tile_stats();
+
+    let button = engine.dom().get_element_by_id("btn").unwrap();
+    let events = click_node(&mut engine, button);
+    let frame = last_frame(&events).expect("root click child mutation frame");
+    let box_node = engine
+        .frame_document(child_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("box")
+        .unwrap();
+    assert_eq!(
+        engine
+            .frame_document(child_id)
+            .unwrap()
+            .styles
+            .get(box_node)
+            .map(|style| style.background_color()),
+        Some(browser_common::Color::rgb(255, 0, 0))
+    );
+    assert_eq!(support::pixel(&frame, 20, 20), [255, 0, 0, 255]);
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "root click child mutation frame must match full render"
+    );
+    let after = engine.scroll_tile_stats();
+    assert_eq!(after.tiles_seeded, before.tiles_seeded);
+    assert_eq!(after.fallback_frames, before.fallback_frames);
+    let rendered = after.tiles_rendered - before.tiles_rendered;
+    assert!(
+        (1..=4).contains(&rendered),
+        "root click child mutation should only re-render the child viewport tiles, got {rendered}"
+    );
+
+    let down_again = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    let frame = last_frame(&down_again).expect("scroll after root click child mutation");
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "scroll after root click child mutation must match full render"
+    );
+    let after_scroll = engine.scroll_tile_stats();
+    assert!(
+        after_scroll.tile_hits > after.tile_hits,
+        "root click child mutation must preserve offscreen tiles: {after:?} -> {after_scroll:?}"
+    );
+    let rendered = after_scroll.tiles_rendered - after.tiles_rendered;
+    assert!(
+        rendered <= 8,
+        "root click child mutation should not re-render offscreen root tiles, got {rendered}"
+    );
+}
+
+#[test]
+fn js_child_nested_frame_add_and_remove_invalidates_pixels_and_preserves_root_tiles() {
+    let server = TestServer::start(|request| match request.path() {
+        "/" => TestResponse::html(
+            "<!doctype html><title>NestedAddRemove</title><style>\
+             html,body{margin:0;padding:0;background:#fff}\
+             iframe{display:block;width:280px;height:140px;border:0}\
+             #tall{height:2200px;background:#fff}</style>\
+             <iframe name=\"child\" src=\"/child\"></iframe><div id=\"tall\"></div>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><title>Child</title><style>\
+             html,body{margin:0;padding:0;background:#fff}</style>\
+             <body><div style=\"height:800px\"></div>\
+             <script type=\"module\">\
+             var nested = null;\
+             setTimeout(function(){\
+               nested = document.createElement('iframe');\
+               nested.src = '/nested';\
+               nested.style.cssText = 'display:block;width:100px;height:50px;border:0';\
+               document.body.insertBefore(nested, document.body.firstChild);\
+             }, 10);\
+             setTimeout(function(){\
+               if (nested && nested.parentNode) nested.parentNode.removeChild(nested);\
+             }, 500);\
+             </script></body>",
+        ),
+        "/nested" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#ff0000}</style>\
+             <body><div style=\"height:50px\"></div></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    assert!(last_frame(&engine.navigate(server.url("/"), None)).is_some());
+    let child_id = engine
+        .frames()
+        .document_order()
+        .into_iter()
+        .find(|id| engine.frame_document(*id).unwrap().name == "child")
+        .expect("child frame");
+    let down = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(last_frame(&up).is_some());
+    let before = engine.scroll_tile_stats();
+    let root_epoch = engine.layout().layout_epoch();
+    let base = now_ms();
+
+    let add_tick = engine.tick(base.saturating_add(50));
+    let frame = last_frame(&add_tick).expect("nested frame add frame");
+    assert_eq!(engine.layout().layout_epoch(), root_epoch);
+    assert_eq!(
+        engine.frames().document_order().len(),
+        2,
+        "nested frame must be created and loaded"
+    );
+    assert_eq!(support::pixel(&frame, 20, 20), [255, 0, 0, 255]);
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "nested frame add frame must match full render"
+    );
+    let after_add = engine.scroll_tile_stats();
+    assert_eq!(after_add.tiles_seeded, before.tiles_seeded);
+    assert_eq!(after_add.fallback_frames, before.fallback_frames);
+    let rendered = after_add.tiles_rendered - before.tiles_rendered;
+    assert!(
+        (1..=4).contains(&rendered),
+        "nested frame add should only re-render the child viewport tiles, got {rendered}"
+    );
+
+    let remove_tick = engine.tick(base.saturating_add(600));
+    let frame = last_frame(&remove_tick).expect("nested frame remove frame");
+    assert_eq!(engine.layout().layout_epoch(), root_epoch);
+    assert_eq!(
+        engine.frames().document_order(),
+        vec![child_id],
+        "nested frame must be removed"
+    );
+    assert_eq!(support::pixel(&frame, 20, 20), [255, 255, 255, 255]);
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "nested frame remove frame must match full render"
+    );
+    let after_remove = engine.scroll_tile_stats();
+    assert_eq!(after_remove.tiles_seeded, before.tiles_seeded);
+    assert_eq!(after_remove.fallback_frames, before.fallback_frames);
+    let rendered = after_remove.tiles_rendered - after_add.tiles_rendered;
+    assert!(
+        (1..=4).contains(&rendered),
+        "nested frame remove should only re-render the child viewport tiles, got {rendered}"
+    );
+
+    let down_again = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    let frame = last_frame(&down_again).expect("scroll after nested frame changes");
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "scroll after nested frame changes must match full render"
+    );
+    let after_scroll = engine.scroll_tile_stats();
+    assert!(
+        after_scroll.tile_hits > after_remove.tile_hits,
+        "nested frame changes must preserve offscreen root tiles: {after_remove:?} -> {after_scroll:?}"
+    );
+    let rendered = after_scroll.tiles_rendered - after_remove.tiles_rendered;
+    assert!(
+        rendered <= 8,
+        "nested frame changes should not re-render offscreen root tiles, got {rendered}"
     );
 }
 

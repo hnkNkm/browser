@@ -31,7 +31,7 @@ pub(crate) enum BoxKind {
 }
 
 /// Native form widget description captured during box tree construction.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum FormWidget {
     TextInput {
         value: String,
@@ -56,13 +56,13 @@ pub(crate) enum FormWidget {
 }
 
 /// Form widget payload attached to a layout box.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FormInfo {
     pub widget: FormWidget,
 }
 
 /// Replaced image information (resolved during layout).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ImageInfo {
     pub id: ImageId,
     pub size: Size,

@@ -400,6 +400,7 @@ impl PageEngine {
         self.import_map = ImportMap::default();
         self.cached_sheets = None;
         self.cached_style_index = None;
+        self.cached_stylesheet_generation = None;
         self.container_sizes.clear();
         self.handled_scripts.clear();
         self.pending_dynamic_scripts.clear();
@@ -1163,7 +1164,7 @@ impl PageEngine {
         self.image_loader(doc_url, Some(token)).load_backgrounds();
     }
 
-    fn load_dynamic_images(
+    pub(crate) fn load_dynamic_images(
         &mut self,
         doc_url: &Url,
         token: Option<&CancellationToken>,
@@ -1734,10 +1735,10 @@ impl PageEngine {
                 for frame in dirty_frames {
                     self.relayout_child_frame(frame);
                 }
+                // Signal a composition pass to the caller without resetting
+                // the root display list/tiles; the root partial mutation path
+                // invalidates only the mapped child viewport(s).
                 self.dom.bump_generation();
-                self.display_list_valid = false;
-                self.invalidate_frame_composition();
-                full_invalid = true;
             }
             if dirty_root {
                 self.display_list_valid = false;
@@ -1966,7 +1967,7 @@ impl PageEngine {
         Vec::new()
     }
 
-    fn drain_dynamic_scripts(
+    pub(crate) fn drain_dynamic_scripts(
         &mut self,
         final_url: &Url,
         token: Option<&CancellationToken>,
