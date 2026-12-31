@@ -11,7 +11,10 @@ use browser_gfx::MAX_FRAME_PIXELS;
 
 /// Maximum number of recycled buffers retained by one tab engine.
 pub const FRAME_BUFFER_POOL_MAX_BUFFERS: usize = 4;
-/// Maximum total bytes retained by recycled buffers in one tab engine (64 MiB).
+/// Normal steady-state total bytes retained by recycled buffers in one tab
+/// engine (64 MiB). One larger frame buffer (up to [`FRAME_BUFFER_MAX_BYTES`])
+/// may be retained as the sole pooled buffer so 8K-class frames can be reused
+/// without permanently raising the steady-state budget.
 pub const FRAME_BUFFER_POOL_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum byte length of a single frame buffer accepted for recycling
 /// (64 MiPixel RGBA8 = 256 MiB, matching the rasterizer frame cap).
@@ -45,6 +48,9 @@ pub(crate) struct FrameBufferPool {
     bytes: usize,
     max_buffers: usize,
     max_bytes: usize,
+    /// Largest single buffer accepted as the sole pooled entry (256 MiB in
+    /// production; tests can lower it together with `max_bytes`).
+    max_single_bytes: usize,
     stats: FrameBufferPoolStats,
 }
 
@@ -61,6 +67,7 @@ impl FrameBufferPool {
             bytes: 0,
             max_buffers: FRAME_BUFFER_POOL_MAX_BUFFERS,
             max_bytes: FRAME_BUFFER_POOL_MAX_BYTES,
+            max_single_bytes: FRAME_BUFFER_MAX_BYTES,
             stats: FrameBufferPoolStats {
                 recycled: 0,
                 rejected: 0,
@@ -78,16 +85,45 @@ impl FrameBufferPool {
         let mut pool = Self::new();
         pool.max_buffers = max_buffers;
         pool.max_bytes = max_bytes;
+        pool.max_single_bytes = max_bytes;
+        pool
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_budgets(
+        max_buffers: usize,
+        max_bytes: usize,
+        max_single_bytes: usize,
+    ) -> Self {
+        let mut pool = Self::new();
+        pool.max_buffers = max_buffers;
+        pool.max_bytes = max_bytes;
+        pool.max_single_bytes = max_single_bytes;
         pool
     }
 
     /// Return a buffer for later reuse. Empty, misaligned or oversized
     /// buffers are dropped and counted as rejected.
+    ///
+    /// Buffers larger than the normal `max_bytes` budget (for example 8K-class
+    /// frames) are accepted up to `max_single_bytes` as the sole pooled buffer,
+    /// evicting any smaller buffers first so the normal steady state stays at
+    /// the 64 MiB budget.
     pub(crate) fn recycle(&mut self, pixels: Vec<u8>) {
         let len = pixels.len();
         let bytes = pixels.capacity();
-        if !valid_buffer_len(len) || bytes > FRAME_BUFFER_MAX_BYTES || bytes > self.max_bytes {
+        if !valid_buffer_len(len) || bytes > self.max_single_bytes || self.max_buffers == 0 {
             self.stats.rejected = self.stats.rejected.saturating_add(1);
+            return;
+        }
+        if bytes > self.max_bytes {
+            while let Some(evicted) = self.buffers.pop_front() {
+                self.bytes = self.bytes.saturating_sub(evicted.capacity());
+                self.stats.evicted = self.stats.evicted.saturating_add(1);
+            }
+            self.bytes = bytes;
+            self.buffers.push_back(pixels);
+            self.stats.recycled = self.stats.recycled.saturating_add(1);
             return;
         }
         while self.buffers.len() >= self.max_buffers
@@ -244,6 +280,74 @@ mod tests {
         assert_eq!(stats.rejected, 1);
         assert_eq!(stats.buffered, 2);
         assert_eq!(stats.buffered_bytes, 20);
+    }
+
+    #[test]
+    fn large_buffer_is_kept_as_sole_buffer_within_bounds() {
+        // 8K RGBA8 (~126.6 MiB) exceeds the 64 MiB steady-state cap but must
+        // be accepted as the sole large buffer for the next 8K frame.
+        let eight_k = 7680usize * 4320 * 4;
+        assert!(valid_buffer_len(eight_k));
+        assert!(eight_k > FRAME_BUFFER_POOL_MAX_BYTES);
+        assert!(eight_k <= FRAME_BUFFER_MAX_BYTES);
+
+        let mut pool = FrameBufferPool::new();
+        pool.recycle(vec![0x11u8; 32]);
+        pool.recycle(vec![0u8; eight_k]);
+        let stats = pool.stats();
+        assert_eq!(stats.recycled, 2);
+        assert_eq!(stats.evicted, 1, "large buffer evicts smaller buffers");
+        assert_eq!(stats.buffered, 1);
+        assert_eq!(stats.buffered_bytes, eight_k);
+        assert!(pool.estimated_bytes() >= eight_k);
+        let reused = pool.take(eight_k);
+        assert_eq!(reused.len(), eight_k);
+        let stats = pool.stats();
+        assert_eq!(stats.reused, 1);
+        assert_eq!(stats.allocated, 0);
+        assert_eq!(stats.buffered, 0);
+
+        // A subsequent small buffer evicts the large one so steady state
+        // returns to the normal 64 MiB budget.
+        pool.recycle(vec![0u8; eight_k]);
+        pool.recycle(vec![0x22u8; 64]);
+        let stats = pool.stats();
+        assert_eq!(stats.buffered, 1);
+        assert_eq!(stats.buffered_bytes, 64);
+        assert_eq!(stats.evicted, 2);
+    }
+
+    #[test]
+    fn large_buffer_limits_are_enforced_with_small_budgets() {
+        // Small-budget proxy for the 256 MiB single-buffer cap: 80 bytes is
+        // accepted as the sole large buffer, 120 bytes is rejected without
+        // evicting it, and a normal buffer evicts the large one.
+        let mut pool = FrameBufferPool::with_budgets(4, 24, 100);
+        pool.recycle(vec![1u8; 8]);
+        pool.recycle(vec![2u8; 80]);
+        let stats = pool.stats();
+        assert_eq!(stats.buffered, 1);
+        assert_eq!(stats.buffered_bytes, 80);
+        assert_eq!(stats.evicted, 1);
+
+        pool.recycle(vec![3u8; 120]);
+        let stats = pool.stats();
+        assert_eq!(stats.rejected, 1);
+        assert_eq!(stats.buffered, 1);
+        assert_eq!(stats.buffered_bytes, 80);
+
+        pool.recycle(vec![4u8; 12]);
+        let stats = pool.stats();
+        assert_eq!(stats.buffered, 1);
+        assert_eq!(stats.buffered_bytes, 12);
+        assert_eq!(stats.evicted, 2);
+
+        // More than one large buffer is never retained.
+        pool.recycle(vec![5u8; 60]);
+        pool.recycle(vec![6u8; 72]);
+        let stats = pool.stats();
+        assert_eq!(stats.buffered, 1);
+        assert_eq!(stats.buffered_bytes, 72);
     }
 
     #[test]

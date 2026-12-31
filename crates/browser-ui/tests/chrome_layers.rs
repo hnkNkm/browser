@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::Arc;
+
 use browser_common::{Point, SecurityState, Size, TabId};
 use browser_gfx::{DisplayList, TextEngine};
 use browser_platform::theme::Theme;
@@ -666,6 +668,72 @@ fn shared_display_list_matches_owned_build_and_reuses_content() {
     let mut fresh_text = TextEngine::new();
     let fresh_dl = build(&mut fresh, &state, size, &mut fresh_text);
     assert_eq!(*closed, fresh_dl);
+    assert_eq!(ui.layout(), fresh.layout());
+}
+
+#[test]
+fn arc_build_reuses_arc_and_splices_only_changed_layer() {
+    let mut ui = BrowserUi::new(Theme::Light);
+    let mut state = sample_state();
+    let size = Size::new(W, H);
+    let mut text = TextEngine::new();
+
+    let first = ui.build_display_list_arc(&state, size, &mut text);
+    let ptr = Arc::as_ptr(&first);
+    let base_len = first.len();
+    assert!(!first.is_empty());
+    assert_eq!(ui.build_stats().layer_rebuilds, 7);
+
+    // An unconditional build with unchanged inputs returns the same Arc.
+    let same = ui.build_display_list_arc(&state, size, &mut text);
+    assert!(Arc::ptr_eq(&first, &same));
+    assert_eq!(Arc::as_ptr(&same), ptr);
+    assert_eq!(ui.build_stats().layer_rebuilds, 7);
+    assert_eq!(ui.build_stats().layer_reuses, 7);
+    assert!(
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
+            .is_none()
+    );
+    assert!(Arc::ptr_eq(&first, &ui.current_display_list_arc()));
+
+    // The owned API stays content-compatible with the shared one.
+    let owned = ui.build_display_list(&state, size, &mut text);
+    assert_eq!(*first, owned);
+    assert_eq!(ui.build_stats().layer_rebuilds, 7);
+
+    // With no other holder, the changed status layer is spliced into the same
+    // combined-list allocation instead of cloning every unchanged layer.
+    drop(same);
+    drop(first);
+    state.status_url = Some("https://example.com/hover".to_string());
+    let changed = ui.build_display_list_arc(&state, size, &mut text);
+    assert_eq!(Arc::as_ptr(&changed), ptr);
+    assert_eq!(ui.build_stats().layer_rebuilds, 8);
+    assert!(changed.len() > base_len);
+    assert_eq!(
+        &changed.items()[..base_len],
+        &owned.items()[..base_len],
+        "unchanged prefix layers keep their items"
+    );
+
+    // If another holder still references the old list, copy-on-write yields a
+    // new Arc and leaves the held snapshot intact.
+    let held = changed.clone();
+    let held_ptr = Arc::as_ptr(&held);
+    state.status_url = Some("https://example.com/second".to_string());
+    let next = ui.build_display_list_arc(&state, size, &mut text);
+    assert_ne!(Arc::as_ptr(&next), held_ptr);
+    assert_eq!(ui.build_stats().layer_rebuilds, 9);
+    assert_ne!(*next, *held);
+    assert_eq!(
+        &next.items()[..base_len],
+        &held.items()[..base_len],
+        "only the status layer changes"
+    );
+    let mut fresh = BrowserUi::new(Theme::Light);
+    let mut fresh_text = TextEngine::new();
+    let fresh_dl = fresh.build_display_list_arc(&state, size, &mut fresh_text);
+    assert_eq!(*next, *fresh_dl);
     assert_eq!(ui.layout(), fresh.layout());
 }
 

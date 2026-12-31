@@ -261,54 +261,80 @@ impl HttpCache {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             return;
         };
+        let mut valid_stems: HashSet<String> = HashSet::new();
+        let mut body_files: Vec<(String, PathBuf)> = Vec::new();
+        let mut tmp_files: Vec<PathBuf> = Vec::new();
+        let mut stale_stems: HashSet<String> = HashSet::new();
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("meta") {
-                continue;
+            match path.extension().and_then(|ext| ext.to_str()) {
+                Some("meta") => {
+                    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                        continue;
+                    };
+                    let stem = stem.to_string();
+                    let Ok(meta_bytes) = std::fs::read(&path) else {
+                        continue;
+                    };
+                    let Ok(meta) = serde_json::from_slice::<DiskMeta>(&meta_bytes) else {
+                        stale_stems.insert(stem);
+                        continue;
+                    };
+                    let body_path = dir.join(format!("{stem}.body"));
+                    let body_ok = std::fs::metadata(&body_path)
+                        .map(|metadata| metadata.len() == meta.body_len)
+                        .unwrap_or(false);
+                    if !body_ok {
+                        stale_stems.insert(stem);
+                        continue;
+                    }
+                    valid_stems.insert(stem.clone());
+                    let size = usize::try_from(meta.size).unwrap_or(usize::MAX);
+                    let slot = DiskSlot {
+                        stem: stem.clone(),
+                        meta,
+                        pending: None,
+                        generation: 0,
+                    };
+                    if let Some(previous) = state.l2.remove(&slot.meta.url) {
+                        state.l2_bytes = state.l2_bytes.saturating_sub(previous_size(&previous));
+                        state.stem_to_key.remove(&previous.stem);
+                        stale_stems.insert(previous.stem);
+                    }
+                    state.l2_bytes = state.l2_bytes.saturating_add(size);
+                    state
+                        .stem_to_key
+                        .insert(slot.stem.clone(), slot.meta.url.clone());
+                    state.l2.insert(slot.meta.url.clone(), slot);
+                }
+                Some("body") => {
+                    if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+                        body_files.push((stem.to_string(), path));
+                    }
+                }
+                Some("tmp") => tmp_files.push(path),
+                _ => {}
             }
-            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-            let Ok(meta_bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            let Ok(meta) = serde_json::from_slice::<DiskMeta>(&meta_bytes) else {
-                let _ = std::fs::remove_file(&path);
-                continue;
-            };
-            let body_path = dir.join(format!("{stem}.body"));
-            let body_ok = std::fs::metadata(&body_path)
-                .map(|metadata| metadata.len() == meta.body_len)
-                .unwrap_or(false);
-            if !body_ok {
-                let _ = std::fs::remove_file(&path);
-                let _ = std::fs::remove_file(&body_path);
-                continue;
-            }
-            let size = usize::try_from(meta.size).unwrap_or(usize::MAX);
-            let slot = DiskSlot {
-                stem: stem.to_string(),
-                meta,
-                pending: None,
-                generation: 0,
-            };
-            if let Some(previous) = state.l2.remove(&slot.meta.url) {
-                state.l2_bytes = state.l2_bytes.saturating_sub(previous_size(&previous));
-                state.stem_to_key.remove(&previous.stem);
-            }
-            state.l2_bytes = state.l2_bytes.saturating_add(size);
-            state
-                .stem_to_key
-                .insert(slot.stem.clone(), slot.meta.url.clone());
-            state.l2.insert(slot.meta.url.clone(), slot);
         }
         let evicted = collect_evicted_l2_locked(&mut state, self.disk_budget);
+        stale_stems.extend(evicted);
         drop(state);
-        remove_disk_stems(&dir, &evicted);
+        // Prune corrupt metadata, bodies without matching metadata, leftover
+        // temp files, superseded duplicate stems and budget-evicted entries.
+        let stale: Vec<String> = stale_stems.iter().cloned().collect();
+        remove_disk_stems(&dir, &stale);
+        for (stem, path) in body_files {
+            if !valid_stems.contains(&stem) || stale_stems.contains(&stem) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        for path in tmp_files {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     /// Look up `key` at time `now` (Unix epoch seconds).
@@ -551,12 +577,15 @@ impl HttpCache {
 
     /// Remove all L1 and L2 entries (and their files).
     ///
-    /// Memory is cleared synchronously and pending disk writes are dropped
-    /// (not flushed), so a saturated write-back cannot delay the clear. The
-    /// call still waits for the worker to delete the files, preserving the
-    /// synchronous `clear_http_cache` contract.
+    /// Memory (L1/L2 index, pending writes and pending removals) is cleared
+    /// synchronously, so a saturated write-back cannot delay the clear and
+    /// stale in-flight writes are discarded (their generation no longer
+    /// matches any slot and `finish_disk_write` removes their files). The
+    /// call still waits for the background writer to delete the disk files,
+    /// preserving the synchronous `clear_http_cache` contract. The lazy disk
+    /// index scan is skipped: the files are deleted directly, so there is no
+    /// need to parse metadata first.
     pub(crate) fn clear(&self) {
-        self.ensure_disk_index();
         let Some(dir) = self.disk_dir.clone() else {
             let mut state = self
                 .state
@@ -1332,6 +1361,113 @@ mod tests {
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("cache-as-file")]);
         drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_before_disk_index_load_deletes_files_without_scanning() {
+        let dir = temp_dir("clear-unloaded");
+        let key = "https://example.com/unloaded.js";
+        {
+            let cache = HttpCache::new(0, 1024 * 1024, Some(dir.clone()));
+            cache.put(key, entry(key, b"body", 100, 500));
+            cache.flush();
+        }
+        // Orphan temp/body files that a direct file sweep must also remove.
+        std::fs::write(dir.join("00000000000000aa.tmp"), b"junk").unwrap();
+        std::fs::write(dir.join("00000000000000bb.body"), b"orphan").unwrap();
+        let cache = HttpCache::new(0, 1024 * 1024, Some(dir.clone()));
+        assert!(!cache.disk_index_loaded());
+        cache.clear();
+        assert_eq!(cache_dir_files(&dir), (0, 0, 0));
+        assert!(
+            !cache.disk_index_loaded(),
+            "clear must not trigger the lazy metadata scan"
+        );
+        // The next access scans the now-empty directory.
+        assert_eq!(cache.stats().disk_entries, 0);
+        assert!(cache.disk_index_loaded());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_index_prunes_orphans_and_temp_files() {
+        let dir = temp_dir("orphans");
+        let key = "https://example.com/keep.js";
+        {
+            let cache = HttpCache::new(0, 1024 * 1024, Some(dir.clone()));
+            cache.put(key, entry(key, b"keep", 100, 500));
+            cache.flush();
+        }
+        std::fs::write(dir.join("00000000000000aa.tmp"), b"junk").unwrap();
+        std::fs::write(dir.join("00000000000000bb.body"), b"orphan").unwrap();
+        std::fs::write(dir.join("00000000000000cc.meta"), b"{bad").unwrap();
+        std::fs::write(dir.join("00000000000000cc.body"), b"bad").unwrap();
+
+        let cache = HttpCache::new(0, 1024 * 1024, Some(dir.clone()));
+        assert_eq!(cache.stats().disk_entries, 1);
+        assert_eq!(cache_dir_files(&dir), (1, 1, 0));
+        match cache.get(key, 150) {
+            CacheLookup::Fresh(hit) => assert_eq!(hit.body.as_ref(), b"keep"),
+            _ => panic!("expected valid entry to survive orphan pruning"),
+        }
+        cache.clear();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_in_flight_write_is_discarded_after_clear() {
+        let dir = temp_dir("stale-write");
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = "https://example.com/stale";
+        let stem = format!("{:016x}", fnv1a64(key.as_bytes()));
+        let meta = DiskMeta {
+            url: key.to_string(),
+            final_url: key.to_string(),
+            status: 200,
+            headers: vec![],
+            stored_at: 100,
+            expires_at: 500,
+            etag: None,
+            last_modified: None,
+            body_len: 4,
+            size: 100,
+            last_access: 1,
+        };
+        let write = |generation: u64| PendingWrite {
+            key: key.to_string(),
+            stem: stem.clone(),
+            meta: meta.clone(),
+            body: Bytes::from_static(b"body"),
+            generation,
+        };
+
+        // State cleared by `clear()`: the in-flight write no longer matches
+        // any slot, so its files are removed instead of becoming orphans.
+        write_disk_entry(&dir, &stem, &meta, b"body").unwrap();
+        let cleared = Mutex::new(CacheState::default());
+        finish_disk_write(&dir, &cleared, write(1));
+        assert!(!dir.join(format!("{stem}.meta")).exists());
+        assert!(!dir.join(format!("{stem}.body")).exists());
+        assert!(cleared.lock().unwrap().l2.is_empty());
+
+        // A matching live slot keeps its files and clears the pending marker.
+        let mut live = CacheState::default();
+        live.l2.insert(
+            key.to_string(),
+            DiskSlot {
+                stem: stem.clone(),
+                meta: meta.clone(),
+                pending: Some(Arc::new(entry(key, b"body", 100, 500))),
+                generation: 7,
+            },
+        );
+        let live = Mutex::new(live);
+        write_disk_entry(&dir, &stem, &meta, b"body").unwrap();
+        finish_disk_write(&dir, &live, write(7));
+        assert!(dir.join(format!("{stem}.meta")).is_file());
+        assert!(dir.join(format!("{stem}.body")).is_file());
+        assert!(live.lock().unwrap().l2.get(key).unwrap().pending.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

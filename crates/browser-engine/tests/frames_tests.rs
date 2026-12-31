@@ -2994,13 +2994,20 @@ fn nested_frame_point_to_root_viewport(
         let owner = doc.owner_node.unwrap();
         let parent = doc.parent.unwrap_or(FrameId::ROOT);
         mapped = Point::new(mapped.x - doc.scroll.x, mapped.y - doc.scroll.y);
-        let parent_layout = if parent == FrameId::ROOT {
-            engine.layout()
+        let (parent_layout, viewport) = if parent == FrameId::ROOT {
+            (
+                engine.layout(),
+                browser_layout::VisualViewport::root(engine.scroll()),
+            )
         } else {
-            &engine.frame_document(parent).unwrap().layout
+            let parent_doc = engine.frame_document(parent).unwrap();
+            (
+                &parent_doc.layout,
+                browser_layout::VisualViewport::frame(parent_doc.scroll),
+            )
         };
         mapped = parent_layout
-            .frame_content_matrix(owner)
+            .frame_content_matrix(owner, viewport)
             .unwrap()
             .transform_point(mapped);
         if parent == FrameId::ROOT {
@@ -3200,4 +3207,218 @@ fn child_script_top_location_navigates_root() {
         _ => None,
     });
     assert!(finished.is_some(), "top navigation events delivered");
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn child_js_scroll_under_root_transform_preserves_root_tiles() {
+    use browser_storage::JsMode;
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             #wrap{width:300px;transform:rotate(3deg) translate(8px,6px)}\
+             iframe{display:block;width:240px;height:150px;border:0}\
+             #tall{height:2200px;background:#fff}</style>\
+             <div id=\"wrap\"><iframe name=\"child\" src=\"/child\"></iframe></div>\
+             <div id=\"tall\"></div>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             #scroller{width:200px;height:80px;overflow:auto;background:#eeeeee}\
+             #scroller-inner{height:400px;background:#ccddee}\
+             #ctall{height:1200px;background:#ddccff}</style>\
+             <body><div id=\"scroller\"><div id=\"scroller-inner\"></div></div>\
+             <div id=\"ctall\"></div><script>\
+             setTimeout(function(){\
+               document.getElementById('scroller').scrollTop = 60;\
+               document.documentElement.scrollTop = 120;\
+             }, 10);\
+             </script></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config);
+    assert!(last_frame(&engine.navigate(server.url("/page"), None)).is_some());
+    let child_id = frame_id_by_name(&engine, "child");
+
+    // Populate offscreen root tiles.
+    let down = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(last_frame(&up).is_some());
+    let before = engine.scroll_tile_stats();
+    let root_epoch = engine.layout().layout_epoch();
+
+    // First tick establishes the child timer origin; the second fires the
+    // 10 ms scroll timer.
+    let _ = engine.tick(100);
+    let tick = engine.tick(200);
+    let frame = last_frame(&tick).expect("child JS scroll frame");
+    let doc = engine.frame_document(child_id).unwrap();
+    assert_eq!(doc.scroll.y, 120.0, "child document JS scroll applied");
+    let scroller = doc.dom.get_element_by_id("scroller").unwrap();
+    assert_eq!(
+        doc.inner_scroll
+            .get(&scroller)
+            .copied()
+            .unwrap_or(Point::ZERO)
+            .y,
+        60.0,
+        "child inner-container JS scroll applied"
+    );
+    assert_eq!(engine.layout().layout_epoch(), root_epoch);
+    assert!(
+        frame_matches_full_render(&engine, &frame),
+        "child JS scroll under root transform must match full render"
+    );
+    let after = engine.scroll_tile_stats();
+    assert_eq!(
+        after.fallback_frames, before.fallback_frames,
+        "child JS scroll under root transform must stay on the tile path"
+    );
+
+    // Offscreen root tiles outside the transformed iframe stay cached.
+    let down_again = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    let down_frame = last_frame(&down_again).expect("root scroll after child JS scroll");
+    assert!(
+        frame_matches_full_render(&engine, &down_frame),
+        "root scroll after child JS scroll must match full render"
+    );
+    let after_down = engine.scroll_tile_stats();
+    assert!(
+        after_down.tile_hits > after.tile_hits,
+        "child JS scroll under root transform must preserve offscreen root tiles: {after:?} -> {after_down:?}"
+    );
+    let rendered = after_down.tiles_rendered - after.tiles_rendered;
+    assert!(
+        rendered <= 8,
+        "child JS scroll under root transform should not re-render offscreen root tiles, got {rendered}"
+    );
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn child_js_focus_change_preserves_root_tiles_and_parity() {
+    use browser_storage::JsMode;
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             iframe{display:block;width:280px;height:140px;border:0}\
+             #tall{height:2200px;background:#fff}</style>\
+             <iframe id=\"f\" name=\"child\" src=\"/child\"></iframe><div id=\"tall\"></div>\
+             <script>\
+             setTimeout(function(){\
+               var f = document.getElementById('f');\
+               var c = f && f.contentDocument;\
+               if (c) { var el = c.getElementById('field'); if (el) el.focus(); }\
+             }, 10);\
+             </script>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             #field{display:block;width:140px;height:24px}\
+             #ctall{height:800px}</style>\
+             <body><input id=\"field\"><div id=\"ctall\"></div></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let mut engine = make_engine(config);
+    assert!(last_frame(&engine.navigate(server.url("/page"), None)).is_some());
+    let child_id = frame_id_by_name(&engine, "child");
+    let down = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(last_frame(&up).is_some());
+    let root_epoch = engine.layout().layout_epoch();
+    let child_epoch = engine
+        .frame_document(child_id)
+        .unwrap()
+        .layout
+        .layout_epoch();
+
+    // First tick establishes the child timer origin; the second fires the
+    // 10 ms focus timer.
+    let _ = engine.tick(100);
+    let _ = engine.tick(200);
+    let field = engine
+        .frame_document(child_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("field")
+        .unwrap();
+    assert_eq!(engine.focused_frame(), child_id);
+    assert_eq!(
+        engine.frame_document(child_id).unwrap().focused,
+        Some(field),
+        "child JS focus must apply"
+    );
+    assert_eq!(engine.layout().layout_epoch(), root_epoch);
+    assert_ne!(
+        engine
+            .frame_document(child_id)
+            .unwrap()
+            .layout
+            .layout_epoch(),
+        child_epoch,
+        "child focus change relayouts the child"
+    );
+
+    // A root scroll paint after the focus change must match a full render.
+    let scrolled = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1.0,
+    });
+    let frame = last_frame(&scrolled).expect("paint after child JS focus");
+    assert!(
+        frame_matches_full_render(&engine, &frame),
+        "child JS focus change must match full render"
+    );
+    let after_focus = engine.scroll_tile_stats();
+
+    // Offscreen root tiles survive the focus change.
+    let down_again = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1199.0,
+    });
+    let down_frame = last_frame(&down_again).expect("scroll after child JS focus");
+    assert!(
+        frame_matches_full_render(&engine, &down_frame),
+        "scroll after child JS focus must match full render"
+    );
+    let after_down = engine.scroll_tile_stats();
+    assert!(
+        after_down.tile_hits > after_focus.tile_hits,
+        "child JS focus change must preserve offscreen tiles: {after_focus:?} -> {after_down:?}"
+    );
+    let rendered = after_down.tiles_rendered - after_focus.tiles_rendered;
+    assert!(
+        rendered <= 8,
+        "child JS focus change should not re-render offscreen tiles, got {rendered}"
+    );
 }

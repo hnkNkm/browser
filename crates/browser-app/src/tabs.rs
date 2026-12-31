@@ -177,9 +177,18 @@ impl TabSlot {
         }
     }
 
-    /// Replace the stored frame, recycling the previous buffer to the worker.
+    /// Replace the stored frame, recycling the previous buffer to the worker
+    /// when it matches the new frame's byte length.
+    ///
+    /// A length mismatch means the viewport changed: recycling the old buffer
+    /// would leave a stale ~14 MiB allocation in the worker pool that cannot
+    /// satisfy the new frame size.
     pub fn replace_frame(&mut self, frame: RenderedFrame) {
-        self.recycle_stored_frame();
+        if let Some(old) = self.frame.take()
+            && old.pixels.len() == frame.pixels.len()
+        {
+            let _ = self.recycle_frame(old);
+        }
         self.frame = Some(frame);
     }
 }

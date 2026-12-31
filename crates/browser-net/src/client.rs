@@ -1293,8 +1293,9 @@ impl NetClient {
     }
 
     /// Persist a cookie without blocking the response path: enqueue it on the
-    /// bounded writer (FIFO ordering preserved per client) and fall back to a
-    /// synchronous apply only when the queue/worker is unavailable.
+    /// coalescing writer (first-insertion FIFO ordering preserved per client).
+    /// The synchronous fallback only runs when the writer is unavailable or
+    /// closed; normal saturation never blocks the caller.
     fn persist_cookie_queued(&self, cookie: &Cookie, expired: bool) {
         let Some(storage) = &self.inner.storage else {
             return;
@@ -1321,11 +1322,10 @@ impl NetClient {
             return;
         };
         if let Some(writer) = &self.inner.cookie_writer {
-            if let Some(overflow) = writer.enqueue(plan) {
-                // Either the worker is gone (overflow is this plan) or the
-                // bounded pending map evicted an older key; apply it now, then
-                // still flush so this document.cookie write is durable.
-                apply_cookie_plan(storage, &overflow);
+            if let Some(plan) = writer.enqueue(plan) {
+                // The worker is gone/closed; apply synchronously so the
+                // document.cookie write still lands before returning.
+                apply_cookie_plan(storage, &plan);
             }
             writer.flush();
         } else {
@@ -1581,9 +1581,18 @@ fn cookie_from_record(record: CookieRecord) -> Option<Cookie> {
     })
 }
 
-/// Maximum number of distinct cookie keys kept pending in memory. Repeated
-/// updates for one key coalesce, so normal browsing stays far below this.
-const COOKIE_PENDING_CAPACITY: usize = 1024;
+/// Soft cap for distinct cookie keys pending in memory. Repeated updates for
+/// one key coalesce, so normal browsing stays far below this. Above the soft
+/// cap the queue keeps growing (bounded by the hard cap) instead of evicting
+/// or blocking the caller.
+const COOKIE_PENDING_SOFT_CAPACITY: usize = 4096;
+
+/// Hard cap for distinct cookie keys pending in memory. If the queue reaches
+/// this many keys, the oldest non-in-flight pending plan is dropped with a
+/// warning to bound memory; the newest write for that key is lost. This is a
+/// last-resort backstop for a stalled storage layer and is never expected in
+/// normal browsing (the worker drains batches continuously).
+const COOKIE_PENDING_HARD_CAPACITY: usize = 16384;
 
 /// Semantic cookie identity `(domain, path, name)`: updates (including
 /// host-only vs domain cookie flips and deletions) coalesce to the latest
@@ -1601,13 +1610,97 @@ struct CookieQueue {
     /// FIFO of keys in `pending` (first insertion order; coalesced updates
     /// keep their original slot).
     order: VecDeque<CookieKey>,
-    /// Keys currently being applied by the worker. Overflow eviction never
-    /// hands an in-flight key back for synchronous application, so a newer
-    /// write cannot race ahead of an older in-flight write for the same key.
+    /// Keys currently being applied by the worker. In-flight keys are
+    /// removed from `pending` when a batch starts, so hard-cap eviction can
+    /// never touch an in-flight key and a newer write cannot race ahead of
+    /// an older in-flight write for the same key.
     in_flight: HashSet<CookieKey>,
+    /// Approximate bytes held by `pending` plans, used for memory accounting
+    /// and hard-cap diagnostics.
+    pending_bytes: usize,
+    /// Number of plans dropped because the hard cap was reached.
+    dropped: usize,
+    /// Whether crossing the soft cap has already been logged.
+    soft_cap_warned: bool,
     flush_waiters: Vec<SyncSender<()>>,
     shutdown: bool,
     closed: bool,
+}
+
+impl CookieQueue {
+    /// Queue `plan`, coalescing by semantic cookie key. Returns `Some` only
+    /// when the queue is closed (the worker is gone), so callers must apply
+    /// the plan synchronously. Normal saturation never returns a plan: the
+    /// queue grows from the soft cap to the hard cap, and past the hard cap
+    /// the oldest non-in-flight pending write is dropped with a warning.
+    fn enqueue(&mut self, plan: CookiePersistPlan) -> Option<CookiePersistPlan> {
+        if self.closed {
+            return Some(plan);
+        }
+        let key = plan.key();
+        let plan_bytes = plan.estimated_bytes();
+        if let Some(previous) = self.pending.get(&key) {
+            self.pending_bytes = self
+                .pending_bytes
+                .saturating_sub(previous.estimated_bytes())
+                .saturating_add(plan_bytes);
+            self.pending.insert(key, plan);
+            return None;
+        }
+        if self.pending.len() >= COOKIE_PENDING_HARD_CAPACITY {
+            let mut skipped = Vec::new();
+            let mut evicted = None;
+            while let Some(old_key) = self.order.pop_front() {
+                if self.in_flight.contains(&old_key) {
+                    skipped.push(old_key);
+                    continue;
+                }
+                if let Some(old_plan) = self.pending.remove(&old_key) {
+                    self.pending_bytes = self
+                        .pending_bytes
+                        .saturating_sub(old_plan.estimated_bytes());
+                    evicted = Some(old_key);
+                    break;
+                }
+            }
+            for skipped_key in skipped.into_iter().rev() {
+                self.order.push_front(skipped_key);
+            }
+            match evicted {
+                Some(old_key) => {
+                    self.dropped = self.dropped.saturating_add(1);
+                    tracing::warn!(
+                        key = ?old_key,
+                        pending = self.pending.len(),
+                        pending_bytes = self.pending_bytes,
+                        dropped = self.dropped,
+                        "cookie pending queue reached hard cap; dropped oldest pending write"
+                    );
+                }
+                None => {
+                    self.dropped = self.dropped.saturating_add(1);
+                    tracing::warn!(
+                        pending = self.pending.len(),
+                        pending_bytes = self.pending_bytes,
+                        dropped = self.dropped,
+                        "cookie pending queue reached hard cap with no evictable entry; dropped new write"
+                    );
+                    return None;
+                }
+            }
+        } else if self.pending.len() >= COOKIE_PENDING_SOFT_CAPACITY && !self.soft_cap_warned {
+            self.soft_cap_warned = true;
+            tracing::warn!(
+                pending = self.pending.len(),
+                pending_bytes = self.pending_bytes,
+                "cookie pending queue above soft cap; growing toward hard cap"
+            );
+        }
+        self.pending_bytes = self.pending_bytes.saturating_add(plan_bytes);
+        self.pending.insert(key.clone(), plan);
+        self.order.push_back(key);
+        None
+    }
 }
 
 struct CookieWriterShared {
@@ -1621,7 +1714,10 @@ struct CookieWriterShared {
 /// overwrite the pending plan so the latest write wins. Cross-key ordering is
 /// FIFO by first insertion, which is sufficient because SQLite rows are keyed
 /// independently by `(host, path, name)`; a host-only/domain flip or deletion
-/// touches the same semantic key and therefore coalesces in order.
+/// touches the same semantic key and therefore coalesces in order. Distinct
+/// pending keys grow from a soft cap (4096) to a hard cap (16384); only at the
+/// hard cap is the oldest non-in-flight plan dropped (with a warning), never
+/// the caller blocked.
 struct CookieWriter {
     shared: Arc<CookieWriterShared>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -1649,53 +1745,24 @@ impl CookieWriter {
         }
     }
 
-    /// Enqueue a write without blocking. Returns a plan back when the caller
-    /// must apply it synchronously: either the worker is gone, or the bounded
-    /// pending map was full of distinct keys and its oldest plan was evicted
-    /// (the new plan is still queued).
+    /// Enqueue a write without blocking. Returns a plan back only when the
+    /// queue is closed (the worker is gone) so the caller must apply it
+    /// synchronously. Normal saturation never blocks: the queue grows from the
+    /// soft cap to the hard cap, and at the hard cap the oldest non-in-flight
+    /// pending plan is dropped with a warning.
     fn enqueue(&self, plan: CookiePersistPlan) -> Option<CookiePersistPlan> {
-        let key = plan.key();
-        let mut queue = self
-            .shared
-            .queue
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if queue.closed {
-            return Some(plan);
+        let result = {
+            let mut queue = self
+                .shared
+                .queue
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            queue.enqueue(plan)
+        };
+        if result.is_none() {
+            self.shared.wake.notify_one();
         }
-        if !queue.pending.contains_key(&key) && queue.pending.len() >= COOKIE_PENDING_CAPACITY {
-            let mut skipped = Vec::new();
-            let mut evicted = None;
-            while let Some(old_key) = queue.order.pop_front() {
-                if queue.in_flight.contains(&old_key) {
-                    skipped.push(old_key);
-                    continue;
-                }
-                if let Some(old_plan) = queue.pending.remove(&old_key) {
-                    evicted = Some(old_plan);
-                    break;
-                }
-            }
-            for skipped_key in skipped.into_iter().rev() {
-                queue.order.push_front(skipped_key);
-            }
-            if let Some(old_plan) = evicted {
-                queue.pending.insert(key.clone(), plan);
-                queue.order.push_back(key);
-                drop(queue);
-                self.shared.wake.notify_one();
-                return Some(old_plan);
-            }
-            // Every pending key is in flight (bounded by the batch size), so
-            // allow temporary growth rather than reordering an in-flight key.
-        }
-        let existed = queue.pending.insert(key.clone(), plan).is_some();
-        if !existed {
-            queue.order.push_back(key);
-        }
-        drop(queue);
-        self.shared.wake.notify_one();
-        None
+        result
     }
 
     /// Block until every previously enqueued write has been applied.
@@ -1755,6 +1822,8 @@ fn run_cookie_writer(storage: Arc<Mutex<Storage>>, shared: Arc<CookieWriterShare
                     let mut keys = Vec::new();
                     while let Some(key) = queue.order.pop_front() {
                         if let Some(plan) = queue.pending.remove(&key) {
+                            queue.pending_bytes =
+                                queue.pending_bytes.saturating_sub(plan.estimated_bytes());
                             keys.push(key);
                             batch.push(plan);
                         }
@@ -1868,6 +1937,18 @@ impl CookiePersistPlan {
             path: self.record.path.clone(),
             name: self.record.name.clone(),
         }
+    }
+
+    /// Approximate heap footprint of this pending plan for queue accounting.
+    fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.canonical_host.len()
+            + self.alternate_host.len()
+            + self.record.host.len()
+            + self.record.path.len()
+            + self.record.name.len()
+            + self.record.value.len()
+            + self.record.same_site.len()
     }
 
     /// SQLite operations for this plan: upsert canonical + delete alternate,
@@ -2157,26 +2238,53 @@ mod tests {
             assert_eq!(queue.pending.len(), 1);
             assert!(queue.pending.values().next().unwrap().expired);
         }
-        // Distinct keys are bounded; overflow plans are handed back to the
-        // caller for synchronous application.
-        let mut overflow = Vec::new();
-        for index in 0..1100 {
+        // Beyond the old 1024 cap the queue grows instead of returning plans
+        // for synchronous application.
+        for index in 0..5000 {
             let plan = cookie_plan("example.com", &format!("c{index}"), "v", false);
-            if let Some(old) = writer.enqueue(plan) {
-                overflow.push(old);
-            }
+            assert!(
+                writer.enqueue(plan).is_none(),
+                "saturation must never return a sync plan before close"
+            );
         }
-        assert_eq!(overflow.len(), 77);
-        assert!(
-            overflow
-                .iter()
-                .any(|plan| plan.expired && plan.record.name == "sid")
-        );
         {
             let queue = writer.shared.queue.lock().unwrap();
-            assert_eq!(queue.pending.len(), COOKIE_PENDING_CAPACITY);
-            assert_eq!(queue.order.len(), COOKIE_PENDING_CAPACITY);
+            assert_eq!(queue.pending.len(), 5001);
+            assert_eq!(queue.order.len(), 5001);
+            assert_eq!(queue.dropped, 0);
+            assert!(queue.pending_bytes > 0);
         }
+        // Hard cap: oldest non-in-flight plans are dropped with a warning, but
+        // the caller is never handed a plan to apply synchronously.
+        let extra = COOKIE_PENDING_HARD_CAPACITY - 5001 + 100;
+        for index in 0..extra {
+            let plan = cookie_plan("example.com", &format!("d{index}"), "v", false);
+            assert!(writer.enqueue(plan).is_none());
+        }
+        {
+            let queue = writer.shared.queue.lock().unwrap();
+            assert_eq!(queue.pending.len(), COOKIE_PENDING_HARD_CAPACITY);
+            assert_eq!(queue.order.len(), COOKIE_PENDING_HARD_CAPACITY);
+            assert_eq!(queue.dropped, 100);
+            assert!(queue.pending_bytes > 0);
+            assert!(!queue.pending.contains_key(&CookieKey {
+                domain: "example.com".to_string(),
+                path: "/".to_string(),
+                name: "c0".to_string(),
+            }));
+            assert!(queue.pending.contains_key(&CookieKey {
+                domain: "example.com".to_string(),
+                path: "/".to_string(),
+                name: "d99".to_string(),
+            }));
+        }
+        // Once closed, the plan is returned for synchronous application.
+        writer.shared.queue.lock().unwrap().closed = true;
+        assert!(
+            writer
+                .enqueue(cookie_plan("example.com", "late", "v", false))
+                .is_some()
+        );
         drop(writer);
 
         // A real worker drains the coalesced latest plan to SQLite and keeps
@@ -2214,6 +2322,92 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].name, "sid");
         assert_eq!(stored[0].value, "v299");
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cookie_writer_in_flight_key_not_evicted_or_reordered() {
+        let mut queue = CookieQueue::default();
+        let key_a = CookieKey {
+            domain: "example.com".to_string(),
+            path: "/".to_string(),
+            name: "a".to_string(),
+        };
+        // Enqueue A, then simulate the worker taking A into an in-flight batch.
+        assert!(
+            queue
+                .enqueue(cookie_plan("example.com", "a", "v1", false))
+                .is_none()
+        );
+        assert!(queue.order.pop_front().is_some());
+        let taken = queue.pending.remove(&key_a).unwrap();
+        queue.pending_bytes = queue.pending_bytes.saturating_sub(taken.estimated_bytes());
+        queue.in_flight.insert(key_a.clone());
+        // A newer write for A while A is in flight queues as a fresh pending
+        // plan at the back of the FIFO.
+        assert!(
+            queue
+                .enqueue(cookie_plan("example.com", "a", "v2", false))
+                .is_none()
+        );
+        assert_eq!(queue.pending.get(&key_a).unwrap().record.value, "v2");
+        // Fill to the hard cap; eviction drops oldest other keys, never A's
+        // in-flight entry or its newer pending write.
+        let fill = COOKIE_PENDING_HARD_CAPACITY + 50;
+        for index in 0..fill {
+            assert!(
+                queue
+                    .enqueue(cookie_plan("example.com", &format!("k{index}"), "v", false))
+                    .is_none()
+            );
+        }
+        assert!(queue.in_flight.contains(&key_a));
+        assert_eq!(queue.pending.get(&key_a).unwrap().record.value, "v2");
+        assert!(queue.pending.len() <= COOKIE_PENDING_HARD_CAPACITY);
+        assert!(queue.dropped > 0);
+        // Coalesced latest-wins still holds for a key after eviction pressure.
+        assert!(
+            queue
+                .enqueue(cookie_plan("example.com", "a", "v3", false))
+                .is_none()
+        );
+        assert_eq!(queue.pending.get(&key_a).unwrap().record.value, "v3");
+    }
+
+    #[test]
+    fn cookie_writer_persists_more_than_old_cap_distinct_keys() {
+        // Slow storage: hold the storage mutex so the worker cannot drain
+        // while 1500 distinct keys are enqueued. None may be returned for
+        // synchronous application, and every key must persist once storage
+        // is released.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "browser-net-cookie-cap-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("cookies.sqlite3");
+        let storage = Arc::new(Mutex::new(Storage::open(&db).unwrap()));
+        let writer = CookieWriter::spawn(Arc::clone(&storage)).unwrap();
+        {
+            let _guard = storage.lock().unwrap();
+            for index in 0..1500 {
+                let plan = cookie_plan("example.com", &format!("c{index}"), "v", false);
+                assert!(
+                    writer.enqueue(plan).is_none(),
+                    "must not fall back to synchronous apply on saturation"
+                );
+            }
+        }
+        writer.flush();
+        drop(writer);
+        let storage = Storage::open(&db).unwrap();
+        let stored = storage.cookies_for_host("example.com").unwrap();
+        assert_eq!(stored.len(), 1500);
         drop(storage);
         let _ = std::fs::remove_dir_all(&dir);
     }

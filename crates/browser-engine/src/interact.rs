@@ -243,7 +243,6 @@ impl PageEngine {
                     self.pending_hover_generation = None;
                     if child_hover_changed || lazy_changed {
                         if !lazy_changed
-                            && !child_hover.layout_changed
                             && !child_hover.paint_only.is_empty()
                             && self.find_query.is_empty()
                         {
@@ -329,11 +328,7 @@ impl PageEngine {
                 self.refresh_find_matches();
                 self.invalidate_child_display_lists();
             }
-            if !lazy_changed
-                && !child_hover.layout_changed
-                && !child_hover.paint_only.is_empty()
-                && self.find_query.is_empty()
-            {
+            if !lazy_changed && !child_hover.paint_only.is_empty() && self.find_query.is_empty() {
                 self.apply_child_rect_composition(&child_hover.paint_only, &mut events);
             } else {
                 self.rebuild_display_list();
@@ -585,6 +580,9 @@ impl PageEngine {
         self.viewport = viewport;
         self.scale_factor = scale;
         self.scrollbar_drag = None;
+        // Frame dimensions changed: recycled buffers from the old viewport
+        // cannot satisfy the new frame size and would otherwise stay retained.
+        self.frame_pool.clear();
         if !self.visible {
             // Background tabs must not rasterize 4K frames during a resize or
             // tab activation burst; defer style/layout/paint until shown.
@@ -593,7 +591,6 @@ impl PageEngine {
             self.overlay_display_list = None;
             self.clear_overlay_layer();
             self.scroll_tiles.reset();
-            self.frame_pool.clear();
             self.last_frame = None;
             return Vec::new();
         }
@@ -762,7 +759,11 @@ impl PageEngine {
                 continue;
             };
             for rect in &found.rects {
-                match self.layout.visual_rect_for_node_rect(found.node, *rect) {
+                match self.layout.visual_rect_for_node_rect(
+                    found.node,
+                    *rect,
+                    browser_layout::VisualViewport::root(self.scroll),
+                ) {
                     Some(mapped) => rects.push(mapped),
                     None => full = true,
                 }
@@ -937,7 +938,9 @@ impl PageEngine {
             self.rasterizer.trim_memory();
             self.last_frame = None;
             self.scroll_tiles.reset();
-            self.frame_pool.clear();
+            // Keep recycled frame buffers while a tab is merely hidden: the
+            // next activation repaint reuses them. Suspend/close/trim still
+            // clear the pool.
             self.clear_overlay_layer();
             self.pending_hover_generation = None;
             self.drop_child_display_lists();
@@ -1049,7 +1052,12 @@ impl PageEngine {
                 let rects = doc
                     .layout
                     .selection_highlight(selection)
-                    .and_then(|highlight| doc.layout.selection_visual_rects(&highlight));
+                    .and_then(|highlight| {
+                        doc.layout.selection_visual_rects(
+                            &highlight,
+                            browser_layout::VisualViewport::frame(doc.scroll),
+                        )
+                    });
                 doc.display_list_valid = false;
                 cleared.push((doc.id, rects));
             }
@@ -1202,7 +1210,10 @@ impl PageEngine {
         let Some(highlight) = self.layout.selection_highlight(selection) else {
             return Some(Vec::new());
         };
-        self.layout.selection_visual_rects(&highlight)
+        self.layout.selection_visual_rects(
+            &highlight,
+            browser_layout::VisualViewport::root(self.scroll),
+        )
     }
 
     /// Rebuild the display list and repaint after a root selection change,
@@ -1289,6 +1300,34 @@ impl PageEngine {
             },
         };
         self.apply_child_rect_composition(&[change], events);
+    }
+
+    /// Repaint after one or more child frames were relayouted (focus, form
+    /// state or child selection changes), invalidating only the mapped child
+    /// frame viewports when geometry resolves. Falls back to a full
+    /// composition reset only when a frame viewport cannot be mapped.
+    fn repaint_child_frame_changes(&mut self, frames: &[FrameId], events: &mut Vec<EngineToUi>) {
+        if !self.visible || has_navigation(events) {
+            return;
+        }
+        if self.dom.generation() != self.last_built_generation {
+            let frame = self.relayout_and_paint();
+            events.push(EngineToUi::FrameReady {
+                tab_id: self.tab_id,
+                frame,
+            });
+            return;
+        }
+        let changes: Vec<crate::frames::ChildRectChange> = frames
+            .iter()
+            .copied()
+            .filter(|frame| *frame != FrameId::ROOT && self.frames.get(*frame).is_some())
+            .map(|frame| crate::frames::ChildRectChange { frame, rects: None })
+            .collect();
+        if changes.is_empty() {
+            return;
+        }
+        self.apply_child_rect_composition(&changes, events);
     }
 
     fn set_selection(
@@ -1674,9 +1713,13 @@ impl PageEngine {
             }
             let mut changed = false;
             let mut cleared_rects: Vec<(FrameId, Option<Vec<Rect>>)> = Vec::new();
+            let mut root_selection_cleared = false;
+            let mut root_clear_rects: Option<Vec<Rect>> = None;
             if button == MouseButton::Left {
                 if self.selection.is_some() {
+                    root_clear_rects = self.root_selection_visual_rects(self.selection);
                     self.clear_selection_without_repaint(&mut events);
+                    root_selection_cleared = true;
                 }
                 cleared_rects = self.clear_child_selections();
                 if !cleared_rects.is_empty() {
@@ -1716,13 +1759,27 @@ impl PageEngine {
                     tab_id: self.tab_id,
                     frame: frame_img,
                 });
-            } else if changed {
+            } else if changed || root_selection_cleared {
                 let invalid = self.invalid_child_frames();
-                if invalid.is_empty() {
+                let changes = self.child_invalidation_changes(&cleared_rects, &invalid);
+                let mut root_rects: Vec<Rect> = Vec::new();
+                let mut root_unresolved = false;
+                if root_selection_cleared {
+                    match root_clear_rects {
+                        Some(list) => root_rects = list,
+                        None => root_unresolved = true,
+                    }
+                }
+                if root_unresolved {
                     self.repaint_composed(&mut events);
+                } else if changes.is_empty() && root_rects.is_empty() {
+                    if changed && invalid.is_empty() {
+                        // Child state changed without resolvable child
+                        // invalidation; keep the conservative repaint fallback.
+                        self.repaint_composed(&mut events);
+                    }
                 } else {
-                    let changes = self.child_invalidation_changes(&cleared_rects, &invalid);
-                    self.apply_child_rect_composition(&changes, &mut events);
+                    self.apply_rect_composition(&root_rects, &changes, &mut events);
                 }
             }
             return events;
@@ -1760,6 +1817,8 @@ impl PageEngine {
         self.pressed = hit;
         let mut cleared_child = false;
         let mut cleared_child_rects: Vec<(FrameId, Option<Vec<Rect>>)> = Vec::new();
+        let mut root_selection_cleared = false;
+        let mut root_clear_rects: Option<Vec<Rect>> = None;
         let frame_element_child = match target {
             Some(HitTarget::Frame(FrameId::ROOT, owner)) => {
                 self.frames.child_for_owner(FrameId::ROOT, owner)
@@ -1769,7 +1828,9 @@ impl PageEngine {
         if button == MouseButton::Left {
             if let Some(child) = frame_element_child {
                 if self.selection.is_some() {
+                    root_clear_rects = self.root_selection_visual_rects(self.selection);
                     self.clear_selection_without_repaint(&mut events);
+                    root_selection_cleared = true;
                 }
                 self.selection_frame = FrameId::ROOT;
                 if self.set_focus_in_frame(child, None) {
@@ -1777,8 +1838,12 @@ impl PageEngine {
                 }
                 self.set_focused_node(None);
             } else {
-                if self.focused_frame != FrameId::ROOT {
-                    self.set_focus_in_frame(FrameId::ROOT, None);
+                if self.focused_frame != FrameId::ROOT
+                    && self.set_focus_in_frame(FrameId::ROOT, None)
+                {
+                    // Clearing a previous child frame's focus relayouts that
+                    // child; invalidate only its mapped viewport.
+                    cleared_child = true;
                 }
                 self.selection_frame = FrameId::ROOT;
                 cleared_child_rects = self.clear_child_selections();
@@ -1826,7 +1891,10 @@ impl PageEngine {
                         anchor: position,
                         focus: position,
                     };
-                    self.set_selection(Some(next), &mut events, false);
+                    // Repaint so any previous selection highlight is cleared
+                    // using its old rects; a collapsed selection has no rects
+                    // and emits nothing when there was no previous selection.
+                    self.set_selection(Some(next), &mut events, true);
                 } else if self.selection.is_some() {
                     self.set_selection(None, &mut events, true);
                 }
@@ -1843,18 +1911,25 @@ impl PageEngine {
                 tab_id: self.tab_id,
                 frame,
             });
-        } else if cleared_child {
+        } else if cleared_child || root_selection_cleared {
             let invalid = self.invalid_child_frames();
-            if invalid.is_empty() {
-                self.rebuild_display_list();
-                let frame = self.paint_frame_with_seed(false);
-                events.push(EngineToUi::FrameReady {
-                    tab_id: self.tab_id,
-                    frame,
-                });
+            let changes = self.child_invalidation_changes(&cleared_child_rects, &invalid);
+            let mut root_rects: Vec<Rect> = Vec::new();
+            let mut root_unresolved = false;
+            if root_selection_cleared {
+                match root_clear_rects {
+                    Some(list) => root_rects = list,
+                    None => root_unresolved = true,
+                }
+            }
+            if root_unresolved {
+                self.repaint_composed(&mut events);
+            } else if changes.is_empty() && root_rects.is_empty() {
+                if cleared_child && invalid.is_empty() {
+                    self.repaint_composed(&mut events);
+                }
             } else {
-                let changes = self.child_invalidation_changes(&cleared_child_rects, &invalid);
-                self.apply_child_rect_composition(&changes, &mut events);
+                self.apply_rect_composition(&root_rects, &changes, &mut events);
             }
         }
         events
@@ -2012,7 +2087,16 @@ impl PageEngine {
                 } else if let Some((cleared, old, new)) = cleared_child_frame {
                     self.repaint_child_selection_rects(cleared, old, new, &mut events);
                 } else {
-                    self.repaint_composed(&mut events);
+                    let invalid = self.invalid_child_frames();
+                    if !self.display_list_valid || invalid.is_empty() {
+                        self.repaint_composed(&mut events);
+                    } else {
+                        let changes: Vec<crate::frames::ChildRectChange> = invalid
+                            .into_iter()
+                            .map(|frame| crate::frames::ChildRectChange { frame, rects: None })
+                            .collect();
+                        self.apply_child_rect_composition(&changes, &mut events);
+                    }
                 }
             }
             return events;
@@ -2352,7 +2436,7 @@ impl PageEngine {
             }
             self.relayout_child_frame(frame_id);
             let mut events = Vec::new();
-            self.repaint_composed(&mut events);
+            self.repaint_child_frame_changes(&[frame_id], &mut events);
             return events;
         }
         let is_file_input = self
@@ -2608,7 +2692,9 @@ impl PageEngine {
                 events.append(&mut side);
             }
             "button" => {
-                let _ = self.set_focus_in_frame(frame, Some(target));
+                if self.set_focus_in_frame(frame, Some(target)) {
+                    changed = true;
+                }
                 let kind = self
                     .frames
                     .get(frame)
@@ -2651,13 +2737,7 @@ impl PageEngine {
         }
         if changed {
             self.relayout_child_frame(frame);
-            self.invalidate_frame_composition();
-            self.rebuild_display_list();
-            let frame_img = self.paint_frame_with_seed(false);
-            events.push(EngineToUi::FrameReady {
-                tab_id: self.tab_id,
-                frame: frame_img,
-            });
+            self.repaint_child_frame_changes(&[frame], &mut events);
         }
         events
     }
@@ -3202,8 +3282,18 @@ impl PageEngine {
                     if frame == FrameId::ROOT {
                         self.set_focused_node(Some(node));
                     } else {
-                        let _ = self.set_focus_in_frame(frame, Some(node));
-                        self.repaint_composed(&mut events);
+                        let previous = self.focused_frame;
+                        if self.set_focus_in_frame(frame, Some(node)) {
+                            if previous == FrameId::ROOT {
+                                if self.dom.generation() == self.last_built_generation {
+                                    self.repaint_child_frame_changes(&[frame], &mut events);
+                                }
+                                // Otherwise finish_key_events relayouts/paints
+                                // the root after the focus flag changed.
+                            } else {
+                                self.repaint_child_frame_changes(&[previous, frame], &mut events);
+                            }
+                        }
                     }
                 }
                 return self.finish_key_input(events, keyup_key);
@@ -3302,17 +3392,19 @@ impl PageEngine {
         if key_name.eq_ignore_ascii_case("Tab") {
             if let Some((target_frame, node)) = self.next_focus_target(key.modifiers.shift) {
                 if target_frame == FrameId::ROOT {
-                    self.set_focus_in_frame(FrameId::ROOT, Some(node));
-                    if self.dom.generation() != self.last_built_generation {
-                        let img = self.relayout_and_paint();
-                        events.push(EngineToUi::FrameReady {
-                            tab_id: self.tab_id,
-                            frame: img,
-                        });
+                    if self.set_focus_in_frame(FrameId::ROOT, Some(node)) {
+                        if self.dom.generation() != self.last_built_generation {
+                            let img = self.relayout_and_paint();
+                            events.push(EngineToUi::FrameReady {
+                                tab_id: self.tab_id,
+                                frame: img,
+                            });
+                        } else {
+                            self.repaint_child_frame_changes(&[frame], &mut events);
+                        }
                     }
-                } else {
-                    let _ = self.set_focus_in_frame(target_frame, Some(node));
-                    self.repaint_composed(&mut events);
+                } else if self.set_focus_in_frame(target_frame, Some(node)) {
+                    self.repaint_child_frame_changes(&[frame, target_frame], &mut events);
                 }
             }
             return events;
@@ -3385,8 +3477,7 @@ impl PageEngine {
                         doc.dom.set_form_state(focus, outcome.state);
                     }
                     self.relayout_child_frame(frame);
-                    self.invalidate_frame_composition();
-                    self.repaint_composed(&mut events);
+                    self.repaint_child_frame_changes(&[frame], &mut events);
                     return events;
                 }
             } else if (key_name.eq_ignore_ascii_case("Enter") || key_name == " ")
@@ -3603,8 +3694,7 @@ impl PageEngine {
                         return events;
                     }
                     self.relayout_child_frame(frame);
-                    self.invalidate_frame_composition();
-                    self.repaint_composed(&mut events);
+                    self.repaint_child_frame_changes(&[frame], &mut events);
                 }
             }
             let mut keyup = DomEvent::keyup(key);

@@ -66,7 +66,7 @@ use std::sync::Arc;
 use browser_common::{Affine2D, ImageId, MemoryUsage, NodeId, Point, Rect, Size};
 use browser_css::{MediaContext, StyleTree};
 use browser_dom::DomTree;
-use browser_gfx::{DisplayList, StickyInsets, TextEngine, TextStyle};
+use browser_gfx::{DisplayList, StickyInsets, TextEngine, TextStyle, compute_sticky_offset};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::boxtree::BoxId;
@@ -293,6 +293,40 @@ pub enum PaintOnlyUpdate {
     Full,
     /// The update could not be applied safely; the caller must relayout.
     Unsupported,
+}
+
+/// Viewport context used when mapping layout boxes into visual content
+/// coordinates (unzoomed CSS px, inner-scroll adjusted).
+///
+/// `scroll` is the document's page scroll offset in unzoomed CSS pixels.
+/// `framed` marks layouts embedded in a `<frame>`/`<iframe>` viewport
+/// (`PushViewport` scope), where the rasterizer resolves viewport-anchored
+/// sticky/fixed offsets from the frame's own viewport scroll state instead of
+/// the accumulated ancestor transform.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VisualViewport {
+    /// Page scroll offset in unzoomed CSS pixels.
+    pub scroll: Point,
+    /// Whether this layout is embedded in a child frame viewport.
+    pub framed: bool,
+}
+
+impl VisualViewport {
+    /// Viewport context for the root document layout.
+    pub fn root(scroll: Point) -> Self {
+        Self {
+            scroll,
+            framed: false,
+        }
+    }
+
+    /// Viewport context for a child frame document layout.
+    pub fn frame(scroll: Point) -> Self {
+        Self {
+            scroll,
+            framed: true,
+        }
+    }
 }
 
 /// Result of a full layout pass: box arena, text fragments and geometry.
@@ -944,18 +978,18 @@ impl LayoutTree {
     /// visual bounds (plus affected text fragments, shadow/outline extents,
     /// and transformed subtree bounds) are accumulated into old/new
     /// invalidation rectangles in root visual content coordinates. CSS
-    /// transforms are mapped through ancestor transforms and inner-scroll
-    /// translations. Returns [`PaintOnlyUpdate::Unsupported`] (without
-    /// modifying the tree) when a styled box has no matching style. Returns
+    /// transforms, sticky/fixed translations (resolved from `viewport`) and
+    /// inner-scroll translations are mapped through ancestor transforms.
+    /// Returns [`PaintOnlyUpdate::Unsupported`] (without modifying the tree)
+    /// when a styled box has no matching style. Returns
     /// [`PaintOnlyUpdate::Full`] when changed pixels cannot be bounded safely:
-    /// html/body canvas changes or transforms, sticky/fixed descendants of a
-    /// transform/opacity/z-index subtree, oversized subtrees, unresolvable
-    /// clip-escape geometry, or invalid geometry.
+    /// html/body canvas changes, oversized subtrees, or invalid geometry.
     pub fn update_styles_paint_only(
         &mut self,
         dom: &DomTree,
         styles: &StyleTree,
         changed_nodes: &[NodeId],
+        viewport: VisualViewport,
         images: &dyn ImageResolver,
     ) -> PaintOnlyUpdate {
         // Validate first so a rejected update leaves the tree untouched.
@@ -1009,8 +1043,8 @@ impl LayoutTree {
                 // every box, text fragment and marker in that subtree (mapped
                 // through transforms and inner scroll).
                 match (
-                    self.subtree_visual_bounds(idx, None),
-                    self.subtree_visual_bounds(idx, new_lookup),
+                    self.subtree_visual_bounds(idx, None, viewport),
+                    self.subtree_visual_bounds(idx, new_lookup, viewport),
                 ) {
                     (Some(old_sub), Some(new_sub)) => {
                         old_union = Some(union_rect(old_union, old_sub));
@@ -1023,8 +1057,8 @@ impl LayoutTree {
                 }
             }
             let (Some(old_m), Some(new_m)) = (
-                box_visual_matrix(self, idx, None),
-                box_visual_matrix(self, idx, new_lookup),
+                box_visual_matrix(self, idx, None, viewport),
+                box_visual_matrix(self, idx, new_lookup, viewport),
             ) else {
                 full_bounds = true;
                 continue;
@@ -1158,7 +1192,7 @@ impl LayoutTree {
                 grid: Arc::clone(&b.style.grid),
                 pseudo: b.style.pseudo,
             });
-            let matrix = box_visual_matrix(self, idx, None);
+            let matrix = box_visual_matrix(self, idx, None, viewport);
             for &fi in &b.frag_indices {
                 let Some(fragment) = self.fragments.get(fi) else {
                     full_bounds = true;
@@ -1379,27 +1413,28 @@ impl LayoutTree {
 
     /// Matrix mapping a laid-out box's local layout coordinates into root
     /// visual content coordinates (unzoomed CSS px, inner-scroll adjusted),
-    /// including the box's own transform, ancestor transforms and clip-escape
-    /// compensation. Returns `None` when the chain cannot be resolved safely
-    /// (sticky/fixed ancestor, html/body transform, or invalid geometry).
-    pub fn node_visual_matrix(&self, node: NodeId) -> Option<Affine2D> {
+    /// including the box's own transform, ancestor transforms, sticky/fixed
+    /// translations and clip-escape compensation. Returns `None` when the chain
+    /// cannot be resolved safely (invalid geometry or exceeded walk cap).
+    pub fn node_visual_matrix(&self, node: NodeId, viewport: VisualViewport) -> Option<Affine2D> {
         let id = self.primary_box_for_node(node)?;
         let b = self.boxes.get(id as usize)?;
         if !b.laid_out {
             return None;
         }
-        box_visual_matrix(self, id as usize, None)
+        box_visual_matrix(self, id as usize, None, viewport)
     }
 
     /// Axis-aligned visual bounds of a laid-out node's border box in root
-    /// visual content coordinates, applying inner scroll and CSS transforms.
-    pub fn node_visual_bounds(&self, node: NodeId) -> Option<Rect> {
+    /// visual content coordinates, applying inner scroll, CSS transforms and
+    /// sticky/fixed translations for `viewport`.
+    pub fn node_visual_bounds(&self, node: NodeId, viewport: VisualViewport) -> Option<Rect> {
         let id = self.primary_box_for_node(node)?;
         let b = self.boxes.get(id as usize)?;
         if !b.laid_out {
             return None;
         }
-        let matrix = box_visual_matrix(self, id as usize, None)?;
+        let matrix = box_visual_matrix(self, id as usize, None, viewport)?;
         let out = matrix.transform_rect(b.rect);
         rect_is_usable(out).then_some(out)
     }
@@ -1410,7 +1445,7 @@ impl LayoutTree {
     /// Returns `None` when the node is not a laid-out frame element, the
     /// transform chain is unresolvable, or the resulting matrix is
     /// non-invertible.
-    pub fn frame_content_matrix(&self, node: NodeId) -> Option<Affine2D> {
+    pub fn frame_content_matrix(&self, node: NodeId, viewport: VisualViewport) -> Option<Affine2D> {
         let id = self.primary_box_for_node(node)?;
         let b = self.boxes.get(id as usize)?;
         if !(b.laid_out
@@ -1420,7 +1455,7 @@ impl LayoutTree {
             return None;
         }
         let content = b.content_rect();
-        let matrix = box_visual_matrix(self, id as usize, None)?;
+        let matrix = box_visual_matrix(self, id as usize, None, viewport)?;
         let out = matrix * Affine2D::translate(content.x, content.y);
         let det = out.a * out.d - out.b * out.c;
         (affine_is_finite(out) && det.is_finite() && det.abs() >= 1.0e-9).then_some(out)
@@ -1528,7 +1563,11 @@ impl LayoutTree {
     /// Returns `None` when any range cannot be resolved to a finite positive
     /// rectangle or a transform cannot be mapped; callers should fall back to
     /// a full tile reset in that case.
-    pub fn selection_visual_rects(&self, highlight: &SelectionHighlight) -> Option<Vec<Rect>> {
+    pub fn selection_visual_rects(
+        &self,
+        highlight: &SelectionHighlight,
+        viewport: VisualViewport,
+    ) -> Option<Vec<Rect>> {
         if highlight.ranges.is_empty() {
             return Some(Vec::new());
         }
@@ -1544,7 +1583,7 @@ impl LayoutTree {
             if !b.frag_indices.iter().any(|fi| wanted.contains(fi)) {
                 continue;
             }
-            let matrix = box_visual_matrix(self, idx, None)?;
+            let matrix = box_visual_matrix(self, idx, None, viewport)?;
             for &fi in &b.frag_indices {
                 if wanted.contains(&fi) {
                     matrices.insert(fi, matrix);
@@ -1572,9 +1611,14 @@ impl LayoutTree {
     /// arbitrary content-space rectangle belonging to `node` (for example a
     /// find-match highlight box). Returns `None` when geometry cannot be
     /// resolved safely.
-    pub fn visual_rect_for_node_rect(&self, node: NodeId, rect: Rect) -> Option<Rect> {
+    pub fn visual_rect_for_node_rect(
+        &self,
+        node: NodeId,
+        rect: Rect,
+        viewport: VisualViewport,
+    ) -> Option<Rect> {
         let id = self.primary_box_for_node(node)?;
-        let matrix = box_visual_matrix(self, id as usize, None)?;
+        let matrix = box_visual_matrix(self, id as usize, None, viewport)?;
         let out = matrix.transform_rect(rect);
         rect_is_usable(out).then_some(out)
     }
@@ -1589,20 +1633,28 @@ impl LayoutTree {
     /// applied). Old bounds pass `None`; new bounds pass the new style tree
     /// and changed-node set so changed descendants use their new transforms.
     ///
-    /// Returns `None` when the subtree contains sticky/fixed descendants,
-    /// html/body canvas boxes, invalid geometry, unresolvable transforms or
-    /// exceeds the walk cap; callers then fall back to a full tile reset.
+    /// Sticky/fixed descendants are resolved through their visual translation
+    /// for `viewport`. Returns `None` when the subtree contains html/body
+    /// canvas boxes, invalid geometry, unresolvable transforms or exceeds the
+    /// documented defensive walk cap; callers then fall back to a full tile
+    /// reset.
     fn subtree_visual_bounds(
         &self,
         root_idx: usize,
         new_lookup: Option<(&StyleTree, &FxHashSet<NodeId>)>,
+        viewport: VisualViewport,
     ) -> Option<Rect> {
-        const MAX_SUBTREE_BOXES: usize = 4096;
+        // Defensive cap: pages are capped at 500k boxes, and a hovered
+        // transform/opacity/z-index subtree with more than 65k boxes is rare
+        // enough that a full tile reset is cheaper than walking it.
+        const MAX_SUBTREE_BOXES: usize = 65_536;
+        // Box tree depth is capped at `boxtree::MAX_DEPTH` (1024).
+        const MAX_SUBTREE_DEPTH: u32 = 2048;
         let mut union: Option<Rect> = None;
         let mut stack: Vec<(usize, u32)> = vec![(root_idx, 0)];
         let mut visited = 0usize;
         while let Some((idx, depth)) = stack.pop() {
-            if depth > 2048 || visited >= MAX_SUBTREE_BOXES {
+            if depth > MAX_SUBTREE_DEPTH || visited >= MAX_SUBTREE_BOXES {
                 return None;
             }
             visited += 1;
@@ -1614,15 +1666,7 @@ impl LayoutTree {
             if is_canvas_box(b) {
                 return None;
             }
-            if idx != root_idx
-                && matches!(
-                    style.position(),
-                    browser_css::Position::Sticky | browser_css::Position::Fixed
-                )
-            {
-                return None;
-            }
-            let matrix = box_visual_matrix(self, idx, new_lookup)?;
+            let matrix = box_visual_matrix(self, idx, new_lookup, viewport)?;
             let fragments: &[Rect] = if !b.inline_fragments.is_empty() {
                 &b.inline_fragments
             } else {
@@ -1945,18 +1989,24 @@ fn box_style_for<'a>(
 }
 
 /// Matrix mapping a box's local layout coordinates into root visual content
-/// coordinates, replicating the painter's transform/clip-scroll order.
+/// coordinates, replicating the painter's transform/clip-scroll order,
+/// including sticky/fixed translations and escaped clip-scroll compensation.
 fn box_visual_matrix(
     tree: &LayoutTree,
     idx: usize,
     new_lookup: Option<(&StyleTree, &FxHashSet<NodeId>)>,
+    viewport: VisualViewport,
 ) -> Option<Affine2D> {
     const MAX_CHAIN: usize = 2048;
     let target = tree.boxes.get(idx)?;
     if !target.laid_out {
         return None;
     }
-    let target_pos = target.style.position();
+    let viewport_scroll = if viewport.scroll.x.is_finite() && viewport.scroll.y.is_finite() {
+        viewport.scroll
+    } else {
+        Point::ZERO
+    };
     let mut chain: Vec<usize> = Vec::new();
     let mut current = Some(idx as BoxId);
     let mut guard = 0usize;
@@ -1970,9 +2020,16 @@ fn box_visual_matrix(
         current = b.parent;
     }
     chain.reverse();
+    // Active overflow clips pushed by ancestor boxes. Each entry records the
+    // clip owner and the inner-scroll translation paint applied at that clip;
+    // escaping absolute/fixed boxes compensate that translation exactly like
+    // `Painter::paint_box` does when it pops inapplicable clips.
+    struct ActiveClip {
+        owner: BoxId,
+        scroll: Option<Point>,
+    }
+    let mut clips: Vec<ActiveClip> = Vec::new();
     let mut matrix = Affine2D::IDENTITY;
-    let mut has_non_translation = false;
-    let mut escaped_scroll = false;
     let last = chain.len().saturating_sub(1);
     for (pos, &id) in chain.iter().enumerate() {
         let b = tree.boxes.get(id)?;
@@ -1980,45 +2037,97 @@ fn box_visual_matrix(
             return None;
         }
         let style = box_style_for(tree, new_lookup, id)?;
-        if pos < last
-            && matches!(
-                style.position(),
-                browser_css::Position::Sticky | browser_css::Position::Fixed
-            )
+        let position = style.position();
+        if matches!(
+            position,
+            browser_css::Position::Absolute | browser_css::Position::Fixed
+        ) {
+            while let Some(top) = clips.last() {
+                if !tree.box_escapes_clip(top.owner, id as BoxId) {
+                    break;
+                }
+                let Some(top) = clips.pop() else {
+                    break;
+                };
+                if let Some(offset) = top.scroll {
+                    matrix = matrix * Affine2D::translate(offset.x, offset.y);
+                }
+            }
+        }
+        if matches!(position, browser_css::Position::Sticky)
+            && let Some(info) = &b.sticky
         {
-            return None;
+            let containing_rect = tree.sticky_containing_rect(info);
+            let delta = if let Some((port, offset)) = tree.nearest_scrollport(id as BoxId) {
+                let scroll_origin = Point::new(port.x + offset.x, port.y + offset.y);
+                compute_sticky_offset(
+                    b.rect,
+                    containing_rect,
+                    info.insets,
+                    port.size(),
+                    scroll_origin,
+                )
+            } else {
+                let effective = if viewport.framed {
+                    viewport_scroll
+                } else {
+                    effective_visual_scroll(matrix, viewport_scroll)
+                };
+                compute_sticky_offset(
+                    b.rect,
+                    containing_rect,
+                    info.insets,
+                    tree.viewport,
+                    effective,
+                )
+            };
+            if !delta.x.is_finite() || !delta.y.is_finite() {
+                return None;
+            }
+            matrix = matrix * Affine2D::translate(delta.x, delta.y);
+        } else if matches!(position, browser_css::Position::Fixed) {
+            let effective = if viewport.framed {
+                viewport_scroll
+            } else {
+                effective_visual_scroll(matrix, viewport_scroll)
+            };
+            matrix = matrix * Affine2D::translate(effective.x, effective.y);
         }
         if let Some(local) = crate::util::transform_matrix(style, b.rect) {
             if !affine_is_finite(local) {
                 return None;
             }
-            if local.a != 1.0 || local.b != 0.0 || local.c != 0.0 || local.d != 1.0 {
-                has_non_translation = true;
-            }
             matrix = matrix * local;
         }
         if pos < last && b.clips {
             let scroll = tree.inner_scroll_for_box(b);
-            if scroll.x != 0.0 || scroll.y != 0.0 {
-                let escaped = matches!(
-                    target_pos,
-                    browser_css::Position::Absolute | browser_css::Position::Fixed
-                ) && tree.box_escapes_clip(id as BoxId, idx as BoxId);
-                if escaped {
-                    // The painter compensates escaped inner-scroll translations
-                    // with a later inverse translation; only exact when the
-                    // intervening transforms are pure translations.
-                    escaped_scroll = true;
-                } else {
-                    matrix = matrix * Affine2D::translate(-scroll.x, -scroll.y);
-                }
-            }
+            let scroll = if scroll.x != 0.0 || scroll.y != 0.0 {
+                matrix = matrix * Affine2D::translate(-scroll.x, -scroll.y);
+                Some(scroll)
+            } else {
+                None
+            };
+            clips.push(ActiveClip {
+                owner: id as BoxId,
+                scroll,
+            });
         }
     }
-    if escaped_scroll && has_non_translation {
-        return None;
-    }
     affine_is_finite(matrix).then_some(matrix)
+}
+
+/// Effective page scroll seen by a viewport-anchored sticky/fixed box inside a
+/// root layout, mirroring the rasterizer's `effective_scroll` transform
+/// inversion (which falls back to zero for rotated/skewed ancestors).
+fn effective_visual_scroll(matrix: Affine2D, viewport_scroll: Point) -> Point {
+    if matrix.b == 0.0 && matrix.c == 0.0 && matrix.a.abs() > 1.0e-12 && matrix.d.abs() > 1.0e-12 {
+        let x = (viewport_scroll.x - matrix.e) / matrix.a;
+        let y = (viewport_scroll.y - matrix.f) / matrix.d;
+        if x.is_finite() && y.is_finite() {
+            return Point::new(x, y);
+        }
+    }
+    Point::ZERO
 }
 
 fn rect_is_usable(rect: Rect) -> bool {

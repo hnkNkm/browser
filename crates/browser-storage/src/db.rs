@@ -513,7 +513,8 @@ impl Storage {
 
     /// Remove all history entries.
     pub fn clear_history(&self) -> Result<(), StorageError> {
-        self.conn.execute("DELETE FROM history", [])?;
+        let mut stmt = self.conn.prepare_cached("DELETE FROM history")?;
+        stmt.execute([])?;
         Ok(())
     }
 
@@ -1026,24 +1027,22 @@ impl Storage {
 
     /// Delete all stored session tabs.
     pub fn clear_session(&self) -> Result<(), StorageError> {
-        self.conn.execute("DELETE FROM session_tabs", [])?;
+        let mut stmt = self.conn.prepare_cached("DELETE FROM session_tabs")?;
+        stmt.execute([])?;
         Ok(())
     }
 
     /// Delete every row from every user-data table in a single transaction.
     pub fn clear_all_data(&self) -> Result<(), StorageError> {
         let tx = self.conn.unchecked_transaction()?;
-        for table in [
-            "session_tabs",
-            "site_settings",
-            "cookies",
-            "downloads",
-            "history",
-            "bookmarks",
-        ] {
-            // Table names are from a fixed internal list, never user input.
-            tx.execute(&format!("DELETE FROM {table}"), [])?;
-        }
+        tx.execute_batch(
+            "DELETE FROM session_tabs;
+             DELETE FROM site_settings;
+             DELETE FROM cookies;
+             DELETE FROM downloads;
+             DELETE FROM history;
+             DELETE FROM bookmarks;",
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -1901,6 +1900,36 @@ mod tests {
         let loaded = storage.load_session().unwrap();
         assert_eq!(loaded[0].history_json, "[]");
         assert_eq!(loaded[0].form_drafts_json, "[]");
+    }
+
+    #[test]
+    fn persist_cookies_batch_applies_upserts_and_deletes_atomically() {
+        let storage = memory();
+        storage
+            .upsert_cookie(&cookie("example.com", "/", "keep", "old"))
+            .unwrap();
+        storage
+            .upsert_cookie(&cookie("example.com", "/", "remove", "bye"))
+            .unwrap();
+        let mut updated = cookie("example.com", "/", "keep", "new");
+        updated.http_only = true;
+        storage
+            .persist_cookies_batch(&[
+                (updated.clone(), false),
+                (cookie("example.com", "/", "added", "1"), false),
+                (cookie("example.com", "/", "remove", ""), true),
+            ])
+            .unwrap();
+        // Empty batch is a no-op.
+        storage.persist_cookies_batch(&[]).unwrap();
+
+        let stored = storage.cookies_for_host("example.com").unwrap();
+        assert_eq!(stored.len(), 2);
+        let keep = stored.iter().find(|c| c.name == "keep").unwrap();
+        assert_eq!(keep.value, "new");
+        assert!(keep.http_only);
+        assert!(stored.iter().any(|c| c.name == "added"));
+        assert!(!stored.iter().any(|c| c.name == "remove"));
     }
 
     #[test]

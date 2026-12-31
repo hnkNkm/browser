@@ -45,6 +45,9 @@ impl BrowserUi {
     ///
     /// Layers whose render inputs are unchanged since the previous build are
     /// reused from the per-layer cache; only changed layers are re-rendered.
+    ///
+    /// This returns an owned [`DisplayList`], which shallow-clones every cached
+    /// item. Hot paths should prefer [`BrowserUi::build_display_list_arc`].
     pub fn build_display_list(
         &mut self,
         state: &UiState,
@@ -55,9 +58,25 @@ impl BrowserUi {
         self.owned_display_list()
     }
 
+    /// Like [`BrowserUi::build_display_list`] but returns the cached combined
+    /// display list behind an [`Arc`], avoiding a clone of every item.
+    pub fn build_display_list_arc(
+        &mut self,
+        state: &UiState,
+        viewport: Size,
+        text: &mut TextEngine,
+    ) -> Arc<DisplayList> {
+        self.update_chrome_layers(state, viewport, text);
+        self.current_display_list_arc()
+    }
+
     /// Build the chrome display list only when the chrome state, viewport or
     /// theme changed since the previous build. Returns `None` when the
     /// previously built display list is still current.
+    ///
+    /// This returns an owned [`DisplayList`], which shallow-clones every cached
+    /// item. Hot paths should prefer
+    /// [`BrowserUi::build_display_list_if_changed_arc`].
     pub fn build_display_list_if_changed(
         &mut self,
         state: &UiState,
@@ -92,7 +111,7 @@ impl BrowserUi {
         if self.layers.empty {
             Arc::new(DisplayList::new())
         } else {
-            self.layers.materialized.clone()
+            self.layers.materialized_arc()
         }
     }
 

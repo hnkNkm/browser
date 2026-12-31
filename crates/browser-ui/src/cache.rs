@@ -142,6 +142,11 @@ impl ChromeLayerCache {
         list.items.splice(start..end, items);
         self.layer_counts[layer] = count;
     }
+
+    /// Shared reference to the combined display list, without cloning items.
+    pub(crate) fn materialized_arc(&self) -> Arc<DisplayList> {
+        Arc::clone(&self.materialized)
+    }
 }
 
 /// Incremental signature builder for a layer's render inputs.

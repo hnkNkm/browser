@@ -760,3 +760,143 @@ fn body_background_propagates_to_canvas_when_html_is_transparent() {
     assert_eq!(reds.len(), 1);
     rect_approx(reds[0], 0.0, 0.0, 400.0, 40.0);
 }
+
+#[test]
+fn frame_content_matrix_resolves_sticky_and_fixed_ancestors() {
+    use browser_layout::VisualViewport;
+
+    // Sticky header containing a frame: pinned at top while scrolling.
+    let (_, _, layout, nodes) = manual_doc(
+        "html,body{margin:0} #h{position:sticky;top:0;height:100px} \
+         iframe{display:block;width:100px;height:50px;border:0} #tall{height:500px}",
+        200.0,
+        100.0,
+        1.0,
+        |dom| {
+            let html = add(dom, NodeId::ROOT, "html", &[]);
+            let body = add(dom, html, "body", &[]);
+            let h = add(dom, body, "div", &[("id", "h")]);
+            let frame = add(dom, h, "iframe", &[]);
+            let tall = add(dom, body, "div", &[("id", "tall")]);
+            vec![html, body, h, frame, tall]
+        },
+    );
+    let sticky = nodes[2];
+    let frame = nodes[3];
+    let at_zero = layout
+        .frame_content_matrix(frame, VisualViewport::root(Point::ZERO))
+        .expect("frame matrix at scroll 0");
+    let origin = at_zero.transform_point(Point::new(0.0, 0.0));
+    assert!(origin.x.abs() < 0.01 && origin.y.abs() < 0.01, "{origin:?}");
+    let scrolled = layout
+        .frame_content_matrix(frame, VisualViewport::root(Point::new(0.0, 100.0)))
+        .expect("sticky ancestor frame matrix");
+    let origin = scrolled.transform_point(Point::new(0.0, 0.0));
+    assert!(
+        (origin.x).abs() < 0.01 && (origin.y - 100.0).abs() < 0.01,
+        "sticky header translation must map the frame: {origin:?}"
+    );
+    let bounds = layout
+        .node_visual_bounds(sticky, VisualViewport::root(Point::new(0.0, 100.0)))
+        .expect("sticky visual bounds");
+    assert!((bounds.y - 100.0).abs() < 0.01, "{bounds:?}");
+
+    // Fixed header: viewport-anchored at content y = scroll + top.
+    let (_, _, layout, nodes) = manual_doc(
+        "html,body{margin:0} #f{position:fixed;left:10px;top:20px;width:100px;height:50px} \
+         iframe{display:block;width:100px;height:50px;border:0}",
+        200.0,
+        100.0,
+        1.0,
+        |dom| {
+            let html = add(dom, NodeId::ROOT, "html", &[]);
+            let body = add(dom, html, "body", &[]);
+            let f = add(dom, body, "div", &[("id", "f")]);
+            let frame = add(dom, f, "iframe", &[]);
+            vec![html, body, f, frame]
+        },
+    );
+    let frame = nodes[3];
+    let matrix = layout
+        .frame_content_matrix(frame, VisualViewport::root(Point::new(0.0, 80.0)))
+        .expect("fixed ancestor frame matrix");
+    let origin = matrix.transform_point(Point::new(0.0, 0.0));
+    assert!(
+        (origin.x - 10.0).abs() < 0.01 && (origin.y - 100.0).abs() < 0.01,
+        "fixed translation must include viewport scroll: {origin:?}"
+    );
+
+    // Framed layouts use the frame's own viewport scroll state for sticky and
+    // fixed offsets (matching the rasterizer's PushViewport scope).
+    let (_, _, layout, nodes) = manual_doc(
+        "html,body{margin:0} #h{position:sticky;top:0;height:40px} \
+         iframe{display:block;width:100px;height:50px;border:0} #tall{height:400px}",
+        200.0,
+        100.0,
+        1.0,
+        |dom| {
+            let html = add(dom, NodeId::ROOT, "html", &[]);
+            let body = add(dom, html, "body", &[]);
+            let h = add(dom, body, "div", &[("id", "h")]);
+            let frame = add(dom, h, "iframe", &[]);
+            let tall = add(dom, body, "div", &[("id", "tall")]);
+            vec![html, body, h, frame, tall]
+        },
+    );
+    let frame = nodes[3];
+    let matrix = layout
+        .frame_content_matrix(frame, VisualViewport::frame(Point::new(0.0, 30.0)))
+        .expect("framed sticky frame matrix");
+    let origin = matrix.transform_point(Point::new(0.0, 0.0));
+    assert!(
+        (origin.y - 30.0).abs() < 0.01,
+        "framed sticky offset uses frame viewport scroll: {origin:?}"
+    );
+}
+
+#[test]
+fn visual_bounds_resolve_rotated_escaping_absolute_in_scrolled_clip() {
+    use browser_layout::VisualViewport;
+
+    let (_, _, mut layout, nodes) = manual_doc(
+        "html,body{margin:0} \
+         #wrap{position:relative;width:280px;height:180px;transform:rotate(10deg) skewX(5deg)} \
+         #scroller{width:200px;height:100px;overflow:auto} \
+         #inner{height:400px} \
+         #esc{position:absolute;left:30px;top:20px;width:40px;height:30px}",
+        320.0,
+        240.0,
+        1.0,
+        |dom| {
+            let html = add(dom, NodeId::ROOT, "html", &[]);
+            let body = add(dom, html, "body", &[]);
+            let wrap = add(dom, body, "div", &[("id", "wrap")]);
+            let scroller = add(dom, wrap, "div", &[("id", "scroller")]);
+            let inner = add(dom, scroller, "div", &[("id", "inner")]);
+            let esc = add(dom, scroller, "div", &[("id", "esc")]);
+            vec![html, body, wrap, scroller, inner, esc]
+        },
+    );
+    let wrap = nodes[2];
+    let scroller = nodes[3];
+    let esc = nodes[5];
+    layout.set_inner_scroll_offset(scroller, Point::new(0.0, 60.0));
+    assert!((layout.inner_scroll(scroller).y - 60.0).abs() < 0.01);
+
+    let viewport = VisualViewport::root(Point::ZERO);
+    let wrap_matrix = layout
+        .node_visual_matrix(wrap, viewport)
+        .expect("wrap transform matrix");
+    let esc_rect = layout.node_rect(esc).expect("esc rect");
+    let expected = wrap_matrix.transform_rect(esc_rect);
+    let actual = layout
+        .node_visual_bounds(esc, viewport)
+        .expect("escaped absolute in rotated scrolled clip must resolve");
+    assert!(
+        (actual.x - expected.x).abs() < 0.01
+            && (actual.y - expected.y).abs() < 0.01
+            && (actual.width - expected.width).abs() < 0.01
+            && (actual.height - expected.height).abs() < 0.01,
+        "expected {expected:?}, got {actual:?}"
+    );
+}

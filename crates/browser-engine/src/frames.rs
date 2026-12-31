@@ -1457,6 +1457,7 @@ pub(crate) fn recompute_frame_hover_styles(
                 &doc.dom,
                 &doc.styles,
                 &changed_nodes,
+                browser_layout::VisualViewport::frame(doc.scroll),
                 &resolver,
             ) {
                 browser_layout::PaintOnlyUpdate::Unsupported => HoverStyleChange::Layout,
@@ -1498,148 +1499,221 @@ fn rebuild_frame_display_list_with(
 /// Each segment and each `DrawFrame` is wrapped with balanced copies of any
 /// enclosing clip/transform/opacity/viewport/sticky/fixed scope markers, so
 /// the compressed list renders identically when expanded inline (every unit
-/// sees the same active scope state and paint order). Lists with unbalanced
-/// scope markers, excessive nesting or estimated wrapper blow-up are kept
-/// verbatim so expansion falls back to item-wise copying.
+/// sees the same active scope state and paint order). Scopes left open at the
+/// end of the list are closed at the end (render-neutral, nothing follows);
+/// stray pop markers with no open scope are emitted verbatim as barriers
+/// between balanced compressed regions. Only lists with mismatched scope
+/// kinds, excessive nesting or excessive exact wrapper expansion are kept
+/// verbatim.
 fn compress_frame_display_list(mut list: DisplayList) -> Arc<DisplayList> {
     if !display_list_has_draw_frame(&list) {
         return Arc::new(list);
     }
-    const MAX_COMPRESS_DEPTH: usize = 128;
-    let mut depth: usize = 0;
-    let mut max_depth: usize = 0;
-    let mut draw_frames = 0usize;
+    // Painter/box depth caps are 1024-2048; keep a documented defensive cap.
+    const MAX_COMPRESS_DEPTH: usize = 1024;
+    // Exact wrapper-expansion caps: item-wise copying remains the fallback for
+    // pathological lists, but normal scope/frame combinations compress.
+    const MAX_COMPRESS_EXPANSION_RATIO: usize = 256;
+    const MAX_COMPRESSED_ITEMS: usize = 1_000_000;
     let mut stack: Vec<u8> = Vec::new();
     for item in list.items() {
-        let push = match item {
-            DisplayItem::PushClip { .. } => Some(0u8),
-            DisplayItem::PushTransform { .. } => Some(1),
-            DisplayItem::PushOpacity { .. } => Some(2),
-            DisplayItem::PushViewport { .. } => Some(3),
-            DisplayItem::PushSticky { .. } => Some(4),
-            DisplayItem::PushFixed => Some(5),
-            _ => None,
-        };
-        if let Some(kind) = push {
-            depth += 1;
-            max_depth = max_depth.max(depth);
-            if depth > MAX_COMPRESS_DEPTH {
+        if let Some(kind) = scope_push_kind(item) {
+            if stack.len() >= MAX_COMPRESS_DEPTH {
                 return Arc::new(list);
             }
             stack.push(kind);
-            continue;
-        }
-        let pop = match item {
-            DisplayItem::PopClip => Some(0u8),
-            DisplayItem::PopTransform => Some(1),
-            DisplayItem::PopOpacity => Some(2),
-            DisplayItem::PopViewport => Some(3),
-            DisplayItem::PopSticky => Some(4),
-            DisplayItem::PopFixed => Some(5),
-            _ => None,
-        };
-        if let Some(kind) = pop {
-            if stack.pop() != Some(kind) {
+        } else if let Some(kind) = scope_pop_kind(item)
+            && let Some(top) = stack.last()
+        {
+            if *top != kind {
                 return Arc::new(list);
             }
-            depth = depth.saturating_sub(1);
-            continue;
-        }
-        if matches!(item, DisplayItem::DrawFrame { .. }) {
-            draw_frames = draw_frames.saturating_add(1);
+            stack.pop();
         }
     }
-    if depth != 0 || !stack.is_empty() {
-        return Arc::new(list);
+    // Compute the exact number of emitted items (including SubList contents)
+    // produced by the split pass below so compression is only skipped when the
+    // exact expansion exceeds the defensive cap.
+    let mut emitted_items = 0usize;
+    let mut open_depth = 0usize;
+    let mut segment_len = 0usize;
+    let mut segment_has_content = false;
+    let mut needs_prefix = false;
+    let flush_count = |emitted: &mut usize,
+                       segment_len: &mut usize,
+                       has_content: &mut bool,
+                       open_depth: usize| {
+        if *has_content {
+            *emitted = emitted
+                .saturating_add(*segment_len)
+                .saturating_add(open_depth);
+        }
+        *segment_len = 0;
+        *has_content = false;
+    };
+    for item in list.items() {
+        if scope_push_kind(item).is_some() {
+            if needs_prefix {
+                segment_len = segment_len.saturating_add(open_depth);
+                needs_prefix = false;
+            }
+            open_depth = open_depth.saturating_add(1);
+            segment_len = segment_len.saturating_add(1);
+        } else if scope_pop_kind(item).is_some() {
+            if needs_prefix {
+                segment_len = segment_len.saturating_add(open_depth);
+                needs_prefix = false;
+            }
+            if open_depth == 0 {
+                flush_count(
+                    &mut emitted_items,
+                    &mut segment_len,
+                    &mut segment_has_content,
+                    0,
+                );
+                emitted_items = emitted_items.saturating_add(1);
+            } else {
+                open_depth = open_depth.saturating_sub(1);
+                segment_len = segment_len.saturating_add(1);
+            }
+        } else if matches!(item, DisplayItem::DrawFrame { .. }) {
+            flush_count(
+                &mut emitted_items,
+                &mut segment_len,
+                &mut segment_has_content,
+                open_depth,
+            );
+            emitted_items =
+                emitted_items.saturating_add(open_depth.saturating_mul(2).saturating_add(1));
+            needs_prefix = true;
+        } else {
+            if needs_prefix {
+                segment_len = segment_len.saturating_add(open_depth);
+                needs_prefix = false;
+            }
+            segment_len = segment_len.saturating_add(1);
+            segment_has_content = true;
+        }
     }
-    let depth_usize = max_depth;
-    let estimate = list
+    flush_count(
+        &mut emitted_items,
+        &mut segment_len,
+        &mut segment_has_content,
+        open_depth,
+    );
+    let cap = list
         .len()
-        .saturating_add(draw_frames.saturating_mul(depth_usize.saturating_mul(2).saturating_add(3)))
-        .saturating_add(depth_usize.saturating_add(1).saturating_mul(2));
-    if estimate > list.len().saturating_mul(8).saturating_add(4096) {
+        .saturating_mul(MAX_COMPRESS_EXPANSION_RATIO)
+        .saturating_add(16_384)
+        .min(MAX_COMPRESSED_ITEMS);
+    if emitted_items > cap {
         return Arc::new(list);
     }
     let mut items = std::mem::take(&mut list.items);
     let mut out = DisplayList::with_capacity(list.len().min(1024));
     let mut segment = DisplayList::new();
+    let mut segment_has_content = false;
     let mut open: Vec<(DisplayItem, DisplayItem)> = Vec::new();
     let mut needs_prefix = false;
     for item in items.drain(..) {
-        match item {
-            DisplayItem::DrawFrame { .. } => {
-                if !segment.is_empty() {
-                    for (_, pop) in open.iter().rev() {
-                        segment.push(pop.clone());
-                    }
-                    out.push(DisplayItem::SubList(Arc::new(std::mem::take(&mut segment))));
-                }
+        if let Some(kind) = scope_push_kind(&item) {
+            if needs_prefix {
                 for (push, _) in &open {
-                    out.push(push.clone());
+                    segment.push(push.clone());
                 }
+                needs_prefix = false;
+            }
+            open.push((item.clone(), scope_pop_item(kind)));
+            segment.push(item);
+        } else if scope_pop_kind(&item).is_some() {
+            if needs_prefix {
+                for (push, _) in &open {
+                    segment.push(push.clone());
+                }
+                needs_prefix = false;
+            }
+            if open.is_empty() {
+                flush_compressed_segment(&mut segment, &mut segment_has_content, &open, &mut out);
                 out.push(item);
-                for (_, pop) in open.iter().rev() {
-                    out.push(pop.clone());
-                }
-                needs_prefix = true;
-            }
-            DisplayItem::PushClip { .. }
-            | DisplayItem::PushTransform { .. }
-            | DisplayItem::PushOpacity { .. }
-            | DisplayItem::PushViewport { .. }
-            | DisplayItem::PushSticky { .. }
-            | DisplayItem::PushFixed => {
-                if needs_prefix {
-                    for (push, _) in &open {
-                        segment.push(push.clone());
-                    }
-                    needs_prefix = false;
-                }
-                let pop = match &item {
-                    DisplayItem::PushClip { .. } => DisplayItem::PopClip,
-                    DisplayItem::PushTransform { .. } => DisplayItem::PopTransform,
-                    DisplayItem::PushOpacity { .. } => DisplayItem::PopOpacity,
-                    DisplayItem::PushViewport { .. } => DisplayItem::PopViewport,
-                    DisplayItem::PushSticky { .. } => DisplayItem::PopSticky,
-                    DisplayItem::PushFixed => DisplayItem::PopFixed,
-                    _ => continue,
-                };
-                open.push((item.clone(), pop));
-                segment.push(item);
-            }
-            DisplayItem::PopClip
-            | DisplayItem::PopTransform
-            | DisplayItem::PopOpacity
-            | DisplayItem::PopViewport
-            | DisplayItem::PopSticky
-            | DisplayItem::PopFixed => {
-                if needs_prefix {
-                    for (push, _) in &open {
-                        segment.push(push.clone());
-                    }
-                    needs_prefix = false;
-                }
+            } else {
                 open.pop();
                 segment.push(item);
             }
-            other => {
-                if needs_prefix {
-                    for (push, _) in &open {
-                        segment.push(push.clone());
-                    }
-                    needs_prefix = false;
-                }
-                segment.push(other);
+        } else if matches!(item, DisplayItem::DrawFrame { .. }) {
+            flush_compressed_segment(&mut segment, &mut segment_has_content, &open, &mut out);
+            for (push, _) in &open {
+                out.push(push.clone());
             }
+            out.push(item);
+            for (_, pop) in open.iter().rev() {
+                out.push(pop.clone());
+            }
+            needs_prefix = true;
+        } else {
+            if needs_prefix {
+                for (push, _) in &open {
+                    segment.push(push.clone());
+                }
+                needs_prefix = false;
+            }
+            segment.push(item);
+            segment_has_content = true;
         }
     }
-    if !segment.is_empty() {
+    flush_compressed_segment(&mut segment, &mut segment_has_content, &open, &mut out);
+    Arc::new(out)
+}
+
+fn scope_push_kind(item: &DisplayItem) -> Option<u8> {
+    match item {
+        DisplayItem::PushClip { .. } => Some(0),
+        DisplayItem::PushTransform { .. } => Some(1),
+        DisplayItem::PushOpacity { .. } => Some(2),
+        DisplayItem::PushViewport { .. } => Some(3),
+        DisplayItem::PushSticky { .. } => Some(4),
+        DisplayItem::PushFixed => Some(5),
+        _ => None,
+    }
+}
+
+fn scope_pop_kind(item: &DisplayItem) -> Option<u8> {
+    match item {
+        DisplayItem::PopClip => Some(0),
+        DisplayItem::PopTransform => Some(1),
+        DisplayItem::PopOpacity => Some(2),
+        DisplayItem::PopViewport => Some(3),
+        DisplayItem::PopSticky => Some(4),
+        DisplayItem::PopFixed => Some(5),
+        _ => None,
+    }
+}
+
+fn scope_pop_item(kind: u8) -> DisplayItem {
+    match kind {
+        0 => DisplayItem::PopClip,
+        1 => DisplayItem::PopTransform,
+        2 => DisplayItem::PopOpacity,
+        3 => DisplayItem::PopViewport,
+        4 => DisplayItem::PopSticky,
+        _ => DisplayItem::PopFixed,
+    }
+}
+
+fn flush_compressed_segment(
+    segment: &mut DisplayList,
+    segment_has_content: &mut bool,
+    open: &[(DisplayItem, DisplayItem)],
+    out: &mut DisplayList,
+) {
+    if *segment_has_content && !segment.is_empty() {
         for (_, pop) in open.iter().rev() {
             segment.push(pop.clone());
         }
-        out.push(DisplayItem::SubList(Arc::new(segment)));
+        out.push(DisplayItem::SubList(Arc::new(std::mem::take(segment))));
+    } else {
+        segment.items.clear();
     }
-    Arc::new(out)
+    *segment_has_content = false;
 }
 
 fn display_list_item_count(list: &DisplayList) -> usize {
@@ -3411,11 +3485,11 @@ impl crate::page::PageEngine {
 
     /// Map a child-local visual content rectangle (unzoomed child CSS px,
     /// inner-scroll adjusted, before child page scroll) into root content
-    /// coordinates, applying nested frame transforms, ancestor/root CSS
-    /// transforms and inner scrolls, and clipping to each enclosing frame
-    /// viewport. Returns `None` when the chain cannot be resolved safely
-    /// (missing frame/owner, non-invertible/unresolvable transform, unexpected
-    /// child zoom, or non-finite geometry).
+    /// coordinates, applying child zoom, nested frame transforms,
+    /// ancestor/root CSS transforms, sticky/fixed translations and inner
+    /// scrolls, and clipping to each enclosing frame viewport. Returns `None`
+    /// when the chain cannot be resolved safely (missing frame/owner,
+    /// non-invertible/unresolvable transform, or non-finite geometry).
     pub(crate) fn map_child_visual_rect_to_root(&self, frame: FrameId, rect: Rect) -> Option<Rect> {
         if !rect.x.is_finite()
             || !rect.y.is_finite()
@@ -3436,15 +3510,19 @@ impl crate::page::PageEngine {
                 return None;
             }
             let doc = self.frames.get(current)?;
-            if (doc.layout.zoom() - 1.0).abs() > 1.0e-3 {
-                return None;
-            }
             let owner = doc.owner_node?;
             let parent = doc.parent.unwrap_or(FrameId::ROOT);
-            let parent_layout = if parent == FrameId::ROOT {
-                &self.layout
+            let (parent_layout, parent_viewport) = if parent == FrameId::ROOT {
+                (
+                    &self.layout,
+                    browser_layout::VisualViewport::root(self.scroll),
+                )
             } else {
-                &self.frames.get(parent)?.layout
+                let parent_doc = self.frames.get(parent)?;
+                (
+                    &parent_doc.layout,
+                    browser_layout::VisualViewport::frame(parent_doc.scroll),
+                )
             };
             let frame_rect = parent_layout.frame_content_rect(owner)?;
             if !frame_rect.x.is_finite()
@@ -3467,36 +3545,20 @@ impl crate::page::PageEngine {
             } else {
                 return None;
             };
-            // Child content after its page scroll, clipped to the child
-            // viewport (the parent clips the frame to its content box).
-            let viewport = doc.layout.viewport();
-            let after_scroll = Rect::new(mapped.x - sx, mapped.y - sy, mapped.width, mapped.height);
-            let viewport_rect = Rect::new(
-                0.0,
-                0.0,
-                if viewport.width.is_finite() {
-                    viewport.width.max(0.0)
-                } else {
-                    return None;
-                },
-                if viewport.height.is_finite() {
-                    viewport.height.max(0.0)
-                } else {
-                    return None;
-                },
-            );
-            let Some(clipped_child) = after_scroll.intersect(viewport_rect) else {
-                return Some(Rect::ZERO);
-            };
-            let matrix = parent_layout.frame_content_matrix(owner)?;
-            let next = matrix.transform_rect(clipped_child);
-            if !next.x.is_finite()
-                || !next.y.is_finite()
-                || !next.width.is_finite()
-                || !next.height.is_finite()
-            {
+            let zoom = doc.layout.zoom();
+            if !zoom.is_finite() || zoom <= 0.0 {
                 return None;
             }
+            let viewport = doc.layout.logical_viewport();
+            if !viewport.width.is_finite() || !viewport.height.is_finite() {
+                return None;
+            }
+            let matrix = parent_layout.frame_content_matrix(owner, parent_viewport)?;
+            let Some(next) =
+                map_child_rect_through_frame(mapped, Point::new(sx, sy), zoom, viewport, matrix)
+            else {
+                return Some(Rect::ZERO);
+            };
             if next.width <= 0.0 || next.height <= 0.0 {
                 return Some(Rect::ZERO);
             }
@@ -3533,7 +3595,10 @@ impl crate::page::PageEngine {
         let Some(highlight) = doc.layout.selection_highlight(selection) else {
             return Some(Vec::new());
         };
-        doc.layout.selection_visual_rects(&highlight)
+        doc.layout.selection_visual_rects(
+            &highlight,
+            browser_layout::VisualViewport::frame(doc.scroll),
+        )
     }
 
     /// Apply partial display-list/tile invalidation for child-frame changes
@@ -3542,6 +3607,22 @@ impl crate::page::PageEngine {
     /// tiles (plus the child frame viewport when mapping is unresolved).
     pub(crate) fn apply_child_rect_composition(
         &mut self,
+        changes: &[ChildRectChange],
+        events: &mut Vec<EngineToUi>,
+    ) {
+        self.apply_rect_composition(&[], changes, events);
+    }
+
+    /// Apply partial display-list/tile invalidation for root-content rects
+    /// and/or child-frame changes. Child-local rects are mapped into root
+    /// coordinates; mapped rects that clip empty inside the child viewport
+    /// mean nothing visible in that frame changed, so its tiles are kept
+    /// (the display list is still rebuilt and the overlay cache dropped).
+    /// Unresolved mappings fall back to the whole child viewport, and only
+    /// unresolvable frame geometry forces a full tile reset.
+    pub(crate) fn apply_rect_composition(
+        &mut self,
+        root_rects: &[Rect],
         changes: &[ChildRectChange],
         events: &mut Vec<EngineToUi>,
     ) {
@@ -3560,7 +3641,7 @@ impl crate::page::PageEngine {
                 merged.push((change.frame, change.rects.clone()));
             }
         }
-        if merged.is_empty() {
+        if merged.is_empty() && root_rects.is_empty() {
             return;
         }
         let mut tree = std::mem::take(&mut self.frames);
@@ -3581,6 +3662,19 @@ impl crate::page::PageEngine {
         let mut rects: Vec<Rect> = Vec::new();
         let mut allowed: Vec<FrameId> = Vec::new();
         let mut force_full = false;
+        for &rect in root_rects {
+            if rect.x.is_finite()
+                && rect.y.is_finite()
+                && rect.width.is_finite()
+                && rect.height.is_finite()
+                && rect.width > 0.0
+                && rect.height > 0.0
+            {
+                rects.push(rect);
+            } else {
+                force_full = true;
+            }
+        }
         for (frame, child_rects) in &merged {
             if !allowed.contains(frame) {
                 allowed.push(*frame);
@@ -3609,7 +3703,7 @@ impl crate::page::PageEngine {
                 }
                 None => mapped_all = false,
             }
-            if !mapped_all || frame_rects.is_empty() {
+            if !mapped_all {
                 match self.root_frame_viewport_rect(*frame) {
                     Some(rect)
                         if rect.width > 0.0
@@ -3623,12 +3717,31 @@ impl crate::page::PageEngine {
                     }
                     _ => force_full = true,
                 }
+            } else if frame_rects.is_empty() {
+                // Every changed rect mapped to an empty/clipped-out region of
+                // the child viewport: no visible pixels changed in this frame.
             } else {
                 rects.extend(frame_rects);
             }
         }
+        if !force_full && rects.is_empty() {
+            // Nothing visible changed, but the composed list must still be
+            // rebuilt (child display lists were marked invalid above). Keep
+            // cached tiles unless the root list or another loaded child list
+            // is already stale.
+            let other_child_invalid = self.frames.iter().any(|doc| {
+                doc.load == FrameLoadState::Loaded
+                    && !doc.display_list_valid
+                    && !allowed.contains(&doc.id)
+            });
+            if !self.display_list_valid || other_child_invalid {
+                force_full = true;
+            }
+        }
         if force_full {
             self.rebuild_display_list();
+        } else if rects.is_empty() {
+            self.rebuild_display_list_keeping_tiles();
         } else {
             let _ = self.rebuild_display_list_after_scroll(&rects, &allowed);
         }
@@ -3640,6 +3753,26 @@ impl crate::page::PageEngine {
             tab_id: self.tab_id,
             frame,
         });
+    }
+
+    /// Rebuild the composed display list after child frames were relayouted
+    /// (focus/selection state changes) and invalidate only tiles intersecting
+    /// their mapped viewports. Falls back to a full composition reset when
+    /// geometry cannot be resolved or the root list is stale. Does not paint.
+    pub(crate) fn rebuild_after_child_frame_changes(&mut self, frames: &[FrameId]) {
+        let mut allowed: Vec<FrameId> = Vec::new();
+        for &frame in frames {
+            if frame != FrameId::ROOT
+                && self.frames.get(frame).is_some()
+                && !allowed.contains(&frame)
+            {
+                allowed.push(frame);
+            }
+        }
+        if allowed.is_empty() {
+            return;
+        }
+        self.rebuild_display_list_for_scroll_changes(&[], &allowed, false);
     }
 
     /// Update the current top-level history entry's recorded frame map.
@@ -3890,6 +4023,60 @@ fn align_scroll_target(
     Point::new(x.clamp(0.0, max.x), y.clamp(0.0, max.y))
 }
 
+/// Map one child-local visual content rect (unzoomed child CSS px, inner-scroll
+/// adjusted, before page scroll) through a frame viewport: apply page scroll
+/// and child zoom, clip to the logical child viewport, and transform through
+/// the parent frame content matrix. Returns `None` for non-finite input; an
+/// empty intersection yields `Rect::ZERO`.
+fn map_child_rect_through_frame(
+    rect: Rect,
+    scroll: Point,
+    zoom: f32,
+    logical_viewport: Size,
+    parent_matrix: browser_common::Affine2D,
+) -> Option<Rect> {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || !scroll.x.is_finite()
+        || !scroll.y.is_finite()
+        || !zoom.is_finite()
+        || zoom <= 0.0
+        || !logical_viewport.width.is_finite()
+        || !logical_viewport.height.is_finite()
+    {
+        return None;
+    }
+    let after_scroll = Rect::new(
+        (rect.x - scroll.x) * zoom,
+        (rect.y - scroll.y) * zoom,
+        rect.width * zoom,
+        rect.height * zoom,
+    );
+    let viewport_rect = Rect::new(
+        0.0,
+        0.0,
+        logical_viewport.width.max(0.0),
+        logical_viewport.height.max(0.0),
+    );
+    let Some(clipped) = after_scroll.intersect(viewport_rect) else {
+        return Some(Rect::ZERO);
+    };
+    let next = parent_matrix.transform_rect(clipped);
+    if !next.x.is_finite()
+        || !next.y.is_finite()
+        || !next.width.is_finite()
+        || !next.height.is_finite()
+    {
+        return None;
+    }
+    if next.width <= 0.0 || next.height <= 0.0 {
+        return Some(Rect::ZERO);
+    }
+    Some(next)
+}
+
 /// Inner scroll containers and documents changed by a `scrollIntoView` pass.
 #[derive(Default)]
 pub(crate) struct ScrollIntoViewChanges {
@@ -3908,15 +4095,14 @@ pub(crate) struct ChildRectChange {
 /// Coalesced child hover style changes processed on tick.
 #[derive(Default)]
 pub(crate) struct ChildHoverChanges {
-    /// At least one child needed a full relayout (full composition reset done).
-    pub layout_changed: bool,
-    /// Child frames whose hover update was paint-only (partial composition).
+    /// Child frames invalidated by hover (paint-only rects or `None` for a
+    /// child relayout, which only affects pixels inside the frame viewport).
     pub paint_only: Vec<ChildRectChange>,
 }
 
 impl ChildHoverChanges {
     pub fn changed(&self) -> bool {
-        self.layout_changed || !self.paint_only.is_empty()
+        !self.paint_only.is_empty()
     }
 }
 
@@ -4440,7 +4626,13 @@ impl crate::page::PageEngine {
                 crate::page::HoverStyleChange::Layout => {
                     relayout_frame_document(doc, self.rasterizer.text_engine_mut(), &self.cfg);
                     doc.display_list_valid = false;
-                    changes.layout_changed = true;
+                    // A child relayout is clipped to the frame viewport;
+                    // invalidating that mapped rect preserves root tiles
+                    // outside the frame.
+                    changes.paint_only.push(ChildRectChange {
+                        frame: doc.id,
+                        rects: None,
+                    });
                 }
                 crate::page::HoverStyleChange::PaintOnly {
                     old,
@@ -4472,9 +4664,6 @@ impl crate::page::PageEngine {
             }
         }
         self.frames = tree;
-        if changes.layout_changed {
-            self.invalidate_frame_composition();
-        }
         changes
     }
 
@@ -6337,15 +6526,35 @@ impl crate::page::PageEngine {
         }
         let requests = std::mem::take(&mut self.pending_frame_focus);
         let mut changed = false;
+        let mut root_changed = false;
+        let mut child_frames: Vec<FrameId> = Vec::new();
         for (frame, node) in requests {
-            if (frame == FrameId::ROOT || self.frames.get(frame).is_some())
-                && self.set_focus_in_frame(frame, node)
-            {
+            if frame != FrameId::ROOT && self.frames.get(frame).is_none() {
+                continue;
+            }
+            let previous = self.focused_frame;
+            let root_focus_before = self.focused;
+            if self.set_focus_in_frame(frame, node) {
                 changed = true;
+                if self.focused != root_focus_before {
+                    root_changed = true;
+                } else {
+                    if previous != FrameId::ROOT && !child_frames.contains(&previous) {
+                        child_frames.push(previous);
+                    }
+                    if frame != FrameId::ROOT && !child_frames.contains(&frame) {
+                        child_frames.push(frame);
+                    }
+                }
             }
         }
-        if changed {
+        if !changed {
+            return;
+        }
+        if root_changed || !self.visible {
             self.invalidate_frame_composition();
+        } else {
+            self.rebuild_after_child_frame_changes(&child_frames);
         }
     }
 
@@ -7002,7 +7211,9 @@ mod tests {
     }
 
     #[test]
-    fn compress_frame_display_list_rejects_unbalanced_scopes() {
+    fn compress_frame_display_list_closes_unclosed_scopes_and_keeps_stray_pops() {
+        // Missing trailing PopClip: the clip is closed after the frame, which
+        // is render-neutral because nothing follows it.
         let mut list = DisplayList::new();
         list.push(DisplayItem::PushClip {
             rect: Rect::new(0.0, 0.0, 10.0, 10.0),
@@ -7010,25 +7221,197 @@ mod tests {
         });
         list.push(sample_frame(1));
         let compressed = compress_frame_display_list(list);
+        assert_eq!(
+            flattened(&compressed),
+            vec![
+                "push-clip".to_string(),
+                "frame-1".to_string(),
+                "pop-clip".to_string(),
+            ]
+        );
+        assert_eq!(display_list_item_count(&compressed), 3);
+
+        // Unclosed scope with content before and after a DrawFrame: every
+        // segment/frame is wrapped in a balanced copy of the open scope.
+        let mut list = DisplayList::new();
+        list.push(DisplayItem::PushClip {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            border_radius: BorderRadii::ZERO,
+        });
+        list.push(sample_fill(Color::WHITE));
+        list.push(sample_frame(1));
+        list.push(sample_fill(Color::BLACK));
+        let compressed = compress_frame_display_list(list);
+        assert_eq!(
+            flattened(&compressed),
+            vec![
+                "push-clip".to_string(),
+                format!("fill-{:?}", Color::WHITE),
+                "pop-clip".to_string(),
+                "push-clip".to_string(),
+                "frame-1".to_string(),
+                "pop-clip".to_string(),
+                "push-clip".to_string(),
+                format!("fill-{:?}", Color::BLACK),
+                "pop-clip".to_string(),
+            ]
+        );
+
+        // A stray pop at depth zero stays verbatim as a barrier; balanced
+        // content after it still compresses around DrawFrames.
+        let mut list = DisplayList::new();
+        list.push(DisplayItem::PopClip);
+        list.push(sample_fill(Color::WHITE));
+        list.push(sample_frame(1));
+        let compressed = compress_frame_display_list(list);
+        assert!(matches!(compressed.items()[0], DisplayItem::PopClip));
+        assert!(matches!(compressed.items()[1], DisplayItem::SubList(_)));
+        assert!(matches!(
+            compressed.items()[2],
+            DisplayItem::DrawFrame { .. }
+        ));
+        let mut flat = Vec::new();
+        if let DisplayItem::SubList(sub) = &compressed.items()[1] {
+            flat.push(format!("sublist-len-{}", sub.len()));
+        }
+        assert_eq!(flat, vec!["sublist-len-1".to_string()]);
+
+        // A mismatched pop kind with an open scope is truly invalid and kept
+        // verbatim.
+        let mut list = DisplayList::new();
+        list.push(DisplayItem::PushClip {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            border_radius: BorderRadii::ZERO,
+        });
+        list.push(DisplayItem::PopTransform);
+        list.push(sample_frame(1));
+        let compressed = compress_frame_display_list(list);
         assert!(matches!(
             compressed.items()[0],
             DisplayItem::PushClip { .. }
         ));
+        assert!(matches!(compressed.items()[1], DisplayItem::PopTransform));
         assert!(matches!(
-            compressed.items()[1],
+            compressed.items()[2],
             DisplayItem::DrawFrame { .. }
         ));
-        assert_eq!(display_list_item_count(&compressed), 2);
+        assert_eq!(display_list_item_count(&compressed), 3);
+    }
 
+    /// Sequence of drawing events with the active scope stack at each event.
+    /// Compression may repeat balanced scope wrappers, so rendered parity is
+    /// compared by this effective state rather than raw item order.
+    fn rendered_events(list: &DisplayList) -> Vec<(String, Vec<String>)> {
+        fn walk(
+            list: &DisplayList,
+            stack: &mut Vec<String>,
+            out: &mut Vec<(String, Vec<String>)>,
+            depth: usize,
+        ) {
+            assert!(depth < 16, "sub-list nesting too deep");
+            for item in list.items() {
+                match item {
+                    DisplayItem::SubList(sub) => walk(sub, stack, out, depth + 1),
+                    DisplayItem::PushClip { .. } => stack.push("clip".into()),
+                    DisplayItem::PopClip => {
+                        assert_eq!(stack.pop().as_deref(), Some("clip"));
+                    }
+                    DisplayItem::PushTransform { .. } => stack.push("transform".into()),
+                    DisplayItem::PopTransform => {
+                        assert_eq!(stack.pop().as_deref(), Some("transform"));
+                    }
+                    DisplayItem::PushOpacity { .. } => stack.push("opacity".into()),
+                    DisplayItem::PopOpacity => {
+                        assert_eq!(stack.pop().as_deref(), Some("opacity"));
+                    }
+                    DisplayItem::PushViewport { .. } => stack.push("viewport".into()),
+                    DisplayItem::PopViewport => {
+                        assert_eq!(stack.pop().as_deref(), Some("viewport"));
+                    }
+                    DisplayItem::PushSticky { .. } => stack.push("sticky".into()),
+                    DisplayItem::PopSticky => {
+                        assert_eq!(stack.pop().as_deref(), Some("sticky"));
+                    }
+                    DisplayItem::PushFixed => stack.push("fixed".into()),
+                    DisplayItem::PopFixed => {
+                        assert_eq!(stack.pop().as_deref(), Some("fixed"));
+                    }
+                    DisplayItem::DrawFrame { node, .. } => {
+                        out.push((format!("frame-{}", node.0), stack.clone()));
+                    }
+                    DisplayItem::FillRect { color, .. } => {
+                        out.push((format!("fill-{:?}", color), stack.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut stack = Vec::new();
+        let mut out = Vec::new();
+        walk(list, &mut stack, &mut out, 0);
+        assert!(stack.is_empty(), "draw list must end scope-balanced");
+        out
+    }
+
+    #[test]
+    fn compress_frame_display_list_handles_depth_above_128_and_many_frames() {
+        // 200 nested clips around a DrawFrame previously exceeded the 128
+        // depth cap and fell back to item-wise copying.
+        let depth = 200usize;
         let mut list = DisplayList::new();
-        list.push(DisplayItem::PopClip);
+        for _ in 0..depth {
+            list.push(DisplayItem::PushClip {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                border_radius: BorderRadii::ZERO,
+            });
+        }
+        list.push(sample_fill(Color::WHITE));
         list.push(sample_frame(1));
+        list.push(sample_fill(Color::BLACK));
+        for _ in 0..depth {
+            list.push(DisplayItem::PopClip);
+        }
+        let original_events = rendered_events(&list);
         let compressed = compress_frame_display_list(list);
-        assert!(matches!(compressed.items()[0], DisplayItem::PopClip));
-        assert!(matches!(
-            compressed.items()[1],
-            DisplayItem::DrawFrame { .. }
-        ));
+        let _ = flattened(&compressed);
+        assert_eq!(rendered_events(&compressed), original_events);
+        assert!(
+            compressed
+                .items()
+                .iter()
+                .any(|item| matches!(item, DisplayItem::DrawFrame { .. }))
+        );
+        // Segments around the frame are SubLists sharing their content.
+        assert!(
+            compressed
+                .items()
+                .iter()
+                .any(|item| matches!(item, DisplayItem::SubList(_)))
+        );
+
+        // Many DrawFrames under open scopes: exact wrapper estimate stays
+        // within the defensive cap and every frame sees the enclosing scopes.
+        let mut list = DisplayList::new();
+        list.push(DisplayItem::PushTransform {
+            matrix: Affine2D::translate(1.0, 2.0),
+        });
+        list.push(DisplayItem::PushOpacity { alpha: 0.75 });
+        for node in 0..300u32 {
+            list.push(sample_fill(Color::WHITE));
+            list.push(sample_frame(node + 1));
+        }
+        list.push(DisplayItem::PopOpacity);
+        list.push(DisplayItem::PopTransform);
+        let original_events = rendered_events(&list);
+        let compressed = compress_frame_display_list(list);
+        let _ = flattened(&compressed);
+        assert_eq!(rendered_events(&compressed), original_events);
+        let frames = compressed
+            .items()
+            .iter()
+            .filter(|item| matches!(item, DisplayItem::DrawFrame { .. }))
+            .count();
+        assert_eq!(frames, 300);
     }
 
     #[test]
@@ -7059,5 +7442,74 @@ mod tests {
         push_items_within_budget(outer.items(), &mut budgeted, &mut remaining, 0);
         assert_eq!(remaining, 0);
         assert_eq!(display_list_item_count(&budgeted), 2);
+    }
+
+    #[test]
+    fn map_child_rect_through_frame_applies_zoom_scroll_clip_and_matrix() {
+        let identity = Affine2D::IDENTITY;
+        let mapped = map_child_rect_through_frame(
+            Rect::new(10.0, 20.0, 30.0, 40.0),
+            Point::new(5.0, 10.0),
+            2.0,
+            Size::new(200.0, 100.0),
+            identity,
+        )
+        .expect("valid mapping");
+        assert_eq!(mapped, Rect::new(10.0, 20.0, 60.0, 80.0));
+
+        // Clip to the logical child viewport after applying zoom.
+        let clipped = map_child_rect_through_frame(
+            Rect::new(80.0, 0.0, 60.0, 40.0),
+            Point::ZERO,
+            2.0,
+            Size::new(200.0, 100.0),
+            identity,
+        )
+        .expect("valid clipped mapping");
+        assert_eq!(clipped, Rect::new(160.0, 0.0, 40.0, 80.0));
+
+        // Scrolling past the viewport yields an empty rect, not a failure.
+        let empty = map_child_rect_through_frame(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Point::new(300.0, 0.0),
+            2.0,
+            Size::new(200.0, 100.0),
+            identity,
+        )
+        .expect("offscreen mapping");
+        assert_eq!(empty, Rect::ZERO);
+
+        // Parent transform is applied after clipping/zoom.
+        let translated = map_child_rect_through_frame(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Point::ZERO,
+            2.0,
+            Size::new(200.0, 100.0),
+            Affine2D::translate(5.0, 7.0),
+        )
+        .expect("translated mapping");
+        assert_eq!(translated, Rect::new(5.0, 7.0, 20.0, 20.0));
+
+        // Non-finite input or invalid zoom is rejected.
+        assert!(
+            map_child_rect_through_frame(
+                Rect::new(f32::NAN, 0.0, 10.0, 10.0),
+                Point::ZERO,
+                1.0,
+                Size::new(10.0, 10.0),
+                identity,
+            )
+            .is_none()
+        );
+        assert!(
+            map_child_rect_through_frame(
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                Point::ZERO,
+                0.0,
+                Size::new(10.0, 10.0),
+                identity,
+            )
+            .is_none()
+        );
     }
 }

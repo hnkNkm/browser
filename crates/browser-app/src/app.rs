@@ -71,6 +71,39 @@ enum AppEvent {
     Wake,
 }
 
+/// Compute the next GUI event-loop polling deadline.
+///
+/// Worker threads wake the loop through `AppEvent::Wake`, so an idle active
+/// tab needs no polling at all (`None` maps to `ControlFlow::Wait`). Downloads
+/// and loading tabs poll at ~60 Hz, background workers poll at 1 Hz for
+/// lifecycle trimming, and dirty session persistence wakes at its debounce
+/// deadline. A past session deadline (for example a failed save that left
+/// `session_dirty` set) is retried after the debounce interval instead of
+/// spinning on `WaitUntil(past)`.
+fn next_loop_wake(
+    now: Instant,
+    session_due: Option<Instant>,
+    has_downloads: bool,
+    has_loading_tabs: bool,
+    has_background_workers: bool,
+) -> Option<Instant> {
+    let mut next_wake = session_due.map(|due| {
+        if due <= now {
+            now + SESSION_DEBOUNCE
+        } else {
+            due
+        }
+    });
+    if has_downloads || has_loading_tabs {
+        let due = now + Duration::from_millis(ACTIVE_POLL_MS);
+        next_wake = Some(next_wake.map_or(due, |cur| cur.min(due)));
+    } else if has_background_workers {
+        let due = now + Duration::from_millis(IDLE_POLL_MS.max(1000));
+        next_wake = Some(next_wake.map_or(due, |cur| cur.min(due)));
+    }
+    next_wake
+}
+
 /// Launch the GUI event loop. Errors (e.g. no display server) are returned
 /// instead of panicking.
 pub fn run(cli: Cli) -> anyhow::Result<()> {
@@ -79,7 +112,7 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         .map_err(|error| anyhow!("failed to initialize the windowing event loop: {error}"))?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App::new(cli)?;
-    app.wake_proxy = Arc::new(Mutex::new(Some(event_loop.create_proxy())));
+    app.wake_proxy = Arc::new(Mutex::new(Some(Arc::new(event_loop.create_proxy()))));
     event_loop
         .run_app(&mut app)
         .map_err(|error| anyhow!("event loop error: {error}"))?;
@@ -652,6 +685,32 @@ fn chrome_region_pieces(
     out
 }
 
+/// Rebuild the cached chrome display list after UI state changes.
+///
+/// The previous `Arc` is dropped before the rebuild so `ChromeLayerCache` can
+/// splice changed layers into its combined list in place via
+/// `Arc::make_mut`; when no layer changed the existing `Arc` is reused and the
+/// overlay cache is not marked dirty.
+fn refresh_chrome_display_list(
+    ui: &mut BrowserUi,
+    state: &UiState,
+    size: Size,
+    text: &mut browser_gfx::TextEngine,
+    chrome_dl: &mut Option<Arc<DisplayList>>,
+    cache_dirty: &mut bool,
+) {
+    *chrome_dl = None;
+    match ui.build_display_list_if_changed_arc(state, size, text) {
+        Some(display_list) => {
+            *chrome_dl = Some(display_list);
+            *cache_dirty = true;
+        }
+        None => {
+            *chrome_dl = Some(ui.current_display_list_arc());
+        }
+    }
+}
+
 /// Refresh cached chrome regions, re-rasterizing only regions whose geometry
 /// or content signature changed. Logical size, scale and theme changes
 /// invalidate every cached region.
@@ -1145,7 +1204,10 @@ struct App {
     session_dirty: bool,
     session_changed_at: Instant,
     quit: bool,
-    wake_proxy: Arc<Mutex<Option<EventLoopProxy<AppEvent>>>>,
+    /// Shared event-loop wake proxy. `EventLoopProxy::clone()` creates and
+    /// registers a new CFRunLoop source on macOS, so all tab workers share
+    /// one `Arc<EventLoopProxy>` instead of cloning the proxy itself.
+    wake_proxy: Arc<Mutex<Option<Arc<EventLoopProxy<AppEvent>>>>>,
     registered_wakes: HashSet<TabId>,
 }
 
@@ -1299,6 +1361,14 @@ impl App {
                 .iter()
                 .any(|slot| slot.id == *id && slot.worker.is_some())
         });
+        let needs_registration = self
+            .tabs
+            .slots
+            .iter()
+            .any(|slot| slot.worker.is_some() && !self.registered_wakes.contains(&slot.id));
+        if !needs_registration {
+            return;
+        }
         let proxy = self
             .wake_proxy
             .lock()
@@ -1314,7 +1384,7 @@ impl App {
             if self.registered_wakes.contains(&slot.id) {
                 continue;
             }
-            let proxy = proxy.clone();
+            let proxy = Arc::clone(&proxy);
             worker.set_wake(move || {
                 let _ = proxy.send_event(AppEvent::Wake);
             });
@@ -1328,27 +1398,14 @@ impl App {
 
     fn rebuild_chrome(&mut self) {
         let size = self.logical_size;
-        // Drop our reference to the previous list before rebuilding so the UI
-        // layer cache can splice changed layers into its combined list in
-        // place; copy-on-write only clones when another holder exists.
-        self.chrome_dl = None;
-        // `browser-ui` caches chrome layers by state signature; only layers
-        // whose render inputs changed are re-rendered, and when nothing
-        // changed the previous display list (and rasterized regions) stay
-        // valid without marking the overlay cache dirty.
-        match self.ui.build_display_list_if_changed_arc(
+        refresh_chrome_display_list(
+            &mut self.ui,
             &self.ui_state,
             size,
             self.chrome_rasterizer.text_engine_mut(),
-        ) {
-            Some(display_list) => {
-                self.chrome_dl = Some(display_list);
-                self.chrome_cache.dirty = true;
-            }
-            None => {
-                self.chrome_dl = Some(self.ui.current_display_list_arc());
-            }
-        }
+            &mut self.chrome_dl,
+            &mut self.chrome_cache.dirty,
+        );
     }
 
     /// Rasterize occupied chrome regions if the chrome display list, window
@@ -3462,23 +3519,20 @@ impl ApplicationHandler<AppEvent> for App {
         }
         let has_downloads = !self.download_owners.is_empty();
         let has_loading_tabs = self.tabs.slots.iter().any(|slot| slot.loading);
-        let has_bg_workers = self
-            .tabs
-            .slots
-            .iter()
-            .any(|slot| slot.worker.is_some() && !slot.pinned);
-        let mut next_wake: Option<Instant> = None;
-        if self.session_dirty {
-            let due = self.session_changed_at + SESSION_DEBOUNCE;
-            next_wake = Some(next_wake.map_or(due, |cur| cur.min(due)));
-        }
-        if has_downloads || has_loading_tabs {
-            let due = now + Duration::from_millis(ACTIVE_POLL_MS);
-            next_wake = Some(next_wake.map_or(due, |cur| cur.min(due)));
-        } else if has_bg_workers {
-            let due = now + Duration::from_millis(IDLE_POLL_MS.max(1000));
-            next_wake = Some(next_wake.map_or(due, |cur| cur.min(due)));
-        }
+        let has_background_workers =
+            self.tabs.slots.iter().enumerate().any(|(idx, slot)| {
+                idx != self.tabs.active && slot.worker.is_some() && !slot.pinned
+            });
+        let session_due = self
+            .session_dirty
+            .then(|| self.session_changed_at + SESSION_DEBOUNCE);
+        let next_wake = next_loop_wake(
+            now,
+            session_due,
+            has_downloads,
+            has_loading_tabs,
+            has_background_workers,
+        );
         match next_wake {
             Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
@@ -3537,6 +3591,55 @@ impl Drop for App {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_loop_wake_is_wait_when_idle() {
+        let now = Instant::now();
+        assert_eq!(
+            next_loop_wake(now, None, false, false, false),
+            None,
+            "idle active tab must block in ControlFlow::Wait"
+        );
+    }
+
+    #[test]
+    fn next_loop_wake_schedules_polling_and_session_retries() {
+        let now = Instant::now();
+        assert_eq!(
+            next_loop_wake(now, None, true, false, false),
+            Some(now + Duration::from_millis(ACTIVE_POLL_MS))
+        );
+        assert_eq!(
+            next_loop_wake(now, None, false, true, false),
+            Some(now + Duration::from_millis(ACTIVE_POLL_MS))
+        );
+        assert_eq!(
+            next_loop_wake(now, None, false, false, true),
+            Some(now + Duration::from_millis(IDLE_POLL_MS.max(1000)))
+        );
+        let due = now + Duration::from_millis(50);
+        assert_eq!(
+            next_loop_wake(now, Some(due), false, false, false),
+            Some(due)
+        );
+        assert_eq!(
+            next_loop_wake(now, Some(due), false, false, true),
+            Some(due),
+            "earlier session deadline wins over background polling"
+        );
+        let past = now.checked_sub(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            next_loop_wake(now, Some(past), false, false, false),
+            Some(now + SESSION_DEBOUNCE),
+            "past session deadline must retry after debounce, not spin"
+        );
+        let late = now + Duration::from_secs(10);
+        assert_eq!(
+            next_loop_wake(now, Some(late), true, false, false),
+            Some(now + Duration::from_millis(ACTIVE_POLL_MS)),
+            "active polling wins over a later session deadline"
+        );
+    }
 
     #[test]
     fn page_frame_geometry_validation_rejects_stale_frames() {
@@ -3888,7 +3991,7 @@ mod tests {
             dirty: true,
             ..ChromeOverlayCache::default()
         };
-        let dl = ui.build_display_list(&state, logical, &mut text);
+        let dl = ui.build_display_list_arc(&state, logical, &mut text);
         update_chrome_cache(
             &mut cache,
             &ui,
@@ -3915,7 +4018,7 @@ mod tests {
 
         // Rebuilding identical chrome content reuses every region (and its
         // pixel allocation) without rasterizing anything.
-        let dl = ui.build_display_list(&state, logical, &mut text);
+        let dl = ui.build_display_list_arc(&state, logical, &mut text);
         cache.dirty = true;
         update_chrome_cache(
             &mut cache,
@@ -3972,7 +4075,7 @@ mod tests {
             dirty: true,
             ..ChromeOverlayCache::default()
         };
-        let dl = ui.build_display_list(&state, logical, &mut text);
+        let dl = ui.build_display_list_arc(&state, logical, &mut text);
         update_chrome_cache(
             &mut cache,
             &ui,
@@ -3992,7 +4095,7 @@ mod tests {
         // Hover URL appears: only the new status region is rasterized; the
         // top bars region is reused with its existing pixel buffer.
         state.status_url = Some("https://example.com/some/hovered/link".to_string());
-        let dl = ui.build_display_list(&state, logical, &mut text);
+        let dl = ui.build_display_list_arc(&state, logical, &mut text);
         cache.dirty = true;
         update_chrome_cache(
             &mut cache,
@@ -4015,7 +4118,7 @@ mod tests {
         // Different status text with the same box size only re-rasterizes the
         // status region.
         state.status_url = Some("https://example.com/other/hovered/link".to_string());
-        let dl = ui.build_display_list(&state, logical, &mut text);
+        let dl = ui.build_display_list_arc(&state, logical, &mut text);
         cache.dirty = true;
         update_chrome_cache(
             &mut cache,
@@ -4038,7 +4141,7 @@ mod tests {
         let status_ptr = cache.regions[1].pixels.as_ptr() as usize;
         state.omnibox.text = "https://other.example/".to_string();
         state.omnibox.cursor = state.omnibox.char_len();
-        let dl = ui.build_display_list(&state, logical, &mut text);
+        let dl = ui.build_display_list_arc(&state, logical, &mut text);
         cache.dirty = true;
         update_chrome_cache(
             &mut cache,
@@ -4064,7 +4167,7 @@ mod tests {
         // Clearing the hover URL removes the status region and reuses the top
         // bars without rasterizing anything.
         state.status_url = None;
-        let dl = ui.build_display_list(&state, logical, &mut text);
+        let dl = ui.build_display_list_arc(&state, logical, &mut text);
         cache.dirty = true;
         update_chrome_cache(
             &mut cache,
@@ -4093,7 +4196,7 @@ mod tests {
             dirty: true,
             ..ChromeOverlayCache::default()
         };
-        let dl = ui.build_display_list(&state, logical, &mut text);
+        let dl = ui.build_display_list_arc(&state, logical, &mut text);
         update_chrome_cache(
             &mut cache,
             &ui,
@@ -4110,7 +4213,7 @@ mod tests {
 
         // Opening the find bar adds one full-width region below the top bars.
         state.find = Some(browser_ui::FindUiState::new());
-        let dl = ui.build_display_list(&state, logical, &mut text);
+        let dl = ui.build_display_list_arc(&state, logical, &mut text);
         cache.dirty = true;
         update_chrome_cache(
             &mut cache,
@@ -4135,7 +4238,7 @@ mod tests {
             find.total = 3;
             find.current = 1;
         }
-        let dl = ui.build_display_list(&state, logical, &mut text);
+        let dl = ui.build_display_list_arc(&state, logical, &mut text);
         cache.dirty = true;
         update_chrome_cache(
             &mut cache,
@@ -4155,7 +4258,7 @@ mod tests {
 
         // Closing the find bar drops its region and keeps the top bars cached.
         state.find = None;
-        let dl = ui.build_display_list(&state, logical, &mut text);
+        let dl = ui.build_display_list_arc(&state, logical, &mut text);
         cache.dirty = true;
         update_chrome_cache(
             &mut cache,
@@ -4185,7 +4288,7 @@ mod tests {
             dirty: true,
             ..ChromeOverlayCache::default()
         };
-        let dl = ui.build_display_list(&state, logical, &mut text);
+        let dl = ui.build_display_list_arc(&state, logical, &mut text);
         update_chrome_cache(
             &mut cache,
             &ui,
@@ -4202,7 +4305,7 @@ mod tests {
 
         // Theme change invalidates every region.
         ui.set_theme(Theme::Dark);
-        let dl = ui.build_display_list(&state, logical, &mut text);
+        let dl = ui.build_display_list_arc(&state, logical, &mut text);
         cache.dirty = true;
         update_chrome_cache(
             &mut cache,
@@ -4219,7 +4322,7 @@ mod tests {
 
         // Logical resize invalidates every region.
         let resized = Size::new(800.0, 600.0);
-        let dl = ui.build_display_list(&state, resized, &mut text);
+        let dl = ui.build_display_list_arc(&state, resized, &mut text);
         cache.dirty = true;
         update_chrome_cache(
             &mut cache,
@@ -4236,7 +4339,7 @@ mod tests {
         assert_regions_match_fresh(&cache, &dl, 1.0);
 
         // DPI scale change invalidates every region and scales physical rects.
-        let dl = ui.build_display_list(&state, resized, &mut text);
+        let dl = ui.build_display_list_arc(&state, resized, &mut text);
         cache.dirty = true;
         update_chrome_cache(
             &mut cache,
@@ -4287,7 +4390,7 @@ mod tests {
         };
 
         let dl = ui
-            .build_display_list_if_changed(&state, logical, &mut text)
+            .build_display_list_if_changed_arc(&state, logical, &mut text)
             .expect("first build must produce a display list");
         update_chrome_cache(
             &mut cache,
@@ -4308,7 +4411,7 @@ mod tests {
         // stays clean and performs no signature scan or rasterization.
         let layers = ui.build_stats().layer_rebuilds;
         assert!(
-            ui.build_display_list_if_changed(&state, logical, &mut text)
+            ui.build_display_list_if_changed_arc(&state, logical, &mut text)
                 .is_none()
         );
         assert_eq!(ui.build_stats().layer_rebuilds, layers);
@@ -4327,7 +4430,7 @@ mod tests {
         // Repeated identical hover-URL event is also a no-op.
         state.status_url = Some("https://example.com/hovered".to_string());
         let dl = ui
-            .build_display_list_if_changed(&state, logical, &mut text)
+            .build_display_list_if_changed_arc(&state, logical, &mut text)
             .expect("status change rebuilds the status layer");
         assert_eq!(ui.build_stats().layer_rebuilds, layers + 1);
         cache.dirty = true;
@@ -4351,7 +4454,7 @@ mod tests {
         let status_reused = cache.reused_regions;
         state.status_url = Some("https://example.com/hovered".to_string());
         assert!(
-            ui.build_display_list_if_changed(&state, logical, &mut text)
+            ui.build_display_list_if_changed_arc(&state, logical, &mut text)
                 .is_none()
         );
         assert_eq!(ui.build_stats().layer_rebuilds, status_layers);
@@ -4371,7 +4474,7 @@ mod tests {
         // re-rasterizes only the status region.
         state.status_url = Some("https://example.com/other".to_string());
         let dl = ui
-            .build_display_list_if_changed(&state, logical, &mut text)
+            .build_display_list_if_changed_arc(&state, logical, &mut text)
             .expect("status text change rebuilds the status layer");
         assert_eq!(ui.build_stats().layer_rebuilds, status_layers + 1);
         cache.dirty = true;
@@ -4396,7 +4499,7 @@ mod tests {
         let before_reused = cache.reused_regions;
         state.tabs[0].title = "Rust Language".to_string();
         let dl = ui
-            .build_display_list_if_changed(&state, logical, &mut text)
+            .build_display_list_if_changed_arc(&state, logical, &mut text)
             .expect("tab title change rebuilds the tab strip layer");
         assert_eq!(ui.build_stats().layer_rebuilds, before_tabs + 1);
         cache.dirty = true;
@@ -4420,7 +4523,7 @@ mod tests {
         let before_reused = cache.reused_regions;
         state.find = Some(FindUiState::new());
         let dl = ui
-            .build_display_list_if_changed(&state, logical, &mut text)
+            .build_display_list_if_changed_arc(&state, logical, &mut text)
             .expect("opening the find bar rebuilds the find layer");
         assert_eq!(ui.build_stats().layer_rebuilds, before_find + 1);
         cache.dirty = true;
@@ -4441,7 +4544,7 @@ mod tests {
         // The cached display list equals a fresh rebuild for the same state.
         let mut fresh = BrowserUi::new(Theme::Light);
         let mut fresh_text = browser_gfx::TextEngine::new();
-        let fresh_dl = fresh.build_display_list(&state, logical, &mut fresh_text);
+        let fresh_dl = fresh.build_display_list_arc(&state, logical, &mut fresh_text);
         assert_eq!(dl, fresh_dl);
         assert_eq!(ui.layout(), fresh.layout());
 
@@ -4451,7 +4554,7 @@ mod tests {
         let rasterized = cache.rasterized_regions;
         ui.set_theme(Theme::Dark);
         let dl = ui
-            .build_display_list_if_changed(&state, logical, &mut text)
+            .build_display_list_if_changed_arc(&state, logical, &mut text)
             .expect("theme change rebuilds all layers");
         assert_eq!(ui.build_stats().layer_rebuilds, all_layers + 7);
         cache.dirty = true;
@@ -4472,7 +4575,7 @@ mod tests {
         let all_layers = ui.build_stats().layer_rebuilds;
         let rasterized = cache.rasterized_regions;
         let dl = ui
-            .build_display_list_if_changed(&state, resized, &mut text)
+            .build_display_list_if_changed_arc(&state, resized, &mut text)
             .expect("resize rebuilds all layers");
         assert_eq!(ui.build_stats().layer_rebuilds, all_layers + 7);
         cache.dirty = true;
@@ -4506,6 +4609,184 @@ mod tests {
             rasterized + cache.regions.len() as u64
         );
         assert_regions_match_fresh(&cache, &dl, 2.0);
+    }
+
+    #[test]
+    fn chrome_refresh_reuses_arc_and_skips_region_work_until_changed() {
+        let logical = Size::new(1024.0, 768.0);
+        let mut ui = BrowserUi::new(Theme::Light);
+        let mut state = test_ui_state();
+        let mut text = browser_gfx::TextEngine::new();
+        let mut rasterizer = Rasterizer::new();
+        let mut cache = ChromeOverlayCache::default();
+        let mut chrome_dl: Option<Arc<DisplayList>> = None;
+
+        refresh_chrome_display_list(
+            &mut ui,
+            &state,
+            logical,
+            &mut text,
+            &mut chrome_dl,
+            &mut cache.dirty,
+        );
+        assert!(cache.dirty, "first chrome build marks the overlay dirty");
+        let first = chrome_dl.as_ref().unwrap().clone();
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &first,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert!(!cache.dirty);
+        let regions = cache.regions.len() as u64;
+        assert!(regions > 0);
+        let rasterized = cache.rasterized_regions;
+        let reused = cache.reused_regions;
+        let top_ptr = cache.regions[0].pixels.as_ptr() as usize;
+
+        // Unchanged state: no layer rebuild, same Arc, cache stays clean and
+        // update_chrome_cache returns before any region signature scan.
+        refresh_chrome_display_list(
+            &mut ui,
+            &state,
+            logical,
+            &mut text,
+            &mut chrome_dl,
+            &mut cache.dirty,
+        );
+        assert!(!cache.dirty);
+        assert!(Arc::ptr_eq(&first, chrome_dl.as_ref().unwrap()));
+        assert_eq!(ui.build_stats().layer_rebuilds, 7);
+        let dl = chrome_dl.as_ref().unwrap().clone();
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.rasterized_regions, rasterized);
+        assert_eq!(cache.reused_regions, reused);
+        assert_eq!(cache.regions[0].pixels.as_ptr() as usize, top_ptr);
+        drop(dl);
+        drop(first);
+
+        // Hover URL change: only the status layer rebuilds and is spliced into
+        // the same combined-list allocation (the helper drops the old Arc).
+        state.status_url = Some("https://example.com/hovered".to_string());
+        let before_ptr = Arc::as_ptr(chrome_dl.as_ref().unwrap());
+        refresh_chrome_display_list(
+            &mut ui,
+            &state,
+            logical,
+            &mut text,
+            &mut chrome_dl,
+            &mut cache.dirty,
+        );
+        assert!(cache.dirty);
+        assert_eq!(Arc::as_ptr(chrome_dl.as_ref().unwrap()), before_ptr);
+        assert_eq!(ui.build_stats().layer_rebuilds, 8);
+        let dl = chrome_dl.as_ref().unwrap().clone();
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.regions.len() as u64, regions + 1);
+        assert_eq!(cache.rasterized_regions, rasterized + 1);
+        assert_eq!(cache.reused_regions, reused + regions);
+        assert_eq!(cache.regions[0].pixels.as_ptr() as usize, top_ptr);
+        assert_regions_match_fresh(&cache, &dl, 1.0);
+
+        // Pixel parity against a fresh UI build for the same state.
+        let mut fresh = BrowserUi::new(Theme::Light);
+        let mut fresh_text = browser_gfx::TextEngine::new();
+        let fresh_dl = fresh.build_display_list_arc(&state, logical, &mut fresh_text);
+        assert_eq!(*dl, *fresh_dl);
+        assert_eq!(ui.layout(), fresh.layout());
+        let mut fresh_rasterizer = Rasterizer::new();
+        for region in &cache.regions {
+            let frame = fresh_rasterizer.render_region_pixels(
+                &fresh_dl,
+                (region.x, region.y),
+                (region.width, region.height),
+                Point::ZERO,
+                1.0,
+                Color::TRANSPARENT,
+            );
+            assert_eq!(region.pixels, frame.pixels);
+        }
+
+        // Theme change rebuilds every layer and invalidates every region.
+        ui.set_theme(Theme::Dark);
+        refresh_chrome_display_list(
+            &mut ui,
+            &state,
+            logical,
+            &mut text,
+            &mut chrome_dl,
+            &mut cache.dirty,
+        );
+        assert!(cache.dirty);
+        assert_eq!(ui.build_stats().layer_rebuilds, 8 + 7);
+        let dl = chrome_dl.as_ref().unwrap().clone();
+        let region_count = cache.regions.len() as u64;
+        let rasterized = cache.rasterized_regions;
+        let reused = cache.reused_regions;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            logical,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.rasterized_regions, rasterized + region_count);
+        assert_eq!(cache.reused_regions, reused);
+        assert_regions_match_fresh(&cache, &dl, 1.0);
+
+        // Logical resize rebuilds every layer and invalidates every region.
+        let resized = Size::new(800.0, 600.0);
+        refresh_chrome_display_list(
+            &mut ui,
+            &state,
+            resized,
+            &mut text,
+            &mut chrome_dl,
+            &mut cache.dirty,
+        );
+        assert!(cache.dirty);
+        assert_eq!(ui.build_stats().layer_rebuilds, 8 + 7 + 7);
+        let dl = chrome_dl.as_ref().unwrap().clone();
+        let region_count = cache.regions.len() as u64;
+        let rasterized = cache.rasterized_regions;
+        let reused = cache.reused_regions;
+        update_chrome_cache(
+            &mut cache,
+            &ui,
+            &dl,
+            resized,
+            1.0,
+            ui.theme(),
+            &mut rasterizer,
+        );
+        assert_eq!(cache.rasterized_regions, rasterized + region_count);
+        assert_eq!(cache.reused_regions, reused);
+        assert_regions_match_fresh(&cache, &dl, 1.0);
+        let mut fresh = BrowserUi::new(Theme::Dark);
+        let fresh_dl = fresh.build_display_list_arc(&state, resized, &mut fresh_text);
+        assert_eq!(*dl, *fresh_dl);
+        assert_eq!(ui.layout(), fresh.layout());
     }
 
     #[test]

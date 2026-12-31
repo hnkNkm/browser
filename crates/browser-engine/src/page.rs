@@ -5,8 +5,8 @@
 //! ([`crate::TabWorker`]) or on the caller's thread (headless helpers/tests).
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use browser_common::{
@@ -41,21 +41,170 @@ use crate::util::{about_blank_url, unix_now_ms};
 /// pixels). Option rows start at the select's bottom edge.
 pub const SELECT_OPTION_HEIGHT: f32 = 24.0;
 
-/// Bounded FIFO queue capacity for per-tab background persistence.
-const PERSIST_QUEUE_CAPACITY: usize = 256;
+/// Bounded pending-command capacity for per-tab background persistence.
+const PERSIST_QUEUE_CAPACITY: usize = 4096;
 
-/// Background storage writes queued by one tab, executed in FIFO order on a
-/// dedicated writer thread. Keeps rapid visits and site-setting toggles
-/// ordered and off the tab worker thread; falls back to synchronous writes
-/// when the writer could not be spawned or has disconnected.
+/// Background storage writes queued by one tab, executed on a dedicated
+/// writer thread. Enqueueing never blocks the tab worker: pending visits stay
+/// FIFO while site-setting toggles coalesce latest-wins per `(kind, host)`.
+/// The pending queue is bounded; overflow first coalesces duplicate URL visits
+/// and otherwise drops the oldest pending visit (or oldest entry) with a
+/// warning. Falls back to synchronous writes when the writer could not be
+/// spawned or has disconnected.
 enum PersistCommand {
     RecordVisit { url: String, title: String },
     SetSiteBlocker { host: String, value: Option<bool> },
     SetSiteJs { host: String, value: Option<bool> },
 }
 
+impl PersistCommand {
+    fn is_site_setting(&self) -> bool {
+        matches!(self, Self::SetSiteBlocker { .. } | Self::SetSiteJs { .. })
+    }
+
+    fn same_site_key(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::SetSiteBlocker { host: a, .. }, Self::SetSiteBlocker { host: b, .. })
+            | (Self::SetSiteJs { host: a, .. }, Self::SetSiteJs { host: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+
+    fn update_site_value_from(&mut self, other: &Self) {
+        match (self, other) {
+            (Self::SetSiteBlocker { value: dst, .. }, Self::SetSiteBlocker { value: src, .. })
+            | (Self::SetSiteJs { value: dst, .. }, Self::SetSiteJs { value: src, .. }) => {
+                *dst = *src;
+            }
+            _ => {}
+        }
+    }
+}
+
+struct PersistQueueState {
+    queue: VecDeque<PersistCommand>,
+    closed: bool,
+    dropped: u64,
+}
+
+/// Non-blocking bounded coalescing queue shared with the writer thread.
+struct PersistQueue {
+    state: Mutex<PersistQueueState>,
+    ready: Condvar,
+    capacity: usize,
+    worker_alive: AtomicBool,
+}
+
+impl PersistQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(PersistQueueState {
+                queue: VecDeque::new(),
+                closed: false,
+                dropped: 0,
+            }),
+            ready: Condvar::new(),
+            capacity: capacity.max(1),
+            worker_alive: AtomicBool::new(true),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, PersistQueueState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Enqueue without blocking. Returns `Err(command)` when the writer is
+    /// closed or gone so the caller can persist synchronously.
+    fn enqueue(&self, command: PersistCommand) -> Result<(), PersistCommand> {
+        if !self.worker_alive.load(Ordering::Acquire) {
+            return Err(command);
+        }
+        let mut state = self.lock_state();
+        if state.closed || !self.worker_alive.load(Ordering::Acquire) {
+            return Err(command);
+        }
+        if command.is_site_setting()
+            && let Some(existing) = state
+                .queue
+                .iter_mut()
+                .find(|pending| pending.same_site_key(&command))
+        {
+            existing.update_site_value_from(&command);
+            return Ok(());
+        }
+        if state.queue.len() >= self.capacity {
+            // Overflow policy: coalesce a duplicate URL visit in place
+            // (latest title wins, FIFO position kept), else drop the oldest
+            // pending visit; if only site settings are queued, drop the
+            // oldest entry. Enqueue never blocks the tab worker.
+            if let PersistCommand::RecordVisit { url, title } = &command
+                && let Some(PersistCommand::RecordVisit {
+                    title: existing, ..
+                }) = state.queue.iter_mut().find(
+                    |pending| matches!(pending, PersistCommand::RecordVisit { url: u, .. } if u == url),
+                )
+            {
+                existing.clone_from(title);
+                return Ok(());
+            }
+            let drop_index = state
+                .queue
+                .iter()
+                .position(|pending| matches!(pending, PersistCommand::RecordVisit { .. }))
+                .unwrap_or(0);
+            if let Some(dropped) = state.queue.remove(drop_index) {
+                state.dropped = state.dropped.saturating_add(1);
+                let kind = if matches!(dropped, PersistCommand::RecordVisit { .. }) {
+                    "visit"
+                } else {
+                    "site setting"
+                };
+                tracing::warn!(
+                    command_kind = kind,
+                    "persistence queue saturated; dropped oldest pending command"
+                );
+            }
+        }
+        state.queue.push_back(command);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn pop_blocking(&self) -> Option<PersistCommand> {
+        let mut state = self.lock_state();
+        loop {
+            if let Some(command) = state.queue.pop_front() {
+                return Some(command);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.lock_state();
+        state.closed = true;
+        self.ready.notify_all();
+    }
+}
+
+struct PersistWorkerAlive<'a>(&'a AtomicBool);
+
+impl Drop for PersistWorkerAlive<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 struct PersistWriter {
-    tx: Option<SyncSender<PersistCommand>>,
+    queue: Option<Arc<PersistQueue>>,
     handle: Option<std::thread::JoinHandle<()>>,
     storage: Option<Arc<Mutex<Storage>>>,
 }
@@ -64,19 +213,20 @@ impl PersistWriter {
     fn new(tab_id: TabId, storage: Option<Arc<Mutex<Storage>>>) -> Self {
         let Some(storage) = storage else {
             return Self {
-                tx: None,
+                queue: None,
                 handle: None,
                 storage: None,
             };
         };
-        let (tx, rx) = mpsc::sync_channel::<PersistCommand>(PERSIST_QUEUE_CAPACITY);
+        let queue = Arc::new(PersistQueue::new(PERSIST_QUEUE_CAPACITY));
+        let worker_queue = Arc::clone(&queue);
         let worker_storage = Arc::clone(&storage);
         let spawned = std::thread::Builder::new()
             .name(format!("persist-writer-{}", tab_id.raw()))
-            .spawn(move || run_persist_writer(rx, worker_storage));
+            .spawn(move || run_persist_writer(worker_queue, worker_storage));
         match spawned {
             Ok(handle) => Self {
-                tx: Some(tx),
+                queue: Some(queue),
                 handle: Some(handle),
                 storage: Some(storage),
             },
@@ -86,7 +236,7 @@ impl PersistWriter {
                     "failed to spawn persistence writer; using synchronous writes"
                 );
                 Self {
-                    tx: None,
+                    queue: None,
                     handle: None,
                     storage: Some(storage),
                 }
@@ -95,40 +245,45 @@ impl PersistWriter {
     }
 
     fn enqueue(&self, command: PersistCommand) {
-        if let Some(tx) = &self.tx {
-            if let Err(std::sync::mpsc::SendError(command)) = tx.send(command) {
+        if let Some(queue) = &self.queue {
+            if let Err(command) = queue.enqueue(command) {
                 // Writer disconnected unexpectedly; fall back to a
                 // synchronous write so the change is not lost.
-                apply_persist_command(&self.storage, command);
+                self.apply_sync(command);
             }
         } else {
-            apply_persist_command(&self.storage, command);
+            self.apply_sync(command);
+        }
+    }
+
+    fn apply_sync(&self, command: PersistCommand) {
+        if let Some(storage) = &self.storage {
+            apply_persist_command(storage, command);
         }
     }
 }
 
 impl Drop for PersistWriter {
     fn drop(&mut self) {
-        // Closing the channel lets the writer drain every queued command
+        // Closing the queue lets the writer drain every queued command
         // before exiting; joining guarantees persistence is flushed.
-        self.tx.take();
+        if let Some(queue) = self.queue.take() {
+            queue.close();
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
     }
 }
 
-fn run_persist_writer(rx: Receiver<PersistCommand>, storage: Arc<Mutex<Storage>>) {
-    let storage = Some(storage);
-    while let Ok(command) = rx.recv() {
+fn run_persist_writer(queue: Arc<PersistQueue>, storage: Arc<Mutex<Storage>>) {
+    let _alive = PersistWorkerAlive(&queue.worker_alive);
+    while let Some(command) = queue.pop_blocking() {
         apply_persist_command(&storage, command);
     }
 }
 
-fn apply_persist_command(storage: &Option<Arc<Mutex<Storage>>>, command: PersistCommand) {
-    let Some(storage) = storage else {
-        return;
-    };
+fn apply_persist_command(storage: &Arc<Mutex<Storage>>, command: PersistCommand) {
     let guard = storage.lock().unwrap_or_else(|poison| poison.into_inner());
     match command {
         PersistCommand::RecordVisit { url, title } => {
@@ -1906,6 +2061,7 @@ impl PageEngine {
                     &self.dom,
                     &self.styles,
                     &changed_nodes,
+                    browser_layout::VisualViewport::root(self.scroll),
                     &resolver,
                 ) {
                     browser_layout::PaintOnlyUpdate::Unsupported => HoverStyleChange::Layout,
@@ -2297,6 +2453,16 @@ impl PageEngine {
         self.rebuild_display_list_impl(None);
     }
 
+    /// Rebuild the composed display list without invalidating cached tiles.
+    ///
+    /// Used when the rebuilt list changes only pixels that are clipped out of
+    /// every frame viewport (or a selection clear has no visible highlight
+    /// rects), so cached tiles remain valid. Overlay content is still
+    /// re-extracted and the cached overlay layer is dropped.
+    pub(crate) fn rebuild_display_list_keeping_tiles(&mut self) {
+        self.rebuild_display_list_impl(Some(&[]));
+    }
+
     /// Rebuild the composed display list after localized scroll changes while
     /// keeping unaffected scroll tiles cached.
     ///
@@ -2366,7 +2532,9 @@ impl PageEngine {
     /// (subtracts ancestor inner-scroll shifts, applies ancestor transforms;
     /// excludes its own offset).
     pub(crate) fn root_inner_scroll_rect(&self, node: NodeId) -> Option<Rect> {
-        let out = self.layout.node_visual_bounds(node)?;
+        let out = self
+            .layout
+            .node_visual_bounds(node, browser_layout::VisualViewport::root(self.scroll))?;
         (out.x.is_finite()
             && out.y.is_finite()
             && out.width.is_finite()
@@ -2396,7 +2564,10 @@ impl PageEngine {
                 None | Some(FrameId::ROOT) => {
                     let owner = doc.owner_node?;
                     let content = self.layout.frame_content_rect(owner)?;
-                    let matrix = self.layout.frame_content_matrix(owner)?;
+                    let matrix = self.layout.frame_content_matrix(
+                        owner,
+                        browser_layout::VisualViewport::root(self.scroll),
+                    )?;
                     let out =
                         matrix.transform_rect(Rect::new(0.0, 0.0, content.width, content.height));
                     return (out.x.is_finite()
@@ -3606,5 +3777,235 @@ mod tests {
                 .any(|inner| matches!(inner, DisplayItem::FillRect { color, .. } if *color == Color::rgb(0, 0, 255))),
             _ => false,
         }));
+    }
+
+    fn visit(url: &str, title: &str) -> PersistCommand {
+        PersistCommand::RecordVisit {
+            url: url.to_string(),
+            title: title.to_string(),
+        }
+    }
+
+    fn blocker(host: &str, value: Option<bool>) -> PersistCommand {
+        PersistCommand::SetSiteBlocker {
+            host: host.to_string(),
+            value,
+        }
+    }
+
+    fn site_js(host: &str, value: Option<bool>) -> PersistCommand {
+        PersistCommand::SetSiteJs {
+            host: host.to_string(),
+            value,
+        }
+    }
+
+    fn command_summary(command: &PersistCommand) -> String {
+        match command {
+            PersistCommand::RecordVisit { url, title } => format!("visit:{url}:{title}"),
+            PersistCommand::SetSiteBlocker { host, value } => {
+                format!("blocker:{host}:{value:?}")
+            }
+            PersistCommand::SetSiteJs { host, value } => format!("js:{host}:{value:?}"),
+        }
+    }
+
+    fn drain_queue(queue: &PersistQueue) -> Vec<String> {
+        queue
+            .lock_state()
+            .queue
+            .iter()
+            .map(command_summary)
+            .collect()
+    }
+
+    #[test]
+    fn persist_queue_coalesces_site_settings_and_keeps_visits_fifo() {
+        let queue = PersistQueue::new(8);
+        assert!(queue.enqueue(visit("https://a/", "A1")).is_ok());
+        assert!(queue.enqueue(visit("https://b/", "B")).is_ok());
+        assert!(queue.enqueue(visit("https://a/", "A2")).is_ok());
+        assert!(queue.enqueue(blocker("a.test", Some(true))).is_ok());
+        assert!(queue.enqueue(blocker("a.test", Some(false))).is_ok());
+        assert!(queue.enqueue(blocker("b.test", None)).is_ok());
+        assert!(queue.enqueue(site_js("a.test", Some(true))).is_ok());
+        assert!(queue.enqueue(site_js("a.test", None)).is_ok());
+        assert_eq!(
+            drain_queue(&queue),
+            vec![
+                "visit:https://a/:A1".to_string(),
+                "visit:https://b/:B".to_string(),
+                "visit:https://a/:A2".to_string(),
+                "blocker:a.test:Some(false)".to_string(),
+                "blocker:b.test:None".to_string(),
+                "js:a.test:None".to_string(),
+            ]
+        );
+        let state = queue.lock_state();
+        assert_eq!(state.dropped, 0);
+        assert_eq!(state.queue.len(), 6);
+    }
+
+    #[test]
+    fn persist_queue_overflow_coalesces_duplicate_visits_and_drops_oldest() {
+        let queue = PersistQueue::new(4);
+        for (url, title) in [
+            ("https://a/", "A"),
+            ("https://b/", "B"),
+            ("https://c/", "C"),
+            ("https://d/", "D"),
+        ] {
+            assert!(queue.enqueue(visit(url, title)).is_ok());
+        }
+        // Duplicate URL visit coalesces in place (FIFO position preserved).
+        assert!(queue.enqueue(visit("https://b/", "B2")).is_ok());
+        assert_eq!(
+            drain_queue(&queue),
+            vec![
+                "visit:https://a/:A".to_string(),
+                "visit:https://b/:B2".to_string(),
+                "visit:https://c/:C".to_string(),
+                "visit:https://d/:D".to_string(),
+            ]
+        );
+        // New visit at capacity drops the oldest pending visit.
+        assert!(queue.enqueue(visit("https://e/", "E")).is_ok());
+        assert_eq!(
+            drain_queue(&queue),
+            vec![
+                "visit:https://b/:B2".to_string(),
+                "visit:https://c/:C".to_string(),
+                "visit:https://d/:D".to_string(),
+                "visit:https://e/:E".to_string(),
+            ]
+        );
+        assert_eq!(queue.lock_state().dropped, 1);
+
+        // A site setting at capacity drops the oldest visit, never a site
+        // setting; repeated toggles coalesce without growing the queue.
+        assert!(queue.enqueue(blocker("a.test", Some(true))).is_ok());
+        assert_eq!(
+            drain_queue(&queue),
+            vec![
+                "visit:https://c/:C".to_string(),
+                "visit:https://d/:D".to_string(),
+                "visit:https://e/:E".to_string(),
+                "blocker:a.test:Some(true)".to_string(),
+            ]
+        );
+        assert!(queue.enqueue(blocker("a.test", None)).is_ok());
+        assert_eq!(queue.lock_state().queue.len(), 4);
+        assert_eq!(
+            drain_queue(&queue).last().map(String::as_str),
+            Some("blocker:a.test:None")
+        );
+        assert_eq!(queue.lock_state().dropped, 2);
+
+        // Once every pending entry is a site setting, overflow drops the
+        // oldest entry to keep memory bounded.
+        let queue = PersistQueue::new(2);
+        assert!(queue.enqueue(blocker("h1", Some(true))).is_ok());
+        assert!(queue.enqueue(blocker("h2", Some(true))).is_ok());
+        assert!(queue.enqueue(blocker("h3", Some(true))).is_ok());
+        assert_eq!(
+            drain_queue(&queue),
+            vec![
+                "blocker:h2:Some(true)".to_string(),
+                "blocker:h3:Some(true)".to_string(),
+            ]
+        );
+        assert_eq!(queue.lock_state().dropped, 1);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    fn persist_writer_drains_on_drop_with_latest_site_setting() {
+        let storage = Arc::new(Mutex::new(
+            browser_storage::Storage::open_in_memory().unwrap(),
+        ));
+        let writer = PersistWriter::new(TabId(1), Some(Arc::clone(&storage)));
+        writer.enqueue(blocker("example.test", Some(true)));
+        writer.enqueue(blocker("example.test", Some(false)));
+        writer.enqueue(site_js("example.test", Some(true)));
+        writer.enqueue(visit("https://example.test/", "Example"));
+        writer.enqueue(visit("https://other.test/", "Other"));
+        drop(writer);
+
+        let guard = storage.lock().unwrap();
+        let settings = guard
+            .site_settings("example.test")
+            .unwrap()
+            .expect("site settings persisted");
+        assert_eq!(settings.blocker_enabled, Some(false));
+        assert_eq!(settings.js_enabled, Some(true));
+        assert_eq!(guard.history_count().unwrap(), 2);
+        let history = guard.list_recent_history(10).unwrap();
+        let titles: Vec<&str> = history.iter().map(|entry| entry.title.as_str()).collect();
+        assert!(titles.contains(&"Example"));
+        assert!(titles.contains(&"Other"));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    fn persist_writer_falls_back_to_synchronous_writes() {
+        let storage = Arc::new(Mutex::new(
+            browser_storage::Storage::open_in_memory().unwrap(),
+        ));
+        // No queue (writer could not be spawned): apply immediately.
+        let sync_writer = PersistWriter {
+            queue: None,
+            handle: None,
+            storage: Some(Arc::clone(&storage)),
+        };
+        sync_writer.enqueue(blocker("sync.test", Some(true)));
+        {
+            let guard = storage.lock().unwrap();
+            let settings = guard.site_settings("sync.test").unwrap().unwrap();
+            assert_eq!(settings.blocker_enabled, Some(true));
+        }
+        drop(sync_writer);
+
+        // Closed queue (writer disconnected): enqueue returns Err and the
+        // command is applied synchronously instead of being lost.
+        let queue = Arc::new(PersistQueue::new(4));
+        queue.close();
+        let closed_writer = PersistWriter {
+            queue: Some(Arc::clone(&queue)),
+            handle: None,
+            storage: Some(Arc::clone(&storage)),
+        };
+        closed_writer.enqueue(site_js("closed.test", Some(false)));
+        let guard = storage.lock().unwrap();
+        let settings = guard.site_settings("closed.test").unwrap().unwrap();
+        assert_eq!(settings.js_enabled, Some(false));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    fn next_wake_deadline_is_none_when_idle() {
+        use browser_common::{Size, TabId};
+
+        let config = browser_storage::Config::default();
+        let net = browser_net::NetClient::new(
+            browser_net::NetConfig::from_config(&config).with_caches_disabled(),
+        )
+        .unwrap();
+        let cfg = EngineConfig::from_config(config).with_viewport(Size::new(240.0, 180.0));
+        let mut engine = PageEngine::new(TabId(1), cfg, net, None);
+        engine.dom = browser_html::parse_document("<!doctype html><div id=\"x\">idle</div>");
+        engine.rebuild_styles();
+        engine.rebuild_layout();
+        engine.rebuild_display_list();
+        assert_eq!(
+            engine.next_wake_deadline(),
+            None,
+            "idle page with no timers, frames or pending work must not schedule a wake"
+        );
+        let _ = engine.tick(1_000);
+        assert_eq!(
+            engine.next_wake_deadline(),
+            None,
+            "tick must not leave an idle page with a wake deadline"
+        );
     }
 }
