@@ -540,6 +540,8 @@ pub(crate) struct ScrollTileCache {
     next_generation: u64,
     bytes: usize,
     budget: usize,
+    /// Reused horizontal tile-run descriptors for [`Self::assemble`].
+    segments_scratch: Vec<(usize, usize, usize, usize)>,
 }
 
 impl Default for ScrollTileCache {
@@ -551,6 +553,7 @@ impl Default for ScrollTileCache {
             next_generation: 0,
             bytes: 0,
             budget: SCROLL_TILE_BASE_BUDGET,
+            segments_scratch: Vec::new(),
         }
     }
 }
@@ -706,6 +709,11 @@ impl ScrollTileCache {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<((i32, i32), u64)>()),
             )
+            .saturating_add(
+                self.segments_scratch
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(usize, usize, usize, usize)>()),
+            )
     }
 
     /// Assemble a viewport-sized frame at the physical scroll translation
@@ -714,7 +722,7 @@ impl ScrollTileCache {
     /// Every byte of the returned buffer is overwritten by tile copies, so a
     /// recycled buffer from `pool` may safely contain stale pixel data.
     fn assemble(
-        &self,
+        &mut self,
         shift_x: i64,
         shift_y: i64,
         width: u32,
@@ -741,6 +749,24 @@ impl ScrollTileCache {
         let cols = (tx1 - tx0 + 1) as usize;
         let rows = (ty1 - ty0 + 1) as usize;
 
+        // Horizontal tile runs are identical for every output row. Store
+        // source/destination byte offsets so the row loop only adds and copies.
+        // Reuse the scratch vector across frames; fill it before borrowing
+        // `self.tiles` for the tile frame references.
+        self.segments_scratch.clear();
+        self.segments_scratch.reserve(cols + 1);
+        let mut x = 0u32;
+        while x < width {
+            let content_x = shift_x + i64::from(x);
+            let tx = content_x.div_euclid(tile_w) as i32;
+            let lx = (content_x - i64::from(tx) * tile_w) as usize;
+            let run = (tile_w_usize - lx).min((width - x) as usize);
+            self.segments_scratch
+                .push(((tx - tx0) as usize, lx * 4, x as usize * 4, run * 4));
+            x += run as u32;
+        }
+        let segments = &self.segments_scratch;
+
         // Resolve all visible tile frames once instead of hashing per segment
         // per output row.
         let mut tile_frames: Vec<&RenderedFrame> = Vec::with_capacity(cols.checked_mul(rows)?);
@@ -748,19 +774,6 @@ impl ScrollTileCache {
             for tx in tx0..=tx1 {
                 tile_frames.push(&self.tiles.get(&(tx, ty))?.frame);
             }
-        }
-
-        // Horizontal tile runs are identical for every output row. Store
-        // source/destination byte offsets so the row loop only adds and copies.
-        let mut segments: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(cols + 1);
-        let mut x = 0u32;
-        while x < width {
-            let content_x = shift_x + i64::from(x);
-            let tx = content_x.div_euclid(tile_w) as i32;
-            let lx = (content_x - i64::from(tx) * tile_w) as usize;
-            let run = (tile_w_usize - lx).min((width - x) as usize);
-            segments.push(((tx - tx0) as usize, lx * 4, x as usize * 4, run * 4));
-            x += run as u32;
         }
 
         let row_bytes = (width as usize).checked_mul(4)?;
@@ -773,7 +786,7 @@ impl ScrollTileCache {
         for dst_row in pixels.chunks_exact_mut(row_bytes) {
             let row_base = tile_row.checked_mul(cols)?;
             let row_offset = local_y.checked_mul(tile_row_bytes)?;
-            for &(col, lx_bytes, dst_offset, run_bytes) in &segments {
+            for &(col, lx_bytes, dst_offset, run_bytes) in segments {
                 let frame = *tile_frames.get(row_base.checked_add(col)?)?;
                 let start = row_offset.checked_add(lx_bytes)?;
                 let end = start.checked_add(run_bytes)?;
@@ -852,6 +865,8 @@ pub struct PageEngine {
     pub(crate) geometry_dirty: bool,
     pub(crate) display_list_generation: u64,
     pub(crate) scroll_tiles: ScrollTileCache,
+    /// Reused visible-tile missing mask for [`PageEngine::render_scroll_tiles_inner`].
+    scroll_tile_missing: Vec<bool>,
     /// Bounded pool of recycled viewport frame buffers (filled by the UI).
     pub(crate) frame_pool: FrameBufferPool,
     pub(crate) tile_stats: ScrollTileStats,
@@ -1075,6 +1090,7 @@ impl PageEngine {
             geometry_dirty: false,
             display_list_generation: 0,
             scroll_tiles: ScrollTileCache::default(),
+            scroll_tile_missing: Vec::new(),
             frame_pool: FrameBufferPool::new(),
             tile_stats: ScrollTileStats::default(),
             overlay_layer: None,
@@ -2743,6 +2759,18 @@ impl PageEngine {
         }
     }
 
+    /// Physical-pixel-snapped scroll offset for a logical page scroll
+    /// position, matching the snapping used by `paint_scroll_frame`.
+    pub(crate) fn snapped_scroll_offset(&self, scroll: Point) -> Point {
+        let scale = if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
+            self.scale_factor
+        } else {
+            1.0
+        };
+        let raw_scroll = Point::new(scroll.x * self.zoom, scroll.y * self.zoom);
+        snap_physical_scroll(raw_scroll, scale)
+    }
+
     /// Like [`PageEngine::paint_frame`], optionally skipping scroll tile
     /// seeding (hover repaints do not need to copy the full frame into tiles).
     pub(crate) fn paint_frame_with_seed(&mut self, seed_tiles: bool) -> RenderedFrame {
@@ -3013,69 +3041,79 @@ impl PageEngine {
 
         // Touch all cached visible tiles first so LRU eviction removes
         // off-screen tiles before any tile still needed by this frame.
-        let mut missing = vec![false; cols.saturating_mul(rows)];
-        let mut any_missing = false;
-        let mut missing_count = 0u64;
-        for (r, ty) in (ty0..=ty1).enumerate() {
-            for (c, tx) in (tx0..=tx1).enumerate() {
-                if self.scroll_tiles.touch((tx, ty)) {
-                    self.tile_stats.tile_hits = self.tile_stats.tile_hits.saturating_add(1);
-                } else {
-                    missing[r * cols + c] = true;
-                    any_missing = true;
-                    missing_count = missing_count.saturating_add(1);
+        // Reuse the missing-tile mask allocation across frames; it is always
+        // returned to `scroll_tile_missing` even when rendering fails.
+        let mut missing = std::mem::take(&mut self.scroll_tile_missing);
+        let result = (|| -> Result<RenderedFrame, ScrollTileFallback> {
+            let cell_count = cols.saturating_mul(rows);
+            missing.clear();
+            missing.resize(cell_count, false);
+            let mut any_missing = false;
+            let mut missing_count = 0u64;
+            for (r, ty) in (ty0..=ty1).enumerate() {
+                for (c, tx) in (tx0..=tx1).enumerate() {
+                    if self.scroll_tiles.touch((tx, ty)) {
+                        self.tile_stats.tile_hits = self.tile_stats.tile_hits.saturating_add(1);
+                    } else {
+                        missing[r * cols + c] = true;
+                        any_missing = true;
+                        missing_count = missing_count.saturating_add(1);
+                    }
                 }
             }
-        }
-        self.tile_stats.last_tiles_missing = missing_count;
+            self.tile_stats.last_tiles_missing = missing_count;
 
-        let strip_start = Instant::now();
-        if any_missing {
-            let clear = self.clear_color();
-            for r in 0..rows {
-                for c in 0..cols {
-                    if !missing[r * cols + c] {
-                        continue;
-                    }
-                    let mut c1 = c;
-                    while c1 + 1 < cols && missing[r * cols + c1 + 1] {
-                        c1 += 1;
-                    }
-                    let mut r1 = r;
-                    'expand: while r1 + 1 < rows {
-                        for cc in c..=c1 {
-                            if !missing[(r1 + 1) * cols + cc] {
-                                break 'expand;
+            let strip_start = Instant::now();
+            if any_missing {
+                let clear = self.clear_color();
+                for r in 0..rows {
+                    for c in 0..cols {
+                        if !missing[r * cols + c] {
+                            continue;
+                        }
+                        let mut c1 = c;
+                        while c1 + 1 < cols && missing[r * cols + c1 + 1] {
+                            c1 += 1;
+                        }
+                        let mut r1 = r;
+                        'expand: while r1 + 1 < rows {
+                            for cc in c..=c1 {
+                                if !missing[(r1 + 1) * cols + cc] {
+                                    break 'expand;
+                                }
+                            }
+                            r1 += 1;
+                        }
+                        for rr in r..=r1 {
+                            for cc in c..=c1 {
+                                missing[rr * cols + cc] = false;
                             }
                         }
-                        r1 += 1;
+                        self.render_missing_tile_rect(
+                            tx0 + c as i32,
+                            ty0 + r as i32,
+                            c1 - c + 1,
+                            r1 - r + 1,
+                            scale,
+                            clear,
+                        )
+                        .ok_or(ScrollTileFallback::Invalid)?;
                     }
-                    for rr in r..=r1 {
-                        for cc in c..=c1 {
-                            missing[rr * cols + cc] = false;
-                        }
-                    }
-                    self.render_missing_tile_rect(
-                        tx0 + c as i32,
-                        ty0 + r as i32,
-                        c1 - c + 1,
-                        r1 - r + 1,
-                        scale,
-                        clear,
-                    )
-                    .ok_or(ScrollTileFallback::Invalid)?;
                 }
             }
-        }
-        self.tile_stats.last_strip_nanos = duration_nanos(strip_start.elapsed());
+            self.tile_stats.last_strip_nanos = duration_nanos(strip_start.elapsed());
 
-        let assemble_start = Instant::now();
-        let frame = self
-            .scroll_tiles
-            .assemble(shift_x, shift_y, width, height, scale, &mut self.frame_pool)
-            .ok_or(ScrollTileFallback::Invalid)?;
-        self.tile_stats.last_assemble_nanos = duration_nanos(assemble_start.elapsed());
-        Ok(frame)
+            let assemble_start = Instant::now();
+            let frame = self
+                .scroll_tiles
+                .assemble(shift_x, shift_y, width, height, scale, &mut self.frame_pool)
+                .ok_or(ScrollTileFallback::Invalid)?;
+            self.tile_stats.last_assemble_nanos = duration_nanos(assemble_start.elapsed());
+            Ok(frame)
+        })();
+        missing.clear();
+        self.scroll_tile_missing = missing;
+        result
     }
 
     /// Render a rectangular block of missing tiles with one
@@ -3468,13 +3506,67 @@ fn display_list_has_overlay_scope(list: &DisplayList) -> bool {
     })
 }
 
+/// For each context push item (`PushClip` / `PushTransform` / `PushOpacity` /
+/// `PushViewport`), whether its block encloses a sticky/fixed overlay scope.
+/// Context blocks without overlay scopes can be omitted from the filtered
+/// overlay list without changing overlay rendering.
+fn overlay_context_keep_flags(list: &DisplayList) -> Vec<bool> {
+    let mut keep = vec![false; list.len()];
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    for (idx, item) in list.items().iter().enumerate() {
+        match item {
+            DisplayItem::PushClip { .. }
+            | DisplayItem::PushTransform { .. }
+            | DisplayItem::PushOpacity { .. }
+            | DisplayItem::PushViewport { .. } => {
+                stack.push((idx, false));
+            }
+            DisplayItem::PopClip
+            | DisplayItem::PopTransform
+            | DisplayItem::PopOpacity
+            | DisplayItem::PopViewport => {
+                if let Some((push_idx, has_scope)) = stack.pop() {
+                    if has_scope && let Some(slot) = keep.get_mut(push_idx) {
+                        *slot = true;
+                    }
+                    if let Some(parent) = stack.last_mut() {
+                        parent.1 |= has_scope;
+                    }
+                }
+            }
+            DisplayItem::PushSticky { .. } | DisplayItem::PushFixed => {
+                if let Some(parent) = stack.last_mut() {
+                    parent.1 = true;
+                }
+            }
+            DisplayItem::SubList(sub) => {
+                if display_list_has_overlay_scope(sub)
+                    && let Some(parent) = stack.last_mut()
+                {
+                    parent.1 = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    // Unbalanced context pushes that contain a scope must still be kept.
+    for (push_idx, has_scope) in stack {
+        if has_scope && let Some(slot) = keep.get_mut(push_idx) {
+            *slot = true;
+        }
+    }
+    keep
+}
+
 fn filter_overlay_items(
     list: &DisplayList,
     out: &mut DisplayList,
     overlay_depth: &mut u32,
     has_scope: &mut bool,
 ) {
-    for item in list.items() {
+    let keep_context = overlay_context_keep_flags(list);
+    let mut keep_stack: Vec<bool> = Vec::new();
+    for (idx, item) in list.items().iter().enumerate() {
         match item {
             DisplayItem::SubList(sub) => {
                 let mut sub_out = DisplayList::with_capacity(sub.len());
@@ -3498,13 +3590,24 @@ fn filter_overlay_items(
                 out.push(item.clone());
             }
             DisplayItem::PushTransform { .. }
-            | DisplayItem::PopTransform
             | DisplayItem::PushClip { .. }
-            | DisplayItem::PopClip
             | DisplayItem::PushOpacity { .. }
+            | DisplayItem::PushViewport { .. } => {
+                let keep = *overlay_depth > 0 || keep_context.get(idx).copied().unwrap_or(false);
+                keep_stack.push(keep);
+                if keep {
+                    out.push(item.clone());
+                }
+            }
+            DisplayItem::PopTransform
+            | DisplayItem::PopClip
             | DisplayItem::PopOpacity
-            | DisplayItem::PushViewport { .. }
-            | DisplayItem::PopViewport => out.push(item.clone()),
+            | DisplayItem::PopViewport => {
+                let keep = keep_stack.pop().unwrap_or(*overlay_depth > 0);
+                if keep {
+                    out.push(item.clone());
+                }
+            }
             DisplayItem::Scrollbar { .. } | DisplayItem::ViewportScrollbar { .. } => {}
             _ if *overlay_depth > 0 => out.push(item.clone()),
             _ => {}

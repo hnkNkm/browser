@@ -12,10 +12,12 @@ use browser_gfx::MAX_FRAME_PIXELS;
 /// Maximum number of recycled buffers retained by one tab engine.
 pub const FRAME_BUFFER_POOL_MAX_BUFFERS: usize = 4;
 /// Normal steady-state total bytes retained by recycled buffers in one tab
-/// engine (64 MiB). One larger frame buffer (up to [`FRAME_BUFFER_MAX_BYTES`])
-/// may be retained as the sole pooled buffer so 8K-class frames can be reused
-/// without permanently raising the steady-state budget.
-pub const FRAME_BUFFER_POOL_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// engine (128 MiB). Two 5120×2880 frames (56.25 MiB each) or one 8K frame
+/// (126.6 MiB) fit within this budget. One larger frame buffer (up to
+/// [`FRAME_BUFFER_MAX_BYTES`]) may still be retained as the sole pooled buffer
+/// so even larger frames can be reused without permanently raising the
+/// steady-state budget.
+pub const FRAME_BUFFER_POOL_MAX_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum byte length of a single frame buffer accepted for recycling
 /// (64 MiPixel RGBA8 = 256 MiB, matching the rasterizer frame cap).
 pub const FRAME_BUFFER_MAX_BYTES: usize = MAX_FRAME_PIXELS * 4;
@@ -105,10 +107,10 @@ impl FrameBufferPool {
     /// Return a buffer for later reuse. Empty, misaligned or oversized
     /// buffers are dropped and counted as rejected.
     ///
-    /// Buffers larger than the normal `max_bytes` budget (for example 8K-class
-    /// frames) are accepted up to `max_single_bytes` as the sole pooled buffer,
-    /// evicting any smaller buffers first so the normal steady state stays at
-    /// the 64 MiB budget.
+    /// Buffers larger than the normal `max_bytes` budget (for example frames
+    /// beyond 8K-class) are accepted up to `max_single_bytes` as the sole
+    /// pooled buffer, evicting any smaller buffers first so the normal steady
+    /// state stays at the 128 MiB budget.
     pub(crate) fn recycle(&mut self, pixels: Vec<u8>) {
         let len = pixels.len();
         let bytes = pixels.capacity();
@@ -283,33 +285,66 @@ mod tests {
     }
 
     #[test]
-    fn large_buffer_is_kept_as_sole_buffer_within_bounds() {
-        // 8K RGBA8 (~126.6 MiB) exceeds the 64 MiB steady-state cap but must
-        // be accepted as the sole large buffer for the next 8K frame.
+    fn two_4k_frames_and_one_8k_frame_fit_within_budget() {
+        // 5120×2880 (56.25 MiB) is retained twice, and 8K (~126.6 MiB) fits
+        // once without falling back to the sole-large-buffer rule.
+        let wide = 5120usize * 2880 * 4;
         let eight_k = 7680usize * 4320 * 4;
+        assert!(valid_buffer_len(wide));
         assert!(valid_buffer_len(eight_k));
-        assert!(eight_k > FRAME_BUFFER_POOL_MAX_BYTES);
-        assert!(eight_k <= FRAME_BUFFER_MAX_BYTES);
+        assert!(wide * 2 <= FRAME_BUFFER_POOL_MAX_BYTES);
+        assert!(eight_k <= FRAME_BUFFER_POOL_MAX_BYTES);
+        assert!(eight_k > wide);
+
+        let mut pool = FrameBufferPool::new();
+        pool.recycle(vec![0x11u8; wide]);
+        pool.recycle(vec![0x22u8; wide]);
+        let stats = pool.stats();
+        assert_eq!(stats.buffered, 2);
+        assert_eq!(stats.buffered_bytes, wide * 2);
+        assert_eq!(stats.evicted, 0);
+        assert_eq!(pool.take(wide).len(), wide);
+        assert_eq!(pool.take(wide).len(), wide);
+        assert_eq!(pool.stats().reused, 2);
+
+        let mut pool = FrameBufferPool::new();
+        pool.recycle(vec![0x33u8; eight_k]);
+        let stats = pool.stats();
+        assert_eq!(stats.buffered, 1);
+        assert_eq!(stats.buffered_bytes, eight_k);
+        assert_eq!(stats.evicted, 0);
+        assert_eq!(pool.take(eight_k).len(), eight_k);
+        assert_eq!(pool.stats().reused, 1);
+    }
+
+    #[test]
+    fn large_buffer_is_kept_as_sole_buffer_within_bounds() {
+        // ~135 MiB exceeds the 128 MiB steady-state cap but must be accepted
+        // as the sole large buffer for the next frame of that size.
+        let above_budget = 7680usize * 4608 * 4;
+        assert!(valid_buffer_len(above_budget));
+        assert!(above_budget > FRAME_BUFFER_POOL_MAX_BYTES);
+        assert!(above_budget <= FRAME_BUFFER_MAX_BYTES);
 
         let mut pool = FrameBufferPool::new();
         pool.recycle(vec![0x11u8; 32]);
-        pool.recycle(vec![0u8; eight_k]);
+        pool.recycle(vec![0u8; above_budget]);
         let stats = pool.stats();
         assert_eq!(stats.recycled, 2);
         assert_eq!(stats.evicted, 1, "large buffer evicts smaller buffers");
         assert_eq!(stats.buffered, 1);
-        assert_eq!(stats.buffered_bytes, eight_k);
-        assert!(pool.estimated_bytes() >= eight_k);
-        let reused = pool.take(eight_k);
-        assert_eq!(reused.len(), eight_k);
+        assert_eq!(stats.buffered_bytes, above_budget);
+        assert!(pool.estimated_bytes() >= above_budget);
+        let reused = pool.take(above_budget);
+        assert_eq!(reused.len(), above_budget);
         let stats = pool.stats();
         assert_eq!(stats.reused, 1);
         assert_eq!(stats.allocated, 0);
         assert_eq!(stats.buffered, 0);
 
         // A subsequent small buffer evicts the large one so steady state
-        // returns to the normal 64 MiB budget.
-        pool.recycle(vec![0u8; eight_k]);
+        // returns to the normal 128 MiB budget.
+        pool.recycle(vec![0u8; above_budget]);
         pool.recycle(vec![0x22u8; 64]);
         let stats = pool.stats();
         assert_eq!(stats.buffered, 1);

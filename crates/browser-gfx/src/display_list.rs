@@ -470,6 +470,14 @@ pub struct DisplayList {
     /// raster passes do not rescan the list and nested sub-lists.
     #[serde(skip)]
     has_scrollbars: OnceLock<bool>,
+    /// Lazy prefix counts of scrollbar-bearing items: `prefix[i]` is the
+    /// number of items in `items[..i]` that are a scrollbar or a sub-list
+    /// containing one. `prefix.len() == items.len() + 1`, so a range
+    /// `items[start..end]` has no scrollbar items iff
+    /// `prefix[end] == prefix[start]`. Used by the `ScrollbarsOnly` raster
+    /// pass to jump over clip subtrees that cannot draw a scrollbar.
+    #[serde(skip)]
+    scrollbar_prefix: OnceLock<Vec<u32>>,
 }
 
 impl Clone for DisplayList {
@@ -478,6 +486,7 @@ impl Clone for DisplayList {
             items: self.items.clone(),
             pop_clip_jumps: OnceLock::new(),
             has_scrollbars: OnceLock::new(),
+            scrollbar_prefix: OnceLock::new(),
         }
     }
 }
@@ -495,6 +504,7 @@ impl DisplayList {
             items: Vec::new(),
             pop_clip_jumps: OnceLock::new(),
             has_scrollbars: OnceLock::new(),
+            scrollbar_prefix: OnceLock::new(),
         }
     }
 
@@ -504,18 +514,14 @@ impl DisplayList {
             items: Vec::with_capacity(capacity),
             pop_clip_jumps: OnceLock::new(),
             has_scrollbars: OnceLock::new(),
+            scrollbar_prefix: OnceLock::new(),
         }
     }
 
     /// Append one item.
     pub fn push(&mut self, item: DisplayItem) {
         self.items.push(item);
-        if self.pop_clip_jumps.get().is_some() {
-            self.pop_clip_jumps = OnceLock::new();
-        }
-        if self.has_scrollbars.get().is_some() {
-            self.has_scrollbars = OnceLock::new();
-        }
+        self.invalidate_lazy_caches();
     }
 
     /// Borrow all items as a slice.
@@ -536,12 +542,7 @@ impl DisplayList {
     /// Remove all items, keeping the allocation.
     pub fn clear(&mut self) {
         self.items.clear();
-        if self.pop_clip_jumps.get().is_some() {
-            self.pop_clip_jumps = OnceLock::new();
-        }
-        if self.has_scrollbars.get().is_some() {
-            self.has_scrollbars = OnceLock::new();
-        }
+        self.invalidate_lazy_caches();
     }
 
     /// Move all items out of `other` and append them to this list.
@@ -549,28 +550,47 @@ impl DisplayList {
     /// `other` is left empty.
     pub fn append(&mut self, other: &mut DisplayList) {
         self.items.append(&mut other.items);
+        self.invalidate_lazy_caches();
+        other.invalidate_lazy_caches();
+    }
+
+    fn invalidate_lazy_caches(&mut self) {
         if self.pop_clip_jumps.get().is_some() {
             self.pop_clip_jumps = OnceLock::new();
-        }
-        if other.pop_clip_jumps.get().is_some() {
-            other.pop_clip_jumps = OnceLock::new();
         }
         if self.has_scrollbars.get().is_some() {
             self.has_scrollbars = OnceLock::new();
         }
-        if other.has_scrollbars.get().is_some() {
-            other.has_scrollbars = OnceLock::new();
+        if self.scrollbar_prefix.get().is_some() {
+            self.scrollbar_prefix = OnceLock::new();
         }
     }
 
     /// Whether this list or any nested sub-list contains a scrollbar item.
     pub fn has_scrollbar_items(&self) -> bool {
-        *self.has_scrollbars.get_or_init(|| {
-            self.items.iter().any(|item| match item {
-                DisplayItem::Scrollbar { .. } | DisplayItem::ViewportScrollbar { .. } => true,
-                DisplayItem::SubList(sub) => sub.has_scrollbar_items(),
-                _ => false,
-            })
+        *self
+            .has_scrollbars
+            .get_or_init(|| self.items.iter().any(item_may_contain_scrollbar))
+    }
+
+    /// Lazy prefix counts of scrollbar-bearing items.
+    ///
+    /// `prefix[i]` is the number of items in `items[..i]` that are a
+    /// scrollbar item or a sub-list containing one; `prefix.len()` is
+    /// `items.len() + 1`. A range `items[start..end]` contains no scrollbar
+    /// item when `prefix[end] == prefix[start]`.
+    pub fn scrollbar_prefix(&self) -> &[u32] {
+        self.scrollbar_prefix.get_or_init(|| {
+            let mut prefix = Vec::with_capacity(self.items.len() + 1);
+            let mut count = 0u32;
+            prefix.push(0);
+            for item in &self.items {
+                if item_may_contain_scrollbar(item) {
+                    count = count.saturating_add(1);
+                }
+                prefix.push(count);
+            }
+            prefix
         })
     }
 
@@ -628,6 +648,14 @@ impl DisplayList {
             }
         }
         bytes
+    }
+}
+
+fn item_may_contain_scrollbar(item: &DisplayItem) -> bool {
+    match item {
+        DisplayItem::Scrollbar { .. } | DisplayItem::ViewportScrollbar { .. } => true,
+        DisplayItem::SubList(sub) => sub.has_scrollbar_items(),
+        _ => false,
     }
 }
 
@@ -706,6 +734,72 @@ mod tests {
         appended.append(&mut outer);
         assert!(appended.has_scrollbar_items());
         assert!(!outer.has_scrollbar_items());
+    }
+
+    #[test]
+    fn scrollbar_prefix_tracks_mutations_and_nested_sub_lists() {
+        let fill = || DisplayItem::FillRect {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            color: Color::BLACK,
+            border_radius: BorderRadii::ZERO,
+        };
+        let scrollbar = || DisplayItem::Scrollbar {
+            axis: ScrollbarAxis::Vertical,
+            track: Rect::new(0.0, 0.0, 10.0, 10.0),
+            port: 10.0,
+            max_scroll: 20.0,
+            scroll: 0.0,
+        };
+        let clip = || DisplayItem::PushClip {
+            rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+            border_radius: BorderRadii::ZERO,
+        };
+
+        let mut inner = DisplayList::new();
+        inner.push(fill());
+        assert_eq!(inner.scrollbar_prefix(), &[0, 0]);
+
+        let mut plain_sub = DisplayList::new();
+        plain_sub.push(clip());
+        plain_sub.push(DisplayItem::SubList(Arc::new(inner.clone())));
+        plain_sub.push(DisplayItem::PopClip);
+        assert_eq!(plain_sub.scrollbar_prefix(), &[0, 0, 0, 0]);
+
+        let mut leaf = DisplayList::new();
+        leaf.push(scrollbar());
+        let mut nested_scroll = DisplayList::new();
+        nested_scroll.push(clip());
+        nested_scroll.push(DisplayItem::SubList(Arc::new(leaf)));
+        nested_scroll.push(DisplayItem::PopClip);
+        assert_eq!(nested_scroll.scrollbar_prefix(), &[0, 0, 1, 1]);
+
+        let mut list = DisplayList::new();
+        list.push(fill());
+        list.push(DisplayItem::SubList(Arc::new(plain_sub)));
+        assert_eq!(list.scrollbar_prefix(), &[0, 0, 0]);
+        list.push(DisplayItem::SubList(Arc::new(nested_scroll.clone())));
+        assert_eq!(list.scrollbar_prefix(), &[0, 0, 0, 1]);
+        list.push(scrollbar());
+        assert_eq!(list.scrollbar_prefix(), &[0, 0, 0, 1, 2]);
+        list.clear();
+        assert_eq!(list.scrollbar_prefix(), &[0]);
+
+        // `append` invalidates the cached prefix on both lists.
+        let mut left = DisplayList::new();
+        left.push(fill());
+        assert_eq!(left.scrollbar_prefix(), &[0, 0]);
+        let mut right = DisplayList::new();
+        right.push(scrollbar());
+        assert_eq!(right.scrollbar_prefix(), &[0, 1]);
+        left.append(&mut right);
+        assert_eq!(left.scrollbar_prefix(), &[0, 0, 1]);
+        assert_eq!(right.scrollbar_prefix(), &[0]);
+
+        // Clone and serde round-trip recompute the prefix from items.
+        assert_eq!(left.clone().scrollbar_prefix(), &[0, 0, 1]);
+        let json = serde_json::to_string(&left).unwrap();
+        let decoded: DisplayList = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.scrollbar_prefix(), &[0, 0, 1]);
     }
 
     #[test]

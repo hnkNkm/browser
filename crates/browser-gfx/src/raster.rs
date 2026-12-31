@@ -1294,10 +1294,13 @@ impl Rasterizer {
 
     /// Render a filtered overlay display list into a cropped, reusable layer.
     ///
-    /// Returns `None` for invalid geometry or unsupported translucent content.
-    /// The returned layer holds premultiplied RGBA pixels cropped to disjoint
-    /// overlay bounds and can be composited onto opaque frames with
-    /// [`Rasterizer::composite_overlay_layer`].
+    /// Returns `None` for invalid geometry. The returned layer holds
+    /// premultiplied RGBA pixels cropped to disjoint overlay bounds: fully
+    /// opaque crops are cached as reusable parts, while mixed-alpha crops
+    /// (translucent fills, shadows, opacity groups, antialiased text over
+    /// transparent content) are recorded as `direct` regions and rendered
+    /// onto the opaque frame from `list` for bit-exact blending. Composite
+    /// with [`Rasterizer::composite_overlay_layer_with_list`].
     pub fn render_overlay_layer(
         &mut self,
         list: &DisplayList,
@@ -1305,9 +1308,6 @@ impl Rasterizer {
         scroll: Point,
         scale_factor: f32,
     ) -> Option<OverlayLayer> {
-        if !overlay_cache_supported(list) {
-            return None;
-        }
         let scale = sanitize_scale(scale_factor);
         let bounds = self.overlay_content_bounds(list, viewport, scroll, scale_factor)?;
         let width_f = (viewport.width * scale).ceil();
@@ -1392,30 +1392,69 @@ impl Rasterizer {
             });
             let px = (x0 + min_x) as i32;
             let py = (y0 + min_y) as i32;
-            if !all_opaque {
-                // Blending multiple translucent glyphs into a transparent
-                // layer and compositing once cannot reproduce the direct
-                // per-glyph integer rounding; draw these bounds directly onto
-                // the opaque frame instead.
+            if all_opaque {
+                let mut pixels = Vec::with_capacity(crop_stride * crop_h as usize);
+                for row in min_y..max_y {
+                    let src_start = (row as usize * part_w as usize + min_x as usize) * 4;
+                    pixels.extend_from_slice(&data[src_start..src_start + crop_stride]);
+                }
+                let Some(part_size) = IntSize::from_wh(crop_w, crop_h) else {
+                    continue;
+                };
+                let Some(pixmap) = Pixmap::from_vec(pixels, part_size) else {
+                    continue;
+                };
+                parts.push(OverlayLayerPart {
+                    x: px,
+                    y: py,
+                    pixmap,
+                });
+                continue;
+            }
+            // Mixed-alpha content: cache opaque pixels as reusable parts and
+            // keep only the mixed-alpha pixels (translucent shadows, glyph
+            // antialiasing over transparent content, opacity groups) as
+            // direct-render rectangles so blending stays bit-exact without
+            // replaying the whole crop every scroll frame.
+            let Some((opaque_rects, mixed_rects)) = decompose_overlay_regions(
+                data,
+                stride,
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+                MAX_OVERLAY_DECOMPOSED_RECTS,
+            ) else {
+                // Too fragmented to split cheaply: draw the whole crop
+                // directly onto the opaque frame for exact sequential
+                // blending.
                 direct.push((px, py, crop_w, crop_h));
                 continue;
-            }
-            let mut pixels = Vec::with_capacity(crop_stride * crop_h as usize);
-            for row in min_y..max_y {
-                let src_start = (row as usize * part_w as usize + min_x as usize) * 4;
-                pixels.extend_from_slice(&data[src_start..src_start + crop_stride]);
-            }
-            let Some(part_size) = IntSize::from_wh(crop_w, crop_h) else {
-                continue;
             };
-            let Some(pixmap) = Pixmap::from_vec(pixels, part_size) else {
-                continue;
-            };
-            parts.push(OverlayLayerPart {
-                x: px,
-                y: py,
-                pixmap,
-            });
+            for (rx0, ry0, rx1, ry1) in opaque_rects {
+                let crop_w = rx1 - rx0;
+                let crop_h = ry1 - ry0;
+                let crop_stride = crop_w as usize * 4;
+                let mut pixels = Vec::with_capacity(crop_stride * crop_h as usize);
+                for row in ry0..ry1 {
+                    let src_start = row as usize * stride + rx0 as usize * 4;
+                    pixels.extend_from_slice(&data[src_start..src_start + crop_stride]);
+                }
+                let Some(part_size) = IntSize::from_wh(crop_w, crop_h) else {
+                    continue;
+                };
+                let Some(pixmap) = Pixmap::from_vec(pixels, part_size) else {
+                    continue;
+                };
+                parts.push(OverlayLayerPart {
+                    x: (x0 + rx0) as i32,
+                    y: (y0 + ry0) as i32,
+                    pixmap,
+                });
+            }
+            for (rx0, ry0, rx1, ry1) in mixed_rects {
+                direct.push(((x0 + rx0) as i32, (y0 + ry0) as i32, rx1 - rx0, ry1 - ry0));
+            }
         }
         Some(OverlayLayer {
             width,
@@ -1831,6 +1870,8 @@ impl Rasterizer {
     ) {
         let items = list.items();
         let jumps = list.pop_clip_jumps();
+        let scrollbar_prefix =
+            (pass == RenderPass::ScrollbarsOnly).then(|| list.scrollbar_prefix());
         let mut idx = 0usize;
         while idx < items.len() {
             let item = &items[idx];
@@ -1854,6 +1895,9 @@ impl Rasterizer {
                 }
             }
             if let DisplayItem::SubList(sub) = item {
+                if pass == RenderPass::ScrollbarsOnly && !sub.has_scrollbar_items() {
+                    continue;
+                }
                 if !current_clip.is_empty() {
                     self.draw_items_slice(
                         sub,
@@ -1939,6 +1983,16 @@ impl Rasterizer {
                     // Fast O(1) skip when the clip is already empty or this clip's
                     // axis-aligned bounds do not intersect the current clip region.
                     let jump = jumps.get(idx - 1).copied().unwrap_or(u32::MAX);
+                    if let Some(prefix) = scrollbar_prefix
+                        && jump != u32::MAX
+                        && let Some(end) = prefix.get(jump as usize).copied()
+                        && end == prefix.get(idx).copied().unwrap_or(u32::MAX)
+                    {
+                        // ScrollbarsOnly: no scrollbar item inside this clip
+                        // subtree, so skip it without allocating a clip mask.
+                        idx = jump as usize;
+                        continue;
+                    }
                     if current_clip.is_empty() && jump != u32::MAX && (jump as usize) <= items.len()
                     {
                         idx = jump as usize;
@@ -3610,6 +3664,134 @@ fn draw_scaled_entry(
 // Geometry / color helpers
 // ---------------------------------------------------------------------------
 
+/// Maximum number of opaque parts + mixed direct rectangles produced for one
+/// mixed-alpha overlay crop before falling back to a single direct crop.
+const MAX_OVERLAY_DECOMPOSED_RECTS: usize = 64;
+
+/// Decompose mixed-alpha overlay pixels in `[min_x, max_x) x [min_y, max_y)`
+/// into disjoint opaque rectangles (safe to copy verbatim) and mixed-alpha
+/// rectangles (must be rendered directly onto the opaque frame). Rectangles
+/// are returned in part-local coordinates. Returns `None` when the
+/// decomposition exceeds `max_rects` so callers can fall back to one direct
+/// crop.
+fn decompose_overlay_regions(
+    data: &[u8],
+    stride: usize,
+    min_x: u32,
+    min_y: u32,
+    max_x: u32,
+    max_y: u32,
+    max_rects: usize,
+) -> Option<(Vec<PixelBounds>, Vec<PixelBounds>)> {
+    let mut opaque = OverlayRectBuilder::new(max_rects);
+    let mut mixed = OverlayRectBuilder::new(max_rects);
+    let mut opaque_runs: Vec<(u32, u32)> = Vec::new();
+    let mut mixed_runs: Vec<(u32, u32)> = Vec::new();
+    for y in min_y..max_y {
+        opaque_runs.clear();
+        mixed_runs.clear();
+        let row_start = y as usize * stride;
+        let mut x = min_x;
+        while x < max_x {
+            let alpha = data[row_start + x as usize * 4 + 3];
+            if alpha == 0 {
+                x += 1;
+                continue;
+            }
+            let is_opaque = alpha == 255;
+            let start = x;
+            x += 1;
+            while x < max_x {
+                let next = data[row_start + x as usize * 4 + 3];
+                if next == 0 || (next == 255) != is_opaque {
+                    break;
+                }
+                x += 1;
+            }
+            if is_opaque {
+                opaque_runs.push((start, x));
+            } else {
+                mixed_runs.push((start, x));
+            }
+        }
+        opaque.push_row(&opaque_runs, y);
+        mixed.push_row(&mixed_runs, y);
+        if opaque.overflowed || mixed.overflowed {
+            return None;
+        }
+    }
+    let opaque_rects = opaque.finish(max_y)?;
+    let mixed_rects = mixed.finish(max_y)?;
+    if opaque_rects.len().saturating_add(mixed_rects.len()) > max_rects {
+        return None;
+    }
+    Some((opaque_rects, mixed_rects))
+}
+
+/// Row-run rectangle accumulator merging identical horizontal runs across
+/// consecutive rows into disjoint rectangles.
+struct OverlayRectBuilder {
+    open: Vec<(u32, u32, u32)>,
+    done: Vec<PixelBounds>,
+    max_rects: usize,
+    overflowed: bool,
+}
+
+impl OverlayRectBuilder {
+    fn new(max_rects: usize) -> Self {
+        Self {
+            open: Vec::new(),
+            done: Vec::new(),
+            max_rects,
+            overflowed: false,
+        }
+    }
+
+    fn push_row(&mut self, runs: &[(u32, u32)], y: u32) {
+        let mut next_open = Vec::with_capacity(runs.len());
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < self.open.len() && j < runs.len() {
+            let open = self.open[i];
+            let run = runs[j];
+            if open.0 == run.0 && open.1 == run.1 {
+                next_open.push(open);
+                i += 1;
+                j += 1;
+            } else if (open.0, open.1) < (run.0, run.1) {
+                self.done.push((open.0, open.2, open.1, y));
+                i += 1;
+            } else {
+                next_open.push((run.0, run.1, y));
+                j += 1;
+            }
+        }
+        for &open in &self.open[i..] {
+            self.done.push((open.0, open.2, open.1, y));
+        }
+        for &run in &runs[j..] {
+            next_open.push((run.0, run.1, y));
+        }
+        self.open = next_open;
+        if self.done.len().saturating_add(self.open.len()) > self.max_rects {
+            self.overflowed = true;
+        }
+    }
+
+    fn finish(mut self, bottom: u32) -> Option<Vec<PixelBounds>> {
+        if self.overflowed {
+            return None;
+        }
+        for open in self.open.drain(..) {
+            self.done.push((open.0, open.2, open.1, bottom));
+        }
+        if self.done.len() > self.max_rects {
+            return None;
+        }
+        Some(self.done)
+    }
+}
+
 fn composite_opaque_overlay_parts(frame: &mut RenderedFrame, layer: &OverlayLayer) -> bool {
     if layer.parts.is_empty() {
         return true;
@@ -3636,63 +3818,6 @@ fn composite_opaque_overlay_parts(frame: &mut RenderedFrame, layer: &OverlayLaye
                 return false;
             };
             dst.copy_from_slice(&src[src_start..src_start + src_stride]);
-        }
-    }
-    true
-}
-
-/// Whether cached overlay compositing is pixel-exact for this display list.
-///
-/// Translucent fills/shadows/opacity groups stacked with other overlay items
-/// cannot be composited in two stages without fixed-point rounding differences,
-/// so those lists fall back to direct overlay rendering. Opaque backgrounds
-/// with text remain cacheable as opaque parts; mixed-alpha regions are drawn
-/// directly onto the opaque frame for exact parity.
-fn overlay_cache_supported(list: &DisplayList) -> bool {
-    let mut depth = 0u32;
-    overlay_cache_supported_inner(list, &mut depth)
-}
-
-fn overlay_cache_supported_inner(list: &DisplayList, depth: &mut u32) -> bool {
-    for item in list.items() {
-        match item {
-            DisplayItem::PushSticky { .. } | DisplayItem::PushFixed => {
-                *depth = depth.saturating_add(1);
-            }
-            DisplayItem::PopSticky | DisplayItem::PopFixed => {
-                *depth = depth.saturating_sub(1);
-            }
-            DisplayItem::PushOpacity { alpha } if alpha.is_finite() && *alpha < 1.0 => {
-                return false;
-            }
-            DisplayItem::SubList(sub) => {
-                if !overlay_cache_supported_inner(sub, depth) {
-                    return false;
-                }
-            }
-            _ if *depth > 0 => match item {
-                DisplayItem::FillRect { color, .. } if color.a != 255 => return false,
-                DisplayItem::FillGradient { gradient, .. }
-                    if gradient.stops.iter().any(|stop| stop.color.a != 255) =>
-                {
-                    return false;
-                }
-                DisplayItem::StrokeBorder { colors, .. } => {
-                    let colors = [colors.top, colors.right, colors.bottom, colors.left];
-                    if colors.iter().any(|color| color.a != 255) {
-                        return false;
-                    }
-                }
-                DisplayItem::BoxShadow { color, .. }
-                | DisplayItem::BoxShadowRounded { color, .. }
-                    if color.a != 255 =>
-                {
-                    return false;
-                }
-                DisplayItem::DrawText { style, .. } if style.color.a != 255 => return false,
-                _ => {}
-            },
-            _ => {}
         }
     }
     true
@@ -5654,5 +5779,103 @@ mod tests {
         );
         raster.trim_memory();
         assert_eq!(raster.glyph_cache_bytes(), 0);
+    }
+
+    #[test]
+    fn scrollbars_only_pass_skips_non_scrollbar_clips_and_matches_reference() {
+        let viewport = Size::new(160.0, 120.0);
+        let fill = || DisplayItem::FillRect {
+            rect: Rect::new(0.0, 0.0, 160.0, 120.0),
+            color: Color::BLACK,
+            border_radius: BorderRadii::ZERO,
+        };
+        let scrollbar = || DisplayItem::Scrollbar {
+            axis: ScrollbarAxis::Vertical,
+            track: Rect::new(120.0, 10.0, 10.0, 100.0),
+            port: 50.0,
+            max_scroll: 50.0,
+            scroll: 25.0,
+        };
+
+        // Non-scrollbar sub-list containing a transformed fill.
+        let mut plain_sub = DisplayList::new();
+        plain_sub.push(DisplayItem::PushTransform {
+            matrix: Affine2D::translate(4.0, 4.0),
+        });
+        plain_sub.push(fill());
+        plain_sub.push(DisplayItem::PopTransform);
+
+        // Scrollbar inside a rounded clip nested in a sub-list.
+        let mut scroll_sub = DisplayList::new();
+        scroll_sub.push(DisplayItem::PushClip {
+            rect: Rect::new(0.0, 0.0, 130.0, 120.0),
+            border_radius: BorderRadii::uniform(8.0),
+        });
+        scroll_sub.push(scrollbar());
+        scroll_sub.push(DisplayItem::PopClip);
+
+        let scrollbar_scopes = |list: &mut DisplayList| {
+            list.push(DisplayItem::PushTransform {
+                matrix: Affine2D::translate(5.0, 0.0),
+            });
+            list.push(DisplayItem::SubList(Arc::new(scroll_sub.clone())));
+            list.push(DisplayItem::PopTransform);
+            list.push(DisplayItem::PushViewport {
+                viewport: Size::new(80.0, 120.0),
+                scroll: Point::new(0.0, 10.0),
+            });
+            list.push(DisplayItem::PushTransform {
+                matrix: Affine2D::scale(0.5, 0.5),
+            });
+            list.push(DisplayItem::ViewportScrollbar {
+                axis: ScrollbarAxis::Vertical,
+                track: Rect::new(130.0, 0.0, 10.0, 120.0),
+                port: 100.0,
+                max_scroll: 50.0,
+            });
+            list.push(DisplayItem::PopTransform);
+            list.push(DisplayItem::PopViewport);
+        };
+
+        let mut list = DisplayList::new();
+        list.push(DisplayItem::PushClip {
+            rect: Rect::new(10.0, 10.0, 100.0, 80.0),
+            border_radius: BorderRadii::uniform(12.0),
+        });
+        list.push(fill());
+        list.push(DisplayItem::PopClip);
+        list.push(DisplayItem::SubList(Arc::new(plain_sub)));
+        scrollbar_scopes(&mut list);
+
+        // The same scrollbar scopes without the non-scrollbar rounded clip
+        // and plain sub-list: skipping them must not change any pixel.
+        let mut reference = DisplayList::new();
+        scrollbar_scopes(&mut reference);
+
+        let mut raster = Rasterizer::new();
+        let empty = DisplayList::new();
+        let mut frame = raster.render(&empty, viewport, Point::ZERO, 1.0, Color::WHITE);
+        let masks_before = raster.stats().clip_masks_allocated;
+        assert!(raster.draw_scrollbars(&mut frame, &list, viewport, Point::ZERO, 1.0));
+        let masks_after = raster.stats().clip_masks_allocated;
+        assert_eq!(
+            masks_after - masks_before,
+            1,
+            "only the rounded clip containing a scrollbar may allocate a mask"
+        );
+
+        let mut ref_raster = Rasterizer::new();
+        let mut ref_frame = ref_raster.render(&empty, viewport, Point::ZERO, 1.0, Color::WHITE);
+        assert!(ref_raster.draw_scrollbars(&mut ref_frame, &reference, viewport, Point::ZERO, 1.0));
+        assert_eq!(frame.pixels, ref_frame.pixels);
+        assert!(
+            frame
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| *pixel != [255, 255, 255, 255]),
+            "scrollbars must still be painted"
+        );
     }
 }

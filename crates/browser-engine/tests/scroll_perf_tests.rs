@@ -187,15 +187,54 @@ fn incremental_scroll_matches_full_render_across_directions_and_deltas() {
     let events = scroll_by(&mut engine, 0.5, 0.75);
     let frame = last_frame(&events).expect("fractional scroll frame");
     assert_matches_reference(&engine, &frame, "fractional delta");
+    let before_second_y = engine.scroll().y;
     let events = scroll_by(&mut engine, 0.0, 0.25);
-    let frame = last_frame(&events).expect("second fractional scroll frame");
-    assert_matches_reference(&engine, &frame, "second fractional delta");
+    assert!(
+        last_frame(&events).is_none(),
+        "subpixel delta that keeps the snapped physical offset must not repaint"
+    );
+    assert_eq!(engine.scroll().y, before_second_y + 0.25);
     let after_fractional = engine.scroll_tile_stats();
     assert_eq!(
         after_fractional.fallback_frames, before_fractional.fallback_frames,
         "fractional scroll must not fall back to full render"
     );
     assert!(after_fractional.tile_frames > before_fractional.tile_frames);
+}
+
+#[test]
+fn subpixel_scroll_skips_repaint_until_snapped_offset_changes() {
+    let server = page_server();
+    let mut engine = load_scroll_page(&server);
+    let events = scroll_by(&mut engine, 0.0, 40.0);
+    assert!(last_frame(&events).is_some());
+    let base_scroll = engine.scroll();
+    let base_stats = engine.scroll_tile_stats();
+
+    // +0.25 CSS px at scale 1 / zoom 1 rounds to the same physical pixel.
+    let events = scroll_by(&mut engine, 0.0, 0.25);
+    assert!(
+        last_frame(&events).is_none(),
+        "unchanged snapped offset must not emit FrameReady"
+    );
+    assert_eq!(engine.scroll().y, base_scroll.y + 0.25);
+    assert_eq!(
+        engine.scroll_tile_stats().frames,
+        base_stats.frames,
+        "skipped repaint must not count a scroll frame"
+    );
+
+    // Crossing the rounding boundary emits a pixel-identical frame.
+    let events = scroll_by(&mut engine, 0.0, 0.25);
+    let frame = last_frame(&events).expect("snapped offset change emits a frame");
+    assert_matches_reference(&engine, &frame, "snapped boundary crossing");
+    assert_eq!(engine.scroll_tile_stats().frames, base_stats.frames + 1);
+
+    // Horizontal subpixel no-op behaves the same way.
+    let base_scroll = engine.scroll();
+    let events = scroll_by(&mut engine, 0.25, 0.0);
+    assert!(last_frame(&events).is_none());
+    assert_eq!(engine.scroll().x, base_scroll.x + 0.25);
 }
 
 #[test]

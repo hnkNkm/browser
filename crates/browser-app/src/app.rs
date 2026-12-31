@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,7 @@ use browser_platform::dirs;
 use browser_platform::file_dialog::{self, FileDialogOptions};
 use browser_platform::open::{open_path, reveal_dir};
 use browser_platform::theme::{self as platform_theme, Theme};
+use browser_platform::window::match_window_color_space;
 use browser_storage::{Config, DownloadStatus, JsMode, Storage, ThemeMode};
 use browser_ui::{
     BrowserUi, DownloadAction, DownloadRow, FindUiState, Palette, Panel, PanelRow, PanelState,
@@ -878,11 +880,25 @@ fn resize_uses_maximized_fallback(
 const SCROLL_LINE_PIXELS: f32 = 40.0;
 
 /// Convert a wheel event into logical-pixel scroll deltas.
-fn scroll_delta_pixels(delta: MouseScrollDelta) -> (f32, f32) {
+///
+/// `winit` 0.30 on macOS reports precise scrolling (`PixelDelta`) in physical
+/// pixels; convert back to logical px so HiDPI windows do not scroll twice as
+/// far. Line-based wheel deltas stay in logical lines.
+fn scroll_delta_pixels(delta: MouseScrollDelta, scale_factor: f32) -> (f32, f32) {
     match delta {
         MouseScrollDelta::LineDelta(x, y) => (x * SCROLL_LINE_PIXELS, y * SCROLL_LINE_PIXELS),
-        MouseScrollDelta::PixelDelta(position) => (position.x as f32, position.y as f32),
+        MouseScrollDelta::PixelDelta(position) => {
+            let logical = position.to_logical::<f32>(f64::from(sanitize_scale(scale_factor)));
+            (logical.x, logical.y)
+        }
     }
+}
+
+/// Convert a wheel delta in logical px into engine scroll deltas (CSS px,
+/// sign-inverted for wheel-to-content scrolling) at the active tab's zoom.
+fn page_scroll_delta(pixel_x: f32, pixel_y: f32, zoom: f32) -> (f32, f32) {
+    let zoom = sanitize_zoom(zoom);
+    (-pixel_x / zoom, -pixel_y / zoom)
 }
 
 /// Progress value to display after a failed load. Cancelled loads keep the
@@ -1150,6 +1166,89 @@ impl ScrollAccumulator {
         }
         Some((tab_id, delta_x, delta_y))
     }
+}
+
+/// Per-worker cap on events drained per event-loop iteration.
+const WORKER_EVENT_DRAIN_CAP: usize = 64;
+/// Per-iteration cap on events drained across all workers.
+const WORKER_EVENT_LOOP_CAP: usize = 1024;
+
+/// Append one drained event, retaining only the newest `FrameReady` per tab
+/// and returning superseded frame buffers to the originating worker.
+fn push_drained_event(
+    event: EngineToUi,
+    commands: &Sender<UiToEngine>,
+    events: &mut Vec<EngineToUi>,
+    frame_slots: &mut HashMap<TabId, usize>,
+) {
+    if let EngineToUi::FrameReady { tab_id, .. } = &event {
+        let tab_id = *tab_id;
+        if let Some(&index) = frame_slots.get(&tab_id) {
+            let old = std::mem::replace(&mut events[index], event);
+            if let EngineToUi::FrameReady { tab_id, frame } = old
+                && !frame.pixels.is_empty()
+            {
+                let _ = commands.send(UiToEngine::RecycleFrameBuffer {
+                    tab_id,
+                    pixels: frame.pixels,
+                });
+            }
+        } else {
+            frame_slots.insert(tab_id, events.len());
+            events.push(event);
+        }
+    } else {
+        events.push(event);
+    }
+}
+
+/// Drain queued engine events up to the per-worker and per-loop caps.
+///
+/// Returns the drained events and whether a cap stopped the drain while more
+/// events remained queued (the caller must re-poll immediately instead of
+/// waiting for a worker wake).
+fn drain_worker_queues<'a, I>(workers: I) -> (Vec<EngineToUi>, bool)
+where
+    I: IntoIterator<Item = (&'a Receiver<EngineToUi>, &'a Sender<UiToEngine>)>,
+{
+    let mut events: Vec<EngineToUi> = Vec::new();
+    let mut frame_slots: HashMap<TabId, usize> = HashMap::new();
+    let mut more_pending = false;
+    'workers: for (incoming, commands) in workers {
+        if events.len() >= WORKER_EVENT_LOOP_CAP {
+            more_pending = true;
+            break;
+        }
+        let mut drained = 0usize;
+        while drained < WORKER_EVENT_DRAIN_CAP {
+            if events.len() >= WORKER_EVENT_LOOP_CAP {
+                more_pending = true;
+                break 'workers;
+            }
+            match incoming.try_recv() {
+                Ok(event) => {
+                    push_drained_event(event, commands, &mut events, &mut frame_slots);
+                    drained += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        if drained == WORKER_EVENT_DRAIN_CAP && events.len() < WORKER_EVENT_LOOP_CAP {
+            // One-event lookahead distinguishes a batch that exactly emptied
+            // the queue from one stopped by the per-worker cap.
+            if let Ok(event) = incoming.try_recv() {
+                push_drained_event(event, commands, &mut events, &mut frame_slots);
+                more_pending = true;
+            }
+        }
+    }
+    if events.len() >= WORKER_EVENT_LOOP_CAP {
+        // The loop cap can be reached exactly on the last event of the last
+        // worker without a lookahead slot; conservatively re-poll once so an
+        // event queued right at the boundary is never stranded in `Wait`.
+        more_pending = true;
+    }
+    (events, more_pending)
 }
 
 struct App {
@@ -2909,54 +3008,20 @@ impl App {
         }
     }
 
-    fn drain_worker_events(&mut self) {
-        let mut events: Vec<EngineToUi> = Vec::new();
-        let mut frame_slots: HashMap<TabId, usize> = HashMap::new();
-        let mut full = false;
-        for slot in &self.tabs.slots {
-            let Some(worker) = &slot.worker else {
-                continue;
-            };
-            for _ in 0..64 {
-                match worker.events.try_recv() {
-                    Ok(event) => {
-                        if let EngineToUi::FrameReady { tab_id, .. } = &event {
-                            let tab_id = *tab_id;
-                            if let Some(&index) = frame_slots.get(&tab_id) {
-                                // Retain only the newest queued frame per tab
-                                // and return the superseded buffer to the worker.
-                                let old = std::mem::replace(&mut events[index], event);
-                                if let EngineToUi::FrameReady { tab_id, frame } = old
-                                    && !frame.pixels.is_empty()
-                                {
-                                    let _ = worker.commands.send(UiToEngine::RecycleFrameBuffer {
-                                        tab_id,
-                                        pixels: frame.pixels,
-                                    });
-                                }
-                            } else {
-                                frame_slots.insert(tab_id, events.len());
-                                events.push(event);
-                            }
-                        } else {
-                            events.push(event);
-                        }
-                        if events.len() >= 1024 {
-                            full = true;
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            if full {
-                break;
-            }
-        }
+    /// Drain queued worker events; returns `true` when a drain cap stopped
+    /// with more events still queued.
+    fn drain_worker_events(&mut self) -> bool {
+        let workers = self.tabs.slots.iter().filter_map(|slot| {
+            slot.worker
+                .as_ref()
+                .map(|worker| (&worker.events, &worker.commands))
+        });
+        let (events, more_pending) = drain_worker_queues(workers);
         for event in events {
             self.handle_engine_event(event);
         }
         self.register_worker_wakes();
+        more_pending
     }
 
     // ------------------------------------------------------------------
@@ -3066,7 +3131,7 @@ impl App {
         let Some(point) = self.cursor_pos else {
             return;
         };
-        let (pixel_x, pixel_y) = scroll_delta_pixels(delta);
+        let (pixel_x, pixel_y) = scroll_delta_pixels(delta, self.scale_factor);
         let lines_y = pixel_y / SCROLL_LINE_PIXELS;
         if self.ui.handle_scroll(lines_y, &mut self.ui_state) {
             self.rebuild_chrome();
@@ -3077,7 +3142,8 @@ impl App {
             return;
         }
         if let Some(slot) = self.tabs.slots.get(self.tabs.active) {
-            self.pending_scroll.push(slot.id, -pixel_x, -pixel_y);
+            let (delta_x, delta_y) = page_scroll_delta(pixel_x, pixel_y, slot.zoom);
+            self.pending_scroll.push(slot.id, delta_x, delta_y);
         }
     }
 
@@ -3372,6 +3438,9 @@ impl ApplicationHandler<AppEvent> for App {
                 return;
             }
         };
+        if let Err(error) = match_window_color_space(window.as_ref()) {
+            warn!(%error, "failed to match window color space to deviceRGB");
+        }
         let context = match SoftContext::new(window.clone()) {
             Ok(context) => context,
             Err(error) => {
@@ -3511,7 +3580,7 @@ impl ApplicationHandler<AppEvent> for App {
         let now = Instant::now();
         self.register_worker_wakes();
         self.flush_pending_input();
-        self.drain_worker_events();
+        let more_worker_events = self.drain_worker_events();
         self.poll_downloads(now);
         self.run_lifecycle(now);
         if self.session_dirty && now.duration_since(self.session_changed_at) >= SESSION_DEBOUNCE {
@@ -3533,9 +3602,15 @@ impl ApplicationHandler<AppEvent> for App {
             has_loading_tabs,
             has_background_workers,
         );
-        match next_wake {
-            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
-            None => event_loop.set_control_flow(ControlFlow::Wait),
+        if more_worker_events {
+            // Caps stopped the drain with events still queued: re-poll
+            // immediately instead of sleeping in `Wait`.
+            event_loop.set_control_flow(ControlFlow::Poll);
+        } else {
+            match next_wake {
+                Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+                None => event_loop.set_control_flow(ControlFlow::Wait),
+            }
         }
     }
 
@@ -3773,14 +3848,125 @@ mod tests {
     #[test]
     fn scroll_delta_pixels_matches_line_and_pixel_units() {
         assert_eq!(
-            scroll_delta_pixels(MouseScrollDelta::LineDelta(1.0, -2.0)),
-            (40.0, -80.0)
+            scroll_delta_pixels(MouseScrollDelta::LineDelta(1.0, -2.0), 2.0),
+            (40.0, -80.0),
+            "line deltas are logical and must not be scaled"
         );
         let pixel = PhysicalPosition::new(12.5, -30.0);
         assert_eq!(
-            scroll_delta_pixels(MouseScrollDelta::PixelDelta(pixel)),
+            scroll_delta_pixels(MouseScrollDelta::PixelDelta(pixel), 1.0),
             (12.5, -30.0)
         );
+        assert_eq!(
+            scroll_delta_pixels(MouseScrollDelta::PixelDelta(pixel), 2.0),
+            (6.25, -15.0),
+            "macOS precise deltas arrive in physical px and convert to logical px"
+        );
+        assert_eq!(
+            scroll_delta_pixels(MouseScrollDelta::PixelDelta(pixel), 0.0),
+            (12.5, -30.0),
+            "invalid scale factors fall back to 1.0"
+        );
+    }
+
+    #[test]
+    fn page_scroll_delta_divides_by_sanitized_zoom() {
+        assert_eq!(page_scroll_delta(20.0, -40.0, 1.0), (-20.0, 40.0));
+        assert_eq!(page_scroll_delta(20.0, -40.0, 2.0), (-10.0, 20.0));
+        assert_eq!(page_scroll_delta(20.0, -40.0, 0.5), (-40.0, 80.0));
+        assert_eq!(page_scroll_delta(20.0, -40.0, 0.0), (-20.0, 40.0));
+        assert_eq!(page_scroll_delta(20.0, -40.0, f32::NAN), (-20.0, 40.0));
+    }
+
+    #[test]
+    fn drain_worker_queues_reports_remaining_events_at_caps() {
+        use std::sync::mpsc;
+
+        fn title(tab: u64, n: usize) -> EngineToUi {
+            EngineToUi::TitleChanged {
+                tab_id: TabId(tab),
+                title: format!("{n}"),
+            }
+        }
+
+        // Exactly the per-worker cap: the queue is empty, so no re-poll.
+        let (tx, rx) = mpsc::channel();
+        let (commands, _command_rx) = mpsc::channel();
+        for n in 0..WORKER_EVENT_DRAIN_CAP {
+            tx.send(title(1, n)).unwrap();
+        }
+        let (events, more) = drain_worker_queues([(&rx, &commands)]);
+        assert_eq!(events.len(), WORKER_EVENT_DRAIN_CAP);
+        assert!(!more);
+
+        // More than the per-worker cap: the cap stops draining with events
+        // still queued, and the next pass drains the remainder.
+        for n in 0..(WORKER_EVENT_DRAIN_CAP + 5) {
+            tx.send(title(1, n)).unwrap();
+        }
+        let (events, more) = drain_worker_queues([(&rx, &commands)]);
+        assert_eq!(events.len(), WORKER_EVENT_DRAIN_CAP + 1);
+        assert!(more);
+        let (events, more) = drain_worker_queues([(&rx, &commands)]);
+        assert_eq!(events.len(), 4);
+        assert!(!more);
+
+        // Loop cap across workers: 17 workers with a full per-worker batch
+        // each. The 17th worker is deferred to the next pass.
+        let mut _senders = Vec::new();
+        let mut receivers = Vec::new();
+        let mut command_senders = Vec::new();
+        let mut _command_receivers = Vec::new();
+        for tab in 0..17 {
+            let (tx, rx) = mpsc::channel();
+            let (commands, command_rx) = mpsc::channel();
+            for n in 0..WORKER_EVENT_DRAIN_CAP {
+                tx.send(title(tab, n)).unwrap();
+            }
+            _senders.push(tx);
+            receivers.push(rx);
+            command_senders.push(commands);
+            _command_receivers.push(command_rx);
+        }
+        let workers: Vec<_> = receivers.iter().zip(command_senders.iter()).collect();
+        let (events, more) = drain_worker_queues(workers);
+        assert_eq!(events.len(), WORKER_EVENT_LOOP_CAP);
+        assert!(more);
+        let workers: Vec<_> = receivers.iter().zip(command_senders.iter()).collect();
+        let (events, more) = drain_worker_queues(workers);
+        assert_eq!(events.len(), WORKER_EVENT_DRAIN_CAP);
+        assert!(!more);
+
+        // Exact loop cap with one extra event queued in the last worker:
+        // the first pass drains 1024 events and must report the remainder.
+        let mut _senders = Vec::new();
+        let mut receivers = Vec::new();
+        let mut command_senders = Vec::new();
+        let mut _command_receivers = Vec::new();
+        for tab in 0..16 {
+            let (tx, rx) = mpsc::channel();
+            let (commands, command_rx) = mpsc::channel();
+            let count = if tab == 15 {
+                WORKER_EVENT_DRAIN_CAP + 1
+            } else {
+                WORKER_EVENT_DRAIN_CAP
+            };
+            for n in 0..count {
+                tx.send(title(tab, n)).unwrap();
+            }
+            _senders.push(tx);
+            receivers.push(rx);
+            command_senders.push(commands);
+            _command_receivers.push(command_rx);
+        }
+        let workers: Vec<_> = receivers.iter().zip(command_senders.iter()).collect();
+        let (events, more) = drain_worker_queues(workers);
+        assert_eq!(events.len(), WORKER_EVENT_LOOP_CAP);
+        assert!(more, "event queued at the exact loop cap must be reported");
+        let workers: Vec<_> = receivers.iter().zip(command_senders.iter()).collect();
+        let (events, more) = drain_worker_queues(workers);
+        assert_eq!(events.len(), 1);
+        assert!(!more);
     }
 
     #[test]

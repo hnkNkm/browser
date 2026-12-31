@@ -264,7 +264,7 @@ html,body{margin:0;padding:0;background:#ffffff}
 }
 
 #[test]
-fn translucent_sticky_overlay_falls_back_to_exact_direct_render() {
+fn translucent_sticky_overlay_caches_direct_regions_with_exact_parity() {
     let html = r##"<!doctype html><title>Sticky Translucent</title><style>
 html,body{margin:0;padding:0;background:#ffffff}
 #header{position:sticky;top:0;height:48px;background:rgba(180,30,30,0.65);color:#ffffff;font-size:18px}
@@ -290,6 +290,15 @@ html,body{margin:0;padding:0;background:#ffffff}
         assert_eq!(stats.fallback_frames, 0, "step {index}");
         assert_frames_equal(&engine, &frame, &format!("translucent sticky step {index}"));
     }
+    let stats = engine.scroll_tile_stats();
+    assert!(
+        stats.overlay_cache_hits > 0,
+        "stuck translucent overlay should reuse cached opaque parts/direct rects: {stats:?}"
+    );
+    assert_eq!(
+        stats.overlay_cache_misses, 1,
+        "translucent overlay layer should be built once while stuck: {stats:?}"
+    );
 }
 
 #[test]

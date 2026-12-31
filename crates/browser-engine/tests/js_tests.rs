@@ -1516,6 +1516,53 @@ setTimeout(function () { document.documentElement.scrollTop = 450; }, 20);
 }
 
 #[test]
+fn js_subpixel_scroll_dispatches_scroll_event_without_frame() {
+    let html = r#"<!doctype html><title>SubpixelScrollEvents</title><style>
+html,body{margin:0}
+#tall{height:2000px}
+</style><div id="tall"></div><p id="out">none</p>
+<script>
+const out = [];
+window.addEventListener('scroll', function () {
+  out.push(Math.round(scrollY));
+  document.getElementById('out').textContent = out.join(',');
+});
+</script>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 100));
+    let _ = engine.navigate(server.url("/js"), None);
+    let out = engine.dom().get_element_by_id("out").unwrap();
+    let events = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 120.0,
+    });
+    assert!(last_frame(&events).is_some());
+    assert_eq!(engine.scroll().y, 120.0);
+    assert_eq!(engine.dom().text_content(out), "120");
+
+    // Flush the DOM mutation made by the scroll handler (no timers on this
+    // page, so the tick cannot move the scroll offset).
+    let events = engine.tick(now_ms());
+    assert!(last_frame(&events).is_some());
+    assert_eq!(engine.scroll().y, 120.0);
+
+    // +0.25 CSS px at scale 1 / zoom 1 keeps the snapped physical offset:
+    // no FrameReady, but the offset and scroll event still update.
+    let events = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 0.25,
+    });
+    assert!(
+        last_frame(&events).is_none(),
+        "subpixel scroll no-op must not emit a frame"
+    );
+    assert_eq!(engine.scroll().y, 120.25);
+    assert_eq!(engine.dom().text_content(out), "120,120");
+}
+
+#[test]
 fn js_fragment_and_history_restore_dispatch_page_scroll_events() {
     let html = r##"<!doctype html><title>FragmentScrollEvents</title><style>
 html,body{margin:0}

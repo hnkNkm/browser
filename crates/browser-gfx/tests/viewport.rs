@@ -195,6 +195,96 @@ fn child_sticky_uses_child_viewport_scroll_and_size() {
 }
 
 #[test]
+fn translucent_overlay_layer_caches_opaque_parts_and_direct_regions_with_parity() {
+    let viewport = Size::new(240.0, 180.0);
+    let mut list = DisplayList::new();
+    // Moving content behind the overlay.
+    list.push(fill(
+        Rect::new(0.0, 0.0, 240.0, 600.0),
+        Color::rgb(230, 240, 250),
+    ));
+    for i in 0..12 {
+        list.push(fill(
+            Rect::new(0.0, i as f32 * 48.0, 240.0, 20.0),
+            Color::rgb(40 + i * 12, 80, 160),
+        ));
+    }
+    // Fixed header with an opaque body and translucent shadow.
+    list.push(DisplayItem::PushFixed);
+    list.push(DisplayItem::BoxShadow {
+        rect: Rect::new(10.0, 8.0, 220.0, 36.0),
+        offset: Point::new(0.0, 3.0),
+        blur: 8.0,
+        spread: 0.0,
+        color: Color::rgba(0, 0, 0, 100),
+        inset: false,
+    });
+    list.push(fill(
+        Rect::new(10.0, 8.0, 220.0, 36.0),
+        Color::rgb(40, 40, 40),
+    ));
+    list.push(fill(
+        Rect::new(20.0, 16.0, 80.0, 12.0),
+        Color::rgba(255, 255, 255, 140),
+    ));
+    list.push(DisplayItem::PopFixed);
+    // Fixed translucent panel under an opacity group.
+    list.push(DisplayItem::PushFixed);
+    list.push(DisplayItem::PushOpacity { alpha: 0.7 });
+    list.push(fill(
+        Rect::new(150.0, 120.0, 70.0, 40.0),
+        Color::rgba(200, 40, 40, 180),
+    ));
+    list.push(DisplayItem::PopOpacity);
+    list.push(DisplayItem::PopFixed);
+    // Fragmented translucent overlay content exercises the single-direct-crop
+    // fallback when the decomposition exceeds its rectangle cap.
+    list.push(DisplayItem::PushFixed);
+    for i in 0..80u32 {
+        let x = 8.0 + (i % 10) as f32 * 14.0;
+        let y = 140.0 + (i / 10) as f32 * 4.0;
+        list.push(fill(
+            Rect::new(x, y, 6.0, 2.0),
+            Color::rgba(20, 120, 60, 120),
+        ));
+    }
+    list.push(DisplayItem::PopFixed);
+
+    let mut raster = Rasterizer::new();
+    for scroll in [Point::ZERO, Point::new(7.0, 23.0), Point::new(13.0, 61.0)] {
+        let full = raster.render(&list, viewport, scroll, 1.0, Color::WHITE);
+        let mut static_frame = raster.render_static_region_pixels(
+            &list,
+            (0, 0),
+            (240, 180),
+            scroll,
+            1.0,
+            Color::WHITE,
+        );
+        let layer = raster
+            .render_overlay_layer(&list, viewport, scroll, 1.0)
+            .expect("overlay layer");
+        assert!(raster.composite_overlay_layer_with_list(
+            &mut static_frame,
+            &layer,
+            &list,
+            viewport,
+            scroll,
+            1.0,
+        ));
+        for y in 0..180 {
+            for x in 0..240 {
+                assert_eq!(
+                    pixel(&static_frame, x, y),
+                    pixel(&full, x, y),
+                    "translucent overlay parity mismatch at ({x},{y}) scroll={scroll:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn static_pass_skips_child_fixed_sticky_and_matches_overlay_layer() {
     let mut list = DisplayList::new();
     list.push(DisplayItem::PushClip {

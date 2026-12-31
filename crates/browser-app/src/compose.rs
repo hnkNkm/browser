@@ -1,6 +1,8 @@
 //! Software frame composition: page frame + chrome overlay into a straight
 //! RGBA8 window buffer or directly into softbuffer's `0RGB` `u32` buffer.
 
+use std::sync::OnceLock;
+
 use browser_common::{Color, Rect, RenderedFrame, Size};
 
 /// Maximum physical width/height accepted for a composed window frame.
@@ -34,7 +36,13 @@ fn convert_opaque_row(dst: &mut [u32], src: &[[u8; 4]]) {
 /// renders only occupied chrome regions (top bars, panels, status) and caches
 /// them across page scrolls instead of rasterizing a full-window transparent
 /// overlay every frame.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Composition caches a compact draw plan (converted `0RGB` pixels for opaque
+/// regions, opaque runs plus sparse translucent pixels for mixed regions) the
+/// first time the region is blended. The plan is derived from `pixels` and the
+/// opacity classification cached by [`OverlayRegion::new`]; mutating `pixels`
+/// after that first blend does not refresh the plan.
+#[derive(Debug)]
 pub struct OverlayRegion {
     /// Left edge in physical window pixels.
     pub x: u32,
@@ -49,6 +57,33 @@ pub struct OverlayRegion {
     /// Alpha classification cached at construction so composition never
     /// rescans the region's pixels on every frame.
     opacity: RegionOpacity,
+    /// Per-frame draw plan built lazily from `pixels` and `opacity`.
+    plan: OnceLock<RegionPlan>,
+}
+
+impl Clone for OverlayRegion {
+    fn clone(&self) -> Self {
+        Self {
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+            pixels: self.pixels.clone(),
+            opacity: self.opacity,
+            plan: OnceLock::new(),
+        }
+    }
+}
+
+impl PartialEq for OverlayRegion {
+    fn eq(&self, other: &Self) -> bool {
+        self.x == other.x
+            && self.y == other.y
+            && self.width == other.width
+            && self.height == other.height
+            && self.pixels == other.pixels
+            && self.opacity == other.opacity
+    }
 }
 
 impl OverlayRegion {
@@ -62,6 +97,7 @@ impl OverlayRegion {
             height,
             pixels,
             opacity,
+            plan: OnceLock::new(),
         }
     }
 
@@ -371,6 +407,97 @@ fn classify_region_opacity(pixels: &[u8]) -> RegionOpacity {
     }
 }
 
+/// Per-frame draw plan for one [`OverlayRegion`].
+#[derive(Debug)]
+enum RegionPlan {
+    Empty,
+    /// Converted `0RGB` pixels, row-major (`width * height` entries).
+    Opaque(Vec<u32>),
+    /// Opaque pixel runs copied as `u32` spans plus sparse translucent pixels.
+    Mixed(MixedPlan),
+}
+
+#[derive(Debug, Default)]
+struct MixedPlan {
+    /// Converted `0RGB` pixels for every opaque run, concatenated.
+    opaque_pixels: Vec<u32>,
+    /// Contiguous opaque runs in region-local coordinates.
+    opaque_spans: Vec<OpaqueSpan>,
+    /// Non-zero, non-opaque pixels blended individually.
+    translucent: Vec<TranslucentPixel>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OpaqueSpan {
+    row: u32,
+    x: u32,
+    len: u32,
+    /// Start offset in [`MixedPlan::opaque_pixels`].
+    src: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TranslucentPixel {
+    row: u32,
+    x: u32,
+    rgba: [u8; 4],
+}
+
+fn build_region_plan(region: &OverlayRegion) -> RegionPlan {
+    match region.opacity {
+        RegionOpacity::Empty => RegionPlan::Empty,
+        RegionOpacity::Opaque => {
+            let pixel_count = (region.width as usize).saturating_mul(region.height as usize);
+            let mut converted = vec![0u32; pixel_count];
+            convert_opaque_row(&mut converted, region.pixels.as_chunks::<4>().0);
+            RegionPlan::Opaque(converted)
+        }
+        RegionOpacity::Mixed => {
+            let width = region.width as usize;
+            let height = region.height as usize;
+            let mut plan = MixedPlan::default();
+            for row in 0..height {
+                let row_start = row * width * 4;
+                let row_pixels = &region.pixels[row_start..row_start + width * 4];
+                let mut x = 0usize;
+                while x < width {
+                    let pixel = &row_pixels[x * 4..x * 4 + 4];
+                    match pixel[3] {
+                        0 => x += 1,
+                        255 => {
+                            let span_x = x;
+                            let src = plan.opaque_pixels.len();
+                            while x < width {
+                                let p = &row_pixels[x * 4..x * 4 + 4];
+                                if p[3] != 255 {
+                                    break;
+                                }
+                                plan.opaque_pixels.push(rgba_to_u32(p[0], p[1], p[2]));
+                                x += 1;
+                            }
+                            plan.opaque_spans.push(OpaqueSpan {
+                                row: row as u32,
+                                x: span_x as u32,
+                                len: (x - span_x) as u32,
+                                src: src as u32,
+                            });
+                        }
+                        alpha => {
+                            plan.translucent.push(TranslucentPixel {
+                                row: row as u32,
+                                x: x as u32,
+                                rgba: [pixel[0], pixel[1], pixel[2], alpha],
+                            });
+                            x += 1;
+                        }
+                    }
+                }
+            }
+            RegionPlan::Mixed(plan)
+        }
+    }
+}
+
 fn blend_overlay_region(out: &mut [u32], width: u32, height: u32, region: &OverlayRegion) {
     if region.width == 0 || region.height == 0 || !region.is_valid() {
         return;
@@ -382,36 +509,65 @@ fn blend_overlay_region(out: &mut [u32], width: u32, height: u32, region: &Overl
     if x0 >= dst_w || y0 >= dst_h {
         return;
     }
-    let opacity = region.opacity;
-    if opacity == RegionOpacity::Empty {
+    if region.opacity == RegionOpacity::Empty {
         return;
     }
     let region_w = region.width as usize;
     let copy_w = region_w.min(dst_w - x0);
     let copy_h = (region.height as usize).min(dst_h - y0);
-    for row in 0..copy_h {
-        let src_start = row * region_w * 4;
-        let dst_start = (y0 + row) * dst_w + x0;
-        let src_row = &region.pixels[src_start..src_start + copy_w * 4];
-        let dst_row = &mut out[dst_start..dst_start + copy_w];
-        if opacity == RegionOpacity::Opaque {
-            convert_opaque_row(dst_row, src_row.as_chunks::<4>().0);
-        } else {
-            for (dst_px, src) in dst_row.iter_mut().zip(src_row.as_chunks::<4>().0.iter()) {
-                match src[3] {
-                    0 => {}
-                    255 => *dst_px = rgba_to_u32(src[0], src[1], src[2]),
-                    alpha => *dst_px = blend_u32(*dst_px, src[0], src[1], src[2], alpha),
+    let plan = region.plan.get_or_init(|| build_region_plan(region));
+    match plan {
+        RegionPlan::Empty => {}
+        RegionPlan::Opaque(pixels) => {
+            for row in 0..copy_h {
+                let src_start = row * region_w;
+                let src = &pixels[src_start..src_start + copy_w];
+                let dst_start = (y0 + row) * dst_w + x0;
+                out[dst_start..dst_start + copy_w].copy_from_slice(src);
+            }
+        }
+        RegionPlan::Mixed(mixed) => {
+            for span in &mixed.opaque_spans {
+                let span_row = span.row as usize;
+                let span_x = span.x as usize;
+                if span_row >= copy_h || span_x >= copy_w {
+                    continue;
                 }
+                let len = (span.len as usize).min(copy_w - span_x);
+                let src = span.src as usize;
+                let dst_start = (y0 + span_row) * dst_w + x0 + span_x;
+                out[dst_start..dst_start + len]
+                    .copy_from_slice(&mixed.opaque_pixels[src..src + len]);
+            }
+            for pixel in &mixed.translucent {
+                let row = pixel.row as usize;
+                let x = pixel.x as usize;
+                if row >= copy_h || x >= copy_w {
+                    continue;
+                }
+                let index = (y0 + row) * dst_w + x0 + x;
+                out[index] = blend_u32(
+                    out[index],
+                    pixel.rgba[0],
+                    pixel.rgba[1],
+                    pixel.rgba[2],
+                    pixel.rgba[3],
+                );
             }
         }
     }
 }
 
+#[inline]
+fn div255(value: u32) -> u32 {
+    let value = value + 1;
+    (value + (value >> 8)) >> 8
+}
+
 fn blend_u32(dst: u32, r: u8, g: u8, b: u8, alpha: u8) -> u32 {
     let sa = u32::from(alpha);
     let inv = 255 - sa;
-    let blend = |src: u8, dst: u32| -> u32 { (u32::from(src) * sa + dst * inv + 127) / 255 };
+    let blend = |src: u8, dst: u32| -> u32 { div255(u32::from(src) * sa + dst * inv + 127) };
     let dr = (dst >> 16) & 0xff;
     let dg = (dst >> 8) & 0xff;
     let db = dst & 0xff;
@@ -949,5 +1105,217 @@ mod tests {
         assert_eq!(alpha_at(0, 0), 0);
         assert_eq!(alpha_at(31, 31), 0);
         assert_eq!(alpha_at(6, 6), 255);
+    }
+
+    /// Simple reference: compose the page via `compose_frame`, blend each
+    /// overlay region pixel-by-pixel with `blend_pixel`, then pack to `0RGB`.
+    fn reference_compose_with_regions(
+        logical: Size,
+        scale: f32,
+        page_rect: Rect,
+        page_frame: Option<&RenderedFrame>,
+        regions: &[OverlayRegion],
+        base_bg: Color,
+    ) -> Vec<u32> {
+        let mut rgba = compose_frame(logical, scale, page_rect, page_frame, None, base_bg);
+        let Some((width, height)) = physical_size(logical, scale) else {
+            return Vec::new();
+        };
+        let w = width as usize;
+        let h = height as usize;
+        for region in regions {
+            if region.width == 0 || region.height == 0 || !region.is_valid() {
+                continue;
+            }
+            let rw = region.width as usize;
+            let x0 = region.x as usize;
+            let y0 = region.y as usize;
+            if x0 >= w || y0 >= h {
+                continue;
+            }
+            let copy_w = rw.min(w - x0);
+            let copy_h = (region.height as usize).min(h - y0);
+            for row in 0..copy_h {
+                for col in 0..copy_w {
+                    let src = &region.pixels[(row * rw + col) * 4..][..4];
+                    let dst = &mut rgba[((y0 + row) * w + x0 + col) * 4..][..4];
+                    blend_pixel(dst, src);
+                }
+            }
+        }
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| rgba_to_u32(px[0], px[1], px[2]))
+            .collect()
+    }
+
+    #[test]
+    fn compose_regions_match_reference_for_page_blits_and_clipping() {
+        let logical = Size::new(12.0, 10.0);
+        let base = Color::rgb(7, 8, 9);
+        let page = solid_frame(6, 5, Color::rgb(11, 22, 33));
+
+        // Full page, offset page, and page clipped by negative/top-left edges
+        // and right/bottom edges.
+        for (rect, page_frame) in [
+            (Rect::new(0.0, 0.0, 12.0, 10.0), Some(&page)),
+            (Rect::new(3.0, 2.0, 6.0, 5.0), Some(&page)),
+            (Rect::new(-2.0, -1.0, 6.0, 5.0), Some(&page)),
+            (Rect::new(9.0, 8.0, 6.0, 5.0), Some(&page)),
+            (Rect::new(0.0, 0.0, 12.0, 10.0), None),
+        ] {
+            let expected =
+                reference_compose_with_regions(logical, 1.0, rect, page_frame, &[], base);
+            let mut out = vec![0u32; 12 * 10];
+            assert!(compose_into_u32(
+                &mut out,
+                logical,
+                1.0,
+                rect,
+                page_frame,
+                &[],
+                base
+            ));
+            assert_eq!(out, expected, "generic page blit {rect:?}");
+            let mut opaque_out = vec![0u32; 12 * 10];
+            assert!(compose_into_u32_opaque_page(
+                &mut opaque_out,
+                logical,
+                1.0,
+                rect,
+                page_frame,
+                &[],
+                base
+            ));
+            assert_eq!(opaque_out, expected, "opaque-page blit {rect:?}");
+        }
+    }
+
+    #[test]
+    fn compose_regions_match_reference_for_opaque_and_mixed_overlays() {
+        let logical = Size::new(12.0, 10.0);
+        let base = Color::rgb(7, 8, 9);
+        let page = solid_frame(12, 10, Color::rgb(40, 50, 60));
+        let rect = Rect::new(0.0, 0.0, 12.0, 10.0);
+
+        // Opaque region.
+        let mut opaque_pixels = Vec::new();
+        for i in 0..(4u32 * 3) {
+            opaque_pixels.extend_from_slice(&[(i * 3) as u8, (i * 5) as u8, (i * 7) as u8, 255]);
+        }
+        let opaque = OverlayRegion::new(2, 1, 4, 3, opaque_pixels);
+
+        // Mixed region with alpha 0, 255, and partial pixels including
+        // multi-pixel opaque runs.
+        let mixed_pixels = vec![
+            0, 0, 0, 0, 10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 0, // row 0
+            100, 110, 120, 64, 0, 0, 0, 0, 200, 210, 220, 255, 1, 2, 3, 128, // row 1
+            9, 8, 7, 255, 6, 5, 4, 255, 3, 2, 1, 1, 0, 0, 0, 0, // row 2
+        ];
+        let mixed = OverlayRegion::new(5, 4, 4, 3, mixed_pixels);
+
+        // Out-of-bounds/clipped region (extends past right/bottom edges and
+        // starts inside), plus one entirely outside the window.
+        let clipped_pixels = vec![
+            11, 12, 13, 255, 21, 22, 23, 200, 31, 32, 33, 0, 41, 42, 43, 255, 51, 52, 53, 128, 61,
+            62, 63, 255, 71, 72, 73, 255, 81, 82, 83, 0,
+        ];
+        let clipped = OverlayRegion::new(10, 8, 4, 2, clipped_pixels);
+        let outside = OverlayRegion::new(
+            50,
+            50,
+            2,
+            2,
+            vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255],
+        );
+
+        for regions in [
+            vec![opaque.clone()],
+            vec![mixed.clone()],
+            vec![clipped.clone()],
+            vec![outside.clone()],
+            // Overlapping regions in order: mixed over opaque, opaque over mixed.
+            vec![opaque.clone(), mixed.clone()],
+            vec![mixed.clone(), opaque.clone()],
+            vec![clipped.clone(), mixed.clone(), opaque.clone()],
+        ] {
+            let expected =
+                reference_compose_with_regions(logical, 1.0, rect, Some(&page), &regions, base);
+            let mut out = vec![0u32; 12 * 10];
+            assert!(compose_into_u32(
+                &mut out,
+                logical,
+                1.0,
+                rect,
+                Some(&page),
+                &regions,
+                base
+            ));
+            assert_eq!(out, expected, "generic compose regions");
+            let mut opaque_out = vec![0u32; 12 * 10];
+            assert!(compose_into_u32_opaque_page(
+                &mut opaque_out,
+                logical,
+                1.0,
+                rect,
+                Some(&page),
+                &regions,
+                base
+            ));
+            assert_eq!(opaque_out, expected, "opaque-page compose regions");
+        }
+    }
+
+    #[test]
+    fn compose_regions_skip_empty_invalid_and_zero_sized_regions() {
+        let logical = Size::new(4.0, 4.0);
+        let base = Color::rgb(1, 2, 3);
+        let empty = OverlayRegion::new(0, 0, 2, 2, vec![0; 16]);
+        let invalid = OverlayRegion::new(0, 0, 2, 2, vec![255; 12]);
+        let zero_width = OverlayRegion::new(1, 1, 0, 2, Vec::new());
+        let zero_height = OverlayRegion::new(1, 1, 2, 0, Vec::new());
+        let regions = [empty, invalid, zero_width, zero_height];
+        let expected =
+            reference_compose_with_regions(logical, 1.0, Rect::ZERO, None, &regions, base);
+        let mut out = vec![0u32; 16];
+        assert!(compose_into_u32_opaque_page(
+            &mut out,
+            logical,
+            1.0,
+            Rect::ZERO,
+            None,
+            &regions,
+            base
+        ));
+        assert_eq!(out, expected);
+        assert!(out.iter().all(|&px| px == rgba_to_u32(1, 2, 3)));
+    }
+
+    #[test]
+    fn div255_matches_division_for_all_values() {
+        for value in 0..=65_535u32 {
+            assert_eq!(div255(value), value / 255, "value {value}");
+        }
+    }
+
+    #[test]
+    fn blend_u32_matches_exact_division_for_all_channel_alpha_values() {
+        for alpha in 0u8..=255 {
+            for src in 0u8..=255 {
+                for dst in 0u8..=255 {
+                    let sa = u32::from(alpha);
+                    let inv = 255 - sa;
+                    let expected = |s: u8, d: u8| -> u8 {
+                        ((u32::from(s) * sa + u32::from(d) * inv + 127) / 255) as u8
+                    };
+                    let dst_px = rgba_to_u32(dst, dst, dst);
+                    let got = blend_u32(dst_px, src, src, src, alpha);
+                    let expected_px =
+                        rgba_to_u32(expected(src, dst), expected(src, dst), expected(src, dst));
+                    assert_eq!(got, expected_px, "src {src} dst {dst} alpha {alpha}");
+                }
+            }
+        }
     }
 }

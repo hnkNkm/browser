@@ -436,6 +436,7 @@ impl PageEngine {
         if !delta_x.is_finite() || !delta_y.is_finite() {
             return Vec::new();
         }
+        let old_root_scroll = self.scroll;
         let targets = self.scroll_targets();
         let mut remaining_x = delta_x;
         let mut remaining_y = delta_y;
@@ -547,11 +548,25 @@ impl PageEngine {
             self.frames = tree;
         }
         let rebuild = root_inner_changed || child_changed || lazy_changed;
+        // Subpixel wheel deltas can move the logical offset without moving
+        // the snapped physical scroll origin. In that case the previous frame
+        // is already pixel-identical (tiles, overlays, scrollbars all use the
+        // snapped offset), so skip painting while still updating history and
+        // dispatching scroll events below. DOM/observer mutations and lazy
+        // frame changes must still repaint.
+        let snapped_scroll_unchanged = root_page_changed
+            && !rebuild
+            && self.display_list_valid
+            && self.dom.generation() == self.last_built_generation
+            && self.snapped_scroll_offset(old_root_scroll)
+                == self.snapped_scroll_offset(self.scroll);
         let mut events = if self.dom.generation() != self.last_built_generation {
             for &frame in &lazy_frames {
                 self.invalidate_child_display_list(frame);
             }
             self.finish_root_dom_mutation(Some(&[]), false, true, false)
+        } else if snapped_scroll_unchanged {
+            Vec::new()
         } else {
             let frame = if rebuild {
                 let root_nodes: Vec<NodeId> = changed_inner
