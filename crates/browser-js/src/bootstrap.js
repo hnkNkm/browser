@@ -5936,6 +5936,8 @@
     buffered: {
       configurable: true, enumerable: true,
       get: function () {
+        const raw = mediaRawProp(this, 'buffered');
+        if (raw !== null) return mseTimeRangesFromString(raw);
         const duration = this.duration;
         const ready = this.readyState >= 4;
         const end = ready && isFinite(duration) && duration > 0 ? duration : 0;
@@ -5952,9 +5954,23 @@
     seekable: {
       configurable: true, enumerable: true,
       get: function () {
+        const raw = mediaRawProp(this, 'buffered');
+        if (raw !== null) return mseTimeRangesFromString(raw);
         const duration = this.duration;
         const end = isFinite(duration) && duration > 0 ? duration : 0;
         return mediaTimeRanges(0, end, end > 0);
+      },
+    },
+    getVideoPlaybackQuality: {
+      configurable: true, writable: true, enumerable: true,
+      value: function () {
+        return {
+          creationTime: typeof performance !== 'undefined' && performance.now ? performance.now() : 0,
+          totalVideoFrames: 0,
+          droppedVideoFrames: 0,
+          corruptedVideoFrames: 0,
+          totalFrameDelay: 0,
+        };
       },
     },
     error: {
@@ -6050,6 +6066,342 @@
     videoHeight: {
       configurable: true, enumerable: true,
       get: function () { return mediaNumber(this, 'videoHeight', 0); },
+    },
+  });
+
+  // -------------------------------------------------------------------
+  // Media Source Extensions (MSE): H.264/AAC fragmented MP4 only.
+  // MediaSource/SourceBuffer are exposed only when the host backend reports
+  // MSE support; isTypeSupported() uses the host's real codec validation.
+  // -------------------------------------------------------------------
+  const mseSources = new Map();
+  const mseSourceBuffers = new Map();
+
+  function mseThrowStatus(status) {
+    let code = String(status || '');
+    if (code.indexOf('err:') === 0) code = code.slice(4);
+    if (code === 'type') {
+      throw new TypeError('Failed to execute media operation: invalid argument');
+    }
+    const names = {
+      invalid_state: 'InvalidStateError',
+      not_supported: 'NotSupportedError',
+      quota: 'QuotaExceededError',
+      not_found: 'NotFoundError',
+    };
+    throw new DOMException('MediaSource operation failed: ' + code, names[code] || 'InvalidStateError');
+  }
+  function mseCheck(status) {
+    if (String(status) === 'ok') return;
+    mseThrowStatus(status);
+  }
+  function mseTimeRanges(flat) {
+    const pairs = [];
+    for (let i = 0; i + 1 < flat.length; i += 2) {
+      pairs.push([Number(flat[i]), Number(flat[i + 1])]);
+    }
+    return {
+      length: pairs.length,
+      start: function (index) {
+        if (index < 0 || index >= pairs.length) throw new DOMException('Index out of range', 'IndexSizeError');
+        return pairs[index][0];
+      },
+      end: function (index) {
+        if (index < 0 || index >= pairs.length) throw new DOMException('Index out of range', 'IndexSizeError');
+        return pairs[index][1];
+      },
+    };
+  }
+  function mseTimeRangesFromString(raw) {
+    const flat = [];
+    if (raw) {
+      const parts = String(raw).split(';');
+      for (let i = 0; i < parts.length; i++) {
+        if (!parts[i]) continue;
+        const pair = parts[i].split(',');
+        if (pair.length === 2) flat.push(Number(pair[0]), Number(pair[1]));
+      }
+    }
+    return mseTimeRanges(flat);
+  }
+
+  function MediaSource() {
+    if (!(this instanceof MediaSource)) {
+      throw new TypeError("Failed to construct 'MediaSource': Please use the 'new' operator.");
+    }
+    const id = typeof __native.mseCreate === 'function' ? Number(__native.mseCreate()) : 0;
+    if (!(id > 0)) {
+      throw new DOMException('MediaSource is not supported by this host', 'NotSupportedError');
+    }
+    defineHidden(this, '_id', id, true);
+    defineHidden(this, '_sourceBuffers', [], true);
+    defineHidden(this, '_objectUrls', [], true);
+    mseSources.set(id, this);
+  }
+  MediaSource.prototype = Object.create(EventTarget.prototype);
+  Object.defineProperty(MediaSource.prototype, 'constructor', {
+    value: MediaSource, writable: true, enumerable: false, configurable: true,
+  });
+  MediaSource.isTypeSupported = function (type) {
+    const mediaType = type === undefined || type === null ? '' : String(type);
+    if (typeof __native.mseIsTypeSupported !== 'function') return false;
+    return !!__native.mseIsTypeSupported(mediaType);
+  };
+  Object.defineProperties(MediaSource.prototype, {
+    sourceBuffers: {
+      configurable: true, enumerable: true,
+      get: function () { return this._sourceBuffers; },
+    },
+    activeSourceBuffers: {
+      configurable: true, enumerable: true,
+      get: function () { return this._sourceBuffers; },
+    },
+    readyState: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const raw = typeof __native.mseSourceProperty === 'function'
+          ? __native.mseSourceProperty(this._id, 'readyState') : null;
+        return raw === null || raw === undefined ? 'closed' : String(raw);
+      },
+    },
+    duration: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const raw = typeof __native.mseSourceProperty === 'function'
+          ? __native.mseSourceProperty(this._id, 'duration') : null;
+        if (raw === null || raw === undefined) return NaN;
+        const n = Number(raw);
+        return isFinite(n) || n === Infinity ? n : NaN;
+      },
+      set: function (value) {
+        const n = Number(value);
+        if (Number.isNaN(n) || n < 0) {
+          throw new TypeError("Failed to set the 'duration' property on 'MediaSource': invalid duration.");
+        }
+        if (typeof __native.mseSetDuration !== 'function') {
+          throw new DOMException('MediaSource is not supported', 'InvalidStateError');
+        }
+        mseCheck(__native.mseSetDuration(this._id, n));
+      },
+    },
+    addSourceBuffer: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (type) {
+        const mediaType = String(type);
+        if (typeof __native.mseAddSourceBuffer !== 'function') {
+          throw new DOMException('SourceBuffer is not supported', 'NotSupportedError');
+        }
+        const result = String(__native.mseAddSourceBuffer(this._id, mediaType));
+        if (result.indexOf('ok:') !== 0) mseThrowStatus(result);
+        const sbId = Number(result.slice(3));
+        const sb = Object.create(SourceBuffer.prototype);
+        defineHidden(sb, '_id', sbId, true);
+        defineHidden(sb, '_source', this, true);
+        defineHidden(sb, '_type', mediaType, true);
+        defineHidden(sb, '_removed', false, true);
+        this._sourceBuffers.push(sb);
+        mseSourceBuffers.set(sbId, sb);
+        return sb;
+      },
+    },
+    removeSourceBuffer: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (sb) {
+        if (!(sb instanceof SourceBuffer)) {
+          throw new TypeError("Failed to execute 'removeSourceBuffer' on 'MediaSource': parameter 1 is not of type 'SourceBuffer'.");
+        }
+        const idx = this._sourceBuffers.indexOf(sb);
+        if (idx < 0) throw new DOMException('SourceBuffer is not in sourceBuffers', 'NotFoundError');
+        this._sourceBuffers.splice(idx, 1);
+        sb._removed = true;
+        mseSourceBuffers.delete(sb._id);
+        if (typeof __native.mseRemoveSourceBuffer === 'function') {
+          __native.mseRemoveSourceBuffer(this._id, sb._id);
+        }
+      },
+    },
+    endOfStream: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (error) {
+        let err = null;
+        if (error !== undefined && error !== null) {
+          const text = String(error);
+          if (text !== 'network' && text !== 'decode') {
+            throw new TypeError("Failed to execute 'endOfStream' on 'MediaSource': invalid error argument.");
+          }
+          err = text;
+        }
+        if (typeof __native.mseEndOfStream !== 'function') {
+          throw new DOMException('MediaSource is not supported', 'InvalidStateError');
+        }
+        mseCheck(__native.mseEndOfStream(this._id, err));
+      },
+    },
+  });
+
+  function SourceBuffer() {
+    throw new TypeError('Illegal constructor');
+  }
+  SourceBuffer.prototype = Object.create(EventTarget.prototype);
+  Object.defineProperty(SourceBuffer.prototype, 'constructor', {
+    value: SourceBuffer, writable: true, enumerable: false, configurable: true,
+  });
+  Object.defineProperties(SourceBuffer.prototype, {
+    updating: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const raw = typeof __native.mseSbProperty === 'function'
+          ? __native.mseSbProperty(this._id, 'updating') : null;
+        return raw === 'true' || raw === '1';
+      },
+    },
+    mode: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const raw = typeof __native.mseSbProperty === 'function'
+          ? __native.mseSbProperty(this._id, 'mode') : null;
+        return raw === null || raw === undefined ? 'segments' : String(raw);
+      },
+      set: function (value) {
+        const mode = String(value);
+        if (mode !== 'segments' && mode !== 'sequence') {
+          throw new TypeError("Failed to set the 'mode' property on 'SourceBuffer': invalid mode.");
+        }
+        if (typeof __native.mseSbSetMode !== 'function') {
+          throw new DOMException('SourceBuffer is not supported', 'InvalidStateError');
+        }
+        mseCheck(__native.mseSbSetMode(this._id, mode));
+      },
+    },
+    timestampOffset: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const raw = typeof __native.mseSbProperty === 'function'
+          ? __native.mseSbProperty(this._id, 'timestampOffset') : null;
+        const n = Number(raw);
+        return isFinite(n) ? n : 0;
+      },
+      set: function (value) {
+        const n = Number(value);
+        if (!isFinite(n)) {
+          throw new TypeError("Failed to set the 'timestampOffset' property on 'SourceBuffer': invalid offset.");
+        }
+        if (typeof __native.mseSbSetTimestampOffset !== 'function') {
+          throw new DOMException('SourceBuffer is not supported', 'InvalidStateError');
+        }
+        mseCheck(__native.mseSbSetTimestampOffset(this._id, n));
+      },
+    },
+    appendWindowStart: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const raw = typeof __native.mseSbProperty === 'function'
+          ? __native.mseSbProperty(this._id, 'appendWindowStart') : null;
+        const n = Number(raw);
+        return isFinite(n) && n >= 0 ? n : 0;
+      },
+      set: function (value) {
+        const start = Number(value);
+        if (!isFinite(start) || start < 0) {
+          throw new TypeError("Failed to set the 'appendWindowStart' property on 'SourceBuffer': invalid time.");
+        }
+        const currentEnd = this.appendWindowEnd;
+        if (typeof __native.mseSbSetAppendWindow !== 'function') {
+          throw new DOMException('SourceBuffer is not supported', 'InvalidStateError');
+        }
+        mseCheck(__native.mseSbSetAppendWindow(this._id, start, currentEnd));
+      },
+    },
+    appendWindowEnd: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const raw = typeof __native.mseSbProperty === 'function'
+          ? __native.mseSbProperty(this._id, 'appendWindowEnd') : null;
+        const n = Number(raw);
+        return Number.isNaN(n) ? Infinity : n;
+      },
+      set: function (value) {
+        const end = Number(value);
+        if (Number.isNaN(end)) {
+          throw new TypeError("Failed to set the 'appendWindowEnd' property on 'SourceBuffer': invalid time.");
+        }
+        const currentStart = this.appendWindowStart;
+        if (typeof __native.mseSbSetAppendWindow !== 'function') {
+          throw new DOMException('SourceBuffer is not supported', 'InvalidStateError');
+        }
+        mseCheck(__native.mseSbSetAppendWindow(this._id, currentStart, end));
+      },
+    },
+    buffered: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const flat = typeof __native.mseSbBuffered === 'function'
+          ? __native.mseSbBuffered(this._id) : [];
+        return mseTimeRanges(flat || []);
+      },
+    },
+    type: {
+      configurable: true, enumerable: true,
+      get: function () {
+        const raw = typeof __native.mseSbProperty === 'function'
+          ? __native.mseSbProperty(this._id, 'type') : null;
+        return raw === null || raw === undefined ? this._type : String(raw);
+      },
+    },
+    appendBuffer: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (data) {
+        if (this._removed) throw new DOMException('SourceBuffer has been removed', 'InvalidStateError');
+        let view;
+        if (data instanceof ArrayBuffer) {
+          view = new Uint8Array(data);
+        } else if (ArrayBuffer.isView(data)) {
+          view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        } else {
+          throw new TypeError("Failed to execute 'appendBuffer' on 'SourceBuffer': parameter 1 is not of type 'BufferSource'.");
+        }
+        if (typeof __native.mseSbAppend !== 'function') {
+          throw new DOMException('SourceBuffer is not supported', 'InvalidStateError');
+        }
+        mseCheck(__native.mseSbAppend(this._id, view));
+      },
+    },
+    abort: {
+      configurable: true, writable: true, enumerable: true,
+      value: function () {
+        if (this._removed) throw new DOMException('SourceBuffer has been removed', 'InvalidStateError');
+        if (typeof __native.mseSbAbort !== 'function') {
+          throw new DOMException('SourceBuffer is not supported', 'InvalidStateError');
+        }
+        mseCheck(__native.mseSbAbort(this._id));
+      },
+    },
+    remove: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (start, end) {
+        if (this._removed) throw new DOMException('SourceBuffer has been removed', 'InvalidStateError');
+        const s = Number(start);
+        const e = Number(end);
+        if (!isFinite(s) || s < 0 || Number.isNaN(e) || e <= s) {
+          throw new TypeError("Failed to execute 'remove' on 'SourceBuffer': invalid time range.");
+        }
+        if (typeof __native.mseSbRemove !== 'function') {
+          throw new DOMException('SourceBuffer is not supported', 'InvalidStateError');
+        }
+        mseCheck(__native.mseSbRemove(this._id, s, e));
+      },
+    },
+    changeType: {
+      configurable: true, writable: true, enumerable: true,
+      value: function (type) {
+        if (this._removed) throw new DOMException('SourceBuffer has been removed', 'InvalidStateError');
+        const mediaType = String(type);
+        if (typeof __native.mseSbChangeType !== 'function') {
+          throw new DOMException('SourceBuffer is not supported', 'NotSupportedError');
+        }
+        mseCheck(__native.mseSbChangeType(this._id, mediaType));
+        this._type = mediaType;
+      },
     },
   });
 
@@ -10627,6 +10979,21 @@
     defineHidden(url, '_searchParams', null, true);
     return url;
   };
+  URL.createObjectURL = function (obj) {
+    if (obj instanceof MediaSource) {
+      const url = typeof __native.mseCreateObjectUrl === 'function'
+        ? String(__native.mseCreateObjectUrl(obj._id)) : '';
+      if (!url) throw new DOMException('MediaSource is not supported', 'NotSupportedError');
+      obj._objectUrls.push(url);
+      return url;
+    }
+    throw new TypeError("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.");
+  };
+  URL.revokeObjectURL = function (url) {
+    if (typeof __native.mseRevokeObjectUrl === 'function') {
+      __native.mseRevokeObjectUrl(String(url));
+    }
+  };
 
   // -------------------------------------------------------------------
   // TextEncoder / TextDecoder
@@ -14143,6 +14510,8 @@
   windowObj.MessagePort = MessagePort;
   windowObj.URL = URL;
   windowObj.URLSearchParams = URLSearchParams;
+  windowObj.MediaSource = MediaSource;
+  windowObj.SourceBuffer = SourceBuffer;
   windowObj.TextEncoder = TextEncoder;
   windowObj.TextDecoder = TextDecoder;
   windowObj.ReadableStream = ReadableStream;
@@ -14157,6 +14526,29 @@
   windowObj.AbortSignal = AbortSignal;
   windowObj.PerformanceObserver = PerformanceObserver;
 
+  windowObj.__browser_mse_event = function (sourceId, sbId, eventType) {
+    const sid = Number(sourceId);
+    const type = String(eventType);
+    let target = null;
+    if (typeof sbId === 'number' && sbId >= 0) {
+      target = mseSourceBuffers.get(sbId) || null;
+    } else {
+      target = mseSources.get(sid) || null;
+    }
+    if (!target) return;
+    if (type === 'sourceclose' && target._sourceBuffers) {
+      target._sourceBuffers = [];
+    }
+    dispatchEventObject(target, new Event(type), true);
+    const webkitAliases = {
+      sourceopen: 'webkitsourceopen',
+      sourceended: 'webkitsourceended',
+      sourceclose: 'webkitsourceclose',
+    };
+    if (webkitAliases[type]) {
+      dispatchEventObject(target, new Event(webkitAliases[type]), true);
+    }
+  };
   windowObj.__browser_dispatch_message = function (dataJson, origin, sourceFrame) {
     let data = null;
     try {

@@ -50,6 +50,8 @@ pub(crate) struct MediaElementState {
     pub error_code: u16,
     pub error_message: String,
     pub load_issued: bool,
+    /// Attached MediaSource id when the element's source is an MSE blob URL.
+    pub mse_source: Option<u64>,
     /// Last `(rect, visible)` sent to the UI for the native video overlay.
     pub last_layout: Option<(Rect, bool)>,
 }
@@ -79,6 +81,7 @@ impl MediaElementState {
             error_code: 0,
             error_message: String::new(),
             load_issued: false,
+            mse_source: None,
             last_layout: None,
         }
     }
@@ -105,6 +108,7 @@ impl MediaElementState {
         self.error_code = 0;
         self.error_message.clear();
         self.load_issued = false;
+        self.mse_source = None;
         self.muted = muted;
         self.looped = looped;
         self.autoplay = autoplay;
@@ -201,6 +205,7 @@ pub(crate) fn media_fingerprint(dom: &DomTree, node: NodeId) -> String {
 
 pub(crate) enum SourceSelection {
     Selected { url: String },
+    MediaSource { source_id: u64, url: String },
     Unsupported { fingerprint: String },
     NoSource,
 }
@@ -214,6 +219,7 @@ pub(crate) fn select_media_source(
     base_url: &Url,
     capabilities: &MediaCapabilities,
     _kind: MediaKind,
+    mse: &crate::mse::MseState,
 ) -> SourceSelection {
     let fingerprint = media_fingerprint(dom, node);
     let has_candidates = dom
@@ -239,6 +245,15 @@ pub(crate) fn select_media_source(
             let Some(abs) = crate::load::resolve_url(base_url, src) else {
                 return SourceSelection::Unsupported { fingerprint };
             };
+            if abs.scheme() == "blob" {
+                return match mse.lookup_blob_url(abs.as_str()) {
+                    Some(source_id) => SourceSelection::MediaSource {
+                        source_id,
+                        url: abs.to_string(),
+                    },
+                    None => SourceSelection::Unsupported { fingerprint },
+                };
+            }
             if capabilities.supports_path(abs.path()) == Some(false) {
                 return SourceSelection::Unsupported { fingerprint };
             }
@@ -270,6 +285,15 @@ pub(crate) fn select_media_source(
         let Some(abs) = crate::load::resolve_url(base_url, src) else {
             continue;
         };
+        if abs.scheme() == "blob" {
+            if let Some(source_id) = mse.lookup_blob_url(abs.as_str()) {
+                return SourceSelection::MediaSource {
+                    source_id,
+                    url: abs.to_string(),
+                };
+            }
+            continue;
+        }
         if dom.get_attribute(child, "type").is_none()
             && capabilities.supports_path(abs.path()) == Some(false)
         {
@@ -296,18 +320,24 @@ fn apply_load(
     state: &mut MediaElementState,
     commands: &mut Vec<(u64, MediaCommand)>,
     events: &mut Vec<(NodeId, &'static str)>,
+    mse: &mut crate::mse::MseState,
     emit_emptied: bool,
 ) {
     let kind = state.kind;
     let base = Url::parse(base_url).ok();
     let selection = match base {
-        Some(base) => select_media_source(dom, node, &base, &capabilities, kind),
+        Some(base) => select_media_source(dom, node, &base, &capabilities, kind, mse),
         None => SourceSelection::NoSource,
     };
     let fingerprint = media_fingerprint(dom, node);
     let muted = dom.has_attribute(node, "muted");
     let looped = dom.has_attribute(node, "loop");
     let autoplay = dom.has_attribute(node, "autoplay");
+    let media_id = state.media_id;
+    if let Some(old) = state.mse_source.take() {
+        mse.detach_source(old, media_id);
+    }
+    mse.purge_commands_for(media_id);
     state.reset_for_load(fingerprint, muted, looped, autoplay);
     if emit_emptied {
         events.push((node, "emptied"));
@@ -322,6 +352,30 @@ fn apply_load(
             state.load_issued = true;
             let id = state.media_id;
             commands.push((id, state.load_command(url)));
+            events.push((node, "loadstart"));
+            if autoplay {
+                state.paused = false;
+                commands.push((id, MediaCommand::Play));
+                events.push((node, "play"));
+            }
+        }
+        SourceSelection::MediaSource { source_id, url } => {
+            state.current_src = url;
+            state.network_state = NETWORK_LOADING;
+            state.load_issued = true;
+            state.mse_source = Some(source_id);
+            let id = state.media_id;
+            commands.push((
+                id,
+                MediaCommand::MseLoad {
+                    kind,
+                    volume: state.volume,
+                    muted: state.muted,
+                    looped: state.looped,
+                    rate: state.playback_rate,
+                },
+            ));
+            mse.attach_source(source_id, id, kind);
             events.push((node, "loadstart"));
             if autoplay {
                 state.paused = false;
@@ -355,6 +409,7 @@ pub(crate) struct MediaHostRefs<'a> {
     pub commands: &'a mut Vec<(u64, MediaCommand)>,
     pub events: &'a mut Vec<(NodeId, &'static str)>,
     pub capabilities: MediaCapabilities,
+    pub mse: &'a mut crate::mse::MseState,
 }
 
 impl MediaHostRefs<'_> {
@@ -390,6 +445,7 @@ impl MediaHostRefs<'_> {
             state,
             self.commands,
             self.events,
+            self.mse,
             emit_emptied,
         );
     }
@@ -414,7 +470,9 @@ impl MediaHostRefs<'_> {
             let base = Url::parse(base_url).ok();
             let kind = media_kind_of(dom, node).unwrap_or(MediaKind::Video);
             let selection = match base {
-                Some(base) => select_media_source(dom, node, &base, &self.capabilities, kind),
+                Some(base) => {
+                    select_media_source(dom, node, &base, &self.capabilities, kind, self.mse)
+                }
                 None => SourceSelection::NoSource,
             };
             match selection {
@@ -430,7 +488,7 @@ impl MediaHostRefs<'_> {
                     self.events.push((node, "error"));
                     return "not_supported";
                 }
-                SourceSelection::Selected { .. } => {
+                SourceSelection::Selected { .. } | SourceSelection::MediaSource { .. } => {
                     self.issue_load(dom, node, base_url, false);
                 }
             }
@@ -490,6 +548,18 @@ impl MediaHostRefs<'_> {
         base_url: &str,
         name: &str,
     ) -> Option<String> {
+        if name == "buffered" {
+            let source_id = self.states.get(&node).and_then(|state| state.mse_source)?;
+            let ranges = self.mse.media_buffered_ranges(source_id);
+            let mut out = String::new();
+            for (i, (start, end)) in ranges.iter().enumerate() {
+                if i > 0 {
+                    out.push(';');
+                }
+                let _ = write!(out, "{start},{end}");
+            }
+            return Some(out);
+        }
         if let Some(state) = self.states.get(&node) {
             return state.property(name);
         }
@@ -601,6 +671,108 @@ impl MediaHostRefs<'_> {
         true
     }
 
+    // -----------------------------------------------------------------
+    // Media Source Extensions host operations
+    // -----------------------------------------------------------------
+
+    pub fn mse_supported(&self) -> bool {
+        self.capabilities.mse_supported()
+    }
+
+    pub fn mse_is_type_supported(&self, media_type: &str) -> bool {
+        self.capabilities.is_mse_type_supported(media_type)
+    }
+
+    pub fn mse_create(&mut self) -> u64 {
+        if !self.capabilities.mse_supported() {
+            return 0;
+        }
+        self.mse.create_source()
+    }
+
+    pub fn mse_create_object_url(&mut self, source_id: u64) -> String {
+        self.mse.create_object_url(source_id).unwrap_or_default()
+    }
+
+    pub fn mse_revoke_object_url(&mut self, url: &str) {
+        self.mse.revoke_object_url(url);
+    }
+
+    pub fn mse_source_property(&self, source_id: u64, name: &str) -> Option<String> {
+        self.mse.source_property(source_id, name)
+    }
+
+    pub fn mse_set_duration(&mut self, source_id: u64, duration: f64) -> Result<(), &'static str> {
+        self.mse.set_duration(source_id, duration)
+    }
+
+    pub fn mse_add_source_buffer(
+        &mut self,
+        source_id: u64,
+        media_type: &str,
+    ) -> Result<u64, &'static str> {
+        self.mse
+            .add_source_buffer(source_id, media_type, self.capabilities)
+    }
+
+    pub fn mse_remove_source_buffer(&mut self, source_id: u64, sb_id: u64) -> bool {
+        self.mse.remove_source_buffer(source_id, sb_id)
+    }
+
+    pub fn mse_end_of_stream(
+        &mut self,
+        source_id: u64,
+        error: Option<String>,
+    ) -> Result<(), &'static str> {
+        self.mse.end_of_stream(source_id, error)
+    }
+
+    pub fn mse_sb_property(&self, sb_id: u64, name: &str) -> Option<String> {
+        self.mse.sb_property(sb_id, name)
+    }
+
+    pub fn mse_sb_set_mode(&mut self, sb_id: u64, mode: &str) -> Result<(), &'static str> {
+        self.mse.sb_set_mode(sb_id, mode)
+    }
+
+    pub fn mse_sb_set_timestamp_offset(
+        &mut self,
+        sb_id: u64,
+        offset: f64,
+    ) -> Result<(), &'static str> {
+        self.mse.sb_set_timestamp_offset(sb_id, offset)
+    }
+
+    pub fn mse_sb_set_append_window(
+        &mut self,
+        sb_id: u64,
+        start: f64,
+        end: f64,
+    ) -> Result<(), &'static str> {
+        self.mse.sb_set_append_window(sb_id, start, end)
+    }
+
+    pub fn mse_sb_append(&mut self, sb_id: u64, bytes: Vec<u8>) -> Result<(), &'static str> {
+        self.mse.sb_append(sb_id, bytes)
+    }
+
+    pub fn mse_sb_abort(&mut self, sb_id: u64) -> Result<(), &'static str> {
+        self.mse.sb_abort(sb_id)
+    }
+
+    pub fn mse_sb_remove(&mut self, sb_id: u64, start: f64, end: f64) -> Result<(), &'static str> {
+        self.mse.sb_remove(sb_id, start, end)
+    }
+
+    pub fn mse_sb_change_type(&mut self, sb_id: u64, media_type: &str) -> Result<(), &'static str> {
+        self.mse
+            .sb_change_type(sb_id, media_type, self.capabilities)
+    }
+
+    pub fn mse_sb_buffered(&self, sb_id: u64) -> Vec<f64> {
+        self.mse.sb_buffered(sb_id)
+    }
+
     /// Attribute-driven updates (`muted`, `loop`, `src`, `poster`, ...).
     pub fn attribute_changed(&mut self, dom: &DomTree, node: NodeId, name: &str) {
         if media_kind_of(dom, node).is_some() {
@@ -634,6 +806,18 @@ impl PageEngine {
     /// late `MediaEvent`s from the UI can never alias a new document's
     /// element.
     pub(crate) fn media_reset_document(&mut self) {
+        let attached: Vec<(u64, u64)> = self
+            .media_states
+            .values()
+            .filter_map(|state| {
+                state
+                    .mse_source
+                    .map(|source_id| (source_id, state.media_id))
+            })
+            .collect();
+        for (source_id, media_id) in attached {
+            self.mse.detach_source(source_id, media_id);
+        }
         let ids: Vec<u64> = self
             .media_states
             .values()
@@ -642,7 +826,9 @@ impl PageEngine {
         for id in ids {
             self.pending_media_commands
                 .push((id, MediaCommand::Destroy));
+            self.mse.purge_commands_for(id);
         }
+        self.mse.clear();
         self.media_states.clear();
         self.media_nodes.clear();
         self.pending_dynamic_media.clear();
@@ -682,6 +868,7 @@ impl PageEngine {
             state,
             &mut self.pending_media_commands,
             &mut self.pending_media_dom_events,
+            &mut self.mse,
             emit_emptied,
         );
     }
@@ -723,6 +910,10 @@ impl PageEngine {
     fn media_destroy_node(&mut self, node: NodeId) {
         if let Some(state) = self.media_states.remove(&node) {
             self.media_nodes.remove(&state.media_id);
+            if let Some(source_id) = state.mse_source {
+                self.mse.detach_source(source_id, state.media_id);
+            }
+            self.mse.purge_commands_for(state.media_id);
             self.pending_media_commands
                 .push((state.media_id, MediaCommand::Destroy));
         }
@@ -818,6 +1009,7 @@ impl PageEngine {
             commands: &mut self.pending_media_commands,
             events: &mut self.pending_media_dom_events,
             capabilities,
+            mse: &mut self.mse,
         };
         let playing = media.states.get(&node).is_some_and(|state| !state.paused);
         if playing {
@@ -851,9 +1043,13 @@ impl PageEngine {
                         return;
                     }
                     let new_duration = duration_ms as f64 / 1000.0;
-                    let duration_changed =
-                        !state.duration.is_finite() || (new_duration - state.duration).abs() > 1e-6;
-                    state.duration = new_duration;
+                    let apply_duration = duration_ms > 0 || state.mse_source.is_none();
+                    let duration_changed = apply_duration
+                        && (!state.duration.is_finite()
+                            || (new_duration - state.duration).abs() > 1e-6);
+                    if apply_duration {
+                        state.duration = new_duration;
+                    }
                     let size_changed = state.width != width || state.height != height;
                     state.width = width;
                     state.height = height;
@@ -870,6 +1066,16 @@ impl PageEngine {
                     queue.push("canplaythrough");
                     if size_changed {
                         bump_layout = true;
+                    }
+                }
+                MediaEventKind::DurationChanged { duration_ms } => {
+                    let new_duration = duration_ms as f64 / 1000.0;
+                    let duration_changed =
+                        !state.duration.is_finite() || (new_duration - state.duration).abs() > 1e-6;
+                    state.duration = new_duration;
+                    if duration_changed {
+                        queue.push("durationchange");
+                        queue.push("progress");
                     }
                 }
                 MediaEventKind::Playing => {
@@ -937,18 +1143,16 @@ impl PageEngine {
     /// DOM event was dispatched so callers can run JS side effects.
     pub(crate) fn flush_media(&mut self, events: &mut Vec<EngineToUi>) -> bool {
         self.media_sync_dynamic();
-        for (media_id, command) in std::mem::take(&mut self.pending_media_commands) {
-            events.push(EngineToUi::MediaCommand {
-                tab_id: self.tab_id,
-                media_id,
-                command,
-            });
-        }
+        self.mse.process_pending();
+        self.sync_mse_media_state();
+        self.emit_media_commands(events);
         let mut dispatched = false;
         if !self.dispatching_media_events {
             self.dispatching_media_events = true;
             let mut rounds = 0u32;
-            while !self.pending_media_dom_events.is_empty() && rounds < 8 {
+            while (!self.pending_media_dom_events.is_empty() || !self.mse.pending_events.is_empty())
+                && rounds < 32
+            {
                 rounds += 1;
                 let batch = std::mem::take(&mut self.pending_media_dom_events);
                 for (node, name) in batch {
@@ -962,19 +1166,29 @@ impl PageEngine {
                     let _ = self.dispatch_js_event_queued(node, &event);
                     dispatched = true;
                 }
-                for (media_id, command) in std::mem::take(&mut self.pending_media_commands) {
-                    events.push(EngineToUi::MediaCommand {
-                        tab_id: self.tab_id,
-                        media_id,
-                        command,
-                    });
+                let mse_batch = std::mem::take(&mut self.mse.pending_events);
+                for event in mse_batch {
+                    self.dispatch_mse_event(event);
+                    dispatched = true;
                 }
+                self.mse.process_pending();
+                self.sync_mse_media_state();
+                self.emit_media_commands(events);
             }
             self.dispatching_media_events = false;
-            if rounds >= 8 {
+            if rounds >= 32 {
                 self.pending_media_dom_events.clear();
+                self.mse.pending_events.clear();
             }
         }
+        self.mse.process_pending();
+        self.sync_mse_media_state();
+        self.emit_media_commands(events);
+        self.sync_media_layout(events);
+        dispatched
+    }
+
+    fn emit_media_commands(&mut self, events: &mut Vec<EngineToUi>) {
         for (media_id, command) in std::mem::take(&mut self.pending_media_commands) {
             events.push(EngineToUi::MediaCommand {
                 tab_id: self.tab_id,
@@ -982,8 +1196,92 @@ impl PageEngine {
                 command,
             });
         }
-        self.sync_media_layout(events);
-        dispatched
+        for (media_id, command) in std::mem::take(&mut self.mse.pending_commands) {
+            events.push(EngineToUi::MediaCommand {
+                tab_id: self.tab_id,
+                media_id,
+                command,
+            });
+        }
+    }
+
+    fn dispatch_mse_event(&mut self, event: crate::mse::MsePendingEvent) {
+        let result = self
+            .with_js_host(|js, host| js.mse_event(event.source_id, event.sb_id, event.name, host));
+        if let Some(Err(error)) = result {
+            self.note_js_error_with_context(error, "mse event");
+        }
+    }
+
+    /// Propagate MediaSource duration / end-of-stream errors to the attached
+    /// media element's DOM-visible state.
+    fn sync_mse_media_state(&mut self) {
+        type MseMediaUpdate = (NodeId, Option<f64>, Option<String>, u32, u32);
+        let mut updates: Vec<MseMediaUpdate> = Vec::new();
+        let source_ids: Vec<u64> = self.mse.sources.keys().copied().collect();
+        for sid in source_ids {
+            let Some(source) = self.mse.sources.get_mut(&sid) else {
+                continue;
+            };
+            let Some(media_id) = source.attached_media_id else {
+                continue;
+            };
+            let Some(&node) = self.media_nodes.get(&media_id) else {
+                continue;
+            };
+            let duration = source.duration.filter(|d| d.is_finite() && *d >= 0.0);
+            let error = source.end_error.take();
+            let width = source
+                .buffers
+                .iter()
+                .map(|sb| sb.init_width)
+                .max()
+                .unwrap_or(0);
+            let height = source
+                .buffers
+                .iter()
+                .map(|sb| sb.init_height)
+                .max()
+                .unwrap_or(0);
+            if duration.is_some() || error.is_some() || (width > 0 && height > 0) {
+                updates.push((node, duration, error, width, height));
+            }
+        }
+        for (node, duration, error, width, height) in updates {
+            let Some(state) = self.media_states.get_mut(&node) else {
+                continue;
+            };
+            if state.width == 0 && state.height == 0 && width > 0 && height > 0 {
+                state.width = width;
+                state.height = height;
+                self.dom.bump_generation();
+                self.display_list_valid = false;
+            }
+            if let Some(duration) = duration
+                && (!state.duration.is_finite() || state.duration == 0.0)
+                && (state.duration - duration).abs() > 1e-6
+            {
+                state.duration = duration;
+                self.pending_media_dom_events.push((node, "durationchange"));
+            }
+            if let Some(error) = error {
+                let code = match error.as_str() {
+                    "network" => 2,
+                    "decode" => 3,
+                    _ => 4,
+                };
+                if state.error_code == 0 {
+                    state.error_code = code;
+                    state.error_message = format!("MediaSource endOfStream error: {error}");
+                    state.ready_state = HAVE_NOTHING;
+                    state.network_state = NETWORK_NO_SOURCE;
+                    state.paused = true;
+                    state.playing = false;
+                    state.seeking = false;
+                    self.pending_media_dom_events.push((node, "error"));
+                }
+            }
+        }
     }
 
     fn sync_media_layout(&mut self, events: &mut Vec<EngineToUi>) {

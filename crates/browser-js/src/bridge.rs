@@ -495,6 +495,108 @@ pub trait DomHostBridge {
         false
     }
 
+    // ---------------------------------------------------------------------
+    // Media Source Extensions
+    // ---------------------------------------------------------------------
+
+    /// Whether this host supports MSE (MediaSource/SourceBuffer).
+    fn mse_supported(&mut self) -> bool {
+        false
+    }
+
+    /// `MediaSource.isTypeSupported()` — real codec validation.
+    fn mse_is_type_supported(&mut self, _media_type: &str) -> bool {
+        false
+    }
+
+    /// Creates a MediaSource object in the host; returns its id (0 on error).
+    fn mse_create(&mut self) -> u64 {
+        0
+    }
+
+    /// Registers and returns a `blob:` URL for a MediaSource.
+    fn mse_create_object_url(&mut self, _source_id: u64) -> String {
+        String::new()
+    }
+
+    /// Revokes a previously created MediaSource object URL.
+    fn mse_revoke_object_url(&mut self, _url: &str) {}
+
+    /// Reads a MediaSource property (`readyState`, `duration`).
+    fn mse_source_property(&mut self, _source_id: u64, _name: &str) -> Option<String> {
+        None
+    }
+
+    /// Sets `MediaSource.duration` (seconds).
+    fn mse_set_duration(&mut self, _source_id: u64, _duration: f64) -> Result<(), String> {
+        Err("invalid_state".to_string())
+    }
+
+    /// Adds a SourceBuffer; returns its id.
+    fn mse_add_source_buffer(&mut self, _source_id: u64, _media_type: &str) -> Result<u64, String> {
+        Err("not_supported".to_string())
+    }
+
+    /// Removes a SourceBuffer.
+    fn mse_remove_source_buffer(&mut self, _source_id: u64, _sb_id: u64) -> bool {
+        false
+    }
+
+    /// Ends the MediaSource stream.
+    fn mse_end_of_stream(&mut self, _source_id: u64, _error: Option<String>) -> Result<(), String> {
+        Err("invalid_state".to_string())
+    }
+
+    /// Reads a SourceBuffer property (`updating`, `mode`, `type`).
+    fn mse_sb_property(&mut self, _sb_id: u64, _name: &str) -> Option<String> {
+        None
+    }
+
+    /// Sets `SourceBuffer.mode`.
+    fn mse_sb_set_mode(&mut self, _sb_id: u64, _mode: &str) -> Result<(), String> {
+        Err("invalid_state".to_string())
+    }
+
+    /// Sets `SourceBuffer.timestampOffset` (seconds).
+    fn mse_sb_set_timestamp_offset(&mut self, _sb_id: u64, _offset: f64) -> Result<(), String> {
+        Err("invalid_state".to_string())
+    }
+
+    /// Sets `SourceBuffer.appendWindowStart` / `appendWindowEnd` (seconds).
+    fn mse_sb_set_append_window(
+        &mut self,
+        _sb_id: u64,
+        _start: f64,
+        _end: f64,
+    ) -> Result<(), String> {
+        Err("invalid_state".to_string())
+    }
+
+    /// Copies appended bytes into the host and queues them for processing.
+    fn mse_sb_append(&mut self, _sb_id: u64, _bytes: Vec<u8>) -> Result<(), String> {
+        Err("invalid_state".to_string())
+    }
+
+    /// Aborts the current SourceBuffer append.
+    fn mse_sb_abort(&mut self, _sb_id: u64) -> Result<(), String> {
+        Err("invalid_state".to_string())
+    }
+
+    /// Removes buffered media in `[start, end]` seconds.
+    fn mse_sb_remove(&mut self, _sb_id: u64, _start: f64, _end: f64) -> Result<(), String> {
+        Err("invalid_state".to_string())
+    }
+
+    /// Changes the SourceBuffer MIME type.
+    fn mse_sb_change_type(&mut self, _sb_id: u64, _media_type: &str) -> Result<(), String> {
+        Err("not_supported".to_string())
+    }
+
+    /// Returns buffered ranges as a flat `[start, end, ...]` array (seconds).
+    fn mse_sb_buffered(&mut self, _sb_id: u64) -> Vec<f64> {
+        Vec::new()
+    }
+
     /// Reads a single inline style declaration (`None` when unset/invalid).
     fn get_style(&mut self, node: NodeId, prop: &str) -> Option<String>;
 

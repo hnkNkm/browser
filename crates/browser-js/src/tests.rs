@@ -1678,7 +1678,10 @@ export const answer = value + 1;
             .eval_script(
                 r#"
 const v = document.getElementById('v');
-console.log('canplay', JSON.stringify(v.canPlayType('video/mp4')), JSON.stringify(v.canPlayType('video/webm')), typeof MediaSource, typeof SourceBuffer);
+console.log('canplay', JSON.stringify(v.canPlayType('video/mp4')), JSON.stringify(v.canPlayType('video/webm')), typeof MediaSource, typeof SourceBuffer, MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E"'));
+let msErr = 'none';
+try { new MediaSource(); } catch (e) { msErr = e.name; }
+console.log('mse', msErr);
 console.log('state', v.paused, v.ended, v.readyState, v.networkState, Number.isNaN(v.duration), v.videoWidth, v.videoHeight, v.currentSrc, v.error);
 console.log('types', v instanceof HTMLMediaElement, typeof MediaError, MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED, HTMLMediaElement.HAVE_ENOUGH_DATA);
 v.play().then(function () { console.log('play ok'); }, function (e) { console.log('play rejected', e.name); });
@@ -1693,7 +1696,8 @@ v.pause();
         assert_eq!(
             host.messages(),
             vec![
-                "canplay \"\" \"\" undefined undefined",
+                "canplay \"\" \"\" function function false",
+                "mse NotSupportedError",
                 "state true false 0 0 true 0 0 https://example.test/movie.mp4 null",
                 "types true function 4 4",
                 "play rejected NotSupportedError",

@@ -980,6 +980,8 @@ pub struct PageEngine {
     pub(crate) pending_dynamic_media: Vec<NodeId>,
     /// Re-entrancy guard for media DOM event dispatch.
     pub(crate) dispatching_media_events: bool,
+    /// Media Source Extensions state (MediaSource/SourceBuffer objects).
+    pub(crate) mse: crate::mse::MseState,
     /// In-flight streaming fetch responses keyed by stream id.
     pub(crate) streams: FxHashMap<u64, crate::stream::ActiveStream>,
     /// Monotonic per-engine streaming fetch id allocator.
@@ -1220,6 +1222,7 @@ impl PageEngine {
             pending_media_dom_events: Vec::new(),
             pending_dynamic_media: Vec::new(),
             dispatching_media_events: false,
+            mse: crate::mse::MseState::new(),
             streams: FxHashMap::default(),
             next_stream_id: 1,
             stream_queue: Arc::new(crate::stream::StreamQueue::new(tab_id)),
@@ -1506,7 +1509,7 @@ impl PageEngine {
         if !self.pending_frame_messages.is_empty() || !self.pending_frame_navs.is_empty() {
             return true;
         }
-        if self.has_active_streams() {
+        if self.has_active_streams() || self.mse.has_pending_work() {
             return true;
         }
         // Queued image/style loads are drained without JS after a heap pause.
@@ -1591,6 +1594,7 @@ impl PageEngine {
             || !self.pending_frame_navs.is_empty()
             || !self.pending_frame_focus.is_empty()
             || self.has_active_streams()
+            || self.mse.has_pending_work()
             || (self.visible && self.dom.generation() != self.last_built_generation)
             || self.frames.iter().any(|doc| {
                 doc.pending_hover_generation.is_some()

@@ -1814,6 +1814,7 @@ impl PageEngine {
                 commands: &mut self.pending_media_commands,
                 events: &mut self.pending_media_dom_events,
                 capabilities: self.cfg.media_capabilities,
+                mse: &mut self.mse,
             }),
             dynamic_media: Vec::new(),
             stream: Some(crate::stream::StreamHostRefs {

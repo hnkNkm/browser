@@ -3006,6 +3006,152 @@ impl DomHostBridge for JsHost<'_> {
         media.set_rate(self.dom, node, &base_url, rate)
     }
 
+    fn mse_supported(&mut self) -> bool {
+        self.media
+            .as_ref()
+            .is_some_and(|media| media.mse_supported())
+    }
+
+    fn mse_is_type_supported(&mut self, media_type: &str) -> bool {
+        self.media
+            .as_ref()
+            .is_some_and(|media| media.mse_is_type_supported(media_type))
+    }
+
+    fn mse_create(&mut self) -> u64 {
+        let Some(media) = self.media.as_mut() else {
+            return 0;
+        };
+        media.mse_create()
+    }
+
+    fn mse_create_object_url(&mut self, source_id: u64) -> String {
+        let Some(media) = self.media.as_mut() else {
+            return String::new();
+        };
+        media.mse_create_object_url(source_id)
+    }
+
+    fn mse_revoke_object_url(&mut self, url: &str) {
+        if let Some(media) = self.media.as_mut() {
+            media.mse_revoke_object_url(url);
+        }
+    }
+
+    fn mse_source_property(&mut self, source_id: u64, name: &str) -> Option<String> {
+        self.media
+            .as_ref()
+            .and_then(|media| media.mse_source_property(source_id, name))
+    }
+
+    fn mse_set_duration(&mut self, source_id: u64, duration: f64) -> Result<(), String> {
+        let Some(media) = self.media.as_mut() else {
+            return Err("invalid_state".to_string());
+        };
+        media
+            .mse_set_duration(source_id, duration)
+            .map_err(|err| err.to_string())
+    }
+
+    fn mse_add_source_buffer(&mut self, source_id: u64, media_type: &str) -> Result<u64, String> {
+        let Some(media) = self.media.as_mut() else {
+            return Err("invalid_state".to_string());
+        };
+        media
+            .mse_add_source_buffer(source_id, media_type)
+            .map_err(|err| err.to_string())
+    }
+
+    fn mse_remove_source_buffer(&mut self, source_id: u64, sb_id: u64) -> bool {
+        let Some(media) = self.media.as_mut() else {
+            return false;
+        };
+        media.mse_remove_source_buffer(source_id, sb_id)
+    }
+
+    fn mse_end_of_stream(&mut self, source_id: u64, error: Option<String>) -> Result<(), String> {
+        let Some(media) = self.media.as_mut() else {
+            return Err("invalid_state".to_string());
+        };
+        media
+            .mse_end_of_stream(source_id, error)
+            .map_err(|err| err.to_string())
+    }
+
+    fn mse_sb_property(&mut self, sb_id: u64, name: &str) -> Option<String> {
+        self.media
+            .as_ref()
+            .and_then(|media| media.mse_sb_property(sb_id, name))
+    }
+
+    fn mse_sb_set_mode(&mut self, sb_id: u64, mode: &str) -> Result<(), String> {
+        let Some(media) = self.media.as_mut() else {
+            return Err("invalid_state".to_string());
+        };
+        media
+            .mse_sb_set_mode(sb_id, mode)
+            .map_err(|err| err.to_string())
+    }
+
+    fn mse_sb_set_timestamp_offset(&mut self, sb_id: u64, offset: f64) -> Result<(), String> {
+        let Some(media) = self.media.as_mut() else {
+            return Err("invalid_state".to_string());
+        };
+        media
+            .mse_sb_set_timestamp_offset(sb_id, offset)
+            .map_err(|err| err.to_string())
+    }
+
+    fn mse_sb_set_append_window(&mut self, sb_id: u64, start: f64, end: f64) -> Result<(), String> {
+        let Some(media) = self.media.as_mut() else {
+            return Err("invalid_state".to_string());
+        };
+        media
+            .mse_sb_set_append_window(sb_id, start, end)
+            .map_err(|err| err.to_string())
+    }
+
+    fn mse_sb_append(&mut self, sb_id: u64, bytes: Vec<u8>) -> Result<(), String> {
+        let Some(media) = self.media.as_mut() else {
+            return Err("invalid_state".to_string());
+        };
+        media
+            .mse_sb_append(sb_id, bytes)
+            .map_err(|err| err.to_string())
+    }
+
+    fn mse_sb_abort(&mut self, sb_id: u64) -> Result<(), String> {
+        let Some(media) = self.media.as_mut() else {
+            return Err("invalid_state".to_string());
+        };
+        media.mse_sb_abort(sb_id).map_err(|err| err.to_string())
+    }
+
+    fn mse_sb_remove(&mut self, sb_id: u64, start: f64, end: f64) -> Result<(), String> {
+        let Some(media) = self.media.as_mut() else {
+            return Err("invalid_state".to_string());
+        };
+        media
+            .mse_sb_remove(sb_id, start, end)
+            .map_err(|err| err.to_string())
+    }
+
+    fn mse_sb_change_type(&mut self, sb_id: u64, media_type: &str) -> Result<(), String> {
+        let Some(media) = self.media.as_mut() else {
+            return Err("invalid_state".to_string());
+        };
+        media
+            .mse_sb_change_type(sb_id, media_type)
+            .map_err(|err| err.to_string())
+    }
+
+    fn mse_sb_buffered(&mut self, sb_id: u64) -> Vec<f64> {
+        self.media
+            .as_ref()
+            .map(|media| media.mse_sb_buffered(sb_id))
+            .unwrap_or_default()
+    }
+
     fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) -> bool {
         if !self.dom.is_element(node) {
             return false;

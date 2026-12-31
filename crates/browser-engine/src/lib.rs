@@ -42,6 +42,7 @@ mod interact;
 mod js_host;
 mod load;
 mod media;
+mod mse;
 mod page;
 mod scrollbar;
 mod snapshot;

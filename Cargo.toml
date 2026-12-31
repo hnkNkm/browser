@@ -61,12 +61,13 @@ rfd = { version = "=0.18.0", default-features = false, features = ["xdg-portal"]
 raw-window-handle = { version = "=0.6.2", default-features = false, features = ["std"] }
 objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSColorSpace", "NSView", "NSWindow", "NSResponder", "NSGraphics", "objc2-quartz-core"] }
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSObject", "NSString", "NSURL", "NSError", "NSDate", "NSRunLoop"] }
-# AVFoundation media playback (ADR-0009); macOS-only, exact-pinned like ADR-0008.
-objc2-av-foundation = { version = "=0.3.2", default-features = false, features = ["std", "AVAnimation", "AVPlayer", "AVPlayerItem", "AVPlayerLayer", "objc2-quartz-core", "objc2-core-media", "objc2-core-foundation"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSObject", "NSString", "NSURL", "NSError", "NSDate", "NSRunLoop", "NSDictionary", "NSValue"] }
+# AVFoundation media playback (ADR-0009/ADR-0010); macOS-only, exact-pinned like ADR-0008.
+objc2-av-foundation = { version = "=0.3.2", default-features = false, features = ["std", "AVAnimation", "AVPlayer", "AVPlayerItem", "AVPlayerLayer", "AVPlayerItemOutput", "AVPlayerItemTrack", "AVAssetTrack", "AVMediaFormat", "objc2-quartz-core", "objc2-core-media", "objc2-core-foundation", "objc2-core-video"] }
 objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["std", "CALayer", "objc2-core-foundation"] }
 objc2-core-media = { version = "=0.3.2", default-features = false, features = ["std", "CMTime"] }
 objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-core-video = { version = "=0.3.2", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
 
 # Graphics
 tiny-skia = { version = "=0.12.0", default-features = false, features = ["std", "simd"] }

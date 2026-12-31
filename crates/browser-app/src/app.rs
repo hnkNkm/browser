@@ -2549,7 +2549,12 @@ impl App {
                 media_id,
                 command,
             } => {
-                debug!(?tab_id, media_id, ?command, "media command");
+                debug!(
+                    ?tab_id,
+                    media_id,
+                    command = command.label(),
+                    "media command"
+                );
                 if let Some(media) = self.media.as_mut() {
                     let notifications = media.command(tab_id, media_id, command);
                     self.route_media_notifications(notifications);

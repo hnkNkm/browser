@@ -544,7 +544,7 @@ mod js {
     }
 
     #[test]
-    fn media_js_can_play_type_and_mse_absence() {
+    fn media_js_can_play_type_and_mse_api_presence() {
         let extra = "cap.textContent = [\
             v.canPlayType('video/mp4'),\
             v.canPlayType('video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"'),\
@@ -553,14 +553,16 @@ mod js {
             v.canPlayType('video/mp4; codecs=\"av01.0.04M.08\"'),\
             v.canPlayType('application/vnd.apple.mpegurl'),\
             typeof MediaSource,\
-            typeof SourceBuffer].join(',');";
+            typeof SourceBuffer,\
+            MediaSource.isTypeSupported('video/mp4; codecs=\"avc1.42E01E\"'),\
+            MediaSource.isTypeSupported('video/webm; codecs=\"vp9\"')].join(',');";
         let server = TestServer::start(move |_| TestResponse::html(page_script(extra)));
         let mut engine = media_engine(true);
         let _ = engine.navigate(server.url("/"), None);
         let _ = engine.tick(1_000_000);
         let dom = engine.dump_dom();
         assert!(
-            dom.contains("maybe,probably,,,,maybe,undefined,undefined"),
+            dom.contains("maybe,probably,,,,maybe,function,function,true,false"),
             "canPlayType/MSE: {dom}"
         );
     }

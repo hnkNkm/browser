@@ -178,6 +178,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         saw_seeked = true;
                     }
                 }
+                MediaEventKind::DurationChanged { duration_ms: dur } => {
+                    duration_ms = dur;
+                }
                 MediaEventKind::Ended => saw_ended = true,
                 MediaEventKind::Error { code, message } => {
                     eprintln!("media error {code}: {message}");

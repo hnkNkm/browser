@@ -133,6 +133,18 @@ pub trait JsEngine {
         Ok(())
     }
 
+    /// Delivers a MediaSource/SourceBuffer event to the JS objects created by
+    /// the bootstrap. `sb_id` is `None` for MediaSource events.
+    fn mse_event(
+        &mut self,
+        _source_id: u64,
+        _sb_id: Option<u64>,
+        _event_type: &str,
+        _host: &mut dyn DomHostBridge,
+    ) -> Result<(), JsError> {
+        Ok(())
+    }
+
     /// Dispatches a cross-frame `message` event on `window`.
     fn dispatch_message(
         &mut self,

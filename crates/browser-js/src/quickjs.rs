@@ -992,6 +992,31 @@ impl JsEngine for QuickJsEngine {
         })
     }
 
+    fn mse_event(
+        &mut self,
+        source_id: u64,
+        sb_id: Option<u64>,
+        event_type: &str,
+        host: &mut dyn DomHostBridge,
+    ) -> Result<(), JsError> {
+        let _scope = HostScope::new(host);
+        let _guard = self.begin_execution();
+        let interrupted = self.interrupted.clone();
+        let canvas_dirty = self.canvas_dirty.clone();
+        let context = self.context.clone();
+        context.with(|ctx| {
+            refresh_stack_top(&ctx);
+            let hook: Function = match ctx.globals().get("__browser_mse_event") {
+                Ok(hook) => hook,
+                Err(_) => return Ok(()),
+            };
+            let sb_id = sb_id.map_or(-1.0, |id| id as f64);
+            hook.call::<_, ()>((source_id as f64, sb_id, event_type.to_string()))
+                .map_err(|err| map_eval_error(&ctx, err, interrupted.get()))?;
+            flush_canvas_hook(&ctx, &interrupted, &canvas_dirty)
+        })
+    }
+
     fn run_microtasks(&mut self, host: &mut dyn DomHostBridge) -> Result<(), JsError> {
         let _scope = HostScope::new(host);
         let _guard = self.begin_execution();
@@ -1101,6 +1126,13 @@ fn flush_canvas_hook<'js>(
     match hook.call::<_, ()>(()) {
         Ok(()) => Ok(()),
         Err(err) => Err(map_eval_error(ctx, err, interrupted.get())),
+    }
+}
+
+fn mse_status(result: Result<(), String>) -> String {
+    match result {
+        Ok(()) => "ok".to_string(),
+        Err(err) => format!("err:{err}"),
     }
 }
 
@@ -1574,6 +1606,147 @@ fn register_native<'js>(
         host_or(false, |h| h.media_set_rate(node_id(node), rate))
     })?;
     native.set("mediaSetRate", f)?;
+
+    let f = Function::new(ctx.clone(), || -> bool {
+        host_or(false, |h| h.mse_supported())
+    })?;
+    native.set("mseSupported", f)?;
+
+    let f = Function::new(ctx.clone(), |media_type: String| -> bool {
+        host_or(false, |h| h.mse_is_type_supported(&media_type))
+    })?;
+    native.set("mseIsTypeSupported", f)?;
+
+    let f = Function::new(ctx.clone(), || -> f64 {
+        host_or(0, |h| h.mse_create()) as f64
+    })?;
+    native.set("mseCreate", f)?;
+
+    let f = Function::new(ctx.clone(), |source_id: f64| -> String {
+        host_or(String::new(), |h| h.mse_create_object_url(source_id as u64))
+    })?;
+    native.set("mseCreateObjectUrl", f)?;
+
+    let f = Function::new(ctx.clone(), |url: String| {
+        host_or((), |h| h.mse_revoke_object_url(&url));
+    })?;
+    native.set("mseRevokeObjectUrl", f)?;
+
+    let f = Function::new(
+        ctx.clone(),
+        |source_id: f64, name: String| -> Option<String> {
+            host_or(None, |h| h.mse_source_property(source_id as u64, &name))
+        },
+    )?;
+    native.set("mseSourceProperty", f)?;
+
+    let f = Function::new(ctx.clone(), |source_id: f64, duration: f64| -> String {
+        mse_status(host_or(Err("invalid_state".to_string()), |h| {
+            h.mse_set_duration(source_id as u64, duration)
+                .map_err(|e| e.to_string())
+        }))
+    })?;
+    native.set("mseSetDuration", f)?;
+
+    let f = Function::new(
+        ctx.clone(),
+        |source_id: f64, media_type: String| -> String {
+            match host_or(Err("invalid_state".to_string()), |h| {
+                h.mse_add_source_buffer(source_id as u64, &media_type)
+                    .map_err(|e| e.to_string())
+            }) {
+                Ok(id) => format!("ok:{id}"),
+                Err(err) => format!("err:{err}"),
+            }
+        },
+    )?;
+    native.set("mseAddSourceBuffer", f)?;
+
+    let f = Function::new(ctx.clone(), |source_id: f64, sb_id: f64| -> bool {
+        host_or(false, |h| {
+            h.mse_remove_source_buffer(source_id as u64, sb_id as u64)
+        })
+    })?;
+    native.set("mseRemoveSourceBuffer", f)?;
+
+    let f = Function::new(
+        ctx.clone(),
+        |source_id: f64, error: Option<String>| -> String {
+            mse_status(host_or(Err("invalid_state".to_string()), |h| {
+                h.mse_end_of_stream(source_id as u64, error)
+                    .map_err(|e| e.to_string())
+            }))
+        },
+    )?;
+    native.set("mseEndOfStream", f)?;
+
+    let f = Function::new(ctx.clone(), |sb_id: f64, name: String| -> Option<String> {
+        host_or(None, |h| h.mse_sb_property(sb_id as u64, &name))
+    })?;
+    native.set("mseSbProperty", f)?;
+
+    let f = Function::new(ctx.clone(), |sb_id: f64, mode: String| -> String {
+        mse_status(host_or(Err("invalid_state".to_string()), |h| {
+            h.mse_sb_set_mode(sb_id as u64, &mode)
+                .map_err(|e| e.to_string())
+        }))
+    })?;
+    native.set("mseSbSetMode", f)?;
+
+    let f = Function::new(ctx.clone(), |sb_id: f64, offset: f64| -> String {
+        mse_status(host_or(Err("invalid_state".to_string()), |h| {
+            h.mse_sb_set_timestamp_offset(sb_id as u64, offset)
+                .map_err(|e| e.to_string())
+        }))
+    })?;
+    native.set("mseSbSetTimestampOffset", f)?;
+
+    let f = Function::new(ctx.clone(), |sb_id: f64, start: f64, end: f64| -> String {
+        mse_status(host_or(Err("invalid_state".to_string()), |h| {
+            h.mse_sb_set_append_window(sb_id as u64, start, end)
+                .map_err(|e| e.to_string())
+        }))
+    })?;
+    native.set("mseSbSetAppendWindow", f)?;
+
+    let f = Function::new(ctx.clone(), |sb_id: f64, data: Value| -> String {
+        let Some(bytes) = value_to_bytes(&data) else {
+            return "err:type".to_string();
+        };
+        mse_status(host_or(Err("invalid_state".to_string()), |h| {
+            h.mse_sb_append(sb_id as u64, bytes)
+                .map_err(|e| e.to_string())
+        }))
+    })?;
+    native.set("mseSbAppend", f)?;
+
+    let f = Function::new(ctx.clone(), |sb_id: f64| -> String {
+        mse_status(host_or(Err("invalid_state".to_string()), |h| {
+            h.mse_sb_abort(sb_id as u64).map_err(|e| e.to_string())
+        }))
+    })?;
+    native.set("mseSbAbort", f)?;
+
+    let f = Function::new(ctx.clone(), |sb_id: f64, start: f64, end: f64| -> String {
+        mse_status(host_or(Err("invalid_state".to_string()), |h| {
+            h.mse_sb_remove(sb_id as u64, start, end)
+                .map_err(|e| e.to_string())
+        }))
+    })?;
+    native.set("mseSbRemove", f)?;
+
+    let f = Function::new(ctx.clone(), |sb_id: f64, media_type: String| -> String {
+        mse_status(host_or(Err("invalid_state".to_string()), |h| {
+            h.mse_sb_change_type(sb_id as u64, &media_type)
+                .map_err(|e| e.to_string())
+        }))
+    })?;
+    native.set("mseSbChangeType", f)?;
+
+    let f = Function::new(ctx.clone(), |sb_id: f64| -> Vec<f64> {
+        host_or(Vec::new(), |h| h.mse_sb_buffered(sb_id as u64))
+    })?;
+    native.set("mseSbBuffered", f)?;
 
     let f = Function::new(
         ctx.clone(),

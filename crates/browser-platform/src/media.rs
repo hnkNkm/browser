@@ -76,19 +76,31 @@ mod macos {
     #![allow(unsafe_code)]
 
     use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
-    use browser_common::media::{MediaCommand, MediaEventKind, MediaKind};
+    use browser_common::media::{MediaCommand, MediaEventKind, MediaKind, MseStreamKind};
     use browser_common::{Rect, TabId};
-    use objc2::MainThreadMarker;
     use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{AllocAnyThread, MainThreadMarker};
     use objc2_app_kit::NSView;
     use objc2_av_foundation::{
-        AVLayerVideoGravityResizeAspect, AVPlayer, AVPlayerItem, AVPlayerItemStatus, AVPlayerLayer,
+        AVLayerVideoGravityResizeAspect, AVMediaTypeAudio, AVMediaTypeVideo, AVPlayer,
+        AVPlayerItem, AVPlayerItemStatus, AVPlayerItemVideoOutput, AVPlayerLayer,
     };
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_core_media::CMTime;
-    use objc2_foundation::{NSString, NSURL};
+    use objc2_core_video::{
+        CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
+        CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+        CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA,
+    };
+    use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
     use objc2_quartz_core::CALayer;
     use raw_window_handle::{AppKitWindowHandle, HasWindowHandle, RawWindowHandle};
 
@@ -97,13 +109,183 @@ mod macos {
     /// Minimum interval between throttled `timeupdate` notifications.
     const TIMEUPDATE_INTERVAL: Duration = Duration::from_millis(180);
 
+    /// Layout of the HLS presentation currently loaded in AVPlayer.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum MseLayout {
+        Muxed,
+        VideoOnly,
+        AudioOnly,
+        Master,
+    }
+
+    struct MseSegment {
+        seq: u64,
+        data: Arc<Vec<u8>>,
+        start_ms: u64,
+        duration_ms: u64,
+    }
+
+    #[derive(Default)]
+    struct MseStream {
+        init: Option<Arc<Vec<u8>>>,
+        segments: Vec<MseSegment>,
+        next_seq: u64,
+        has_video: bool,
+        has_audio: bool,
+        codecs: String,
+    }
+
+    impl MseStream {
+        fn available(&self) -> bool {
+            self.init.is_some() && !self.segments.is_empty()
+        }
+
+        fn push(&mut self, data: Vec<u8>, start_ms: u64, duration_ms: u64) {
+            let seq = self.next_seq.max(1);
+            self.next_seq = seq.wrapping_add(1).max(1);
+            self.segments.push(MseSegment {
+                seq,
+                data: Arc::new(data),
+                start_ms,
+                duration_ms: duration_ms.max(1),
+            });
+        }
+
+        fn remove(&mut self, start_ms: u64, end_ms: u64) {
+            self.segments.retain(|seg| {
+                let seg_end = seg.start_ms.saturating_add(seg.duration_ms);
+                !(seg.start_ms < end_ms && seg_end > start_ms)
+            });
+        }
+    }
+
+    #[derive(Default)]
+    struct MsePlayerState {
+        muxed: MseStream,
+        video: MseStream,
+        audio: MseStream,
+        ended: bool,
+        error: Option<String>,
+    }
+
+    impl MsePlayerState {
+        fn stream_mut(&mut self, kind: MseStreamKind) -> &mut MseStream {
+            match kind {
+                MseStreamKind::Muxed => &mut self.muxed,
+                MseStreamKind::Video => &mut self.video,
+                MseStreamKind::Audio => &mut self.audio,
+            }
+        }
+
+        fn desired_layout(&self) -> Option<MseLayout> {
+            if self.muxed.available() {
+                return Some(MseLayout::Muxed);
+            }
+            match (self.video.available(), self.audio.available()) {
+                (true, true) => Some(MseLayout::Master),
+                (true, false) => Some(MseLayout::VideoOnly),
+                (false, true) => Some(MseLayout::AudioOnly),
+                (false, false) => None,
+            }
+        }
+    }
+
+    type MsePlayerMap = Arc<Mutex<HashMap<u64, Arc<Mutex<MsePlayerState>>>>>;
+
+    struct HlsServer {
+        addr: SocketAddr,
+        players: MsePlayerMap,
+        next_token: Arc<AtomicU64>,
+        stop: Arc<AtomicBool>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl HlsServer {
+        fn start() -> Result<Self, std::io::Error> {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let addr = listener.local_addr()?;
+            listener.set_nonblocking(true)?;
+            let players: MsePlayerMap = Arc::new(Mutex::new(HashMap::new()));
+            let next_token = Arc::new(AtomicU64::new(1));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_players = Arc::clone(&players);
+            let thread_stop = Arc::clone(&stop);
+            let join = thread::Builder::new()
+                .name("browser-hls-media".to_string())
+                .spawn(move || {
+                    while !thread_stop.load(Ordering::SeqCst) {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                let connection_players = Arc::clone(&thread_players);
+                                let _ = thread::Builder::new()
+                                    .name("browser-hls-conn".to_string())
+                                    .spawn(move || {
+                                        let _ = stream.set_nonblocking(false);
+                                        let _ =
+                                            stream.set_read_timeout(Some(Duration::from_secs(2)));
+                                        let _ =
+                                            stream.set_write_timeout(Some(Duration::from_secs(2)));
+                                        handle_hls_connection(stream, &connection_players);
+                                    });
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })?;
+            Ok(Self {
+                addr,
+                players,
+                next_token,
+                stop,
+                join: Some(join),
+            })
+        }
+
+        fn register(&self, state: Arc<Mutex<MsePlayerState>>) -> u64 {
+            let token = self.next_token.fetch_add(1, Ordering::SeqCst).max(1);
+            let mut players = lock(&self.players);
+            players.insert(token, state);
+            token
+        }
+
+        fn unregister(&self, token: u64) {
+            let mut players = lock(&self.players);
+            players.remove(&token);
+        }
+    }
+
+    impl Drop for HlsServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    struct MseHandle {
+        token: u64,
+        addr: SocketAddr,
+        state: Arc<Mutex<MsePlayerState>>,
+        loaded_layout: Option<MseLayout>,
+        pending_ready_seek_ms: Option<u64>,
+    }
+
     struct MediaEntry {
-        item: Retained<AVPlayerItem>,
+        item: Option<Retained<AVPlayerItem>>,
         player: Retained<AVPlayer>,
         layer: Option<Retained<AVPlayerLayer>>,
         rect: Rect,
         layout_visible: bool,
         ready: bool,
+        announced_ready: bool,
         failed: bool,
         duration_ms: u64,
         width: u32,
@@ -116,6 +298,8 @@ mod macos {
         ended: bool,
         last_time_ms: u64,
         last_timeupdate: Instant,
+        mse: Option<MseHandle>,
+        video_output: Option<Retained<AVPlayerItemVideoOutput>>,
     }
 
     impl MediaEntry {
@@ -126,8 +310,371 @@ mod macos {
             unsafe {
                 self.player.pause();
             }
+            self.video_output = None;
             if let Some(layer) = self.layer.take() {
                 layer.removeFromSuperlayer();
+            }
+        }
+    }
+
+    struct HlsReply {
+        status: u16,
+        content_type: &'static str,
+        cache_control: &'static str,
+        content_range: Option<String>,
+        body: Arc<Vec<u8>>,
+    }
+
+    fn not_found_reply() -> HlsReply {
+        HlsReply {
+            status: 404,
+            content_type: "text/plain",
+            cache_control: "no-store",
+            content_range: None,
+            body: Arc::new(b"not found".to_vec()),
+        }
+    }
+
+    fn stream_by_name<'a>(state: &'a MsePlayerState, name: &str) -> Option<&'a MseStream> {
+        match name {
+            "muxed" => Some(&state.muxed),
+            "video" => Some(&state.video),
+            "audio" => Some(&state.audio),
+            _ => None,
+        }
+    }
+
+    fn target_duration_secs(stream: &MseStream) -> u64 {
+        let max_ms = stream
+            .segments
+            .iter()
+            .map(|segment| segment.duration_ms)
+            .max()
+            .unwrap_or(1000);
+        max_ms
+            .saturating_add(999)
+            .checked_div(1000)
+            .unwrap_or(1)
+            .max(1)
+    }
+
+    fn build_media_playlist(stream: &MseStream, name: &str, ended: bool) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        out.push_str("#EXTM3U\n#EXT-X-VERSION:7\n");
+        let _ = writeln!(
+            out,
+            "#EXT-X-TARGETDURATION:{}",
+            target_duration_secs(stream)
+        );
+        let first_seq = stream.segments.first().map(|seg| seg.seq).unwrap_or(0);
+        let _ = writeln!(out, "#EXT-X-MEDIA-SEQUENCE:{first_seq}");
+        out.push_str("#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+        if stream.init.is_some() && !stream.segments.is_empty() {
+            let _ = writeln!(out, "#EXT-X-MAP:URI=\"{name}/init.mp4\"");
+        }
+        for segment in &stream.segments {
+            let _ = writeln!(out, "#EXTINF:{:.6},", segment.duration_ms as f64 / 1000.0);
+            let _ = writeln!(out, "{name}/{}.m4s", segment.seq);
+        }
+        if ended {
+            out.push_str("#EXT-X-ENDLIST\n");
+        }
+        out
+    }
+
+    fn build_master_playlist(state: &MsePlayerState) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        out.push_str("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+        out.push_str(
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"audio\",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE=\"und\",URI=\"audio.m3u8\"\n",
+        );
+        let video_codec = state
+            .video
+            .codecs_first()
+            .unwrap_or_else(|| "avc1.42E01E".to_string());
+        let audio_codec = state
+            .audio
+            .codecs_first()
+            .unwrap_or_else(|| "mp4a.40.2".to_string());
+        let _ = writeln!(
+            out,
+            "#EXT-X-STREAM-INF:BANDWIDTH=12000000,CODECS=\"{video_codec},{audio_codec}\",AUDIO=\"aud\""
+        );
+        out.push_str("video.m3u8\n");
+        out
+    }
+
+    impl MseStream {
+        fn codecs_first(&self) -> Option<String> {
+            self.codecs
+                .split(',')
+                .map(str::trim)
+                .find(|codec| !codec.is_empty())
+                .map(str::to_string)
+        }
+    }
+
+    fn hls_reply(players: &MsePlayerMap, target: &str, range_header: Option<&str>) -> HlsReply {
+        let path = target.split('?').next().unwrap_or(target);
+        let mut parts = path.trim_start_matches('/').split('/');
+        if parts.next() != Some("mse") {
+            return not_found_reply();
+        }
+        let Some(token) = parts.next().and_then(|part| part.parse::<u64>().ok()) else {
+            return not_found_reply();
+        };
+        let rest: Vec<&str> = parts.filter(|part| !part.is_empty()).collect();
+        let player = {
+            let map = lock(players);
+            map.get(&token).cloned()
+        };
+        let Some(player) = player else {
+            return not_found_reply();
+        };
+        let state = lock(&player);
+        let (content_type, cache_control, body) = match rest.as_slice() {
+            ["master.m3u8"] => {
+                if !state.video.available() || !state.audio.available() {
+                    return not_found_reply();
+                }
+                (
+                    "application/vnd.apple.mpegurl",
+                    "no-cache, no-store",
+                    Arc::new(build_master_playlist(&state).into_bytes()),
+                )
+            }
+            ["muxed.m3u8"] => (
+                "application/vnd.apple.mpegurl",
+                "no-cache, no-store",
+                Arc::new(build_media_playlist(&state.muxed, "muxed", state.ended).into_bytes()),
+            ),
+            ["video.m3u8"] => (
+                "application/vnd.apple.mpegurl",
+                "no-cache, no-store",
+                Arc::new(build_media_playlist(&state.video, "video", state.ended).into_bytes()),
+            ),
+            ["audio.m3u8"] => (
+                "application/vnd.apple.mpegurl",
+                "no-cache, no-store",
+                Arc::new(build_media_playlist(&state.audio, "audio", state.ended).into_bytes()),
+            ),
+            [name, "init.mp4"] => {
+                let Some(stream) = stream_by_name(&state, name) else {
+                    return not_found_reply();
+                };
+                let Some(init) = stream.init.as_ref() else {
+                    return not_found_reply();
+                };
+                ("video/mp4", "public, max-age=3600", Arc::clone(init))
+            }
+            [name, file] if file.ends_with(".m4s") => {
+                let Some(stream) = stream_by_name(&state, name) else {
+                    return not_found_reply();
+                };
+                let Some(seq) = file
+                    .strip_suffix(".m4s")
+                    .and_then(|value| value.parse::<u64>().ok())
+                else {
+                    return not_found_reply();
+                };
+                let Some(segment) = stream.segments.iter().find(|segment| segment.seq == seq)
+                else {
+                    return not_found_reply();
+                };
+                (
+                    "video/iso.segment",
+                    "public, max-age=3600",
+                    Arc::clone(&segment.data),
+                )
+            }
+            _ => return not_found_reply(),
+        };
+        drop(state);
+        if let Some(range) = range_header {
+            let total = body.len();
+            match parse_byte_range(range, total) {
+                Some((start, end)) => {
+                    let slice = body.get(start..=end).unwrap_or(&[]).to_vec();
+                    return HlsReply {
+                        status: 206,
+                        content_type,
+                        cache_control,
+                        content_range: Some(format!("bytes {start}-{end}/{total}")),
+                        body: Arc::new(slice),
+                    };
+                }
+                None => {
+                    return HlsReply {
+                        status: 416,
+                        content_type: "text/plain",
+                        cache_control: "no-store",
+                        content_range: Some(format!("bytes */{total}")),
+                        body: Arc::new(Vec::new()),
+                    };
+                }
+            }
+        }
+        HlsReply {
+            status: 200,
+            content_type,
+            cache_control,
+            content_range: None,
+            body,
+        }
+    }
+
+    fn parse_byte_range(header: &str, total: usize) -> Option<(usize, usize)> {
+        if total == 0 {
+            return None;
+        }
+        let spec = header.trim().strip_prefix("bytes=")?;
+        let (start_text, end_text) = spec.split_once('-')?;
+        let last = total - 1;
+        let (start, end) = if start_text.trim().is_empty() {
+            let suffix: usize = end_text.trim().parse().ok()?;
+            if suffix == 0 {
+                return None;
+            }
+            (total.saturating_sub(suffix), last)
+        } else {
+            let start: usize = start_text.trim().parse().ok()?;
+            let end = if end_text.trim().is_empty() {
+                last
+            } else {
+                end_text.trim().parse::<usize>().ok()?.min(last)
+            };
+            (start, end)
+        };
+        if start > end || start > last {
+            return None;
+        }
+        Some((start, end))
+    }
+
+    fn handle_hls_connection(mut stream: TcpStream, players: &MsePlayerMap) {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 2048];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => return,
+                Ok(count) => {
+                    buffer.extend_from_slice(&chunk[..count]);
+                    if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                    if buffer.len() > 32 * 1024 {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+        let text = String::from_utf8_lossy(&buffer);
+        let mut lines = text.split("\r\n");
+        let Some(request_line) = lines.next() else {
+            return;
+        };
+        let mut request_parts = request_line.split_whitespace();
+        let method = request_parts.next().unwrap_or("GET");
+        let target = request_parts.next().unwrap_or("/");
+        let mut range_header: Option<&str> = None;
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':')
+                && name.trim().eq_ignore_ascii_case("range")
+            {
+                range_header = Some(value.trim());
+            }
+        }
+        let reply = hls_reply(players, target, range_header);
+        let reason = match reply.status {
+            200 => "OK",
+            206 => "Partial Content",
+            404 => "Not Found",
+            416 => "Range Not Satisfiable",
+            _ => "Error",
+        };
+        let mut head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nCache-Control: {}\r\nConnection: close\r\n",
+            reply.status,
+            reason,
+            reply.content_type,
+            reply.body.len(),
+            reply.cache_control
+        );
+        if let Some(content_range) = &reply.content_range {
+            head.push_str(&format!("Content-Range: {content_range}\r\n"));
+        }
+        head.push_str("\r\n");
+        let _ = stream.write_all(head.as_bytes());
+        if method != "HEAD" {
+            let _ = stream.write_all(&reply.body);
+        }
+    }
+
+    fn mse_sync_player(entry: &mut MediaEntry, mtm: MainThreadMarker, force_reload: bool) {
+        let Some(handle) = entry.mse.as_ref() else {
+            return;
+        };
+        let desired = {
+            let state = lock(&handle.state);
+            state.desired_layout()
+        };
+        let Some(desired) = desired else {
+            return;
+        };
+        let Some(handle) = entry.mse.as_ref() else {
+            return;
+        };
+        if entry.item.is_some() && handle.loaded_layout == Some(desired) && !force_reload {
+            return;
+        }
+        let playlist = match desired {
+            MseLayout::Muxed => "muxed.m3u8",
+            MseLayout::VideoOnly => "video.m3u8",
+            MseLayout::AudioOnly => "audio.m3u8",
+            MseLayout::Master => "master.m3u8",
+        };
+        let url = format!("http://{}/mse/{}/{}", handle.addr, handle.token, playlist);
+        let Some(nsurl) = nsurl_from_str(&url) else {
+            return;
+        };
+        let current_ms = if entry.item.is_some() && entry.ready {
+            // SAFETY: main-thread AVPlayer accessor; seconds are finite-checked.
+            unsafe {
+                let seconds = entry.player.currentTime().seconds();
+                if seconds.is_finite() && seconds > 0.0 {
+                    (seconds * 1000.0).round().min(u64::MAX as f64) as u64
+                } else {
+                    0
+                }
+            }
+        } else {
+            0
+        };
+        // SAFETY: main-thread AVPlayerItem creation and replacement; `nsurl`
+        // points at the loopback HLS server owned by this service.
+        let item = unsafe {
+            let item = AVPlayerItem::playerItemWithURL(&nsurl, mtm);
+            if let Some(output) = entry.video_output.as_ref() {
+                item.addOutput(output);
+            }
+            entry.player.replaceCurrentItemWithPlayerItem(Some(&item));
+            item
+        };
+        entry.item = Some(item);
+        entry.ready = false;
+        entry.playing_emitted = false;
+        entry.pending_seek = None;
+        entry.duration_ms = 0;
+        entry.ended = false;
+        entry.last_time_ms = current_ms;
+        entry.last_timeupdate = Instant::now();
+        if let Some(handle) = entry.mse.as_mut() {
+            handle.loaded_layout = Some(desired);
+            if current_ms > 0 {
+                handle.pending_ready_seek_ms = Some(current_ms);
             }
         }
     }
@@ -140,6 +687,7 @@ mod macos {
         scale: f32,
         active_tab: Option<TabId>,
         entries: HashMap<(TabId, u64), MediaEntry>,
+        hls_server: Option<HlsServer>,
     }
 
     impl MediaService {
@@ -153,7 +701,19 @@ mod macos {
                 scale: 1.0,
                 active_tab: None,
                 entries: HashMap::new(),
+                hls_server: None,
             })
+        }
+
+        fn remove_entry(&mut self, key: (TabId, u64)) {
+            if let Some(mut entry) = self.entries.remove(&key) {
+                if let Some(handle) = entry.mse.take()
+                    && let Some(server) = self.hls_server.as_ref()
+                {
+                    server.unregister(handle.token);
+                }
+                entry.destroy();
+            }
         }
 
         pub fn attach_window<W: HasWindowHandle + ?Sized>(
@@ -221,9 +781,7 @@ mod macos {
             let mut out = Vec::new();
             match command {
                 MediaCommand::Destroy => {
-                    if let Some(mut entry) = self.entries.remove(&key) {
-                        entry.destroy();
-                    }
+                    self.remove_entry(key);
                 }
                 MediaCommand::Load {
                     url,
@@ -233,9 +791,7 @@ mod macos {
                     looped,
                     rate,
                 } => {
-                    if let Some(mut old) = self.entries.remove(&key) {
-                        old.destroy();
-                    }
+                    self.remove_entry(key);
                     let Some(nsurl) = nsurl_from_str(&url) else {
                         out.push(MediaNotification {
                             tab_id,
@@ -273,12 +829,13 @@ mod macos {
                         (item, player, layer)
                     };
                     let entry = MediaEntry {
-                        item,
+                        item: Some(item),
                         player,
                         layer,
                         rect: Rect::ZERO,
                         layout_visible: false,
                         ready: false,
+                        announced_ready: false,
                         failed: false,
                         duration_ms: 0,
                         width: 0,
@@ -291,9 +848,190 @@ mod macos {
                         ended: false,
                         last_time_ms: 0,
                         last_timeupdate: Instant::now(),
+                        mse: None,
+                        video_output: None,
                     };
                     self.entries.insert(key, entry);
                     self.apply_entry_geometry(tab_id, media_id);
+                }
+                MediaCommand::MseLoad {
+                    kind,
+                    volume,
+                    muted,
+                    looped,
+                    rate,
+                } => {
+                    self.remove_entry(key);
+                    if self.hls_server.is_none() {
+                        match HlsServer::start() {
+                            Ok(server) => self.hls_server = Some(server),
+                            Err(error) => {
+                                out.push(MediaNotification {
+                                    tab_id,
+                                    media_id,
+                                    event: MediaEventKind::Error {
+                                        code: 4,
+                                        message: format!("MSE loopback server failed: {error}"),
+                                    },
+                                });
+                                return out;
+                            }
+                        }
+                    }
+                    let state = Arc::new(Mutex::new(MsePlayerState::default()));
+                    let Some(server) = self.hls_server.as_ref() else {
+                        return out;
+                    };
+                    let token = server.register(Arc::clone(&state));
+                    let addr = server.addr;
+                    // SAFETY: AVPlayer/AVPlayerLayer are created on the main
+                    // thread (`self.mtm`); the item is attached once the first
+                    // media fragment arrives.
+                    let (player, layer) = unsafe {
+                        let player = AVPlayer::playerWithPlayerItem(None, self.mtm);
+                        player.setVolume(clamp_volume(volume));
+                        player.setMuted(muted);
+                        let layer = if kind == MediaKind::Video {
+                            let layer = AVPlayerLayer::playerLayerWithPlayer(Some(&player));
+                            if let Some(gravity) = AVLayerVideoGravityResizeAspect {
+                                layer.setVideoGravity(gravity);
+                            }
+                            layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
+                            layer.setGeometryFlipped(true);
+                            layer.setHidden(true);
+                            if let Some(container) = self.container.as_ref() {
+                                container.addSublayer(&layer);
+                            }
+                            Some(layer)
+                        } else {
+                            None
+                        };
+                        (player, layer)
+                    };
+                    let entry = MediaEntry {
+                        item: None,
+                        player,
+                        layer,
+                        rect: Rect::ZERO,
+                        layout_visible: false,
+                        ready: false,
+                        announced_ready: false,
+                        failed: false,
+                        duration_ms: 0,
+                        width: 0,
+                        height: 0,
+                        wants_play: false,
+                        playing_emitted: false,
+                        looped,
+                        rate: sanitize_rate(rate),
+                        pending_seek: None,
+                        ended: false,
+                        last_time_ms: 0,
+                        last_timeupdate: Instant::now(),
+                        mse: Some(MseHandle {
+                            token,
+                            addr,
+                            state,
+                            loaded_layout: None,
+                            pending_ready_seek_ms: None,
+                        }),
+                        video_output: None,
+                    };
+                    self.entries.insert(key, entry);
+                    self.apply_entry_geometry(tab_id, media_id);
+                }
+                MediaCommand::MseInit {
+                    stream,
+                    data,
+                    has_video,
+                    has_audio,
+                    codecs,
+                } => {
+                    let mtm = self.mtm;
+                    let Some(entry) = self.entries.get_mut(&key) else {
+                        return out;
+                    };
+                    let Some(handle) = entry.mse.as_ref() else {
+                        return out;
+                    };
+                    let state = Arc::clone(&handle.state);
+                    {
+                        let mut state = lock(&state);
+                        let target = state.stream_mut(stream);
+                        target.init = Some(Arc::new(data));
+                        target.has_video = has_video;
+                        target.has_audio = has_audio;
+                        target.codecs = codecs;
+                    }
+                    mse_sync_player(entry, mtm, false);
+                }
+                MediaCommand::MseAppend {
+                    stream,
+                    data,
+                    start_ms,
+                    duration_ms,
+                } => {
+                    let mtm = self.mtm;
+                    let Some(entry) = self.entries.get_mut(&key) else {
+                        return out;
+                    };
+                    let Some(handle) = entry.mse.as_ref() else {
+                        return out;
+                    };
+                    let state = Arc::clone(&handle.state);
+                    {
+                        let mut state = lock(&state);
+                        state.stream_mut(stream).push(data, start_ms, duration_ms);
+                    }
+                    mse_sync_player(entry, mtm, false);
+                }
+                MediaCommand::MseEnd { error } => {
+                    let mtm = self.mtm;
+                    let Some(entry) = self.entries.get_mut(&key) else {
+                        return out;
+                    };
+                    let Some(handle) = entry.mse.as_ref() else {
+                        return out;
+                    };
+                    let state = Arc::clone(&handle.state);
+                    let has_data = {
+                        let mut state = lock(&state);
+                        state.ended = true;
+                        state.error = error.clone();
+                        state.desired_layout().is_some()
+                    };
+                    if !has_data && entry.item.is_none() {
+                        entry.failed = true;
+                        out.push(MediaNotification {
+                            tab_id,
+                            media_id,
+                            event: MediaEventKind::Error {
+                                code: 4,
+                                message: "MediaSource ended without media data".to_string(),
+                            },
+                        });
+                    } else {
+                        mse_sync_player(entry, mtm, false);
+                    }
+                }
+                MediaCommand::MseRemove {
+                    stream,
+                    start_ms,
+                    end_ms,
+                } => {
+                    let mtm = self.mtm;
+                    let Some(entry) = self.entries.get_mut(&key) else {
+                        return out;
+                    };
+                    let Some(handle) = entry.mse.as_ref() else {
+                        return out;
+                    };
+                    let state = Arc::clone(&handle.state);
+                    {
+                        let mut state = lock(&state);
+                        state.stream_mut(stream).remove(start_ms, end_ms);
+                    }
+                    mse_sync_player(entry, mtm, false);
                 }
                 MediaCommand::Play => {
                     if let Some(entry) = self.entries.get_mut(&key) {
@@ -388,71 +1126,90 @@ mod macos {
                 if entry.failed {
                     continue;
                 }
+                let Some(item) = entry.item.clone() else {
+                    continue;
+                };
+                let player = entry.player.clone();
+                // SAFETY: item/player are retained main-thread objects.
+                let status = unsafe { item.status() };
+                if status == AVPlayerItemStatus::Failed {
+                    entry.failed = true;
+                    // SAFETY: main-thread AVPlayerItem accessor.
+                    let message = unsafe {
+                        item.error()
+                            .map(|err| err.localizedDescription().to_string())
+                            .unwrap_or_else(|| "media failed to load".to_string())
+                    };
+                    push(MediaEventKind::Error { code: 4, message });
+                    continue;
+                }
                 if !entry.ready {
-                    // SAFETY: item/player are retained main-thread objects.
-                    let status = unsafe { entry.item.status() };
-                    if status == AVPlayerItemStatus::ReadyToPlay {
-                        // SAFETY: main-thread AVPlayerItem accessors.
-                        let duration_ms = unsafe {
-                            let seconds = entry.item.duration().seconds();
-                            if seconds.is_finite() && seconds > 0.0 {
-                                (seconds * 1000.0).round().min(u64::MAX as f64) as u64
-                            } else {
-                                0
-                            }
-                        };
-                        // SAFETY: main-thread AVPlayerItem accessor.
-                        let size = unsafe { entry.item.presentationSize() };
-                        let width = if size.width.is_finite() && size.width > 0.0 {
-                            size.width.round().min(u32::MAX as f64) as u32
-                        } else {
-                            0
-                        };
-                        let height = if size.height.is_finite() && size.height > 0.0 {
-                            size.height.round().min(u32::MAX as f64) as u32
-                        } else {
-                            0
-                        };
-                        entry.ready = true;
-                        entry.duration_ms = duration_ms;
-                        entry.width = width;
-                        entry.height = height;
+                    if status != AVPlayerItemStatus::ReadyToPlay {
+                        continue;
+                    }
+                    // SAFETY: main-thread AVPlayerItem accessors.
+                    let duration_ms = item_duration_ms(&item);
+                    let size = unsafe { item.presentationSize() };
+                    let width = if size.width.is_finite() && size.width > 0.0 {
+                        size.width.round().min(u32::MAX as f64) as u32
+                    } else {
+                        0
+                    };
+                    let height = if size.height.is_finite() && size.height > 0.0 {
+                        size.height.round().min(u32::MAX as f64) as u32
+                    } else {
+                        0
+                    };
+                    entry.ready = true;
+                    entry.duration_ms = duration_ms;
+                    entry.width = width;
+                    entry.height = height;
+                    if !entry.announced_ready {
+                        entry.announced_ready = true;
                         push(MediaEventKind::Ready {
                             duration_ms,
                             width,
                             height,
                         });
-                        if entry.wants_play {
-                            start_playback(entry);
-                        }
-                    } else if status == AVPlayerItemStatus::Failed {
-                        entry.failed = true;
-                        // SAFETY: main-thread AVPlayerItem accessor.
-                        let message = unsafe {
-                            entry
-                                .item
-                                .error()
-                                .map(|err| err.localizedDescription().to_string())
-                                .unwrap_or_else(|| "media failed to load".to_string())
-                        };
-                        push(MediaEventKind::Error { code: 4, message });
-                        continue;
-                    } else {
-                        continue;
+                    } else if duration_ms > 0 {
+                        push(MediaEventKind::DurationChanged { duration_ms });
+                    }
+                    if let Some(handle) = entry.mse.as_mut()
+                        && let Some(target) = handle.pending_ready_seek_ms.take()
+                    {
+                        seek_exact(&player, target as f64 / 1000.0);
+                        entry.last_time_ms = target;
+                        entry.last_timeupdate = now;
+                    }
+                    if let Some((target, _)) = entry.pending_seek {
+                        seek_exact(&player, target as f64 / 1000.0);
+                        entry.pending_seek = Some((target, now));
+                    }
+                    if entry.wants_play {
+                        start_playback(entry);
                     }
                 }
                 if entry.failed || !entry.ready {
                     continue;
                 }
+                let latest_duration_ms = item_duration_ms(&item);
+                if latest_duration_ms > 0
+                    && (latest_duration_ms as i64 - entry.duration_ms as i64).abs() >= 20
+                {
+                    entry.duration_ms = latest_duration_ms;
+                    push(MediaEventKind::DurationChanged {
+                        duration_ms: latest_duration_ms,
+                    });
+                }
                 // SAFETY: main-thread AVPlayer accessors.
                 let (current_ms, rate) = unsafe {
-                    let seconds = entry.player.currentTime().seconds();
+                    let seconds = player.currentTime().seconds();
                     let current_ms = if seconds.is_finite() && seconds > 0.0 {
                         (seconds * 1000.0).round().min(u64::MAX as f64) as u64
                     } else {
                         0
                     };
-                    (current_ms, entry.player.rate())
+                    (current_ms, player.rate())
                 };
                 if let Some((target, issued)) = entry.pending_seek {
                     let close = (current_ms as i64 - target as i64).abs() <= 100;
@@ -474,9 +1231,9 @@ mod macos {
                 if entry.wants_play && at_end && !entry.ended {
                     if entry.looped {
                         // SAFETY: main-thread player; seek to zero and resume.
-                        seek_exact(&entry.player, 0.0);
+                        seek_exact(&player, 0.0);
                         unsafe {
-                            entry.player.setRate(entry.rate);
+                            player.setRate(entry.rate);
                         }
                         entry.pending_seek = Some((0, now));
                         entry.last_time_ms = 0;
@@ -507,6 +1264,118 @@ mod macos {
                     push(MediaEventKind::TimeUpdate {
                         time_ms: current_ms,
                     });
+                }
+            }
+            out
+        }
+
+        /// Attaches an `AVPlayerItemVideoOutput` to the current item so the
+        /// smoke harness can verify decoded frame pixels (32BGRA).
+        pub fn enable_video_output(&mut self, tab_id: TabId, media_id: u64) -> bool {
+            let Some(entry) = self.entries.get_mut(&(tab_id, media_id)) else {
+                return false;
+            };
+            if entry.video_output.is_some() {
+                return true;
+            }
+            let Some(item) = entry.item.as_ref() else {
+                return false;
+            };
+            let key = NSString::from_str("PixelFormatType");
+            // SAFETY: `NSNumber` is a valid object; casting to the type-erased
+            // `AnyObject` supertype is valid for all Objective-C objects.
+            let value: Retained<AnyObject> =
+                unsafe { Retained::cast_unchecked(NSNumber::new_u32(kCVPixelFormatType_32BGRA)) };
+            let attrs: Retained<NSDictionary<NSString, AnyObject>> =
+                NSDictionary::from_slices(&[&*key], &[&*value]);
+            // SAFETY: main-thread AVPlayerItemVideoOutput creation with a valid
+            // pixel buffer attributes dictionary.
+            let output = unsafe {
+                AVPlayerItemVideoOutput::initWithPixelBufferAttributes(
+                    AVPlayerItemVideoOutput::alloc(),
+                    Some(&attrs),
+                )
+            };
+            // SAFETY: main-thread item/output; both are retained by the entry.
+            unsafe {
+                item.addOutput(&output);
+            }
+            entry.video_output = Some(output);
+            true
+        }
+
+        /// Copies the decoded 32BGRA frame at `time_ms` from the attached
+        /// `AVPlayerItemVideoOutput` (returns `None` until a frame is ready).
+        pub fn capture_video_frame_bgra(
+            &self,
+            tab_id: TabId,
+            media_id: u64,
+            time_ms: u64,
+        ) -> Option<(u32, u32, Vec<u8>)> {
+            let entry = self.entries.get(&(tab_id, media_id))?;
+            let output = entry.video_output.as_ref()?;
+            // SAFETY: CMTime construction from finite seconds.
+            let time = unsafe { CMTime::with_seconds(time_ms as f64 / 1000.0, 600) };
+            // SAFETY: main-thread AVPlayerItemVideoOutput query at a finite time.
+            if !unsafe { output.hasNewPixelBufferForItemTime(time) } {
+                return None;
+            }
+            // SAFETY: main-thread copy of the pixel buffer for the given time.
+            let pixel_buffer = unsafe {
+                output.copyPixelBufferForItemTime_itemTimeForDisplay(time, std::ptr::null_mut())
+            }?;
+            // SAFETY: pixel buffer is retained; lock read-only, copy rows into
+            // an owned BGRA buffer, and unlock before dropping it.
+            unsafe {
+                if CVPixelBufferLockBaseAddress(&pixel_buffer, CVPixelBufferLockFlags::ReadOnly)
+                    != 0
+                {
+                    return None;
+                }
+                let width = CVPixelBufferGetWidth(&pixel_buffer) as u32;
+                let height = CVPixelBufferGetHeight(&pixel_buffer) as u32;
+                let stride = CVPixelBufferGetBytesPerRow(&pixel_buffer);
+                let base = CVPixelBufferGetBaseAddress(&pixel_buffer) as *const u8;
+                let row_bytes = width as usize * 4;
+                let mut out = vec![0u8; row_bytes * height as usize];
+                if !base.is_null() && width > 0 && height > 0 && stride >= row_bytes {
+                    for y in 0..height as usize {
+                        let src = std::slice::from_raw_parts(base.add(y * stride), row_bytes);
+                        out[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src);
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(&pixel_buffer, CVPixelBufferLockFlags::ReadOnly);
+                if width == 0 || height == 0 {
+                    return None;
+                }
+                Some((width, height, out))
+            }
+        }
+
+        /// Media kinds of the player item's tracks (`"video"` / `"audio"`).
+        pub fn track_kinds(&self, tab_id: TabId, media_id: u64) -> Vec<String> {
+            let Some(entry) = self.entries.get(&(tab_id, media_id)) else {
+                return Vec::new();
+            };
+            let Some(item) = entry.item.as_ref() else {
+                return Vec::new();
+            };
+            // SAFETY: main-thread AVPlayerItem accessor and framework media
+            // type constants valid for the process lifetime.
+            let tracks = unsafe { item.tracks() };
+            let video_type = unsafe { AVMediaTypeVideo }.map(|kind| kind.to_string());
+            let audio_type = unsafe { AVMediaTypeAudio }.map(|kind| kind.to_string());
+            let mut out = Vec::new();
+            for track in tracks.iter() {
+                // SAFETY: main-thread AVPlayerItemTrack/AVAssetTrack accessors.
+                let Some(asset_track) = (unsafe { track.assetTrack() }) else {
+                    continue;
+                };
+                let media_type = unsafe { asset_track.mediaType() }.to_string();
+                if video_type.as_deref() == Some(media_type.as_str()) {
+                    out.push("video".to_string());
+                } else if audio_type.as_deref() == Some(media_type.as_str()) {
+                    out.push("audio".to_string());
                 }
             }
             out
@@ -554,16 +1423,16 @@ mod macos {
                 .filter(|(tab, _)| !tabs.contains(tab))
                 .collect();
             for key in stale {
-                if let Some(mut entry) = self.entries.remove(&key) {
-                    entry.destroy();
-                }
+                self.remove_entry(key);
             }
         }
 
         pub fn shutdown(&mut self) {
-            for (_, mut entry) in self.entries.drain() {
-                entry.destroy();
+            let keys: Vec<(TabId, u64)> = self.entries.keys().copied().collect();
+            for key in keys {
+                self.remove_entry(key);
             }
+            self.hls_server = None;
             if let Some(container) = self.container.take() {
                 container.removeFromSuperlayer();
             }
@@ -629,6 +1498,18 @@ mod macos {
                 );
                 layer.setFrame(frame);
                 layer.setContentsScale(scale);
+            }
+        }
+    }
+
+    fn item_duration_ms(item: &AVPlayerItem) -> u64 {
+        // SAFETY: main-thread AVPlayerItem accessor; seconds are finite-checked.
+        unsafe {
+            let seconds = item.duration().seconds();
+            if seconds.is_finite() && seconds > 0.0 {
+                (seconds * 1000.0).round().min(u64::MAX as f64) as u64
+            } else {
+                0
             }
         }
     }
@@ -740,7 +1621,10 @@ mod stub {
             media_id: u64,
             command: MediaCommand,
         ) -> Vec<MediaNotification> {
-            if matches!(command, MediaCommand::Load { .. }) {
+            if matches!(
+                command,
+                MediaCommand::Load { .. } | MediaCommand::MseLoad { .. }
+            ) {
                 vec![MediaNotification {
                     tab_id,
                     media_id,
