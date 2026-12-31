@@ -13,6 +13,8 @@
 - `pointer-events: none` の要素は透過して背面を判定する。
 - フレーム要素に当たった場合は `HitTarget::Node(FrameId, NodeId)` / `HitTarget::Frame(FrameId, NodeId)` へ一般化し、`LayoutTree::frame_local_point(node, viewport_point, scroll)` で親の transform / clip / sticky / fixed を逆変換した子 content box ローカル座標（子ビューポート原点、未ズーム CSS px）を子の `hit_test(local, child.scroll)`（子 `zoom = 1.0`）へ渡す。入れ子フレームは深さ上限 8 まで再帰し、`pointer-events: none` のフレーム要素は子へルーティングしない。子にヒットがなければフレーム要素自体を返す。
 
+- ホイールの残差分は `PageEngine::scroll_targets` が直接ルート子フレームを `doc.parent.unwrap_or(FrameId::ROOT)` で連鎖させるため、子フレームで消費しきれない分がルートページへ到達する。
+
 ### 1.2 DOM イベントモデル
 イベントは以下の 3 フェーズ（W3C UI Events 準拠）で伝播する：
 1. **Capture Phase**: `Document` → 対象ノードの親
@@ -31,9 +33,9 @@
 ### 1.3 動的擬似クラスと再描画
 - ポインタ移動時に前回の `:hover` チェーンと新しい `:hover` チェーンの差分を検出し、ホバー変更をティックに合流させる。可視タブでは保留中のホバー変更が `next_wake_deadline` をゼロ遅延にし、ワーカーのポインタ移動バースト合流後に適用する（非表示タブは遅延ウェイクのままレイアウト / ラスタライズを遅延する）。
 - フォーカス移動時（クリック / `Tab` / `Shift+Tab`）に `:focus` / `:focus-visible` を更新する。
-- スタイル計算はキャッシュ済み `StyleIndex` を再利用するが、ホバー時の再計算はスタイルツリー全体を再評価する（dirty-subtree の増分スタイリングは未実装）。`compute_styles_reusing` は等価な `Arc<ComputedStyle>` を共有し、`StyleDiff` / `diff_style_trees_with_nodes` が差分を分類する。計算スタイルが不変ならレイアウト/ペイントを省略する。ペイント専用差分は `LayoutTree::update_styles_paint_only` が再レイアウトせずボックス / テキスト / マーカーのスタイルを更新し、ルートホバーは旧 / 新視覚境界のタイルだけ無効化してオフスクリーンタイルを保持する（transform・opacity/z-index・html/body 背景・背景画像 URL・境界未解決は全体タイルリセット、レイアウト影響差分は全再レイアウト）。ホバー / 子ホバー / lazy 再描画は `paint_frame_with_seed(false)` でタイルシードを省略する。選択ドラッグと解除は旧 / 新ハイライト矩形（`LayoutTree::selection_visual_rects`）のタイルだけを部分無効化し、境界未解決時は全体リセットする。選択ドラッグのテキスト位置は y ソート済み `TextHitIndex`（スクロール revision キー、線形走査と同じ tie-break）で探索し、スクロールバーヒットは `LayoutTree::scrollbar_snapshot` の O(1) 空高速パスと layout epoch / スクロール revision / 子フレーム状態キーのキャッシュを使う。
+- スタイル計算はキャッシュ済み `StyleIndex` を再利用するが、ホバー時の再計算はスタイルツリー全体を再評価する（dirty-subtree の増分スタイリングは未実装）。`compute_styles_reusing` は等価な `Arc<ComputedStyle>` を共有し、`StyleDiff` / `diff_style_trees_with_nodes` が差分を分類する。計算スタイルが不変ならレイアウト/ペイントを省略する。ペイント専用差分は `LayoutTree::update_styles_paint_only` が再レイアウトせずボックス / テキスト / マーカーのスタイルを更新し、旧 / 新視覚境界のタイルだけ無効化してオフスクリーンタイルを保持する。opacity/z-index は変換付きサブツリー境界、transform 変更は祖先/自身の変換行列・transform-origin・内部スクロール変換・クリップ脱出補償で旧/新サブツリー境界を計算して部分無効化し、背景画像 URL は文書ロード時にロード済みの画像を `PageImageResolver`/`FrameImageResolver` で再解決して再レイアウトなしで表示する（未ロードの hover 専用 URL は取得せず画像なし）。変更 html/body キャンバス、sticky/fixed 子孫/祖先、非平行移動 transform とクリップ脱出スクロール補償の併用、不正ジオメトリ、4096 box/2048 depth 上限、境界未解決は `Full` へフォールバックし、レイアウト影響差分は全再レイアウトする。hit testing は更新済みボックススタイルを消費する。ホバー / 子ホバー / lazy 再描画は `paint_frame_with_seed(false)` でタイルシードを省略する。選択ドラッグと解除は変換対応の旧 / 新ハイライト矩形（`LayoutTree::selection_visual_rects` / `visual_rect_for_node_rect`）のタイルだけを部分無効化し、境界未解決時は全体リセットする。選択ドラッグのテキスト位置は y ソート済み `TextHitIndex`（スクロール revision キー、線形走査と同じ tie-break）で探索し、スクロールバーヒットは `LayoutTree::scrollbar_snapshot` の O(1) 空高速パスと layout epoch / スクロール revision / 子フレーム状態キーのキャッシュを使う。
 - リンクホバー時は `EngineToUi::HoverUrlChanged` と `CursorChanged(Pointer)` を UI へ通知する。
-- 子フレームのホバーチェーンは子ごとに保持し、変更を tick へ合流させて子の再スタイル / display list 再構築後に親を再合成する（可視タブでは保留中の子ホバーも即時ウェイクし、ポインタ移動バーストは合流させる）。子ホバーで計算スタイルが変わった場合は子を再レイアウト / 再構築して親を全体再合成する。クリックでフォーカスを子へ移し（`focused_frame`）、親の選択を解除して子の選択をアクティブにする。`FindInPage` はルート→子の文書順に一致を集計して該当フレームを可視化し、ホイールスクロールはポインタ上の子を先にスクロールして余分を親へチェインする。キー入力はフォーカス中フレームへ送る。
+- 子フレームのホバーチェーンは子ごとに保持し、変更を tick へ合流させて子の再スタイル / display list 再構築後に親を再合成する（可視タブでは保留中の子ホバーも即時ウェイクし、ポインタ移動バーストは合流させる）。子ホバーのペイント専用差分は入れ子フレーム content matrix・祖先/ルート transform・子ビューポートクリップを通して旧/新矩形を写像し、部分タイル無効化する（非可逆/未解決 transform、sticky/fixed 祖先、欠落ジオメトリ、予期しない子 zoom は子フレーム全体へフォールバック）。子ホバーで計算スタイルが変わった場合は子を再レイアウト / 再構築して親を全体再合成する。子ローカル JS リアルムの要素スクロールは、ルート CSS transform 下でも `root_frame_viewport_rect` の変換写像で子フレーム矩形だけを部分無効化する。クリックでフォーカスを子へ移し（`focused_frame`）、親の選択を解除して子の選択をアクティブにする。`FindInPage` はルート→子の文書順に一致を集計して該当フレームを可視化し、ホイールスクロールはポインタ上の子を先にスクロールして余分を親へチェインする。キー入力はフォーカス中フレームへ送る。
 
 ---
 

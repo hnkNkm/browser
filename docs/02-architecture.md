@@ -93,28 +93,35 @@ graph BT
     storage[browser-storage] --> common
     storage --> platform
     net[browser-net] --> common
+    net --> platform
     net --> blocker
     net --> storage
     gfx[browser-gfx] --> common
-    gfx --> platform
-    layout[browser-layout] --> dom
+    layout[browser-layout] --> common
+    layout --> dom
     layout --> css
     layout --> gfx
     js[browser-js] --> dom
     js --> common
-    engine[browser-engine] --> html
+    engine[browser-engine] --> common
+    engine --> html
+    engine --> dom
     engine --> css
     engine --> layout
     engine --> gfx
     engine --> net
     engine --> js
+    engine --> storage
     ui[browser-ui] --> common
     ui --> gfx
     ui --> storage
     ui --> platform
-    app[browser-app] --> ui
+    app[browser-app] --> common
+    app --> ui
     app --> engine
     app --> net
+    app --> gfx
+    app --> blocker
     app --> storage
     app --> platform
 ```
@@ -131,16 +138,16 @@ UI の応答性（60 fps）をネットワーク待ちや重い HTML/CSS パー�
 | スレッド系統 | 担当クレート | 役割とルール |
 | --- | --- | --- |
 | **1. Main / UI Thread (1本)** | `browser-app`, `browser-ui`, `browser-gfx` (present) | OS ウィンドウイベント処理（`winit` は macOS 要件上メインスレッド必須）、Chrome UI 描画、タブのレンダリング済みフレーム合成、ユーザ入力の振り分け。**重いパースや同期 I/O を絶対に行わない。** |
-| **2. Network Async Runtime (Tokio: 2 ワーカー `browser-net`) + 有界ライタ** | `browser-net`, `browser-blocker` | 非同期 HTTP/TLS 通信、コネクションプール、広告ブロック判定、ダウンロードのストリーミング保存。ディスク HTTP キャッシュは `browser-net-cache`（容量 64）、Cookie 永続化は `browser-net-cookie`（容量 256）の有界 FIFO ライタスレッドが担当し、公開同期 API は索引 / pending を同期更新する。 |
+| **2. Network Async Runtime (Tokio: 2 ワーカー `browser-net`) + 合流ライタ** | `browser-net`, `browser-blocker` | 非同期 HTTP/TLS 通信、コネクションプール、広告ブロック判定、ダウンロードのストリーミング保存。ディスク HTTP キャッシュは `browser-net-cache` 合流書き戻しスレッド（`PendingWrite`/`dirty`/`pending_removals`/Condvar、キーごと 1 `DiskSlot`、非ブロッキング `put`、最新 body 優先、pending もディスク予算/LRU に計上）、Cookie 永続化は `CookieQueue` + Condvar の `browser-net-cookie` 合流ライタ（キー `(domain,path,name)` 最新 upsert/削除優先、キー間 FIFO、pending 1024 キー上限）が担当し、公開同期 API は索引 / pending を同期更新する。TLS コネクタの遅延構築は `spawn_blocking`。 |
 | **3. Tab Engine Worker (タブごとに 1 OS スレッド `tab-engine-{id}`)** | `browser-engine`, `browser-html`, `browser-css`, `browser-layout`, `browser-js` | HTML/CSS パース、スタイル解決、レイアウト計算、DisplayList 生成、タイルラスタライズ、ヒットテスト、JS 実行。**`PageEngine` は `!Send` でタブごとに独立所有し、共有ミュータブル状態を持たない。** スレッドプールではなくタブ単位スレッドで、停止時にリソースを解放する。 |
-| **4. 補助スレッド** | `browser-storage`, `browser-net`, `browser-engine` | 履歴記録は `history-visit` スレッドへオフロード（spawn 失敗時は同期）、非同期ネットワーク経路のディスクキャッシュ読み取り / Cookie hydration / ダウンロード SQLite 処理は `spawn_blocking`。画像デコードはタブワーカー上で同期実行する。 |
+| **4. 補助スレッド** | `browser-storage`, `browser-net`, `browser-engine` | 履歴記録とサイト設定永続化はタブごとの順序付き `PersistWriter`（`persist-writer-{tab}`、有界 `sync_channel(256)`、spawn 失敗/切断時は同期フォールバック、`Drop` でキュー drain/join）が担当。非同期ネットワーク経路のディスクキャッシュ読み取り / Cookie hydration / ダウンロード SQLite 処理と TLS コネクタ構築は `spawn_blocking`。画像デコードはタブワーカー上で同期実行する。 |
 
-- **遅延初期化とブロッキング回避**: `browser-net` の TLS ルートストア / `TlsConnector` は最初の TLS ハンドシェイク時に `OnceLock` で構築し、平文 HTTP や `file:` / `about:` の起動では OS ルートストアを読まない（証明書検証は常に有効）。ディスク HTTP キャッシュのインデックス走査は初回キャッシュアクセス時に遅延実行する。`HttpCache` の `put` は L1/L2 索引・LRU・予算・pending を同期更新してから `browser-net-cache` FIFO へ投入し、pending エントリはメモリから応答、世代番号で stale 完了を破棄、飽和時はバックプレッシャ、`clear()` は ack を待ち、`Drop` は drain/join、spawn 失敗時はインライン書き込みへフォールバックする。Cookie のネットワーク `Set-Cookie` 永続化も `browser-net-cookie` FIFO へ投入し、`document.cookie` 書き込みは同期フラッシュ、`Drop` は drain/join、spawn 失敗時は同期フォールバックする。非同期経路のディスクキャッシュ読み取り・Cookie hydration・ダウンロード SQLite 処理は `spawn_blocking`、ストレージのホットな文は `prepare_cached` を使う。
+- **遅延初期化とブロッキング回避**: `browser-net` の TLS ルートストア / `TlsConnector` は最初の TLS ハンドシェイク時に `OnceLock` で構築し（コネクタ構築は `spawn_blocking`）、平文 HTTP や `file:` / `about:` の起動では OS ルートストアを読まない（証明書検証は常に有効）。ディスク HTTP キャッシュのインデックス走査は初回キャッシュアクセス時に遅延実行する。`HttpCache` は合流書き戻し状態（`PendingWrite`、`dirty`/`dirty_set`、`pending_removals`、`flush_waiters`、`clear_waiters`、`shutdown`、Condvar）とキーごとの `DiskSlot` を持ち、`put` は非ブロッキングで pending 上書きは最新 body を採用、pending body は `l2_bytes`/ディスク予算/LRU に計上、eviction/collision 順序を維持、stale/evicted な in-flight 完了は孤立ファイルを削除、書き込み失敗は `.tmp`/`.meta`/`.body` を掃除して slot を破棄、`get` の body 読み取り eviction は `(stem, generation, pending.is_none())` でガード、`clear()` は同期だが pending 書き込みを破棄して in-flight/削除のみ待ち、`flush`/`Drop` は drain する。`put_is_nonblocking`/`disk_index_loaded` があり、`cache_store` は索引ロード済み・ライタ稼働時は直接 `put`、それ以外は `spawn_blocking`、`cache_stats_async` を提供し、`file://` 取得は `spawn_blocking` で実行する。Cookie のネットワーク `Set-Cookie` 永続化は合流 `CookieQueue` + Condvar の `browser-net-cookie` ライタへ投入し（キー `(domain,path,name)` の最新 upsert/削除優先、キー間は初回挿入 FIFO、pending 1024 キー上限、溢れは最古の非 in-flight プランを同期適用してキー内順序維持）、ワーカーは `Storage::persist_cookies_batch` トランザクションで書き込み、`document.cookie` 書き込みは enqueue + 耐久フラッシュ、`Drop` は drain/join、spawn 失敗時は同期フォールバックする。ストレージのホットな文は `prepare_cached`（ブックマーク CRUD、履歴削除/件数、ダウンロード CRUD、Cookie clear/purge、全消去は直接）を使う。
 - **ランタイムフロー（要点）**:
   - **ナビゲーション / ヘッドレス**: `EngineConfig::paint_on_load` は既定 `true` で読み込み時に 1 回ラスタライズする。ヘッドレス `--dump-dom` / `--dump-layout` は `false` で読み込み、`--headless-render` も `false` で読み込んで PNG 出力時に 1 回だけラスタライズする。
-  - **ネットワーク / 永続化**: 応答パスはキャッシュ / Cookie の索引を同期更新し、ディスク書き込みは有界 FIFO ライタへオフロードする。`PageEngine::record_visit` は `Arc<Mutex<Storage>>` を clone した `history-visit` スレッドで SQLite 履歴を記録し、タブワーカーを待たせない（spawn 失敗時は同期、サイト設定の永続化は同期のまま）。
-  - **Chrome 描画**: `BrowserUi` は Chrome を 7 層（bars / tabs / nav / find / suggestions / panel / status）の `ChromeLayerCache` に入力シグネチャ付きでキャッシュする。`build_display_list_if_changed` は全層不変なら `None` を返し、`App::rebuild_chrome` は display list 置換と領域 dirty 化を省略する。変更時は全キャッシュ層の項目を浅く clone して再構築し、再利用層のヒットテスト用レイアウト幾何を復元する。シグネチャは保守的（パネル操作は `Debug` ハッシュ）。
-  - **タブ内ペイント**: ホバーは `StyleDiff` でペイント専用差分を判定し、`LayoutTree::update_styles_paint_only` で再レイアウトせず旧 / 新視覚境界のタイルだけ無効化する。スクロール / 検索次移動 / 子ローカル JS スクロール / 選択ドラッグと解除も部分タイル無効化し、オフスクリーンタイルを保持する（安全でない場合は全体リセット）。
+  - **ネットワーク / 永続化**: 応答パスはキャッシュ / Cookie の索引を同期更新し、ディスク書き込みは合流ライタ（`browser-net-cache` / `browser-net-cookie`）へオフロードする。`PageEngine::record_visit` / `persist_site_js` / `persist_site_blocker` はタブごとの順序付き `PersistWriter`（`persist-writer-{tab}`、容量 256 の有界 `sync_channel`、`RecordVisit` / `SetSiteBlocker` / `SetSiteJs` を FIFO）へ投入し、タブワーカーを待たせない。飽和時はエンキューがバックプレッシャとなり、spawn 失敗/切断時は同期フォールバック、`Drop` はチャネルを閉じてキューを drain/join する。メモリ内サイトポリシーは即時反映のまま。
+  - **Chrome 描画**: `BrowserUi` は Chrome を 7 層（bars / tabs / nav / find / suggestions / panel / status）の `ChromeLayerCache` に入力シグネチャ付きでキャッシュする。`UiAction` は手動 `Hash`（Point 正規化ビット）を実装し、シグネチャは `Hash` で直接計算する（Debug 文字列割り当てなし）。各層シグネチャは描画に影響する入力のみに限定する（tabs: `display_title`、既存/新規タブの hover、ドラッグはアクティブ既存タブのみ、ローディング中のみ progress。nav: 高さ早期 return、可視閾値で hover フィルタ、loading/badges/downloads をゲート、focus/cursor/selection/preedit はフォーカス中/クランプ時のみ、placeholder/URL は描画時のみ、security。find: 閉じた/小ビューポート、total=0 時の current clamp、focus 時のみ cursor。suggestions: visibility ゲート、hover/selection 正規化、omnibox x/実効幅。panel: 閉じた/小ビューポート、anchor-right、scroll、可視 hover、アクティブパネルデータ、download id 省略。status: trim 後非空、幅 >32）。`build_display_list_if_changed_arc` は全層不変ならキャッシュ済み `Arc<DisplayList>` を返し、`App::rebuild_chrome` は display list 置換と領域 dirty 化を省略する。`ChromeLayerCache` は合成済み `Arc<DisplayList>` と層別項目数を所有し、層再構築時は項目を合成リストへ splice する（未変更層は move、変更層は `Arc::make_mut` で copy-on-write、遅延キャッシュをリセットするため `DisplayList` を再作成）。app は `chrome_dl: Option<Arc<DisplayList>>` を保持し、再構築前に旧参照を drop してキャッシュの一意性を保つ。所有権付き `build_display_list*` API は従来どおり全項目を浅く clone するが、app 経路は回避する。
+  - **タブ内ペイント**: ホバーは `StyleDiff` でペイント専用差分を判定し、`LayoutTree::update_styles_paint_only` で再レイアウトせず旧 / 新視覚境界のタイルだけ無効化する。transform は祖先/自身の変換行列と transform-origin・内部スクロール・クリップ脱出補償で旧/新サブツリー境界を計算し、opacity/z-index は変換付きサブツリー境界、背景画像 URL はロード済み画像を `PageImageResolver`/`FrameImageResolver` で再解決して再レイアウトなしで表示する（未ロードの hover 専用 URL は取得せず画像なし）。スクロール / 検索次移動 / 子ローカル JS スクロール（ルート transform 下もフレーム矩形を変換写像して部分無効化）/ 選択ドラッグと解除（変換対応 `selection_visual_rects`）も部分タイル無効化し、オフスクリーンタイルを保持する。子ホバー/選択は入れ子フレーム content matrix・祖先/ルート transform・子ビューポートクリップを通して写像する。変更 html/body キャンバス、sticky/fixed 子孫/祖先、非平行移動 transform とクリップ脱出スクロール補償の併用、非可逆/未解決 transform、欠落ジオメトリ/予期しない子 zoom、4096 box/2048 depth 上限、lazy/stale 子リスト、境界未解決は全体リセットへフォールバックする。`ScrollTileCache::assemble` とフルペイントはタブ内フレームバッファプール（最大 4 本 / 64 MiB、単体 256 MiB 上限、非表示/サスペンド/終了で破棄）を再利用し、旧フレームは `UiToEngine::RecycleFrameBuffer` で返却される。
 
 ### タブワーカー割り当て方針（省メモリ最適化）
 - タブごとに 1 本の OS スレッド（`tab-engine-{id}`）を立て、その上で `PageEngine`（`!Send`）を所有する `TabWorker` を動かす。スレッドプールやタブ間の Actor 共有は行わない。
@@ -150,9 +157,9 @@ UI の応答性（60 fps）をネットワーク待ちや重い HTML/CSS パー�
 ### フレームモデル（ADR-0007）
 
 - **1 タブ = 1 ワーカースレッドを維持**: 子フレーム用の OS スレッド、Tokio ランタイム、プロセス、`PageEngine` 複製は作らない。`PageEngine.frames: FrameTree` がルート直下・子文書内の `<frame>` / `<iframe>` ごとに `FrameDocument` を保持し、`FrameId(0)` はルート予約（子は 1 から）。`FrameDocument` は DOM / style / layout / display list / URL / title / origin / security / CSP / stylesheet / image 参照 / ロード状態 / 任意の子 JS リアルムだけを持ち、共有サービスへの参照は保持しない（`FrameServices` で分割借用）。
-- **タブ単位で共有する資源**: `NetClient`（アプリ全体の `Arc<Inner>` を共有）、`Storage`（`Arc<Mutex<Storage>>`）、`Rasterizer`（画像キャッシュ・グリフキャッシュ・`TextEngine`）、Web フォント予算（8 MiB）、画像 ID、`ScrollTileCache`（親タブに 1 つ、64–256 MiB 適応）、ブロッカーカウンタ、`EngineConfig`。子フレームごとのタイルキャッシュ、フル解像度バッファ、`RenderedFrame` は持たない。
-- **フロー**: ルート文書のパース / 初期スタイル / レイアウト後、`sync_frames_after_layout`（`FrameTree::sync_with_dom`）がルート DOM と子 DOM の `frame` / `iframe` を文書順に走査してスロットを作成・再利用し、削除された owner のフレームを破棄する（深さ上限 8）。子は `FetchRequest::frame`（`ResourceType::Frame`）でタブワーカー上を逐次取得し、親 CSP `frame-src` → `child-src` → `default-src`、子の `frame-ancestors`、`X-Frame-Options`、`sandbox` を確認してから子スタイル / レイアウト（viewport = frame content rect、`zoom = 1.0`）/ display list を構築する。子の display list は `Arc<DisplayList>` で保持し、`expand_root_frames` が親の `DisplayItem::DrawFrame` を `PushClip` + `PushViewport` + `PushTransform` + 子 items へ再帰展開する（葉フレームは `DisplayItem::SubList(Arc::clone(...))` で共有、フレームなしルートはルートリストを move、非葉フレームは自身のリストを balanced な `DrawFrame` スコープ境界で `SubList` セグメントに分割して項目を move 再利用し、開いた clip / transform / opacity / viewport / sticky スコープ内に `DrawFrame` がある場合のみ項目単位 clone にフォールバック）。展開後の項目数は再帰上限で有界化し、`build_overlay_display_list` は `SubList` を再帰する。親のラスタライザと親タイルキャッシュが 1 回だけ描画する。`LoadFinished` / `FrameReady` はトップレベルで 1 回だけ送出する。
-- **更新・履歴・ライフサイクル**: 子スクロール / ペイント専用ホバー / 選択ドラッグと解除 / 子ローカル JS リアルムの要素スクロールはフレーム内容矩形の部分 display list / タイル無効化を使い、それ以外のタイルキャッシュを保持する（安全でない場合は全体フォールバック）。子ナビゲーション / 再レイアウト / 可視性 / lazy 変化は `invalidate_frame_composition()` で親 display list・overlay layer・タイルキャッシュを全体リセットする。子ナビゲーションは同じ `FrameId` / owner を維持して `FrameDocument` を差し替え、トップレベル履歴を push しない近似（`SessionHistoryEntry.frames` / `TabSnapshot.frames` に `FrameHistoryEntry { name, index_path, url, scroll_x, scroll_y }` を最大 16 件保存）。`SuspendTab` はスナップショット後に `FrameTree` 全体を drop する。非表示 / Warm / Cold trim は子 display list（Cold は sheets / style_index も）を破棄し、オフスクリーン 10 秒で子 display list を破棄する。
+- **タブ単位で共有する資源**: `NetClient`（アプリ全体の `Arc<Inner>` を共有）、`Storage`（`Arc<Mutex<Storage>>`）、`Rasterizer`（画像キャッシュ・グリフキャッシュ・`TextEngine`）、Web フォント予算（8 MiB）、画像 ID、`ScrollTileCache`（親タブに 1 つ、64–256 MiB 適応）、フレームピクセルバッファプール（タブ内最大 4 本 / 64 MiB、単体 256 MiB 上限）、ブロッカーカウンタ、`EngineConfig`。子フレームごとのタイルキャッシュ、フル解像度バッファ、`RenderedFrame` は持たない。
+- **フロー**: ルート文書のパース / 初期スタイル / レイアウト後、`sync_frames_after_layout`（`FrameTree::sync_with_dom`）がルート DOM と子 DOM の `frame` / `iframe` を文書順に走査してスロットを作成・再利用し、削除された owner のフレームを破棄する（深さ上限 8）。子は `FetchRequest::frame`（`ResourceType::Frame`）でタブワーカー上を逐次取得し、親 CSP `frame-src` → `child-src` → `default-src`、子の `frame-ancestors`、`X-Frame-Options`、`sandbox` を確認してから子スタイル / レイアウト（viewport = frame content rect、`zoom = 1.0`）/ display list を構築する。子の display list は `Arc<DisplayList>` で保持し、`expand_root_frames` が親の `DisplayItem::DrawFrame` を `PushClip` + `PushViewport` + `PushTransform` + 子 items へ再帰展開する（葉フレームは `DisplayItem::SubList(Arc::clone(...))` で共有、フレームなしルートはルートリストを move、非葉フレームは自身のリストを全 `DrawFrame` で `SubList` セグメントに分割して項目を move 再利用し、各セグメントと各 `DrawFrame` を開いている clip / transform / opacity / viewport / sticky / fixed マーカーの balanced なコピー（外側から内側の push、逆順の pop）でラップする。不均衡リスト、スコープ深さ >128、推定ラッパ増加時のみ項目単位 clone にフォールバックする）。展開後の項目数は再帰上限で有界化し、`build_overlay_display_list` は `SubList` を再帰する。親のラスタライザと親タイルキャッシュが 1 回だけ描画する。`LoadFinished` / `FrameReady` はトップレベルで 1 回だけ送出する。
+- **更新・履歴・ライフサイクル**: 子スクロール / ペイント専用ホバー / 選択ドラッグと解除 / 子ローカル JS リアルムの要素スクロールは、入れ子フレーム content matrix・祖先/ルート transform・子ビューポートクリップを通して写像したフレーム矩形の部分 display list / タイル無効化を使い、それ以外のタイルキャッシュを保持する（非可逆/未解決 transform、sticky/fixed 祖先、欠落ジオメトリ、予期しない子 zoom は全体フォールバック）。子ナビゲーション / 再レイアウト / 可視性 / lazy 変化は `invalidate_frame_composition()` で親 display list・overlay layer・タイルキャッシュを全体リセットする。子ナビゲーションは同じ `FrameId` / owner を維持して `FrameDocument` を差し替え、トップレベル履歴を push しない近似（`SessionHistoryEntry.frames` / `TabSnapshot.frames` に `FrameHistoryEntry { name, index_path, url, scroll_x, scroll_y }` を最大 16 件保存）。`SuspendTab` はスナップショット後に `FrameTree` 全体を drop する。非表示 / Warm / Cold trim は子 display list（Cold は sheets / style_index も）を破棄し、オフスクリーン 10 秒で子 display list を破棄する。
 - **子 JS（Phase 3）**: サイト JS 許可・`ALLOW_SCRIPTS`・予算が揃った子だけ独立した QuickJS リアルムを持つ（既定 4 MiB、`javascript.frame_max_heap_mb` 4〜8 MiB、最大 4 リアルム、子プール 16 MiB、タブ合計 `javascript.max_heap_mb` 既定 32 MiB、ルート上限は子リアルム有無で動的調整）。`js_host.rs` の `JsHost` / `HostWorld` と `frame_op` ブリッジ、`bootstrap.js` の WindowProxy / リモート DOM プロキシが同一オリジン API を提供し、クロスオリジンは `contentDocument === null` / `SecurityError` で隔離する。
 
 ---
@@ -195,6 +202,7 @@ pub enum UiToEngine {
     SuspendTab { tab_id: TabId },                         // Cold: Snapshot返却後にDOM等全破棄
     RestoreTab { tab_id: TabId, snapshot: TabSnapshot },
     CloseTab { tab_id: TabId },
+    RecycleFrameBuffer { tab_id: TabId, pixels: Vec<u8> },
 }
 ```
 
@@ -230,7 +238,7 @@ pub enum EngineToUi {
 }
 ```
 
-> フレーム関連の新規 IPC は不要。`SessionHistoryEntry` と `TabSnapshot` に `frames: Vec<FrameHistoryEntry>` を `#[serde(default)]` で追加し、`LoadFailed.security` / `LoadFinished.same_document` / `CopyText` 等の既存 IPC で UI と連携する。
+> `UiToEngine::RecycleFrameBuffer { tab_id, pixels: Vec<u8> }` は旧フレームのピクセルバッファをタブ内プールへ返却する（serde round-trip 対応、本番はプロセス内 std mpsc）。プールは最大 4 本 / 64 MiB 保持、単体 256 MiB（64 MiPixel RGBA8）上限で、空/4 非整列/過大/容量超過を拒否し、厳密な長さ一致を要求、FIFO で eviction、古いバイト列をそのまま返す（呼び出し側が全上書き）。`PageEngine::recycle_frame_buffer` / `frame_pool_stats` を提供し、CloseTab / SuspendTab / trim_memory / set_visibility(false) でプールを破棄、プールバイト数は `memory_stats().other_bytes` に計上、worker は recycled コマンド数を数え、recycle はイベントを出さない。`SessionHistoryEntry` と `TabSnapshot` に `frames: Vec<FrameHistoryEntry>` を `#[serde(default)]` で追加し、`LoadFailed.security` / `LoadFinished.same_document` / `CopyText` 等の既存 IPC で UI と連携する。
 
 ---
 
@@ -243,5 +251,5 @@ pub enum EngineToUi {
   - フレームの取得失敗・ブロック・CSP / XFO 拒否・サイズ / ノード / ボックス / display list 上限超過・深さ / 件数上限・タイムアウトは `FrameFailure`（`Network` / `Blocked` / `Csp` / `XFrameOptions` / `TooLarge` / `NodeCap` / `BoxCap` / `DepthCap` / `CountCap` / `Timeout` / `Unsupported`）として placeholder を描画し、親ページと他フレームを継続する。パニックはタブ境界の `catch_unwind` で隔離する。
 - **メモリ統計の可視化**:
   - 各サブシステム（DOM Arena、Style、Layout、画像キャッシュ、グリフキャッシュ、HTTP キャッシュ、ブロッカー）が自身の推定メモリ使用量を返すトレイト `MemoryUsage { fn estimated_bytes(&self) -> usize; }` を実装する。
-  - `PageEngine::memory_stats()` は子フレームの DOM / style / layout / display list / JS を既存カテゴリへ合算し、`TabMemoryStats` の `frame_count: u32` と `frame_overhead_bytes: usize`（`FrameDocument::estimated_bytes()` / `overhead_bytes()` のフレーム構造体・URL・stylesheet キャッシュ等）を追加する（`#[serde(default)]`）。`about:memory` に "Frames" / "Frame metadata" 行を表示し、`Rasterizer` キャッシュはタブで 1 回だけ計上する。
+  - `PageEngine::memory_stats()` は子フレームの DOM / style / layout / display list / JS を既存カテゴリへ合算し、`TabMemoryStats` の `frame_count: u32` と `frame_overhead_bytes: usize`（`FrameDocument::estimated_bytes()` / `overhead_bytes()` のフレーム構造体・URL・stylesheet キャッシュ等）を追加する（`#[serde(default)]`）。`about:memory` に "Frames" / "Frame metadata" 行を表示し、`Rasterizer` キャッシュはタブで 1 回だけ計上する。フレームバッファプールのバイト数は `other_bytes` に含める。
   - `about:memory` ページで内訳を常時確認でき、メモリ回帰テストやサスペンド判断に利用する。
