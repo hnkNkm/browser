@@ -40,3 +40,9 @@
 - **欠点・リスク**:
   - JIT を持たない軽量ランタイムは、巨大な SPA（Figma、Google Docs、重い React アプリ等）の計算速度では V8 に劣る。
   - **方針として許容**: それらの重量級 Web アプリは Chromium 系を使うべき領域であり、本ブラウザは「Chromium を使わなくていい日常の 8 割の Web 利用を圧倒的に軽くする」というポジションに徹する。
+
+## 追記（2027-01-01）: ストリーミング `fetch` / `ReadableStream` 基盤
+
+- **背景**: Phase 2（YouTube MSE/SABR）の前提として、`fetch()` が本文全体をバッファして返す同期ブリッジでは `Response.body.getReader().read()` を `await` できず、大容量メディアセグメントの逐次処理もできない。
+- **決定**: QuickJS の単一スレッド・同期ホストブリッジという基本方針は維持しつつ、ネットワーク I/O を別スレッド/タスクで進め、タブワーカーのイベントループへ `UiToEngine::StreamWake` で合流通知する非同期経路を追加した。JS 側は `fetch()` の Promise をヘッダ到着時に解決し、`Response.body` を `ReadableStream` としてチャンク配送する。`DomHostBridge` には `streaming_fetch_supported` / `fetch_start` / `stream_pull` / `stream_cancel`、`JsEngine` には `stream_event` を追加し、`browser-js` は AVFoundation や `browser-net` の内部型に依存しない。`ReadableStream` は default reader、`cancel()`、`releaseLock()`、`tee()`、`Response.clone()`、`TextDecoder {stream:true}` の必要最小範囲を実装する。
+- **結果**: `await fetch(...).body.getReader().read()` が同期 eval をブロックせず進み、`AbortController` による `AbortError` とネットワークキャンセル、バックプレッシャ（初期 4 permit + pull）、gzip/deflate/br の逐次展開が動作する。子フレーム・非 JS ホストは従来のブロッキング `fetch` にフォールバックする。`MediaSource` / `SourceBuffer` / SABR / デマルチプレクサは未実装であり、MSE 対応を偽装しない。詳細は `docs/09` §6.13。

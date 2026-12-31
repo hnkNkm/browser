@@ -23,6 +23,7 @@ use browser_gfx::{DisplayItem, DisplayList, ImageData, Rasterizer};
 use browser_net::{DownloadId, DownloadManager, NetClient, NetConfig};
 use browser_platform::dirs;
 use browser_platform::file_dialog::{self, FileDialogOptions};
+use browser_platform::media::{MediaNotification, MediaService};
 use browser_platform::open::{open_path, reveal_dir};
 use browser_platform::theme::{self as platform_theme, Theme};
 use browser_platform::window::match_window_color_space;
@@ -57,6 +58,8 @@ const ACTIVE_DOWNLOAD_ROW_BIT: u64 = 1 << 63;
 const SESSION_DEBOUNCE: Duration = Duration::from_secs(2);
 /// LRU memory-pressure check interval.
 const LRU_INTERVAL: Duration = Duration::from_secs(30);
+/// Media service poll interval while a player is loading/playing/seeking.
+const MEDIA_POLL_MS: u64 = 60;
 /// Lifecycle timer tick (warm trim / suspend / LRU checks).
 const LIFECYCLE_INTERVAL: Duration = Duration::from_millis(500);
 /// Downloads poll interval (avoids a tokio broadcast receiver dependency).
@@ -95,6 +98,7 @@ fn next_loop_wake(
     has_loading_tabs: bool,
     has_background_workers: bool,
     hover_refresh_due: Option<Instant>,
+    has_active_media: bool,
 ) -> Option<Instant> {
     let mut next_wake = session_due.map(|due| {
         if due <= now {
@@ -108,6 +112,10 @@ fn next_loop_wake(
         next_wake = Some(next_wake.map_or(due, |cur| cur.min(due)));
     } else if has_background_workers {
         let due = now + Duration::from_millis(IDLE_POLL_MS.max(1000));
+        next_wake = Some(next_wake.map_or(due, |cur| cur.min(due)));
+    }
+    if has_active_media {
+        let due = now + Duration::from_millis(MEDIA_POLL_MS);
         next_wake = Some(next_wake.map_or(due, |cur| cur.min(due)));
     }
     if let Some(due) = hover_refresh_due {
@@ -1090,7 +1098,9 @@ fn event_tab_id(event: &EngineToUi) -> Option<TabId> {
         | EngineToUi::FindResults { tab_id, .. }
         | EngineToUi::FrameReady { tab_id, .. }
         | EngineToUi::TabSuspended { tab_id, .. }
-        | EngineToUi::MemoryReport { tab_id, .. } => Some(*tab_id),
+        | EngineToUi::MemoryReport { tab_id, .. }
+        | EngineToUi::MediaCommand { tab_id, .. }
+        | EngineToUi::MediaLayout { tab_id, .. } => Some(*tab_id),
     }
 }
 
@@ -1364,6 +1374,8 @@ struct App {
     tabs: TabManager,
     next_image_id: u64,
 
+    /// Main-thread AVFoundation media service and native video overlay.
+    media: Option<MediaService>,
     window: Option<Arc<Window>>,
     context: Option<SoftContext<Arc<Window>>>,
     surface: Option<Surface<Arc<Window>, Arc<Window>>>,
@@ -1512,6 +1524,7 @@ impl App {
             pending_scroll: ScrollAccumulator::default(),
             tabs,
             next_image_id: 1,
+            media: None,
             window: None,
             context: None,
             surface: None,
@@ -1826,6 +1839,9 @@ impl App {
             return;
         }
         self.page_rect = rect;
+        if let Some(media) = self.media.as_mut() {
+            media.set_page_rect(self.page_rect, self.scale_factor);
+        }
         self.tabs.set_viewport(viewport, self.scale_factor);
         if send_resize {
             self.pending_resize = true;
@@ -2528,11 +2544,63 @@ impl App {
                     slot.last_memory = stats;
                 }
             }
+            EngineToUi::MediaCommand {
+                tab_id,
+                media_id,
+                command,
+            } => {
+                debug!(?tab_id, media_id, ?command, "media command");
+                if let Some(media) = self.media.as_mut() {
+                    let notifications = media.command(tab_id, media_id, command);
+                    self.route_media_notifications(notifications);
+                }
+            }
+            EngineToUi::MediaLayout {
+                tab_id,
+                media_id,
+                rect,
+                visible,
+            } => {
+                debug!(?tab_id, media_id, ?rect, visible, "media layout");
+                if let Some(media) = self.media.as_mut() {
+                    media.set_layout(tab_id, media_id, rect, visible);
+                }
+            }
             EngineToUi::OpenNewTab { .. }
             | EngineToUi::StartDownload { .. }
             | EngineToUi::OpenFileDialog { .. }
             | EngineToUi::CopyText(_) => {}
         }
+    }
+
+    fn route_media_notifications(&self, notifications: Vec<MediaNotification>) {
+        for notification in notifications {
+            debug!(
+                tab_id = ?notification.tab_id,
+                media_id = notification.media_id,
+                event = ?notification.event,
+                "media event"
+            );
+            if let Some(idx) = self.tabs.index_of(notification.tab_id) {
+                let _ = self.tabs.slots[idx].send(UiToEngine::MediaEvent {
+                    tab_id: notification.tab_id,
+                    media_id: notification.media_id,
+                    event: notification.event,
+                });
+            }
+        }
+    }
+
+    fn poll_media(&mut self) {
+        let Some(media) = self.media.as_mut() else {
+            return;
+        };
+        let active = self.tabs.slots.get(self.tabs.active).map(|slot| slot.id);
+        media.set_active_tab(active);
+        let tabs: Vec<TabId> = self.tabs.slots.iter().map(|slot| slot.id).collect();
+        media.retain_tabs(&tabs);
+        let notifications = media.poll();
+        self.route_media_notifications(notifications);
     }
 
     // ------------------------------------------------------------------
@@ -3635,6 +3703,17 @@ impl ApplicationHandler<AppEvent> for App {
                 return;
             }
         };
+        match MediaService::new() {
+            Ok(mut service) => {
+                if let Err(error) = service.attach_window(window.as_ref()) {
+                    warn!(%error, "failed to attach media overlay to the window");
+                }
+                self.media = Some(service);
+            }
+            Err(error) => {
+                warn!(%error, "media playback unavailable on the main thread");
+            }
+        }
         window.set_ime_allowed(true);
         self.last_maximized_or_fullscreen = window.is_maximized() || window.fullscreen().is_some();
         self.scale_factor = sanitize_scale(window.scale_factor() as f32);
@@ -3653,6 +3732,9 @@ impl ApplicationHandler<AppEvent> for App {
         self.chrome_cache.dirty = true;
         self.initialized = true;
         self.page_rect = content_viewport(self.logical_size, false);
+        if let Some(media) = self.media.as_mut() {
+            media.set_page_rect(self.page_rect, self.scale_factor);
+        }
         let viewport = page_viewport_size(self.page_rect);
         self.tabs.set_viewport(viewport, self.scale_factor);
         self.init_tabs();
@@ -3762,6 +3844,7 @@ impl ApplicationHandler<AppEvent> for App {
         self.flush_pending_input();
         self.flush_hover_refresh(now);
         let more_worker_events = self.drain_worker_events();
+        self.poll_media();
         self.poll_downloads(now);
         self.run_lifecycle(now);
         if self.session_dirty && now.duration_since(self.session_changed_at) >= SESSION_DEBOUNCE {
@@ -3776,6 +3859,10 @@ impl ApplicationHandler<AppEvent> for App {
         let session_due = self
             .session_dirty
             .then(|| self.session_changed_at + SESSION_DEBOUNCE);
+        let has_active_media = self
+            .media
+            .as_ref()
+            .is_some_and(MediaService::has_active_media);
         let next_wake = next_loop_wake(
             now,
             session_due,
@@ -3783,6 +3870,7 @@ impl ApplicationHandler<AppEvent> for App {
             has_loading_tabs,
             has_background_workers,
             self.pointer_hover.refresh_deadline(),
+            has_active_media,
         );
         if more_worker_events {
             // Caps stopped the drain with events still queued: re-poll
@@ -3798,6 +3886,12 @@ impl ApplicationHandler<AppEvent> for App {
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: AppEvent) {
         // Waking the loop is sufficient; `about_to_wait` drains worker events.
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(media) = self.media.as_mut() {
+            media.shutdown();
+        }
     }
 }
 
@@ -3840,6 +3934,9 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        if let Some(media) = self.media.as_mut() {
+            media.shutdown();
+        }
         self.tabs.shutdown_all();
     }
 }
@@ -3853,7 +3950,7 @@ mod tests {
     fn next_loop_wake_is_wait_when_idle() {
         let now = Instant::now();
         assert_eq!(
-            next_loop_wake(now, None, false, false, false, None),
+            next_loop_wake(now, None, false, false, false, None, false),
             None,
             "idle active tab must block in ControlFlow::Wait"
         );
@@ -3863,47 +3960,47 @@ mod tests {
     fn next_loop_wake_schedules_polling_and_session_retries() {
         let now = Instant::now();
         assert_eq!(
-            next_loop_wake(now, None, true, false, false, None),
+            next_loop_wake(now, None, true, false, false, None, false),
             Some(now + Duration::from_millis(ACTIVE_POLL_MS))
         );
         assert_eq!(
-            next_loop_wake(now, None, false, true, false, None),
+            next_loop_wake(now, None, false, true, false, None, false),
             Some(now + Duration::from_millis(ACTIVE_POLL_MS))
         );
         assert_eq!(
-            next_loop_wake(now, None, false, false, true, None),
+            next_loop_wake(now, None, false, false, true, None, false),
             Some(now + Duration::from_millis(IDLE_POLL_MS.max(1000)))
         );
         let due = now + Duration::from_millis(50);
         assert_eq!(
-            next_loop_wake(now, Some(due), false, false, false, None),
+            next_loop_wake(now, Some(due), false, false, false, None, false),
             Some(due)
         );
         assert_eq!(
-            next_loop_wake(now, Some(due), false, false, true, None),
+            next_loop_wake(now, Some(due), false, false, true, None, false),
             Some(due),
             "earlier session deadline wins over background polling"
         );
         let past = now.checked_sub(Duration::from_secs(1)).unwrap();
         assert_eq!(
-            next_loop_wake(now, Some(past), false, false, false, None),
+            next_loop_wake(now, Some(past), false, false, false, None, false),
             Some(now + SESSION_DEBOUNCE),
             "past session deadline must retry after debounce, not spin"
         );
         let late = now + Duration::from_secs(10);
         assert_eq!(
-            next_loop_wake(now, Some(late), true, false, false, None),
+            next_loop_wake(now, Some(late), true, false, false, None, false),
             Some(now + Duration::from_millis(ACTIVE_POLL_MS)),
             "active polling wins over a later session deadline"
         );
         let hover_due = now + HOVER_REFRESH_DEBOUNCE;
         assert_eq!(
-            next_loop_wake(now, Some(late), false, false, false, Some(hover_due)),
+            next_loop_wake(now, Some(late), false, false, false, Some(hover_due), false),
             Some(hover_due),
             "deferred hover refresh must wake the loop via WaitUntil"
         );
         assert_eq!(
-            next_loop_wake(now, None, false, false, false, Some(now)),
+            next_loop_wake(now, None, false, false, false, Some(now), false),
             Some(now),
             "already-due hover deadline never becomes a past WaitUntil"
         );

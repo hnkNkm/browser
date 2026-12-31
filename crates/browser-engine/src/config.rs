@@ -1,7 +1,7 @@
 //! Engine configuration and per-tab defaults.
 
-use browser_common::Size;
 use browser_common::app_info::USER_AGENT;
+use browser_common::{MediaCapabilities, Size};
 use browser_storage::Config;
 
 /// Default page content viewport (logical pixels): 1024x768 minus chrome.
@@ -100,6 +100,11 @@ pub struct EngineConfig {
     /// `FrameReady`. Disabled for headless dumps/render so the caller can
     /// rasterize at most once on demand.
     pub paint_on_load: bool,
+    /// Codec/container capabilities of the platform media backend (ADR-0009).
+    /// `MediaCapabilities::NONE` (the default) makes `canPlayType()` return
+    /// `""` and `<video>`/`<audio>` report `MEDIA_ERR_SRC_NOT_SUPPORTED`
+    /// instead of pretending playback works without a backend.
+    pub media_capabilities: MediaCapabilities,
 }
 
 impl Default for EngineConfig {
@@ -132,6 +137,7 @@ impl Default for EngineConfig {
             frame_js_pool_bytes: DEFAULT_FRAME_JS_POOL_BYTES,
             max_frame_js_frames: DEFAULT_MAX_FRAME_JS_FRAMES,
             paint_on_load: true,
+            media_capabilities: MediaCapabilities::NONE,
         }
     }
 }
@@ -170,6 +176,12 @@ impl EngineConfig {
     /// Builder-style override of the page zoom factor.
     pub fn with_zoom(mut self, zoom: f32) -> Self {
         self.zoom = zoom;
+        self
+    }
+
+    /// Builder-style override of the platform media capabilities.
+    pub fn with_media_capabilities(mut self, capabilities: MediaCapabilities) -> Self {
+        self.media_capabilities = capabilities;
         self
     }
 

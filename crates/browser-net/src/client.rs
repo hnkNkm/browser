@@ -286,6 +286,14 @@ impl NetClient {
         }
     }
 
+    /// Response/decompression byte limits for streaming responses.
+    pub(crate) fn stream_limits(&self) -> (usize, usize) {
+        (
+            self.inner.config.max_response_bytes,
+            self.inner.config.max_decompressed_bytes,
+        )
+    }
+
     /// Spawn a task on the client's runtime (used by the download manager).
     pub(crate) fn spawn<F>(&self, future: F) -> Option<JoinHandle<F::Output>>
     where

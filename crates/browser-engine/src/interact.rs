@@ -146,6 +146,8 @@ impl PageEngine {
                 self.loading = false;
                 self.visible = false;
                 self.last_frame = None;
+                self.media_reset_document();
+                self.clear_streams();
                 self.frames.clear();
                 self.pending_frame_messages.clear();
                 self.pending_frame_navs.clear();
@@ -166,9 +168,27 @@ impl PageEngine {
                 self.recycle_frame_buffer(pixels);
                 Vec::new()
             }
+            UiToEngine::MediaEvent {
+                media_id, event, ..
+            } => {
+                self.handle_media_event(media_id, event);
+                Vec::new()
+            }
+            UiToEngine::StreamWake { .. } => {
+                let mut produced = self.run_tick_js(crate::util::unix_now_ms());
+                let mut side = Vec::new();
+                let _ = self.process_js_side_effects(&mut side);
+                produced.append(&mut side);
+                produced
+            }
         };
         events.append(&mut produced);
         self.flush_scroll_events(&mut events);
+        let media_dispatched = self.flush_media(&mut events);
+        if media_dispatched {
+            let _ = self.process_js_side_effects(&mut events);
+            let _ = self.flush_media(&mut events);
+        }
         if !is_scroll
             && events
                 .iter()
@@ -187,6 +207,16 @@ impl PageEngine {
     /// due timers, processes queued JavaScript navigations and recomputes
     /// style/layout/paint when the DOM changed.
     pub fn tick(&mut self, now_ms: u64) -> Vec<EngineToUi> {
+        let mut events = self.tick_inner(now_ms);
+        let media_dispatched = self.flush_media(&mut events);
+        if media_dispatched {
+            let _ = self.process_js_side_effects(&mut events);
+            let _ = self.flush_media(&mut events);
+        }
+        events
+    }
+
+    fn tick_inner(&mut self, now_ms: u64) -> Vec<EngineToUi> {
         let mut events = std::mem::take(&mut self.pending_events);
         if self.suspended {
             return events;
@@ -2820,6 +2850,10 @@ impl PageEngine {
                     }
                     _ => {}
                 }
+            }
+            "video" | "audio" if self.dom.has_attribute(target, "controls") => {
+                self.set_focused_node(Some(target));
+                self.media_toggle_playback(target);
             }
             _ => {}
         }

@@ -6,8 +6,8 @@
 //! wrappers, events, timers, `fetch`, storage, location, history, console).
 
 use crate::{
-    DomEvent, DomHostBridge, FetchBridgeRequest, FetchBridgeResponse, JsEngine, JsError, JsLimits,
-    LifecyclePhase,
+    DomEvent, DomHostBridge, FetchBridgeRequest, FetchBridgeResponse, FetchStreamEvent, JsEngine,
+    JsError, JsLimits, LifecyclePhase,
 };
 use browser_common::url::origin_of;
 use browser_common::{MouseButton, NodeId, Url};
@@ -920,6 +920,78 @@ impl JsEngine for QuickJsEngine {
         })
     }
 
+    fn stream_event(
+        &mut self,
+        stream_id: u64,
+        event: &FetchStreamEvent,
+        host: &mut dyn DomHostBridge,
+    ) -> Result<(), JsError> {
+        let _scope = HostScope::new(host);
+        let _guard = self.begin_execution();
+        let interrupted = self.interrupted.clone();
+        let canvas_dirty = self.canvas_dirty.clone();
+        let context = self.context.clone();
+        context.with(|ctx| {
+            refresh_stack_top(&ctx);
+            match event {
+                FetchStreamEvent::Headers(headers) => {
+                    let hook: Function = ctx
+                        .globals()
+                        .get("__browser_stream_headers")
+                        .map_err(|err| map_eval_error(&ctx, err, interrupted.get()))?;
+                    let mut flat = Vec::with_capacity(headers.headers.len() * 2);
+                    for (name, value) in &headers.headers {
+                        flat.push(name.clone());
+                        flat.push(value.clone());
+                    }
+                    let meta = format!(
+                        "{}\x1f{}\x1f{}",
+                        headers.response_type,
+                        u8::from(headers.redirected),
+                        u8::from(headers.ok)
+                    );
+                    hook.call::<_, ()>((
+                        stream_id as f64,
+                        i32::from(headers.status),
+                        headers.status_text.clone(),
+                        headers.url.clone(),
+                        headers.content_type.clone(),
+                        flat,
+                        meta,
+                    ))
+                    .map_err(|err| map_eval_error(&ctx, err, interrupted.get()))?;
+                }
+                FetchStreamEvent::Chunk(bytes) => {
+                    let hook: Function = ctx
+                        .globals()
+                        .get("__browser_stream_chunk")
+                        .map_err(|err| map_eval_error(&ctx, err, interrupted.get()))?;
+                    let buffer = ArrayBuffer::new(ctx.clone(), bytes.clone())
+                        .map_err(|err| map_eval_error(&ctx, err, interrupted.get()))?;
+                    hook.call::<_, ()>((stream_id as f64, buffer))
+                        .map_err(|err| map_eval_error(&ctx, err, interrupted.get()))?;
+                }
+                FetchStreamEvent::End => {
+                    let hook: Function = ctx
+                        .globals()
+                        .get("__browser_stream_end")
+                        .map_err(|err| map_eval_error(&ctx, err, interrupted.get()))?;
+                    hook.call::<_, ()>((stream_id as f64,))
+                        .map_err(|err| map_eval_error(&ctx, err, interrupted.get()))?;
+                }
+                FetchStreamEvent::Error { message, aborted } => {
+                    let hook: Function = ctx
+                        .globals()
+                        .get("__browser_stream_error")
+                        .map_err(|err| map_eval_error(&ctx, err, interrupted.get()))?;
+                    hook.call::<_, ()>((stream_id as f64, message.clone(), *aborted))
+                        .map_err(|err| map_eval_error(&ctx, err, interrupted.get()))?;
+                }
+            }
+            flush_canvas_hook(&ctx, &interrupted, &canvas_dirty)
+        })
+    }
+
     fn run_microtasks(&mut self, host: &mut dyn DomHostBridge) -> Result<(), JsError> {
         let _scope = HostScope::new(host);
         let _guard = self.begin_execution();
@@ -1460,6 +1532,49 @@ fn register_native<'js>(
     })?;
     native.set("imageCurrentSrc", f)?;
 
+    let f = Function::new(ctx.clone(), |media_type: String| -> String {
+        host_or(String::new(), |h| h.media_can_play_type(&media_type))
+    })?;
+    native.set("mediaCanPlayType", f)?;
+
+    let f = Function::new(
+        ctx.clone(),
+        |node: u32, property: String| -> Option<String> {
+            host_or(None, |h| h.media_property(node_id(node), &property))
+        },
+    )?;
+    native.set("mediaProperty", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> String {
+        host_or("not_supported".to_string(), |h| h.media_play(node_id(node)))
+    })?;
+    native.set("mediaPlay", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> bool {
+        host_or(false, |h| h.media_pause(node_id(node)))
+    })?;
+    native.set("mediaPause", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> bool {
+        host_or(false, |h| h.media_load(node_id(node)))
+    })?;
+    native.set("mediaLoad", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32, time: f64| -> bool {
+        host_or(false, |h| h.media_set_current_time(node_id(node), time))
+    })?;
+    native.set("mediaSetCurrentTime", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32, volume: f64| -> bool {
+        host_or(false, |h| h.media_set_volume(node_id(node), volume))
+    })?;
+    native.set("mediaSetVolume", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32, rate: f64| -> bool {
+        host_or(false, |h| h.media_set_rate(node_id(node), rate))
+    })?;
+    native.set("mediaSetRate", f)?;
+
     let f = Function::new(
         ctx.clone(),
         |node: u32, name: String, value: String| -> bool {
@@ -1770,6 +1885,74 @@ fn register_native<'js>(
         },
     )?;
     native.set("fetchModule", f)?;
+
+    let f = Function::new(ctx.clone(), || -> bool {
+        host_or(false, |h| h.streaming_fetch_supported())
+    })?;
+    native.set("streamingFetchSupported", f)?;
+
+    let f = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>,
+         url: String,
+         method: String,
+         body_base64: Option<String>,
+         packed_headers: String,
+         packed_options: String|
+         -> rquickjs::Result<Object<'js>> {
+            let obj = Object::new(ctx.clone())?;
+            let body = match body_base64 {
+                Some(encoded) => match decode_base64(&encoded) {
+                    Ok(bytes) => Some(bytes),
+                    Err(message) => {
+                        obj.set("error", message)?;
+                        return Ok(obj);
+                    }
+                },
+                None => None,
+            };
+            let headers = parse_packed_headers(&packed_headers);
+            let mut options = packed_options.split(char::from(0x1f));
+            let credentials = options.next().unwrap_or("same-origin").to_string();
+            let mode = options.next().unwrap_or("cors").to_string();
+            let redirect = options.next().unwrap_or("follow").to_string();
+            let content_type = headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                .map(|(_, value)| value.clone());
+            let result = host_or(Err("host bridge unavailable".to_string()), |h| {
+                let source_url = h.current_url();
+                let request = FetchBridgeRequest {
+                    url,
+                    method,
+                    headers,
+                    body,
+                    content_type,
+                    source_url: Some(source_url),
+                    credentials,
+                    mode,
+                    redirect,
+                };
+                h.fetch_start(&request)
+            });
+            match result {
+                Ok(id) => obj.set("id", id as f64)?,
+                Err(message) => obj.set("error", message)?,
+            }
+            Ok(obj)
+        },
+    )?;
+    native.set("fetchStart", f)?;
+
+    let f = Function::new(ctx.clone(), |id: f64| {
+        host_or((), |h| h.stream_cancel(id as u64));
+    })?;
+    native.set("streamCancel", f)?;
+
+    let f = Function::new(ctx.clone(), |id: f64| {
+        host_or((), |h| h.stream_pull(id as u64));
+    })?;
+    native.set("streamPull", f)?;
 
     // Viewport, performance and platform APIs.
     let f = Function::new(ctx.clone(), || -> f64 {

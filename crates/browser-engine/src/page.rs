@@ -10,8 +10,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use browser_common::{
-    Color, CursorIcon, FrameId, ImageId, InnerScrollEntry, MemoryUsage, NodeId, Point, Rect,
-    RenderedFrame, SecurityState, Size, TabId, TabMemoryStats, Url,
+    Color, CursorIcon, FrameId, ImageId, InnerScrollEntry, MediaCommand, MemoryUsage, NodeId,
+    Point, Rect, RenderedFrame, SecurityState, Size, TabId, TabMemoryStats, Url,
 };
 use browser_css::{ComputedStyle, FontFace, MediaContext, Origin, StyleSheet, StyleTree};
 use browser_dom::{DomTree, NodeFlags};
@@ -292,11 +292,18 @@ struct PageImageResolver<'a> {
     node_images: &'a FxHashMap<NodeId, (ImageId, Size)>,
     url_images: &'a FxHashMap<String, (ImageId, Size)>,
     base_url: &'a Url,
+    media_states: &'a FxHashMap<NodeId, crate::media::MediaElementState>,
 }
 
 impl browser_layout::ImageResolver for PageImageResolver<'_> {
     fn image(&self, node: NodeId) -> Option<(ImageId, Size)> {
         self.node_images.get(&node).copied()
+    }
+
+    fn media_size(&self, node: NodeId) -> Option<Size> {
+        self.media_states
+            .get(&node)
+            .and_then(crate::media::media_dimensions)
     }
 
     fn background_image(
@@ -959,6 +966,26 @@ pub struct PageEngine {
     pub(crate) images: FxHashMap<NodeId, (browser_common::ImageId, Size)>,
     /// Per-node `<img>` load state for `naturalWidth`/`complete`/`currentSrc`.
     pub(crate) image_states: FxHashMap<NodeId, crate::load::ImageState>,
+    /// Per-node `<video>`/`<audio>` state (Phase 1 media playback).
+    pub(crate) media_states: FxHashMap<NodeId, crate::media::MediaElementState>,
+    /// Reverse map from media id to owning DOM node.
+    pub(crate) media_nodes: FxHashMap<u64, NodeId>,
+    /// Monotonic per-engine media id allocator (never reset per document).
+    pub(crate) next_media_id: u64,
+    /// Commands queued for the main-thread media service.
+    pub(crate) pending_media_commands: Vec<(u64, MediaCommand)>,
+    /// Media DOM events queued for JS dispatch.
+    pub(crate) pending_media_dom_events: Vec<(NodeId, &'static str)>,
+    /// Media elements added/changed by JS that need source/attribute sync.
+    pub(crate) pending_dynamic_media: Vec<NodeId>,
+    /// Re-entrancy guard for media DOM event dispatch.
+    pub(crate) dispatching_media_events: bool,
+    /// In-flight streaming fetch responses keyed by stream id.
+    pub(crate) streams: FxHashMap<u64, crate::stream::ActiveStream>,
+    /// Monotonic per-engine streaming fetch id allocator.
+    pub(crate) next_stream_id: u64,
+    /// Shared queue/wake channel between browser-net callbacks and this worker.
+    pub(crate) stream_queue: Arc<crate::stream::StreamQueue>,
     /// Decoded CSS background images keyed by absolute URL.
     pub(crate) url_images: FxHashMap<String, (ImageId, Size)>,
     /// Background URLs that already failed to fetch/decode for this document.
@@ -1186,6 +1213,16 @@ impl PageEngine {
             overlay_layer_key: None,
             images: FxHashMap::default(),
             image_states: FxHashMap::default(),
+            media_states: FxHashMap::default(),
+            media_nodes: FxHashMap::default(),
+            next_media_id: 1,
+            pending_media_commands: Vec::new(),
+            pending_media_dom_events: Vec::new(),
+            pending_dynamic_media: Vec::new(),
+            dispatching_media_events: false,
+            streams: FxHashMap::default(),
+            next_stream_id: 1,
+            stream_queue: Arc::new(crate::stream::StreamQueue::new(tab_id)),
             url_images: FxHashMap::default(),
             failed_background_urls: FxHashSet::default(),
             next_image_id: 1,
@@ -1469,6 +1506,9 @@ impl PageEngine {
         if !self.pending_frame_messages.is_empty() || !self.pending_frame_navs.is_empty() {
             return true;
         }
+        if self.has_active_streams() {
+            return true;
+        }
         // Queued image/style loads are drained without JS after a heap pause.
         if !self.pending_dynamic_images.is_empty() || !self.pending_dynamic_stylesheets.is_empty() {
             return true;
@@ -1550,6 +1590,7 @@ impl PageEngine {
             || !self.pending_page_scroll_events.is_empty()
             || !self.pending_frame_navs.is_empty()
             || !self.pending_frame_focus.is_empty()
+            || self.has_active_streams()
             || (self.visible && self.dom.generation() != self.last_built_generation)
             || self.frames.iter().any(|doc| {
                 doc.pending_hover_generation.is_some()
@@ -1628,25 +1669,34 @@ impl PageEngine {
         });
         let root_has_image_work =
             !self.pending_dynamic_images.is_empty() || !self.pending_dynamic_stylesheets.is_empty();
+        let has_streams = self.has_active_streams();
         if !root_active
             && !root_has_image_work
             && !has_children
             && self.pending_frame_messages.is_empty()
+            && !has_streams
         {
             return;
         }
         let base = self.timer_origin.unwrap_or_else(unix_now_ms);
         let mut elapsed = 0u64;
         let mut iterations = 0u32;
+        let mut stream_wait_started: Option<Instant> = None;
         loop {
             if iterations >= 512 {
                 break;
             }
             iterations += 1;
-            let now = base.saturating_add(elapsed);
+            let streaming = self.has_active_streams();
+            let now = if streaming {
+                unix_now_ms()
+            } else {
+                base.saturating_add(elapsed)
+            };
             if root_active
                 || !self.pending_dynamic_images.is_empty()
                 || !self.pending_dynamic_stylesheets.is_empty()
+                || streaming
             {
                 let _ = self.run_tick_js(now);
                 let mut events = Vec::new();
@@ -1661,6 +1711,16 @@ impl PageEngine {
             self.process_pending_frame_focus();
             if self.js.is_some() && self.js_enabled && !self.js_disabled_for_load {
                 self.settle_js_observers(2);
+            }
+            if self.has_active_streams() {
+                // Real network I/O cannot complete on the virtual timer clock:
+                // wait briefly and tick with real timestamps until streams end.
+                let started = *stream_wait_started.get_or_insert_with(Instant::now);
+                if started.elapsed() >= std::time::Duration::from_millis(max_ms) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                continue;
             }
             if !self.has_pending_js_work() || elapsed >= max_ms {
                 break;
@@ -2257,6 +2317,7 @@ impl PageEngine {
                     node_images: &self.images,
                     url_images: &self.url_images,
                     base_url: &self.base_url,
+                    media_states: &self.media_states,
                 };
                 match self.layout.update_styles_paint_only(
                     &self.dom,
@@ -2383,6 +2444,7 @@ impl PageEngine {
             node_images: &self.images,
             url_images: &self.url_images,
             base_url: &self.base_url,
+            media_states: &self.media_states,
         };
         LayoutTree::layout(
             &self.dom,

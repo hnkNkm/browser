@@ -314,6 +314,28 @@ pub struct FetchBridgeResponse {
     pub redirected: bool,
 }
 
+/// Response metadata for a streaming fetch response (`fetchStart`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchStreamHeaders {
+    pub status: u16,
+    pub status_text: String,
+    pub url: String,
+    pub content_type: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub ok: bool,
+    pub response_type: String,
+    pub redirected: bool,
+}
+
+/// Event delivered to JS for an in-flight streaming fetch response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchStreamEvent {
+    Headers(FetchStreamHeaders),
+    Chunk(Vec<u8>),
+    End,
+    Error { message: String, aborted: bool },
+}
+
 /// Document lifecycle transition driven by the embedding engine.
 ///
 /// `Interactive` transitions `document.readyState` to `"interactive"` and

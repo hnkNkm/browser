@@ -567,6 +567,8 @@ impl PageEngine {
         self.images.clear();
         self.url_images.clear();
         self.image_states.clear();
+        self.media_reset_document();
+        self.clear_streams();
         self.failed_background_urls.clear();
         self.next_image_id = 1;
         self.external_css.clear();
@@ -704,6 +706,7 @@ impl PageEngine {
         // Subresources: images, CSS backgrounds and favicon.
         self.load_document_images(&final_url, &token);
         self.load_background_images(&final_url, &token);
+        self.media_sync_elements();
         let favicon = self.load_favicon(&final_url, &token);
 
         // Initial layout and paint.
@@ -996,6 +999,11 @@ impl PageEngine {
             events.append(&mut extra);
         }
         events.extend(std::mem::take(&mut self.pending_events));
+        let media_dispatched = self.flush_media(&mut events);
+        if media_dispatched {
+            let _ = self.process_js_side_effects(&mut events);
+            let _ = self.flush_media(&mut events);
+        }
         events
     }
 
@@ -1202,6 +1210,31 @@ impl PageEngine {
                     break;
                 }
                 if self.dom.node(node).is_none() {
+                    continue;
+                }
+                if self.tag_is_node(node, "video") {
+                    // Poster images load silently through the image pipeline
+                    // (no `load`/`error` event on the media element itself).
+                    budget -= 1;
+                    let connected = self.is_node_connected(node);
+                    let outcome = {
+                        let mut loader = self.image_loader(doc_url, token);
+                        loader.load_image_element(node)
+                    };
+                    match outcome {
+                        ImageLoadOutcome::Loaded | ImageLoadOutcome::Failed => {
+                            if connected {
+                                self.dom.bump_generation();
+                            }
+                        }
+                        ImageLoadOutcome::NoSource => {
+                            if connected {
+                                self.image_loader(doc_url, token).clear_image_element(node);
+                                self.dom.bump_generation();
+                            }
+                        }
+                        ImageLoadOutcome::AlreadyAttempted => {}
+                    }
                     continue;
                 }
                 if self.tag_is_node(node, "img") {
@@ -1591,6 +1624,8 @@ impl PageEngine {
         self.images.clear();
         self.url_images.clear();
         self.image_states.clear();
+        self.media_reset_document();
+        self.clear_streams();
         self.failed_background_urls.clear();
         self.next_image_id = 1;
         self.title = title.to_string();
@@ -1772,6 +1807,20 @@ impl PageEngine {
             layout: &self.layout,
             styles: &self.styles,
             image_states: &mut self.image_states,
+            media: Some(crate::media::MediaHostRefs {
+                states: &mut self.media_states,
+                nodes: &mut self.media_nodes,
+                next_id: &mut self.next_media_id,
+                commands: &mut self.pending_media_commands,
+                events: &mut self.pending_media_dom_events,
+                capabilities: self.cfg.media_capabilities,
+            }),
+            dynamic_media: Vec::new(),
+            stream: Some(crate::stream::StreamHostRefs {
+                streams: &mut self.streams,
+                next_id: &mut self.next_stream_id,
+                queue: &self.stream_queue,
+            }),
             csp: self.csp.clone(),
             cancellation: self.cancellation.clone(),
             viewport: self.viewport,
@@ -1825,6 +1874,7 @@ impl PageEngine {
         let dynamic_scripts = std::mem::take(&mut host.dynamic_scripts);
         let dynamic_images = std::mem::take(&mut host.dynamic_images);
         let dynamic_stylesheets = std::mem::take(&mut host.dynamic_stylesheets);
+        let dynamic_media = std::mem::take(&mut host.dynamic_media);
         let scroll_requests = std::mem::take(&mut host.scroll_requests);
         let canvas_commits = std::mem::take(&mut host.canvas_commits);
         drop(host);
@@ -1924,6 +1974,7 @@ impl PageEngine {
         self.pending_dynamic_scripts.extend(dynamic_scripts);
         self.pending_dynamic_images.extend(dynamic_images);
         self.pending_dynamic_stylesheets.extend(dynamic_stylesheets);
+        self.pending_dynamic_media.extend(dynamic_media);
         self.pending_js_scroll.extend(scroll_requests);
         Some(result)
     }
@@ -2334,7 +2385,7 @@ impl PageEngine {
 
     /// Dispatches an internal script/image event and leaves its title/nav
     /// side effects queued on the engine for the enclosing turn.
-    fn dispatch_js_event_queued(&mut self, target: NodeId, event: &DomEvent) -> bool {
+    pub(crate) fn dispatch_js_event_queued(&mut self, target: NodeId, event: &DomEvent) -> bool {
         if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
             return false;
         }
@@ -2452,7 +2503,9 @@ impl PageEngine {
     /// (heap-pressure guard, OOM or watchdog) or absent.
     pub(crate) fn run_tick_js(&mut self, now_ms: u64) -> Vec<EngineToUi> {
         let mut events = Vec::new();
+        self.pump_stream_events();
         if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
+            self.clear_streams();
             self.pending_dynamic_scripts.clear();
             if !self.pending_dynamic_images.is_empty()
                 || !self.pending_dynamic_stylesheets.is_empty()
@@ -3329,6 +3382,11 @@ impl DocumentImageLoader<'_> {
                 self.dom.tag_name(*node).is_some_and(|tag| {
                     tag.eq_ignore_ascii_case("canvas")
                         || tag.eq_ignore_ascii_case("img")
+                        || (tag.eq_ignore_ascii_case("video")
+                            && self
+                                .dom
+                                .get_attribute(*node, "poster")
+                                .is_some_and(|poster| !poster.trim().is_empty()))
                         || (tag.eq_ignore_ascii_case("svg") && !self.has_svg_ancestor(*node))
                         || (tag.eq_ignore_ascii_case("input")
                             && self
@@ -3368,10 +3426,14 @@ impl DocumentImageLoader<'_> {
                 continue;
             }
             count += 1;
+            let is_img = self.tag_is_node(node, "img");
             match self.load_image_element(node) {
-                ImageLoadOutcome::Loaded => outcomes.push((node, true)),
-                ImageLoadOutcome::Failed => outcomes.push((node, false)),
-                ImageLoadOutcome::AlreadyAttempted | ImageLoadOutcome::NoSource => {}
+                ImageLoadOutcome::Loaded if is_img => outcomes.push((node, true)),
+                ImageLoadOutcome::Failed if is_img => outcomes.push((node, false)),
+                ImageLoadOutcome::Loaded
+                | ImageLoadOutcome::Failed
+                | ImageLoadOutcome::AlreadyAttempted
+                | ImageLoadOutcome::NoSource => {}
             }
         }
         outcomes
@@ -3899,6 +3961,16 @@ pub(crate) fn image_source_attribute(
     viewport_height: f32,
     dpr: f32,
 ) -> Option<String> {
+    if dom
+        .tag_name(node)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("video"))
+    {
+        return dom
+            .get_attribute(node, "poster")
+            .map(str::trim)
+            .filter(|poster| !poster.is_empty())
+            .map(str::to_string);
+    }
     if let Some(parent) = dom.parent(node)
         && dom
             .tag_name(parent)

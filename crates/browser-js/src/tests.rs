@@ -1671,6 +1671,37 @@ export const answer = value + 1;
     }
 
     #[test]
+    fn media_api_fallback_without_host_backend() {
+        let mut host = MockHost::with_html("<body><video id='v' src='movie.mp4'></video></body>");
+        let mut engine = new_engine(JsLimits::default());
+        engine
+            .eval_script(
+                r#"
+const v = document.getElementById('v');
+console.log('canplay', JSON.stringify(v.canPlayType('video/mp4')), JSON.stringify(v.canPlayType('video/webm')), typeof MediaSource, typeof SourceBuffer);
+console.log('state', v.paused, v.ended, v.readyState, v.networkState, Number.isNaN(v.duration), v.videoWidth, v.videoHeight, v.currentSrc, v.error);
+console.log('types', v instanceof HTMLMediaElement, typeof MediaError, MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED, HTMLMediaElement.HAVE_ENOUGH_DATA);
+v.play().then(function () { console.log('play ok'); }, function (e) { console.log('play rejected', e.name); });
+v.load();
+v.pause();
+"#,
+                "media.js",
+                &mut host,
+            )
+            .unwrap();
+        engine.run_microtasks(&mut host).unwrap();
+        assert_eq!(
+            host.messages(),
+            vec![
+                "canplay \"\" \"\" undefined undefined",
+                "state true false 0 0 true 0 0 https://example.test/movie.mp4 null",
+                "types true function 4 4",
+                "play rejected NotSupportedError",
+            ]
+        );
+    }
+
+    #[test]
     fn promise_rejection_event_and_prototype_chain() {
         let mut host = MockHost::with_html("<body><button id='b'>B</button></body>");
         let mut engine = new_engine(JsLimits::default());
@@ -2578,6 +2609,109 @@ Promise.resolve().then(function () {
                 "observed style:null,data-foo:null,class:a b,id:root",
             ]
         );
+    }
+
+    #[test]
+    fn readable_stream_textdecoder_and_response_body_streams() {
+        let mut host = MockHost::with_html("<body></body>");
+        host.responses.insert(
+            "https://example.test/data".into(),
+            Ok(FetchBridgeResponse {
+                status: 200,
+                status_text: "OK".into(),
+                url: "https://example.test/data".into(),
+                content_type: Some("text/plain".into()),
+                headers: vec![("content-type".into(), "text/plain".into())],
+                body: b"hello-fetch".to_vec(),
+                ok: true,
+                response_type: "basic".into(),
+                redirected: false,
+            }),
+        );
+        let mut engine = new_engine(JsLimits::default());
+        engine
+            .eval_script(
+                r#"
+const dec = new TextDecoder();
+const d1 = dec.decode(new Uint8Array([0x68, 0xC3]), { stream: true });
+const d2 = dec.decode(new Uint8Array([0xA9]), { stream: true });
+const d3 = dec.decode();
+console.log('utf8', JSON.stringify(d1), JSON.stringify(d2), JSON.stringify(d3));
+
+const s = new ReadableStream({
+  start(c) { c.enqueue('a'); c.enqueue('b'); c.close(); },
+});
+const r = s.getReader();
+r.read()
+  .then(function (a) { console.log('read1', a.value, a.done); return r.read(); })
+  .then(function (b) { console.log('read2', b.value, b.done); return r.read(); })
+  .then(function (c) {
+    console.log('read3', c.value, c.done);
+    r.releaseLock();
+    console.log('unlocked', s.locked);
+    let cancelled = null;
+    const live = new ReadableStream({ cancel(reason) { cancelled = reason; } });
+    return live.getReader().cancel('why').then(function () { console.log('cancel', cancelled); });
+  });
+
+const t = new ReadableStream({
+  start(c) { c.enqueue('x'); c.enqueue('y'); c.close(); },
+});
+const branches = t.tee();
+const ra = branches[0].getReader();
+const rb = branches[1].getReader();
+Promise.all([
+  ra.read().then(function (v) { return v.value; }),
+  rb.read().then(function (v) { return v.value; }),
+]).then(function (first) {
+  return Promise.all([
+    ra.read().then(function (v) { return v.value; }),
+    rb.read().then(function (v) { return v.value; }),
+  ]).then(function (second) {
+    return Promise.all([ra.read(), rb.read()]).then(function (ends) {
+      console.log('tee', first.join(''), second.join(''), ends[0].done, ends[1].done);
+    });
+  });
+});
+
+fetch('/data').then(function (resp) {
+  const stream = resp.body;
+  const reader = stream.getReader();
+  const usedBefore = resp.bodyUsed;
+  return reader.read().then(function (first) {
+    const usedAfter = resp.bodyUsed;
+    const text = new TextDecoder().decode(first.value);
+    return reader.read().then(function (rest) {
+      console.log('respbody', stream instanceof ReadableStream, usedBefore, usedAfter, first.done, rest.done, text);
+      return resp.text().then(function () { console.log('consumedBad'); }, function (e) {
+        console.log('consumed', e instanceof TypeError);
+      });
+    });
+  });
+});
+"#,
+                "streams.js",
+                &mut host,
+            )
+            .unwrap();
+        engine.run_microtasks(&mut host).unwrap();
+        let messages = host.messages();
+        for expected in [
+            "utf8 \"h\" \"é\" \"\"",
+            "read1 a false",
+            "read2 b false",
+            "read3 undefined true",
+        ] {
+            assert!(messages.contains(&expected), "{messages:?}");
+        }
+        assert!(messages.contains(&"unlocked false"), "{messages:?}");
+        assert!(messages.contains(&"cancel why"), "{messages:?}");
+        assert!(messages.contains(&"tee xx yy true true"), "{messages:?}");
+        assert!(
+            messages.contains(&"respbody true false true false true hello-fetch"),
+            "{messages:?}"
+        );
+        assert!(messages.contains(&"consumed true"), "{messages:?}");
     }
 
     #[test]

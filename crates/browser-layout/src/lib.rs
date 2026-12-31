@@ -127,6 +127,12 @@ pub trait ImageResolver {
     /// Return the decoded image id and intrinsic CSS-pixel size for a node.
     fn image(&self, node: NodeId) -> Option<(ImageId, Size)>;
 
+    /// Intrinsic video dimensions (`videoWidth`/`videoHeight`) for a
+    /// `<video>` element once metadata is known.
+    fn media_size(&self, _node: NodeId) -> Option<Size> {
+        None
+    }
+
     /// Return the decoded image for a CSS `url(...)` background declared on
     /// `node`, given the raw URL and its stylesheet base URL (if any).
     fn background_image(

@@ -70,6 +70,11 @@ noframes { display: none; }
 /* Images & replaced elements */
 img { display: inline-block; }
 img, svg, video, canvas, embed, object { overflow: hidden; }
+/* Phase 1 media: <video> is a replaced box with a black backdrop until the
+   native AVPlayerLayer (or poster image) paints over it; <audio> has no
+   visible box or controls UI (playback still works through the JS API). */
+video { display: inline-block; background-color: #000; }
+audio { display: none; }
 iframe { display: inline-block; border: 2px inset #767676; overflow: hidden; }
 
 /* Tables */

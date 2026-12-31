@@ -15,6 +15,7 @@ pub mod download;
 mod error;
 pub mod file_loader;
 mod request;
+mod stream;
 mod transport;
 mod util;
 mod xfo;
@@ -39,4 +40,5 @@ pub use download::{
 };
 pub use error::NetError;
 pub use request::{CancellationToken, FetchRequest, HttpMethod, ResourceResponse};
+pub use stream::{NetStreamEvent, StreamControl, StreamHeaders};
 pub use xfo::{XFrameOptions, x_frame_options_allows};

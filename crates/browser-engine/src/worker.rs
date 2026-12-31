@@ -64,6 +64,7 @@ impl TabWorker {
         let spawn_cfg = cfg.clone();
         let spawn_net = net.clone();
         let spawn_storage = storage.clone();
+        let worker_cmd_tx = cmd_tx.clone();
         let wake: Arc<Mutex<Option<WakeCallback>>> = Arc::new(Mutex::new(None));
         let thread_wake = Arc::clone(&wake);
         let cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
@@ -81,6 +82,7 @@ impl TabWorker {
                     spawn_cfg,
                     spawn_net,
                     spawn_storage,
+                    worker_cmd_tx,
                     cmd_rx,
                     evt_tx,
                     thread_wake,
@@ -236,12 +238,14 @@ fn send_events_and_wake(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn recover_page(
     tab_id: TabId,
     cfg: &EngineConfig,
     net: &NetClient,
     storage: &Option<Arc<Mutex<Storage>>>,
     cancel: &Arc<Mutex<Option<CancellationToken>>>,
+    cmd_tx: &Sender<UiToEngine>,
     page: &mut PageEngine,
     sender: &Sender<EngineToUi>,
 ) -> bool {
@@ -250,6 +254,7 @@ fn recover_page(
     *page = PageEngine::new(tab_id, cfg.clone(), net.clone(), storage.clone());
     page.set_retain_last_frame(false);
     page.set_cancel_handle(Arc::clone(cancel));
+    page.set_stream_wake_sender(cmd_tx.clone());
     page.set_cancellation(None);
     let events = page.crash_page(&last_url, "The tab crashed while rendering this page.");
     send_events(sender, events)
@@ -488,12 +493,29 @@ fn merge_queued_pointer_moves(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Keep the earlier of an existing wake deadline and a freshly computed one.
+///
+/// Handling a command must not push out a previously scheduled JS timer tick:
+/// `PageEngine::next_wake_deadline` reports timer delays relative to the last
+/// tick, so recomputing it on every media/timeupdate command would otherwise
+/// starve timers while media is playing.
+fn earlier_deadline(existing: Option<Instant>, recomputed: Option<Instant>) -> Option<Instant> {
+    match (existing, recomputed) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn tick_page(
     tab_id: TabId,
     cfg: &EngineConfig,
     net: &NetClient,
     storage: &Option<Arc<Mutex<Storage>>>,
     cancel: &Arc<Mutex<Option<CancellationToken>>>,
+    cmd_tx: &Sender<UiToEngine>,
     page: &mut PageEngine,
     tx: &Sender<EngineToUi>,
     wake: &Mutex<Option<WakeCallback>>,
@@ -502,7 +524,7 @@ fn tick_page(
     let result = catch_unwind(AssertUnwindSafe(|| page.tick(now_ms)));
     match result {
         Ok(events) => send_events_and_wake(tx, wake, events),
-        Err(_) => recover_page(tab_id, cfg, net, storage, cancel, page, tx),
+        Err(_) => recover_page(tab_id, cfg, net, storage, cancel, cmd_tx, page, tx),
     }
 }
 
@@ -512,6 +534,7 @@ fn run_worker_loop(
     cfg: EngineConfig,
     net: NetClient,
     storage: Option<Arc<Mutex<Storage>>>,
+    cmd_tx: Sender<UiToEngine>,
     rx: Receiver<UiToEngine>,
     tx: Sender<EngineToUi>,
     wake: Arc<Mutex<Option<WakeCallback>>>,
@@ -523,6 +546,7 @@ fn run_worker_loop(
     let mut page = PageEngine::new(tab_id, live_cfg.clone(), net.clone(), storage.clone());
     page.set_retain_last_frame(false);
     page.set_cancel_handle(Arc::clone(&cancel));
+    page.set_stream_wake_sender(cmd_tx.clone());
     let mut pending: VecDeque<UiToEngine> = VecDeque::new();
     let mut next_tick: Option<Instant> = Some(Instant::now() + TICK_INTERVAL);
     let mut last_tick: Option<Instant> = None;
@@ -536,7 +560,7 @@ fn run_worker_loop(
                 !tick_is_periodic(now, last_tick) && queued_command_ready(&mut pending, &rx);
             if should_run_tick(now, deadline, last_tick, command_ready) {
                 if !tick_page(
-                    tab_id, &live_cfg, &net, &storage, &cancel, &mut page, &tx, &wake,
+                    tab_id, &live_cfg, &net, &storage, &cancel, &cmd_tx, &mut page, &tx, &wake,
                 ) {
                     break;
                 }
@@ -601,7 +625,9 @@ fn run_worker_loop(
                     }
                 }
                 None => {
-                    if !recover_page(tab_id, &live_cfg, &net, &storage, &cancel, &mut page, &tx) {
+                    if !recover_page(
+                        tab_id, &live_cfg, &net, &storage, &cancel, &cmd_tx, &mut page, &tx,
+                    ) {
                         break;
                     }
                 }
@@ -617,12 +643,14 @@ fn run_worker_loop(
                 }
             }
             Err(_) => {
-                if !recover_page(tab_id, &live_cfg, &net, &storage, &cancel, &mut page, &tx) {
+                if !recover_page(
+                    tab_id, &live_cfg, &net, &storage, &cancel, &cmd_tx, &mut page, &tx,
+                ) {
                     break;
                 }
             }
         }
-        next_tick = page.next_wake_deadline();
+        next_tick = earlier_deadline(next_tick, page.next_wake_deadline());
     }
 }
 
@@ -637,6 +665,25 @@ mod tests {
             delta_x,
             delta_y,
         }
+    }
+
+    #[test]
+    fn earlier_deadline_keeps_scheduled_timer_against_recomputed_delay() {
+        let now = Instant::now();
+        let scheduled = now + Duration::from_millis(100);
+        let recomputed = now + Duration::from_millis(1200);
+        assert_eq!(
+            earlier_deadline(Some(scheduled), Some(recomputed)),
+            Some(scheduled)
+        );
+        assert_eq!(earlier_deadline(None, Some(recomputed)), Some(recomputed));
+        assert_eq!(earlier_deadline(Some(scheduled), None), Some(scheduled));
+        assert_eq!(earlier_deadline(None, None), None);
+        let sooner = now + Duration::from_millis(10);
+        assert_eq!(
+            earlier_deadline(Some(scheduled), Some(sooner)),
+            Some(sooner)
+        );
     }
 
     #[test]
@@ -699,12 +746,14 @@ mod tests {
         let cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
         page.set_cancel_handle(Arc::clone(&cancel));
         let (tx, rx) = mpsc::channel();
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
         assert!(recover_page(
             TabId(1),
             &cfg,
             &net,
             &None,
             &cancel,
+            &cmd_tx,
             &mut page,
             &tx,
         ));

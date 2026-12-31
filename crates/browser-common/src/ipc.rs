@@ -5,8 +5,10 @@
 
 use crate::error::LoadError;
 use crate::frame::RenderedFrame;
+use crate::geometry::Rect;
 use crate::ids::TabId;
 use crate::input::{CursorIcon, KeyEvent, Modifiers, MouseButton};
+use crate::media::{MediaCommand, MediaEventKind};
 use crate::security::{MemoryTrimLevel, SecurityState};
 use crate::session::{TabMemoryStats, TabSnapshot};
 use crate::url::Url;
@@ -129,6 +131,18 @@ pub enum UiToEngine {
         tab_id: TabId,
         pixels: Vec<u8>,
     },
+    /// Media service event (ready/timeupdate/ended/error) routed from the
+    /// main-thread media service back to the owning tab engine.
+    MediaEvent {
+        tab_id: TabId,
+        media_id: u64,
+        event: MediaEventKind,
+    },
+    /// Internal wake sent by the network streaming callback to the owning tab
+    /// worker so pending streaming fetch events are delivered to JS promptly.
+    StreamWake {
+        tab_id: TabId,
+    },
 }
 
 /// Notifications emitted by a tab engine worker to the UI.
@@ -224,6 +238,22 @@ pub enum EngineToUi {
         tab_id: TabId,
         stats: TabMemoryStats,
     },
+
+    // Media playback (Phase 1: platform AVFoundation service on the main thread)
+    /// Command for the main-thread media service (load/play/pause/seek/...).
+    MediaCommand {
+        tab_id: TabId,
+        media_id: u64,
+        command: MediaCommand,
+    },
+    /// Page-viewport-relative logical rectangle (post-zoom CSS pixels) of a
+    /// `<video>` element's visual box, used to position the native overlay.
+    MediaLayout {
+        tab_id: TabId,
+        media_id: u64,
+        rect: Rect,
+        visible: bool,
+    },
 }
 
 #[cfg(test)]
@@ -288,5 +318,44 @@ mod tests {
         let json = serde_json::to_string(&recycle).unwrap();
         let decoded: UiToEngine = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, recycle);
+
+        let media_command = EngineToUi::MediaCommand {
+            tab_id: TabId(7),
+            media_id: 3,
+            command: MediaCommand::Load {
+                url: "file:///tmp/movie.mp4".to_string(),
+                kind: crate::media::MediaKind::Video,
+                volume: 0.5,
+                muted: false,
+                looped: true,
+                rate: 1.0,
+            },
+        };
+        let json = serde_json::to_string(&media_command).unwrap();
+        let decoded: EngineToUi = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, media_command);
+
+        let media_layout = EngineToUi::MediaLayout {
+            tab_id: TabId(7),
+            media_id: 3,
+            rect: Rect::new(10.0, 20.0, 640.0, 360.0),
+            visible: true,
+        };
+        let json = serde_json::to_string(&media_layout).unwrap();
+        let decoded: EngineToUi = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, media_layout);
+
+        let media_event = UiToEngine::MediaEvent {
+            tab_id: TabId(7),
+            media_id: 3,
+            event: MediaEventKind::Ready {
+                duration_ms: 1500,
+                width: 320,
+                height: 180,
+            },
+        };
+        let json = serde_json::to_string(&media_event).unwrap();
+        let decoded: UiToEngine = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, media_event);
     }
 }

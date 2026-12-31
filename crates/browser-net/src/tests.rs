@@ -2392,3 +2392,240 @@ fn download_records_storage_and_blocker_applies() {
     assert!(matches!(error, NetError::Blocked { .. }));
     assert_eq!(blocked_server.connection_count(), 0);
 }
+
+// ---------------------------------------------------------------------------
+// Streaming HTTP responses (fetch / ReadableStream foundation)
+// ---------------------------------------------------------------------------
+
+fn start_stream_channel(
+    client: &NetClient,
+    request: FetchRequest,
+) -> (
+    crate::StreamControl,
+    std::sync::mpsc::Receiver<crate::NetStreamEvent>,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = Arc::new(Mutex::new(tx));
+    let sink = Arc::new(move |event| {
+        let _ = tx
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .send(event);
+    });
+    let control = client.start_stream(request, sink).unwrap();
+    (control, rx)
+}
+
+#[test]
+fn streaming_backpressure_and_cancel_stop_network() {
+    let server = DripServer::start();
+    let client = NetClient::new(client_config(None)).unwrap();
+    let (control, rx) = start_stream_channel(&client, FetchRequest::get(server.url("/drip")));
+    let mut headers = None;
+    let mut chunks = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while chunks.len() < 4 && Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(crate::NetStreamEvent::Headers(value)) => headers = Some(value),
+            Ok(crate::NetStreamEvent::Chunk(bytes)) => chunks.push(bytes),
+            Ok(other) => panic!("unexpected stream event before backpressure: {other:?}"),
+            Err(_) => break,
+        }
+    }
+    let headers = headers.expect("stream headers");
+    assert_eq!(headers.status, 200);
+    assert_eq!(chunks.len(), 4, "initial permit budget must bound chunks");
+    assert!(
+        rx.recv_timeout(Duration::from_millis(250)).is_err(),
+        "network task must pause until JS pulls"
+    );
+    control.pull();
+    let next = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("chunk after pull");
+    assert!(
+        matches!(next, crate::NetStreamEvent::Chunk(_)),
+        "expected chunk after pull, got {next:?}"
+    );
+    control.cancel();
+    assert!(control.is_cancelled());
+    while let Ok(event) = rx.recv_timeout(Duration::from_millis(200)) {
+        assert!(
+            !matches!(
+                event,
+                crate::NetStreamEvent::End | crate::NetStreamEvent::Error { .. }
+            ),
+            "cancel must suppress terminal events, got {event:?}"
+        );
+    }
+}
+
+#[test]
+fn streaming_decompresses_gzip_and_strips_encoding_headers() {
+    let payload = b"streamed gzip payload ".repeat(200);
+    let compressed = gzip_bytes(&payload);
+    let server = TestServer::start(handler_sync(move |_| {
+        reply(
+            200,
+            &[
+                ("Content-Type", "text/plain"),
+                ("Content-Encoding", "gzip"),
+                ("X-Test", "yes"),
+            ],
+            compressed.clone(),
+        )
+    }));
+    let client = NetClient::new(client_config(None)).unwrap();
+    let (_control, rx) = start_stream_channel(&client, FetchRequest::get(server.url("/gzip")));
+    let mut headers = None;
+    let mut body = Vec::new();
+    let mut ended = false;
+    while let Ok(event) = rx.recv_timeout(Duration::from_secs(3)) {
+        match event {
+            crate::NetStreamEvent::Headers(value) => headers = Some(value),
+            crate::NetStreamEvent::Chunk(bytes) => body.extend_from_slice(&bytes),
+            crate::NetStreamEvent::End => {
+                ended = true;
+                break;
+            }
+            crate::NetStreamEvent::Error { message, .. } => panic!("stream error: {message}"),
+        }
+    }
+    assert!(ended, "stream did not end");
+    let headers = headers.expect("stream headers");
+    assert!(
+        headers
+            .headers
+            .iter()
+            .all(|(name, _)| !name.eq_ignore_ascii_case("content-encoding")
+                && !name.eq_ignore_ascii_case("content-length")
+                && !name.eq_ignore_ascii_case("transfer-encoding")),
+        "encoding headers must be stripped: {:?}",
+        headers.headers
+    );
+    assert!(
+        headers
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("x-test") && value == "yes")
+    );
+    assert_eq!(body, payload);
+}
+
+#[test]
+fn streaming_decompressed_limit_returns_too_large() {
+    let payload = vec![b'a'; 2048];
+    let compressed = gzip_bytes(&payload);
+    let server = TestServer::start(handler_sync(move |_| {
+        reply(
+            200,
+            &[("Content-Type", "text/plain"), ("Content-Encoding", "gzip")],
+            compressed.clone(),
+        )
+    }));
+    let client = NetClient::new(NetConfig {
+        max_decompressed_bytes: 512,
+        ..client_config(None)
+    })
+    .unwrap();
+    let (_control, rx) = start_stream_channel(&client, FetchRequest::get(server.url("/gzip")));
+    let mut error = None;
+    let mut ended = false;
+    while let Ok(event) = rx.recv_timeout(Duration::from_secs(3)) {
+        match event {
+            crate::NetStreamEvent::Headers(_) | crate::NetStreamEvent::Chunk(_) => {}
+            crate::NetStreamEvent::End => {
+                ended = true;
+                break;
+            }
+            crate::NetStreamEvent::Error { message, aborted } => {
+                error = Some((message, aborted));
+                break;
+            }
+        }
+    }
+    assert!(!ended, "oversized stream must not end successfully");
+    let (message, aborted) = error.expect("oversized stream error");
+    assert!(!aborted);
+    assert!(
+        message.contains("resource too large"),
+        "unexpected error message: {message}"
+    );
+}
+
+#[test]
+fn streaming_respects_blocker_and_allowlist() {
+    let server = TestServer::start(handler_sync(|_| {
+        reply(200, &[("Content-Type", "text/plain")], "ok")
+    }));
+    let engine = BlockerEngine::from_rules_text("||127.0.0.1^").unwrap();
+    let client = NetClient::with_blocker(client_config(None), engine, None).unwrap();
+    let (_control, rx) = start_stream_channel(&client, FetchRequest::get(server.url("/x")));
+    let event = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("blocked event");
+    match event {
+        crate::NetStreamEvent::Error { message, aborted } => {
+            assert!(!aborted);
+            assert!(
+                message.contains("blocked by content blocker"),
+                "unexpected blocker message: {message}"
+            );
+        }
+        other => panic!("expected blocker error, got {other:?}"),
+    }
+    assert_eq!(server.connection_count(), 0);
+
+    client.set_host_allowlisted("127.0.0.1", true);
+    let (_control, rx) = start_stream_channel(&client, FetchRequest::get(server.url("/x")));
+    let mut body = Vec::new();
+    let mut ended = false;
+    while let Ok(event) = rx.recv_timeout(Duration::from_secs(2)) {
+        match event {
+            crate::NetStreamEvent::Headers(headers) => assert_eq!(headers.status, 200),
+            crate::NetStreamEvent::Chunk(bytes) => body.extend_from_slice(&bytes),
+            crate::NetStreamEvent::End => {
+                ended = true;
+                break;
+            }
+            crate::NetStreamEvent::Error { message, .. } => panic!("allowlisted error: {message}"),
+        }
+    }
+    assert!(ended);
+    assert_eq!(body, b"ok");
+}
+
+#[test]
+fn streaming_follows_redirects_and_reports_final_url() {
+    let server = TestServer::start(handler_sync(|req| match req.target.as_str() {
+        "/redirect" => reply(302, &[("Location", "/final")], ""),
+        "/final" => reply(200, &[("Content-Type", "text/plain")], "final"),
+        _ => reply(404, &[], "missing"),
+    }));
+    let client = NetClient::new(client_config(None)).unwrap();
+    let (_control, rx) = start_stream_channel(&client, FetchRequest::get(server.url("/redirect")));
+    let mut headers = None;
+    let mut body = Vec::new();
+    let mut ended = false;
+    while let Ok(event) = rx.recv_timeout(Duration::from_secs(2)) {
+        match event {
+            crate::NetStreamEvent::Headers(value) => headers = Some(value),
+            crate::NetStreamEvent::Chunk(bytes) => body.extend_from_slice(&bytes),
+            crate::NetStreamEvent::End => {
+                ended = true;
+                break;
+            }
+            crate::NetStreamEvent::Error { message, .. } => panic!("redirect error: {message}"),
+        }
+    }
+    assert!(ended);
+    let headers = headers.expect("headers");
+    assert_eq!(headers.status, 200);
+    assert!(headers.redirected);
+    assert!(
+        headers.url.ends_with("/final"),
+        "final url: {}",
+        headers.url
+    );
+    assert_eq!(body, b"final");
+}

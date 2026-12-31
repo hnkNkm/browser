@@ -316,7 +316,8 @@ impl TabManager {
             .with_viewport(self.viewport)
             .with_scale_factor(self.scale_factor)
             .with_prefers_dark(self.prefers_dark)
-            .with_zoom(sanitize_zoom(zoom));
+            .with_zoom(sanitize_zoom(zoom))
+            .with_media_capabilities(browser_platform::media::capabilities());
         TabWorker::spawn(id, cfg, self.net.clone(), Some(self.storage.clone()))
     }
 

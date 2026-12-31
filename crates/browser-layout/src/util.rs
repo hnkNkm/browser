@@ -253,6 +253,11 @@ pub(crate) fn is_image_tag(tag: &str) -> bool {
         || tag.eq_ignore_ascii_case("canvas")
 }
 
+/// True for `<video>` / `<audio>` replaced media elements.
+pub(crate) fn is_media_tag(tag: &str) -> bool {
+    tag.eq_ignore_ascii_case("video") || tag.eq_ignore_ascii_case("audio")
+}
+
 /// True for frame elements laid out as replaced leaves.
 pub(crate) fn is_frame_tag(tag: &str) -> bool {
     tag.eq_ignore_ascii_case("iframe") || tag.eq_ignore_ascii_case("frame")

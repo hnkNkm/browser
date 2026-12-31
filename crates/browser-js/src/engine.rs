@@ -1,6 +1,6 @@
 //! Pluggable JavaScript engine trait, no-op implementation and factory.
 
-use crate::{DomEvent, DomHostBridge, JsError, JsLimits, LifecyclePhase};
+use crate::{DomEvent, DomHostBridge, FetchStreamEvent, JsError, JsLimits, LifecyclePhase};
 use browser_common::NodeId;
 
 /// Whether this crate was compiled with the `js-engine` feature (QuickJS-ng).
@@ -121,6 +121,17 @@ pub trait JsEngine {
     /// Adjusts the runtime heap limit after creation (used by the tab-level
     /// root/child frame JS budget). No-op for engines that cannot resize.
     fn set_max_heap_bytes(&mut self, _bytes: usize) {}
+
+    /// Delivers one event for a streaming `fetch()` response to the page's
+    /// `ReadableStream` / fetch Promise (headers, chunk, end or error).
+    fn stream_event(
+        &mut self,
+        _stream_id: u64,
+        _event: &FetchStreamEvent,
+        _host: &mut dyn DomHostBridge,
+    ) -> Result<(), JsError> {
+        Ok(())
+    }
 
     /// Dispatches a cross-frame `message` event on `window`.
     fn dispatch_message(

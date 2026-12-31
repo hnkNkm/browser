@@ -451,6 +451,50 @@ pub trait DomHostBridge {
         None
     }
 
+    /// HTML `canPlayType()` result (`""`, `"maybe"`, `"probably"`) for the
+    /// platform media backend.
+    fn media_can_play_type(&mut self, _media_type: &str) -> String {
+        String::new()
+    }
+
+    /// Stringified media element property (`currentTime`, `duration`,
+    /// `paused`, `ended`, `readyState`, `networkState`, `videoWidth`,
+    /// `videoHeight`, `errorCode`, `errorMessage`, `currentSrc`, `volume`,
+    /// `playbackRate`, `seeking`, `muted`, `loop`).
+    fn media_property(&mut self, _node: NodeId, _property: &str) -> Option<String> {
+        None
+    }
+
+    /// Requests playback. Returns `"ok"`, `"no_source"` or `"not_supported"`.
+    fn media_play(&mut self, _node: NodeId) -> String {
+        "not_supported".to_string()
+    }
+
+    /// Pauses playback; returns whether the paused state changed.
+    fn media_pause(&mut self, _node: NodeId) -> bool {
+        false
+    }
+
+    /// Runs the media element resource selection / load algorithm.
+    fn media_load(&mut self, _node: NodeId) -> bool {
+        false
+    }
+
+    /// Sets `currentTime` (seconds).
+    fn media_set_current_time(&mut self, _node: NodeId, _time: f64) -> bool {
+        false
+    }
+
+    /// Sets playback volume (0.0..=1.0).
+    fn media_set_volume(&mut self, _node: NodeId, _volume: f64) -> bool {
+        false
+    }
+
+    /// Sets `playbackRate` (> 0).
+    fn media_set_rate(&mut self, _node: NodeId, _rate: f64) -> bool {
+        false
+    }
+
     /// Reads a single inline style declaration (`None` when unset/invalid).
     fn get_style(&mut self, node: NodeId, prop: &str) -> Option<String>;
 
@@ -489,6 +533,24 @@ pub trait DomHostBridge {
     /// same-origin/CORS rules; errors are returned as human-readable messages
     /// which reject the JavaScript promise.
     fn fetch(&mut self, req: &FetchBridgeRequest) -> Result<FetchBridgeResponse, String>;
+
+    /// Whether the host supports asynchronous streaming `fetch()`.
+    fn streaming_fetch_supported(&mut self) -> bool {
+        false
+    }
+
+    /// Starts an asynchronous streaming request and returns its stream id.
+    /// Response metadata/chunks/end/error are delivered later through
+    /// [`crate::JsEngine::stream_event`].
+    fn fetch_start(&mut self, _req: &FetchBridgeRequest) -> Result<u64, String> {
+        Err("streaming fetch unsupported".to_string())
+    }
+
+    /// Cancels an in-flight streaming request/response body.
+    fn stream_cancel(&mut self, _stream_id: u64) {}
+
+    /// Grants one chunk of backpressure budget to a streaming response.
+    fn stream_pull(&mut self, _stream_id: u64) {}
 
     /// Fetches an ES module graph dependency (`import "..."`).
     ///

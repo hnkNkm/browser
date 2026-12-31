@@ -14,7 +14,7 @@ use crate::boxtree::{
 };
 use crate::util::{
     edge_px, edges_px, gfx_text_style, is_block_level_display, is_frame_tag, is_image_tag,
-    is_out_of_flow, line_height_px, non_negative, resolve_len, used_border,
+    is_media_tag, is_out_of_flow, line_height_px, non_negative, resolve_len, used_border,
 };
 use crate::{ImageResolver, LayoutTree, TextFragment};
 
@@ -192,7 +192,7 @@ impl<'a> LayoutState<'a> {
         }
         self.dom
             .tag_name(b.node)
-            .is_some_and(|tag| is_image_tag(tag) || is_frame_tag(tag))
+            .is_some_and(|tag| is_image_tag(tag) || is_frame_tag(tag) || is_media_tag(tag))
     }
 
     /// Resolve the intrinsic content size of a replaced element/form widget.
@@ -216,6 +216,30 @@ impl<'a> LayoutState<'a> {
                 // frameset cell; standalone frames collapse to zero unless
                 // CSS gives them a definite size.
                 return Some((0.0, 0.0));
+            }
+            if is_media_tag(tag) {
+                // `<video>` is a replaced element with the HTML default
+                // object size 300x150 until metadata reports videoWidth /
+                // videoHeight. A poster (if any) is painted through the
+                // normal image path but does not determine intrinsic size.
+                if self.boxes[id as usize].image.is_none()
+                    && let Some((image_id, size)) = self.images.image(node)
+                {
+                    self.boxes[id as usize].image = Some(ImageInfo { id: image_id, size });
+                }
+                if !tag.eq_ignore_ascii_case("video") {
+                    // `<audio>` has no visual box (UA style hides it).
+                    return Some((0.0, 0.0));
+                }
+                if let Some(size) = self.images.media_size(node)
+                    && size.width.is_finite()
+                    && size.height.is_finite()
+                    && size.width > 0.0
+                    && size.height > 0.0
+                {
+                    return Some((size.width, size.height));
+                }
+                return Some((300.0, 150.0));
             }
         }
         let is_img = self.dom.tag_name(node).is_some_and(is_image_tag);
@@ -322,7 +346,10 @@ impl<'a> LayoutState<'a> {
             return Some((iw, ih));
         }
         let node = self.boxes[id as usize].node;
-        let is_img = self.dom.tag_name(node).is_some_and(is_image_tag);
+        let is_img = self
+            .dom
+            .tag_name(node)
+            .is_some_and(|tag| is_image_tag(tag) || is_media_tag(tag));
         if is_img && let Some(h) = height_spec {
             let w = if let Some(r) = ratio {
                 h * r
@@ -540,7 +567,10 @@ impl<'a> LayoutState<'a> {
             } else {
                 let (iw, ih) = self.leaf_content_size(id).unwrap_or((0.0, 0.0));
                 let node = self.boxes[id as usize].node;
-                let is_img = self.dom.tag_name(node).is_some_and(is_image_tag);
+                let is_img = self
+                    .dom
+                    .tag_name(node)
+                    .is_some_and(|tag| is_image_tag(tag) || is_media_tag(tag));
                 if is_img && iw > 0.0 && ih > 0.0 {
                     if let Some(h) = height_spec {
                         let w = (h * iw / ih).max(0.0);

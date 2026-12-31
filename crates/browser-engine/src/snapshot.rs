@@ -163,6 +163,8 @@ impl PageEngine {
         self.csp = None;
         self.images.clear();
         self.image_states.clear();
+        self.media_reset_document();
+        self.clear_streams();
         self.url_images.clear();
         self.failed_background_urls.clear();
         self.next_image_id = 1;

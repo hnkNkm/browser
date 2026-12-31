@@ -41,9 +41,11 @@ pub mod headless;
 mod interact;
 mod js_host;
 mod load;
+mod media;
 mod page;
 mod scrollbar;
 mod snapshot;
+mod stream;
 mod util;
 mod worker;
 

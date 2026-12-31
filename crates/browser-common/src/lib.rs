@@ -13,6 +13,7 @@ pub mod geometry;
 pub mod ids;
 pub mod input;
 pub mod ipc;
+pub mod media;
 pub mod memory;
 pub mod security;
 pub mod session;
@@ -25,6 +26,7 @@ pub use geometry::{Affine2D, BorderRadii, CornerRadii, EdgeSizes, Point, Rect, S
 pub use ids::{Atom, FrameId, ImageId, NodeId, TabId};
 pub use input::{CursorIcon, KeyEvent, Modifiers, MouseButton};
 pub use ipc::{EngineToUi, UiToEngine};
+pub use media::{MediaCapabilities, MediaCommand, MediaEventKind, MediaKind};
 pub use memory::MemoryUsage;
 pub use security::{MemoryTrimLevel, ResourceType, SandboxFlags, SecurityState};
 pub use session::{

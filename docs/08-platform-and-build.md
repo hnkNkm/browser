@@ -168,3 +168,13 @@ panic = "unwind"       # タブ境界の catch_unwind によるクラッシュ�
   - 各ビルドで `browser-<version>-<target>.tar.gz`（`browser` + `LICENSE-MIT` + `LICENSE-APACHE`）を作成し、`browser --version` が `Browser <version>` と一致することを確認。リリースジョブ（`permissions: contents: write`、`gh` CLI）が `SHA256SUMS` を生成・検証して GitHub Release を作成/更新。`workflow_dispatch` で `tag` 未指定の場合はアーティファクトのみ生成。
   - アクションは `actions/checkout@v7`、`actions/upload-artifact@v7`、`actions/download-artifact@v8` を使用（2026-12 時点のメジャータグ）。
 - **未対応 / 延期**: Windows は Tier 2（将来対応）としてリリース対象外。GUI/Xvfb テストジョブ、ベンチマークジョブは現状なし。テストは外部ネットワーク非依存・ヘッドレスで実行可能であること。
+
+---
+
+## 6. macOS メディア再生（Phase 1, ADR-0009）
+
+- `browser-platform::media` が `cfg(target_os = "macos")` の AVFoundation 統合を閉じ込める。メインスレッド専用の `MediaService` が `AVPlayer`/`AVPlayerItem`/`AVPlayerLayer` を所有し、winit の `NSView` ルートレイヤーに追加したコンテナ `CALayer` に動画レイヤーを配置する。非 macOS では no-op スタブ（`capabilities() == MediaCapabilities::NONE`）を提供する。
+- 依存関係（macOS のみ、exact-pin）: `objc2-av-foundation = "=0.3.2"`（`std`, `AVAnimation`, `AVPlayer`, `AVPlayerItem`, `AVPlayerLayer`, `objc2-quartz-core`, `objc2-core-media`, `objc2-core-foundation`）、`objc2-quartz-core = "=0.3.2"`（`std`, `CALayer`, `objc2-core-foundation`）、`objc2-core-media = "=0.3.2"`（`std`, `CMTime`）、`objc2-core-foundation = "=0.3.2"`（`std`, `CFCGTypes`）。既存の `objc2` / `objc2-app-kit` / `objc2-foundation` に必要な feature を追加（`objc2-app-kit`: `objc2-quartz-core`, `NSResponder`, `NSGraphics`、`objc2-foundation`: `NSObject`, `NSString`, `NSURL`, `NSError`, `NSDate`, `NSRunLoop`）。いずれも `Cargo.lock` に既存の objc2 ファミリで、新規の外部クレートは追加していない。
+- unsafe ポリシー: `browser-platform` は `#![deny(unsafe_code)]` を維持し、`src/media.rs` の `mod macos` にのみスコープ付き `#[allow(unsafe_code)]` と `SAFETY:` コメントを置く（raw `NSView` 参照は `attach_window` の 1 箇所、残りは AVFoundation/CoreAnimation の unsafe メソッド呼び出し）。`MediaService` は `MainThreadMarker` を保持するため `!Send` で、メインスレッド外からは使用できない。
+- 機能: H.264/AAC MP4、HLS（AVFoundation 依存）、MP3 音声の再生、`canPlayType()`、`<video>`/`<audio>` 状態プロパティと主要イベント、Promise ベース `play()`、`poster` 描画、`<source>` 選択、`<video controls>` クリックでの再生/一時停止トグル、スクロール/リサイズ/ナビゲーション/クローズ時のオーバーレイ追従と破棄。
+- 非対応: WebM/VP9/AV1/Ogg/Opus、DRM、MSE/`MediaSource`/`SourceBuffer`（Phase 2）、CSS transform/clip の完全追従、`<audio controls>` UI、子フレーム内メディア。詳細と検証は [ADR-0009](./adr/0009-media-playback.md) と `docs/09` §6.12 を参照。

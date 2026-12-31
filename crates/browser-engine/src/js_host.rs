@@ -20,6 +20,7 @@ use browser_net::{
     NetError,
 };
 use rustc_hash::FxHashMap;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::frames::{FrameDocument, FrameOrigin, FrameTree};
@@ -285,6 +286,12 @@ pub(crate) struct JsHost<'a> {
     pub layout: &'a LayoutTree,
     pub styles: &'a StyleTree,
     pub image_states: &'a mut FxHashMap<NodeId, crate::load::ImageState>,
+    /// Phase 1 media element bridge (root document only; `None` in child frames).
+    pub media: Option<crate::media::MediaHostRefs<'a>>,
+    /// Media elements added/changed via DOM APIs needing source sync.
+    pub dynamic_media: Vec<NodeId>,
+    /// Streaming fetch state (root document only; `None` in child frames).
+    pub stream: Option<crate::stream::StreamHostRefs<'a>>,
     pub csp: Option<CspPolicy>,
     pub cancellation: Option<browser_net::CancellationToken>,
     pub viewport: Size,
@@ -1975,6 +1982,7 @@ impl JsHost<'_> {
         let mut scripts = Vec::new();
         let mut images = Vec::new();
         let mut stylesheets = Vec::new();
+        let mut media = Vec::new();
         let mut stack = vec![root];
         let mut guard = 0usize;
         while let Some(node) = stack.pop() {
@@ -1991,6 +1999,8 @@ impl JsHost<'_> {
                 || self.tag_is(node, "canvas")
             {
                 images.push(node);
+            } else if self.tag_is(node, "video") || self.tag_is(node, "audio") {
+                media.push(node);
             }
             if let Some(shadow) = self.dom.shadow_root(node) {
                 stack.push(shadow);
@@ -2002,6 +2012,7 @@ impl JsHost<'_> {
         self.dynamic_scripts.extend(scripts);
         self.dynamic_images.extend(images);
         self.dynamic_stylesheets.extend(stylesheets);
+        self.dynamic_media.extend(media);
     }
 
     fn link_is_stylesheet(&self, node: NodeId) -> bool {
@@ -2009,6 +2020,19 @@ impl JsHost<'_> {
             rel.split_whitespace()
                 .any(|part| part.eq_ignore_ascii_case("stylesheet"))
         })
+    }
+
+    /// Queue media parents/children affected by a DOM relationship change
+    /// (for example a `<source>` appended to a `<video>`).
+    fn note_media_relationship(&mut self, parent: NodeId, child: NodeId) {
+        if self.tag_is(child, "source")
+            && (self.tag_is(parent, "video") || self.tag_is(parent, "audio"))
+        {
+            self.dynamic_media.push(parent);
+        }
+        if self.tag_is(child, "video") || self.tag_is(child, "audio") {
+            self.dynamic_media.push(child);
+        }
     }
 
     /// Keep the DOM `<title>` element in sync with `document.title` so that
@@ -2091,7 +2115,7 @@ impl JsHost<'_> {
     /// Drops cached image state when an `<img>` element's effective source
     /// changes so `naturalWidth`/`complete`/`currentSrc` reflect the new load.
     fn clear_image_state_if_changed(&mut self, node: NodeId) {
-        if !self.tag_is(node, "img") {
+        if !self.tag_is(node, "img") && !self.tag_is(node, "video") {
             return;
         }
         let current = crate::load::image_source_attribute(
@@ -2697,6 +2721,7 @@ impl DomHostBridge for JsHost<'_> {
         let attached = self.dom.parent(child) == Some(parent);
         if attached {
             self.note_dynamic_nodes(child);
+            self.note_media_relationship(parent, child);
         }
         attached
     }
@@ -2712,6 +2737,7 @@ impl DomHostBridge for JsHost<'_> {
         let attached = self.dom.parent(child) == Some(parent);
         if attached {
             self.note_dynamic_nodes(child);
+            self.note_media_relationship(parent, child);
         }
         attached
     }
@@ -2721,6 +2747,13 @@ impl DomHostBridge for JsHost<'_> {
             return false;
         }
         self.dom.remove_child(parent, child);
+        if (self.tag_is(child, "source")
+            || self.tag_is(child, "video")
+            || self.tag_is(child, "audio"))
+            && (self.tag_is(parent, "video") || self.tag_is(parent, "audio"))
+        {
+            self.dynamic_media.push(parent);
+        }
         true
     }
 
@@ -2913,6 +2946,66 @@ impl DomHostBridge for JsHost<'_> {
         self.image_states.get(&node).map(|state| state.src.clone())
     }
 
+    fn media_can_play_type(&mut self, media_type: &str) -> String {
+        self.media
+            .as_ref()
+            .map(|media| media.capabilities.can_play_type(media_type).to_string())
+            .unwrap_or_default()
+    }
+
+    fn media_property(&mut self, node: NodeId, property: &str) -> Option<String> {
+        let base_url = self.base_url.clone();
+        let media = self.media.as_mut()?;
+        media.property(self.dom, node, &base_url, property)
+    }
+
+    fn media_play(&mut self, node: NodeId) -> String {
+        let base_url = self.base_url.clone();
+        let Some(media) = self.media.as_mut() else {
+            return "not_supported".to_string();
+        };
+        media.play(self.dom, node, &base_url).to_string()
+    }
+
+    fn media_pause(&mut self, node: NodeId) -> bool {
+        let Some(media) = self.media.as_mut() else {
+            return false;
+        };
+        media.pause(self.dom, node)
+    }
+
+    fn media_load(&mut self, node: NodeId) -> bool {
+        let base_url = self.base_url.clone();
+        let Some(media) = self.media.as_mut() else {
+            return false;
+        };
+        media.load(self.dom, node, &base_url)
+    }
+
+    fn media_set_current_time(&mut self, node: NodeId, time: f64) -> bool {
+        let base_url = self.base_url.clone();
+        let Some(media) = self.media.as_mut() else {
+            return false;
+        };
+        media.set_current_time(self.dom, node, &base_url, time)
+    }
+
+    fn media_set_volume(&mut self, node: NodeId, volume: f64) -> bool {
+        let base_url = self.base_url.clone();
+        let Some(media) = self.media.as_mut() else {
+            return false;
+        };
+        media.set_volume(self.dom, node, &base_url, volume)
+    }
+
+    fn media_set_rate(&mut self, node: NodeId, rate: f64) -> bool {
+        let base_url = self.base_url.clone();
+        let Some(media) = self.media.as_mut() else {
+            return false;
+        };
+        media.set_rate(self.dom, node, &base_url, rate)
+    }
+
     fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) -> bool {
         if !self.dom.is_element(node) {
             return false;
@@ -2958,6 +3051,28 @@ impl DomHostBridge for JsHost<'_> {
         {
             self.dynamic_images.push(node);
         }
+        if self.tag_is(node, "video") || self.tag_is(node, "audio") {
+            if name.eq_ignore_ascii_case("poster") {
+                self.clear_image_state_if_changed(node);
+                self.dynamic_images.push(node);
+            }
+            if let Some(media) = self.media.as_mut() {
+                media.attribute_changed(self.dom, node, name);
+            }
+            if name.eq_ignore_ascii_case("src")
+                || name.eq_ignore_ascii_case("poster")
+                || name.eq_ignore_ascii_case("autoplay")
+                || name.eq_ignore_ascii_case("controls")
+            {
+                self.dynamic_media.push(node);
+            }
+        }
+        if self.tag_is(node, "source")
+            && let Some(parent) = self.dom.parent(node)
+            && (self.tag_is(parent, "video") || self.tag_is(parent, "audio"))
+        {
+            self.dynamic_media.push(parent);
+        }
         true
     }
 
@@ -2988,6 +3103,28 @@ impl DomHostBridge for JsHost<'_> {
             && self.is_connected(node)
         {
             self.dynamic_images.push(node);
+        }
+        if self.tag_is(node, "video") || self.tag_is(node, "audio") {
+            if name.eq_ignore_ascii_case("poster") {
+                self.clear_image_state_if_changed(node);
+                self.dynamic_images.push(node);
+            }
+            if let Some(media) = self.media.as_mut() {
+                media.attribute_changed(self.dom, node, name);
+            }
+            if name.eq_ignore_ascii_case("src")
+                || name.eq_ignore_ascii_case("poster")
+                || name.eq_ignore_ascii_case("autoplay")
+                || name.eq_ignore_ascii_case("controls")
+            {
+                self.dynamic_media.push(node);
+            }
+        }
+        if self.tag_is(node, "source")
+            && let Some(parent) = self.dom.parent(node)
+            && (self.tag_is(parent, "video") || self.tag_is(parent, "audio"))
+        {
+            self.dynamic_media.push(parent);
         }
         true
     }
@@ -3265,6 +3402,108 @@ impl DomHostBridge for JsHost<'_> {
             &req.redirect,
             ResourceType::Xhr,
         )
+    }
+
+    fn streaming_fetch_supported(&mut self) -> bool {
+        self.stream.is_some()
+    }
+
+    fn fetch_start(&mut self, req: &FetchBridgeRequest) -> Result<u64, String> {
+        let Some(stream) = self.stream.as_mut() else {
+            return Err("streaming fetch unsupported".to_string());
+        };
+        let source = req
+            .source_url
+            .as_deref()
+            .and_then(|raw| Url::parse(raw).ok())
+            .unwrap_or_else(|| self.current_url.clone());
+        let Some(target) = resolve_against(&source, &req.url) else {
+            return Err("invalid fetch URL".to_string());
+        };
+        if matches!(
+            target.scheme(),
+            "javascript" | "about" | "blob" | "filesystem"
+        ) {
+            return Err("blocked by same-origin policy".to_string());
+        }
+        if matches!(source.scheme(), "http" | "https")
+            && !matches!(target.scheme(), "http" | "https" | "data")
+        {
+            return Err("blocked by same-origin policy".to_string());
+        }
+        if let Some(csp) = &self.csp
+            && !csp.allows(ResourceType::Xhr, &target, &source)
+        {
+            return Err("blocked by Content-Security-Policy".to_string());
+        }
+        let Some(method) = parse_http_method(&req.method) else {
+            return Err(format!("unsupported fetch method: {}", req.method));
+        };
+        let mut headers = req.headers.clone();
+        if let Some(content_type) = &req.content_type
+            && !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        {
+            headers.push(("content-type".to_string(), content_type.clone()));
+        }
+        let mode = parse_cors_mode(&req.mode);
+        let credentials = parse_credentials_mode(&req.credentials);
+        let is_data = target.scheme() == "data";
+        let origin = origin_of(&source).unwrap_or_else(|| "null".to_string());
+        let cors = (!is_data).then(|| CorsRequest::new(mode, credentials, origin));
+        let mut request = FetchRequest::get(target.clone())
+            .with_method(method)
+            .with_resource_type(ResourceType::Xhr)
+            .with_source_url(source.clone())
+            .with_credentials(true);
+        if let Some(body) = &req.body
+            && method.allows_body()
+        {
+            request = request.with_body(body.clone());
+        }
+        for (name, value) in headers {
+            if name.trim().is_empty() {
+                continue;
+            }
+            request = request.with_header(name, value);
+        }
+        if let Some(cors) = cors {
+            request = request.with_cors(cors);
+        }
+        if let Some(token) = &self.cancellation {
+            request = request.with_cancellation(token.clone());
+        }
+        let net = self.net.clone();
+        let queue = Arc::clone(stream.queue);
+        let id = (*stream.next_id).max(1);
+        *stream.next_id = id.wrapping_add(1).max(1);
+        let sink = Arc::new(move |event| queue.push(id, event));
+        let control = net.start_stream(request, sink).map_err(|e| e.to_string())?;
+        stream.streams.insert(
+            id,
+            crate::stream::ActiveStream {
+                control,
+                redirect: req.redirect.clone(),
+            },
+        );
+        Ok(id)
+    }
+
+    fn stream_cancel(&mut self, stream_id: u64) {
+        if let Some(stream) = self.stream.as_mut()
+            && let Some(active) = stream.streams.remove(&stream_id)
+        {
+            active.control.cancel();
+        }
+    }
+
+    fn stream_pull(&mut self, stream_id: u64) {
+        if let Some(stream) = self.stream.as_mut()
+            && let Some(active) = stream.streams.get(&stream_id)
+        {
+            active.control.pull();
+        }
     }
 
     fn navigate(&mut self, url: &str) -> bool {

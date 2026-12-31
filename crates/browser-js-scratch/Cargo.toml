@@ -1,0 +1,23 @@
+[package]
+name = "browser-js-scratch"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+description = "Scratch-built JavaScript engine (Milestone 1 interpreter subset)"
+publish = false
+
+[workspace]
+
+[lib]
+name = "browser_js_scratch"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rsjs"
+path = "src/bin/rsjs.rs"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"

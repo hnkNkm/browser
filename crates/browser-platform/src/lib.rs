@@ -9,6 +9,7 @@
 pub mod clipboard;
 pub mod dirs;
 pub mod file_dialog;
+pub mod media;
 pub mod memory;
 pub mod open;
 pub mod random;

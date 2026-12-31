@@ -255,3 +255,20 @@ pub enum EngineToUi {
   - 各サブシステム（DOM Arena、Style、Layout、画像キャッシュ、グリフキャッシュ、HTTP キャッシュ、ブロッカー）が自身の推定メモリ使用量を返すトレイト `MemoryUsage { fn estimated_bytes(&self) -> usize; }` を実装する。
   - `PageEngine::memory_stats()` は子フレームの DOM / style / layout / display list / JS を既存カテゴリへ合算し、`TabMemoryStats` の `frame_count: u32` と `frame_overhead_bytes: usize`（`FrameDocument::estimated_bytes()` / `overhead_bytes()` のフレーム構造体・URL・stylesheet キャッシュ等）を追加する（`#[serde(default)]`）。`about:memory` に "Frames" / "Frame metadata" 行を表示し、`Rasterizer` キャッシュはタブで 1 回だけ計上する。フレームバッファプールのバイト数は `other_bytes` に含める。
   - `about:memory` ページで内訳を常時確認でき、メモリ回帰テストやサスペンド判断に利用する。
+
+---
+
+## 6. メディア再生（Phase 1, ADR-0009）
+
+- **責務分離**: `browser-common::media` は OS/エンジン非依存のデータ（`MediaKind`, `MediaCapabilities`, `MediaCommand`, `MediaEventKind`）のみを持ち、`UiToEngine::MediaEvent` / `EngineToUi::MediaCommand` / `EngineToUi::MediaLayout` で UI とタブエンジン間をメッセージパッシングする。`browser-platform::media::MediaService` が macOS の AVFoundation（`AVPlayer`/`AVPlayerItem`/`AVPlayerLayer`）をメインスレッドで所有し、`browser-engine::media` が要素状態・ソース選択・イベント・レイアウト矩形を管理する。`browser-js` は `DomHostBridge` の `media_*` メソッド経由で状態を読み書きするだけで AVFoundation に触れない。
+- **スレッドモデル**: タブエンジン（`TabWorker` スレッド）は `EngineToUi::MediaCommand` を送る。`browser-app` のメインスレッドが `MediaService::command()` を実行し、`about_to_wait` で `poll()`（再生中は約 60 ms 間隔、`has_active_media()` が false なら停止）して `UiToEngine::MediaEvent` を該当タブへ返す。`AVPlayerLayer` は winit の `NSView` ルートレイヤーに追加したコンテナ `CALayer`（ページ矩形、`masksToBounds`）の sublayer で、エンジンが送る `MediaLayout`（ページビューポート相対の論理 px）に一致するよう配置する。タブ非アクティブ・ビューポート外・未準備・エラー時は非表示にする。
+- **描画経路**: ネイティブ `AVPlayerLayer` オーバーレイ（`ResizeAspect`）を採用し、フレームの CPU コピー/再ラスタライズを避ける。音声は `AVPlayer` が直接出力する。`<video>` は置換要素（既定 300x150、メタデータで `videoWidth/videoHeight` に更新、`poster` は既存画像パイプラインで描画）、`<audio>` は UA CSS で非表示（視覚コントロールなし）。`<video controls>` クリックは再生/一時停止をトグルする。
+- **制限**: WebM/VP9/AV1/Ogg/Opus・DRM・MSE/`MediaSource`/`SourceBuffer`（YouTube の通常再生は Phase 2）は非対応で、`canPlayType()` は `""`、ソース選択はスキップまたは `MEDIA_ERR_SRC_NOT_SUPPORTED` (4) を返す。オーバーレイは CSS transform/clip/overflow/z-index の完全な追従はしない。メディア取得は AVFoundation が直接行うためブラウザのブロッカー/Cookie/CSP/CORS は適用されない（`file:`/`http:`/`https:` のみ許可）。子フレーム内のメディアは未対応。詳細は [ADR-0009](./adr/0009-media-playback.md)。
+
+---
+
+## 7. ストリーミング fetch / ReadableStream（Phase 2 前半）
+
+- **ネットワーク**: `browser-net/src/stream.rs` の `NetClient::start_stream(req, sink) -> StreamControl` が、既存の `open_stream` パイプライン（ブロッカー・Cookie・HTTPS-First・リダイレクト・CORS プリフライト/検証）を再利用して `Headers` → `Chunk` → `End` / `Error` を通知する。identity 本文は hyper のフレーム単位で逐次配信し、gzip/deflate/br は専用 `browser-net-decode` スレッドで有界チャネル越しに展開する。初期 4 permit + JS の `pull()` によるバックプレッシャ、`StreamControl::cancel()` と要求元 `CancellationToken` のリンク、`ActiveStream` の `Drop`（ナビゲーション・サスペンド・クローズ・クラッシュ復旧）による解放、`max_response_bytes` / `max_decompressed_bytes` 上限を備える。既存の `fetch_blocking` は XHR・モジュール・子フレーム向けに残る。
+- **JS / イベントループ**: `DomHostBridge` の `streaming_fetch_supported` / `fetch_start` / `stream_pull` / `stream_cancel` と `JsEngine::stream_event` を境界に、`browser-js` は `Response.body` の `ReadableStream`、`fetch` Promise、`AbortController`、`TextDecoder {stream:true}` を提供する。ネットワークコールバックは `browser-engine/src/stream.rs` の `StreamQueue` にイベントを積み、合流させた `UiToEngine::StreamWake` でタブワーカーを起こす。ワーカーは `PageEngine::pump_stream_events()` で QuickJS フックへ配送し、microtask/timer を回して `await` を進める。`fetch_start` は既存 `fetch` と同じ URL/CSP/CORS 検証とページキャンセルトークン伝播を行う。
+- **範囲と制限**: ルート文書の QuickJS のみがストリーミング経路を使い、子フレーム・非 JS・MockHost はブロッキング経路にフォールバックする。`ReadableStream` は default reader のみ（BYOB なし）、未読 `tee()` 分岐はバッファされ、GC 連動の自動キャンセル・リクエスト本文ストリーミング・共有 HTTP キャッシュ経由のストリーミングは未対応。`MediaSource` / `SourceBuffer` / MSE / SABR は未実装のまま（YouTube の通常再生は引き続き不可）。詳細は `docs/09` §6.13。

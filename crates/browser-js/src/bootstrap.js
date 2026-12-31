@@ -2243,7 +2243,7 @@
   }
   windowObj.__browser_lifecycle = lifecycle;
   windowObj.__browser_has_pending_work = function () {
-    return timers.size > 0;
+    return timers.size > 0 || nativeStreamRecords.size > 0;
   };
 
   // -------------------------------------------------------------------
@@ -5757,107 +5757,274 @@
     },
   });
 
-  // Minimal media element API surface (video playback itself is out of scope;
-  // these prevent player initialization from crashing on missing methods).
+  // -------------------------------------------------------------------
+  // HTML media elements (Phase 1: real platform playback via native bridge;
+  // MediaSource/SourceBuffer/MSE remain intentionally undefined).
+  // -------------------------------------------------------------------
+  function MediaError(code, message) {
+    this.code = code;
+    this.message = message === undefined ? '' : String(message);
+  }
+  MediaError.prototype = Object.create(Object.prototype);
+  Object.defineProperty(MediaError.prototype, 'constructor', {
+    value: MediaError, writable: true, enumerable: false, configurable: true,
+  });
+  MediaError.MEDIA_ERR_ABORTED = 1;
+  MediaError.MEDIA_ERR_NETWORK = 2;
+  MediaError.MEDIA_ERR_DECODE = 3;
+  MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED = 4;
+
+  function mediaRawProp(el, name) {
+    const id = nodeIdOf(el);
+    if (id === undefined || id === null || typeof __native.mediaProperty !== 'function') return null;
+    const raw = __native.mediaProperty(id, name);
+    return raw === null || raw === undefined ? null : String(raw);
+  }
+  function mediaNumber(el, name, fallback) {
+    const raw = mediaRawProp(el, name);
+    if (raw === null) return fallback;
+    const n = Number(raw);
+    return isFinite(n) ? n : fallback;
+  }
+  function mediaBool(el, name, fallback) {
+    const raw = mediaRawProp(el, name);
+    if (raw === null) return fallback;
+    return raw === 'true' || raw === '1';
+  }
+  function mediaTimeRanges(startValue, endValue, hasRange) {
+    return {
+      length: hasRange ? 1 : 0,
+      start: function (index) {
+        if (!hasRange || index !== 0) throw new DOMException('Index out of range', 'IndexSizeError');
+        return startValue;
+      },
+      end: function (index) {
+        if (!hasRange || index !== 0) throw new DOMException('Index out of range', 'IndexSizeError');
+        return endValue;
+      },
+    };
+  }
+
+  function mediaSettlePlayWaiters(el, kind, error) {
+    const waiters = el.__mediaPlayWaiters || [];
+    el.__mediaPlayWaiters = [];
+    for (let i = 0; i < waiters.length; i++) {
+      if (kind === 'resolve') waiters[i].resolve();
+      else waiters[i].reject(error);
+    }
+  }
+
+  Object.defineProperties(HTMLMediaElement, {
+    NETWORK_EMPTY: { value: 0, enumerable: true },
+    NETWORK_IDLE: { value: 1, enumerable: true },
+    NETWORK_LOADING: { value: 2, enumerable: true },
+    NETWORK_NO_SOURCE: { value: 3, enumerable: true },
+    HAVE_NOTHING: { value: 0, enumerable: true },
+    HAVE_METADATA: { value: 1, enumerable: true },
+    HAVE_CURRENT_DATA: { value: 2, enumerable: true },
+    HAVE_FUTURE_DATA: { value: 3, enumerable: true },
+    HAVE_ENOUGH_DATA: { value: 4, enumerable: true },
+  });
   Object.defineProperties(HTMLMediaElement.prototype, {
+    NETWORK_EMPTY: { value: 0, enumerable: true },
+    NETWORK_IDLE: { value: 1, enumerable: true },
+    NETWORK_LOADING: { value: 2, enumerable: true },
+    NETWORK_NO_SOURCE: { value: 3, enumerable: true },
+    HAVE_NOTHING: { value: 0, enumerable: true },
+    HAVE_METADATA: { value: 1, enumerable: true },
+    HAVE_CURRENT_DATA: { value: 2, enumerable: true },
+    HAVE_FUTURE_DATA: { value: 3, enumerable: true },
+    HAVE_ENOUGH_DATA: { value: 4, enumerable: true },
     currentSrc: {
       configurable: true, enumerable: true,
       get: function () {
-        const raw = this.getAttribute('src');
-        if (!raw) return '';
-        try { return new URL(raw, documentObj.baseURI || documentObj.URL).href; } catch (_e) { return String(raw); }
+        const raw = mediaRawProp(this, 'currentSrc');
+        if (raw !== null) return raw;
+        const src = this.getAttribute('src');
+        if (!src) return '';
+        try { return new URL(src, documentObj.baseURI || documentObj.URL).href; } catch (_e) { return String(src); }
       },
     },
     volume: {
       configurable: true, enumerable: true,
-      get: function () { return this.__volume === undefined ? 1 : this.__volume; },
+      get: function () {
+        const raw = mediaRawProp(this, 'volume');
+        if (raw !== null) {
+          const n = Number(raw);
+          if (isFinite(n)) return n;
+        }
+        return this.__volume === undefined ? 1 : this.__volume;
+      },
       set: function (v) {
         const n = Number(v);
-        if (!isFinite(n)) return;
-        this.__volume = Math.max(0, Math.min(1, n));
+        if (!isFinite(n)) throw new TypeError("Failed to set the 'volume' property on 'HTMLMediaElement': The provided double value is non-finite.");
+        const clamped = Math.max(0, Math.min(1, n));
+        this.__volume = clamped;
+        const id = nodeIdOf(this);
+        if (typeof __native.mediaSetVolume === 'function') __native.mediaSetVolume(id, clamped);
       },
     },
     playbackRate: {
       configurable: true, enumerable: true,
-      get: function () { return this.__playbackRate === undefined ? 1 : this.__playbackRate; },
+      get: function () {
+        const raw = mediaRawProp(this, 'playbackRate');
+        if (raw !== null) {
+          const n = Number(raw);
+          if (isFinite(n)) return n;
+        }
+        return this.__playbackRate === undefined ? 1 : this.__playbackRate;
+      },
       set: function (v) {
         const n = Number(v);
-        if (isFinite(n) && n > 0) this.__playbackRate = n;
+        if (isFinite(n) && n > 0) {
+          this.__playbackRate = n;
+          const id = nodeIdOf(this);
+          if (typeof __native.mediaSetRate === 'function') __native.mediaSetRate(id, n);
+        }
       },
     },
     defaultPlaybackRate: {
       configurable: true, enumerable: true,
-      get: function () { return 1; },
-      set: function (_v) {},
+      get: function () { return this.__defaultPlaybackRate === undefined ? 1 : this.__defaultPlaybackRate; },
+      set: function (v) {
+        const n = Number(v);
+        if (isFinite(n) && n > 0) this.__defaultPlaybackRate = n;
+      },
     },
     currentTime: {
       configurable: true, enumerable: true,
-      get: function () { return 0; },
-      set: function (_v) {},
+      get: function () {
+        const raw = mediaRawProp(this, 'currentTime');
+        if (raw === null) return 0;
+        const n = Number(raw);
+        return isFinite(n) ? n : 0;
+      },
+      set: function (v) {
+        const n = Number(v);
+        if (!isFinite(n)) throw new TypeError("Failed to set the 'currentTime' property on 'HTMLMediaElement': The provided double value is non-finite.");
+        const id = nodeIdOf(this);
+        if (typeof __native.mediaSetCurrentTime === 'function') __native.mediaSetCurrentTime(id, n);
+      },
     },
     duration: {
       configurable: true, enumerable: true,
-      get: function () { return NaN; },
+      get: function () {
+        const raw = mediaRawProp(this, 'duration');
+        return raw === null ? NaN : Number(raw);
+      },
     },
     paused: {
       configurable: true, enumerable: true,
-      get: function () { return true; },
+      get: function () { return mediaBool(this, 'paused', true); },
     },
     ended: {
       configurable: true, enumerable: true,
-      get: function () { return false; },
+      get: function () { return mediaBool(this, 'ended', false); },
+    },
+    seeking: {
+      configurable: true, enumerable: true,
+      get: function () { return mediaBool(this, 'seeking', false); },
     },
     readyState: {
       configurable: true, enumerable: true,
-      get: function () { return 0; },
+      get: function () { return mediaNumber(this, 'readyState', 0); },
     },
     networkState: {
       configurable: true, enumerable: true,
-      get: function () { return 0; },
+      get: function () { return mediaNumber(this, 'networkState', 0); },
     },
     buffered: {
       configurable: true, enumerable: true,
       get: function () {
-        return {
-          length: 0,
-          start: function () { throw new DOMException('No buffered ranges', 'IndexSizeError'); },
-          end: function () { throw new DOMException('No buffered ranges', 'IndexSizeError'); },
-        };
+        const duration = this.duration;
+        const ready = this.readyState >= 4;
+        const end = ready && isFinite(duration) && duration > 0 ? duration : 0;
+        return mediaTimeRanges(0, end, end > 0);
       },
     },
     played: {
       configurable: true, enumerable: true,
-      get: function () { return { length: 0 }; },
+      get: function () {
+        const t = this.currentTime;
+        return mediaTimeRanges(0, t, t > 0);
+      },
     },
     seekable: {
       configurable: true, enumerable: true,
-      get: function () { return { length: 0 }; },
+      get: function () {
+        const duration = this.duration;
+        const end = isFinite(duration) && duration > 0 ? duration : 0;
+        return mediaTimeRanges(0, end, end > 0);
+      },
     },
     error: {
       configurable: true, enumerable: true,
-      get: function () { return null; },
+      get: function () {
+        const code = mediaNumber(this, 'errorCode', 0);
+        if (!code) return null;
+        const raw = mediaRawProp(this, 'errorMessage');
+        return new MediaError(code, raw === null ? '' : raw);
+      },
     },
     canPlayType: {
       configurable: true, writable: true, enumerable: true,
-      value: function (_type) { return ''; },
+      value: function (type) {
+        const mediaType = type === undefined || type === null ? '' : String(type);
+        if (typeof __native.mediaCanPlayType !== 'function') return '';
+        const result = String(__native.mediaCanPlayType(mediaType));
+        return result === 'probably' || result === 'maybe' ? result : '';
+      },
     },
     load: {
       configurable: true, writable: true, enumerable: true,
-      value: function () {},
+      value: function () {
+        const id = nodeIdOf(this);
+        if (typeof __native.mediaLoad === 'function') __native.mediaLoad(id);
+      },
     },
     play: {
       configurable: true, writable: true, enumerable: true,
       value: function () {
-        return Promise.reject(new DOMException('Media playback is not supported', 'NotSupportedError'));
+        const self = this;
+        const id = nodeIdOf(this);
+        let status = 'not_supported';
+        if (typeof __native.mediaPlay === 'function') status = String(__native.mediaPlay(id));
+        if (status !== 'ok') {
+          const message = status === 'no_source'
+            ? 'The element has no supported sources.'
+            : 'Media playback is not supported';
+          return Promise.reject(new DOMException(message, 'NotSupportedError'));
+        }
+        return new Promise(function (resolve, reject) {
+          if (!self.__mediaPlayWaiters) self.__mediaPlayWaiters = [];
+          self.__mediaPlayWaiters.push({ resolve: resolve, reject: reject });
+          if (self.__mediaPlayListenersBound) return;
+          self.__mediaPlayListenersBound = true;
+          self.addEventListener('playing', function () { mediaSettlePlayWaiters(self, 'resolve'); });
+          self.addEventListener('error', function () {
+            const err = self.error;
+            const msg = err && err.message ? err.message : 'The media could not be played.';
+            mediaSettlePlayWaiters(self, 'reject', new DOMException(msg, 'NotSupportedError'));
+          });
+        });
       },
     },
     pause: {
       configurable: true, writable: true, enumerable: true,
-      value: function () {},
+      value: function () {
+        const id = nodeIdOf(this);
+        if (typeof __native.mediaPause === 'function') __native.mediaPause(id);
+        mediaSettlePlayWaiters(this, 'reject', new DOMException('The play() request was interrupted by a call to pause().', 'AbortError'));
+      },
     },
     fastSeek: {
       configurable: true, writable: true, enumerable: true,
-      value: function (_time) {},
+      value: function (time) {
+        const n = Number(time);
+        if (!isFinite(n)) return;
+        const id = nodeIdOf(this);
+        if (typeof __native.mediaSetCurrentTime === 'function') __native.mediaSetCurrentTime(id, n);
+      },
     },
     addTextTrack: {
       configurable: true, writable: true, enumerable: true,
@@ -5876,8 +6043,14 @@
     },
   });
   Object.defineProperties(HTMLVideoElement.prototype, {
-    videoWidth: { configurable: true, enumerable: true, get: function () { return 0; } },
-    videoHeight: { configurable: true, enumerable: true, get: function () { return 0; } },
+    videoWidth: {
+      configurable: true, enumerable: true,
+      get: function () { return mediaNumber(this, 'videoWidth', 0); },
+    },
+    videoHeight: {
+      configurable: true, enumerable: true,
+      get: function () { return mediaNumber(this, 'videoHeight', 0); },
+    },
   });
 
   function DocumentFragment() {
@@ -10583,27 +10756,79 @@
       }
       this.fatal = !!opts.fatal;
       this.ignoreBOM = !!opts.ignoreBOM;
+      defineHidden(this, '_pending', new Uint8Array(0), true);
+      defineHidden(this, '_bomHandled', false, true);
     }
-    decode(input) {
-      if (input === undefined || input === null) return '';
+    decode(input, options) {
+      const stream = !!(options && typeof options === 'object' && options.stream);
       let bytes;
-      if (input instanceof ArrayBuffer) {
+      if (input === undefined || input === null) {
+        bytes = new Uint8Array(0);
+      } else if (input instanceof ArrayBuffer) {
         bytes = new Uint8Array(input);
       } else if (ArrayBuffer.isView(input)) {
         bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
       } else {
         bytes = new Uint8Array(input);
       }
-      if (this.encoding === 'utf-8') {
-        return decodeUtf8Bytes(bytes, this.fatal, this.ignoreBOM);
+      if (this.encoding !== 'utf-8') {
+        let out = '';
+        for (let i = 0; i < bytes.length; i++) {
+          const b = bytes[i];
+          const cp = b >= 0x80 && b <= 0x9F ? WINDOWS_1252[b - 0x80] : b;
+          out += String.fromCharCode(cp);
+        }
+        return out;
       }
-      let out = '';
-      for (let i = 0; i < bytes.length; i++) {
-        const b = bytes[i];
-        const cp = b >= 0x80 && b <= 0x9F ? WINDOWS_1252[b - 0x80] : b;
-        out += String.fromCharCode(cp);
+      const pending = this._pending;
+      let combined;
+      if (pending.length > 0) {
+        combined = new Uint8Array(pending.length + bytes.length);
+        combined.set(pending, 0);
+        combined.set(bytes, pending.length);
+      } else {
+        combined = bytes;
       }
-      return out;
+      if (!stream) {
+        this._pending = new Uint8Array(0);
+        if (combined.length === 0) return '';
+        if (!this._bomHandled) {
+          this._bomHandled = true;
+          return decodeUtf8Bytes(combined, this.fatal, this.ignoreBOM);
+        }
+        return decodeUtf8Bytes(combined, this.fatal, true);
+      }
+      // Keep a possibly incomplete trailing UTF-8 sequence for the next call.
+      let cut = combined.length;
+      const scanStart = Math.max(0, combined.length - 3);
+      for (let i = combined.length - 1; i >= scanStart; i--) {
+        const b = combined[i];
+        let need = 0;
+        if (b >= 0xC2 && b <= 0xDF) need = 1;
+        else if (b >= 0xE0 && b <= 0xEF) need = 2;
+        else if (b >= 0xF0 && b <= 0xF4) need = 3;
+        else if (b >= 0x80 && b <= 0xBF) continue;
+        else { cut = combined.length; break; }
+        if (combined.length - i - 1 < need) {
+          // Only trim when the bytes after the lead are valid continuations
+          // (otherwise let decodeUtf8Bytes emit U+FFFD).
+          let valid = true;
+          for (let k = i + 1; k < combined.length; k++) {
+            if ((combined[k] & 0xC0) !== 0x80) { valid = false; break; }
+          }
+          if (valid) cut = i;
+        }
+        break;
+      }
+      const tail = combined.slice(cut);
+      this._pending = tail;
+      if (cut === 0) return '';
+      const prefix = combined.subarray(0, cut);
+      if (!this._bomHandled) {
+        this._bomHandled = true;
+        return decodeUtf8Bytes(prefix, this.fatal, this.ignoreBOM);
+      }
+      return decodeUtf8Bytes(prefix, this.fatal, true);
     }
   }
 
@@ -11019,6 +11244,268 @@
     }
   }
 
+  // -------------------------------------------------------------------
+  // ReadableStream (default reader, pull/cancel/tee) + native fetch stream
+  // -------------------------------------------------------------------
+  const nativeStreamRecords = new Map();
+
+  class ReadableStreamDefaultReader {
+    constructor(stream) {
+      if (!(stream instanceof ReadableStream)) {
+        throw new TypeError("Failed to construct 'ReadableStreamDefaultReader': parameter 1 is not of type 'ReadableStream'.");
+      }
+      if (stream._reader !== null) {
+        throw new TypeError('ReadableStream is locked');
+      }
+      defineHidden(this, '_stream', stream, false);
+      defineHidden(this, '_released', false, true);
+      stream._reader = this;
+    }
+    get closed() {
+      const stream = this._stream;
+      return new Promise(function (resolve, reject) {
+        if (stream._state === 'closed') resolve();
+        else if (stream._state === 'errored') reject(stream._storedError);
+        else stream._closedWaiters.push({ resolve: resolve, reject: reject });
+      });
+    }
+    read() {
+      const stream = this._stream;
+      if (this._released) return Promise.reject(new TypeError('Reader has been released'));
+      if (typeof stream._onRead === 'function') stream._onRead();
+      if (stream._state === 'errored') return Promise.reject(stream._storedError);
+      if (stream._queue.length > 0) {
+        const value = stream._queue.shift();
+        stream._queueSize -= 1;
+        stream._maybePull();
+        return Promise.resolve({ value: value, done: false });
+      }
+      if (stream._state === 'closed') return Promise.resolve({ value: undefined, done: true });
+      return new Promise(function (resolve, reject) {
+        stream._pendingReads.push({ resolve: resolve, reject: reject });
+        stream._maybePull();
+      });
+    }
+    cancel(reason) {
+      const stream = this._stream;
+      if (stream._state === 'errored') return Promise.reject(stream._storedError);
+      return stream._cancel(reason);
+    }
+    releaseLock() {
+      const stream = this._stream;
+      if (stream._pendingReads.length > 0) {
+        throw new TypeError('Cannot release a reader with pending read requests');
+      }
+      stream._reader = null;
+      this._released = true;
+    }
+  }
+
+  class ReadableStream {
+    constructor(underlyingSource, strategy) {
+      const source = underlyingSource && typeof underlyingSource === 'object' ? underlyingSource : {};
+      const opts = strategy && typeof strategy === 'object' ? strategy : {};
+      const hwm = opts.highWaterMark === undefined ? 1 : Number(opts.highWaterMark);
+      defineHidden(this, '_source', source, false);
+      defineHidden(this, '_queue', [], true);
+      defineHidden(this, '_queueSize', 0, true);
+      defineHidden(this, '_hwm', isFinite(hwm) && hwm >= 0 ? hwm : 1, false);
+      defineHidden(this, '_state', 'readable', true);
+      defineHidden(this, '_storedError', undefined, true);
+      defineHidden(this, '_reader', null, true);
+      defineHidden(this, '_pendingReads', [], false);
+      defineHidden(this, '_closedWaiters', [], false);
+      defineHidden(this, '_pulling', false, true);
+      defineHidden(this, '_pullAgain', false, true);
+      const self = this;
+      const controller = {
+        get desiredSize() {
+          if (self._state === 'errored') return null;
+          if (self._state === 'closed') return 0;
+          return self._hwm - self._queueSize;
+        },
+        enqueue: function (chunk) {
+          if (self._state === 'closed') throw new TypeError('Cannot enqueue into a closed stream');
+          if (self._state === 'errored') throw new TypeError('Cannot enqueue into an errored stream');
+          if (self._pendingReads.length > 0) {
+            self._pendingReads.shift().resolve({ value: chunk, done: false });
+          } else {
+            self._queue.push(chunk);
+            self._queueSize += 1;
+          }
+          self._maybePull();
+        },
+        close: function () {
+          if (self._state !== 'readable') return;
+          self._state = 'closed';
+          while (self._pendingReads.length > 0) {
+            self._pendingReads.shift().resolve({ value: undefined, done: true });
+          }
+          while (self._closedWaiters.length > 0) self._closedWaiters.shift().resolve();
+        },
+        error: function (e) {
+          if (self._state !== 'readable') return;
+          self._state = 'errored';
+          self._storedError = e;
+          self._queue = [];
+          self._queueSize = 0;
+          while (self._pendingReads.length > 0) self._pendingReads.shift().reject(e);
+          while (self._closedWaiters.length > 0) self._closedWaiters.shift().reject(e);
+        },
+      };
+      defineHidden(this, '_controller', controller, false);
+      if (typeof source.start === 'function') {
+        try {
+          const p = source.start(controller);
+          if (p && typeof p.then === 'function') {
+            p.then(undefined, function (e) { controller.error(e); });
+          }
+        } catch (e) {
+          controller.error(e);
+        }
+      }
+      if (this._state === 'readable' && this._hwm > 0) this._maybePull();
+    }
+    get locked() { return this._reader !== null; }
+    getReader() { return new ReadableStreamDefaultReader(this); }
+    cancel(reason) {
+      if (this._reader !== null) return Promise.reject(new TypeError('ReadableStream is locked'));
+      return this._cancel(reason);
+    }
+    _cancel(reason) {
+      if (this._state === 'closed') return Promise.resolve();
+      if (this._state === 'errored') return Promise.reject(this._storedError);
+      if (typeof this._onRead === 'function') this._onRead();
+      this._state = 'closed';
+      this._queue = [];
+      this._queueSize = 0;
+      while (this._pendingReads.length > 0) {
+        this._pendingReads.shift().resolve({ value: undefined, done: true });
+      }
+      while (this._closedWaiters.length > 0) this._closedWaiters.shift().resolve();
+      const source = this._source;
+      if (source && typeof source.cancel === 'function') {
+        try {
+          const p = source.cancel(reason);
+          if (p && typeof p.then === 'function') return p.then(function () {}, function () {});
+        } catch (_e) {}
+      }
+      return Promise.resolve();
+    }
+    _maybePull() {
+      const self = this;
+      if (this._state !== 'readable') return;
+      if (this._pulling) { this._pullAgain = true; return; }
+      const desired = this._hwm - this._queueSize;
+      if (desired <= 0 && this._pendingReads.length === 0) return;
+      const source = this._source;
+      if (!source || typeof source.pull !== 'function') return;
+      this._pulling = true;
+      this._pullAgain = false;
+      let result;
+      try {
+        result = source.pull(this._controller);
+      } catch (e) {
+        this._pulling = false;
+        this._controller.error(e);
+        return;
+      }
+      if (result && typeof result.then === 'function') {
+        result.then(function () {
+          self._pulling = false;
+          if (self._pullAgain) { self._pullAgain = false; self._maybePull(); }
+        }, function (e) {
+          self._pulling = false;
+          self._controller.error(e);
+        });
+      } else {
+        this._pulling = false;
+        if (this._pullAgain) { this._pullAgain = false; this._maybePull(); }
+      }
+    }
+    tee() {
+      const reader = this.getReader();
+      const controllers = [null, null];
+      const cancelled = [false, false];
+      let pumping = false;
+      const makeBranch = function (index) {
+        return new ReadableStream({
+          start: function (controller) { controllers[index] = controller; },
+          pull: function () { pump(); },
+          cancel: function () {
+            cancelled[index] = true;
+            if (cancelled[0] && cancelled[1]) reader.cancel();
+            else pump();
+          },
+        });
+      };
+      const branch1 = makeBranch(0);
+      const branch2 = makeBranch(1);
+      function pump() {
+        if (pumping) return;
+        if (cancelled[0] && cancelled[1]) return;
+        if (!controllers[0] || !controllers[1]) return;
+        const want0 = cancelled[0] || controllers[0].desiredSize > 0;
+        const want1 = cancelled[1] || controllers[1].desiredSize > 0;
+        // Read when at least one branch wants data; the other branch buffers
+        // chunks until it is read (matching standard tee semantics so reading
+        // one clone to completion cannot deadlock).
+        if (!want0 && !want1) return;
+        pumping = true;
+        reader.read().then(function (result) {
+          pumping = false;
+          if (result.done) {
+            if (!cancelled[0]) controllers[0].close();
+            if (!cancelled[1]) controllers[1].close();
+            return;
+          }
+          if (!cancelled[0]) { try { controllers[0].enqueue(result.value); } catch (_e) {} }
+          if (!cancelled[1]) { try { controllers[1].enqueue(result.value); } catch (_e) {} }
+          pump();
+        }, function (e) {
+          pumping = false;
+          if (!cancelled[0]) controllers[0].error(e);
+          if (!cancelled[1]) controllers[1].error(e);
+        });
+      }
+      pump();
+      return [branch1, branch2];
+    }
+  }
+  if (typeof Symbol.asyncIterator === 'symbol') {
+    ReadableStream.prototype[Symbol.asyncIterator] = function () {
+      const reader = this.getReader();
+      return {
+        next: function () { return reader.read(); },
+        return: function () {
+          try { reader.releaseLock(); } catch (_e) {}
+          return Promise.resolve({ value: undefined, done: true });
+        },
+      };
+    };
+  }
+
+  function attachBodyUsed(stream, response) {
+    if (!stream) return;
+    defineHidden(stream, '_onRead', function () { response._bodyUsed = true; }, true);
+  }
+
+  function nativeFetchStream(id, record) {
+    return new ReadableStream({
+      start: function (controller) { record.controller = controller; },
+      pull: function () {
+        if (typeof __native.streamPull === 'function') __native.streamPull(id);
+      },
+      cancel: function (_reason) {
+        record.cancelled = true;
+        record.finished = true;
+        if (record.removeAbort) record.removeAbort();
+        if (typeof __native.streamCancel === 'function') __native.streamCancel(id);
+        nativeStreamRecords.delete(id);
+      },
+    }, { highWaterMark: 1 });
+  }
+
   class Response {
     constructor(body, init) {
       const opts = init && typeof init === 'object' ? init : {};
@@ -11035,6 +11522,7 @@
       const converted = bodyToBytes(body);
       defineHidden(this, '_bodyBytes', converted.bytes, true);
       defineHidden(this, '_bodyUsed', false, true);
+      defineHidden(this, '_bodyStream', undefined, true);
       if (converted.bytes !== null && converted.contentType && !this.headers.has('content-type')) {
         this.headers.set('content-type', converted.contentType);
       }
@@ -11045,52 +11533,104 @@
     get bodyUsed() {
       return this._bodyUsed;
     }
-    _consume() {
-      if (this._bodyUsed) throw new TypeError('Body has already been consumed.');
+    get body() {
+      if (this._bodyStream === undefined) {
+        if (this._bodyBytes === null) {
+          this._bodyStream = null;
+        } else {
+          const bytes = this._bodyBytes;
+          this._bodyStream = new ReadableStream({
+            start: function (controller) {
+              if (bytes.length > 0) controller.enqueue(copyBytes(bytes));
+              controller.close();
+            },
+          });
+          attachBodyUsed(this._bodyStream, this);
+        }
+      }
+      return this._bodyStream;
+    }
+    _consumeBody() {
+      if (this._bodyUsed) {
+        return Promise.reject(new TypeError('Body has already been consumed.'));
+      }
       this._bodyUsed = true;
-      return this._bodyBytes || new Uint8Array(0);
+      const stream = this._bodyStream;
+      if (stream !== undefined && stream !== null) {
+        if (stream.locked) {
+          return Promise.reject(new TypeError('Body stream is locked.'));
+        }
+        const reader = stream.getReader();
+        const chunks = [];
+        let total = 0;
+        const readMore = function () {
+          return reader.read().then(function (result) {
+            if (result.done) {
+              try { reader.releaseLock(); } catch (_e) {}
+              return concatBytes(chunks);
+            }
+            const value = result.value;
+            let bytes;
+            if (value instanceof Uint8Array) bytes = value;
+            else if (value instanceof ArrayBuffer) bytes = new Uint8Array(value);
+            else if (ArrayBuffer.isView(value)) bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+            else bytes = encodeUtf8Bytes(String(value));
+            chunks.push(copyBytes(bytes));
+            total += bytes.length;
+            if (total > 64 * 1024 * 1024) {
+              return Promise.reject(new RangeError('Response body too large'));
+            }
+            return readMore();
+          });
+        };
+        return readMore();
+      }
+      const bytes = this._bodyBytes || new Uint8Array(0);
+      return Promise.resolve(copyBytes(bytes));
     }
     arrayBuffer() {
-      try {
-        const bytes = this._consume();
-        const copy = copyBytes(bytes);
-        return Promise.resolve(copy.buffer);
-      } catch (e) {
-        return Promise.reject(e);
-      }
+      return this._consumeBody().then(function (bytes) { return bytes.buffer; });
     }
     bytes() {
-      try {
-        return Promise.resolve(copyBytes(this._consume()));
-      } catch (e) {
-        return Promise.reject(e);
-      }
+      return this._consumeBody();
     }
     text() {
-      try {
-        return Promise.resolve(decodeUtf8Bytes(this._consume(), false, false));
-      } catch (e) {
-        return Promise.reject(e);
-      }
+      return this._consumeBody().then(function (bytes) {
+        return decodeUtf8Bytes(bytes, false, false);
+      });
     }
     json() {
-      try {
-        return Promise.resolve(JSON.parse(decodeUtf8Bytes(this._consume(), false, false)));
-      } catch (e) {
-        return Promise.reject(e);
-      }
+      return this._consumeBody().then(function (bytes) {
+        return JSON.parse(decodeUtf8Bytes(bytes, false, false));
+      });
     }
     blob() {
-      try {
-        const bytes = copyBytes(this._consume());
-        const type = this.headers.get('content-type') || '';
-        return Promise.resolve(new Blob([bytes], { type: type }));
-      } catch (e) {
-        return Promise.reject(e);
-      }
+      const self = this;
+      return this._consumeBody().then(function (bytes) {
+        return new Blob([bytes], { type: self.headers.get('content-type') || '' });
+      });
     }
     clone() {
       if (this._bodyUsed) throw new TypeError('Cannot clone a Response whose body has already been used.');
+      if (this._bodyStream !== undefined && this._bodyStream !== null) {
+        // `tee()` reads the source stream internally; that internal read must
+        // not mark either Response's body as used.
+        defineHidden(this._bodyStream, '_onRead', undefined, true);
+        const branches = this._bodyStream.tee();
+        this._bodyStream = branches[1];
+        const copy = new Response(null, {
+          status: this.status,
+          statusText: this.statusText,
+          headers: this.headers,
+          url: this.url,
+          type: this.type,
+          redirected: this.redirected,
+        });
+        defineHidden(copy, '_bodyStream', branches[0], true);
+        attachBodyUsed(this._bodyStream, this);
+        attachBodyUsed(copy._bodyStream, copy);
+        return copy;
+      }
       const copy = new Response(null, {
         status: this.status,
         statusText: this.statusText,
@@ -11322,6 +11862,31 @@
     return response;
   }
 
+  function nativeFetchStartRaw(url, method, bodyBytes, headers, credentials, mode, redirect) {
+    if (typeof __native.fetchStart !== 'function') return { unsupported: true };
+    let body = null;
+    if (bodyBytes !== null && bodyBytes !== undefined) {
+      body = bytesToBase64(bodyBytes);
+    }
+    const flatHeaders = headersToFlat(headers);
+    const packedHeaders = [];
+    for (let i = 0; i + 1 < flatHeaders.length; i += 2) {
+      packedHeaders.push(flatHeaders[i] + '\x1f' + flatHeaders[i + 1]);
+    }
+    const packedOptions = String(credentials || 'same-origin') + '\x1f' +
+      String(mode || 'cors') + '\x1f' + String(redirect || 'follow');
+    const raw = __native.fetchStart(
+      String(url),
+      String(method || 'GET'),
+      body,
+      packedHeaders.join('\x1e'),
+      packedOptions
+    );
+    if (raw && raw.id !== undefined && raw.id !== null) return { id: Number(raw.id) };
+    if (raw && raw.error !== undefined && raw.error !== null) return { error: String(raw.error) };
+    return { unsupported: true };
+  }
+
   function fetchFn(input, options) {
     let request;
     try {
@@ -11331,6 +11896,65 @@
     }
     if (request.signal && request.signal.aborted) {
       return Promise.reject(request.signal.reason || new DOMException('The operation was aborted.', 'AbortError'));
+    }
+    const streaming = typeof __native.streamingFetchSupported === 'function' &&
+      !!__native.streamingFetchSupported();
+    if (streaming) {
+      const raw = nativeFetchStartRaw(
+        request.url,
+        request.method,
+        request._bodyBytes,
+        request.headers,
+        request.credentials,
+        request.mode,
+        request.redirect
+      );
+      if (raw.unsupported) {
+        // Fall through to the legacy blocking path below.
+      } else if (raw.error !== undefined) {
+        return Promise.reject(new TypeError(raw.error || 'Failed to fetch'));
+      } else {
+        const id = raw.id;
+        return new Promise(function (resolve, reject) {
+          const record = {
+            id: id,
+            resolve: resolve,
+            reject: reject,
+            signal: request.signal || null,
+            response: null,
+            controller: null,
+            headersResolved: false,
+            finished: false,
+            cancelled: false,
+            abortReason: null,
+            removeAbort: null,
+          };
+          nativeStreamRecords.set(id, record);
+          if (request.signal) {
+            const onAbort = function () {
+              if (record.finished || record.cancelled) return;
+              const reason = request.signal.reason ||
+                new DOMException('The operation was aborted.', 'AbortError');
+              record.abortReason = reason;
+              record.finished = true;
+              record.cancelled = true;
+              if (record.removeAbort) record.removeAbort();
+              if (typeof __native.streamCancel === 'function') __native.streamCancel(id);
+              nativeStreamRecords.delete(id);
+              if (!record.headersResolved) {
+                reject(reason);
+              } else if (record.controller) {
+                try { record.controller.error(reason); } catch (_e) {}
+              }
+            };
+            request.signal.addEventListener('abort', onAbort);
+            record.removeAbort = function () {
+              request.signal.removeEventListener('abort', onAbort);
+            };
+            if (request.signal.aborted) onAbort();
+          }
+        });
+      }
     }
     const raw = nativeFetchRaw(
       request.url,
@@ -11349,6 +11973,75 @@
     }
     return Promise.resolve(responseFromRaw(raw));
   }
+
+  // Native streaming fetch hooks called by the engine's JS worker.
+  windowObj.__browser_stream_headers = function (
+    id, status, statusText, url, contentType, flatHeaders, meta
+  ) {
+    const record = nativeStreamRecords.get(id);
+    if (!record || record.finished || record.headersResolved) return;
+    const metaParts = String(meta === undefined || meta === null ? '' : meta).split('\x1f');
+    const responseType = metaParts[0] || 'basic';
+    const redirected = metaParts[1] === '1';
+    const headers = headersFromFlat(flatHeaders);
+    if (contentType && !headers.has('content-type')) headers.set('content-type', contentType);
+    const stream = nativeFetchStream(id, record);
+    const response = new Response(null, {
+      status: Number(status) || 0,
+      statusText: statusText === undefined || statusText === null ? '' : String(statusText),
+      headers: headers,
+      url: url === undefined || url === null ? '' : String(url),
+      type: responseType,
+      redirected: redirected,
+    });
+    defineHidden(response, '_bodyStream', stream, true);
+    attachBodyUsed(stream, response);
+    record.response = response;
+    record.headersResolved = true;
+    record.resolve(response);
+  };
+  windowObj.__browser_stream_chunk = function (id, buffer) {
+    const record = nativeStreamRecords.get(id);
+    if (!record || record.finished || record.cancelled) return;
+    let bytes;
+    if (buffer instanceof ArrayBuffer) bytes = new Uint8Array(buffer);
+    else if (ArrayBuffer.isView(buffer)) bytes = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+    else bytes = new Uint8Array(0);
+    if (record.controller) {
+      try { record.controller.enqueue(bytes); } catch (_e) {}
+    }
+  };
+  windowObj.__browser_stream_end = function (id) {
+    const record = nativeStreamRecords.get(id);
+    if (!record) return;
+    record.finished = true;
+    if (record.removeAbort) record.removeAbort();
+    nativeStreamRecords.delete(id);
+    if (record.controller) {
+      try { record.controller.close(); } catch (_e) {}
+    }
+  };
+  windowObj.__browser_stream_error = function (id, message, aborted) {
+    const record = nativeStreamRecords.get(id);
+    if (!record) return;
+    record.finished = true;
+    if (record.removeAbort) record.removeAbort();
+    nativeStreamRecords.delete(id);
+    let reason;
+    if (record.abortReason) {
+      reason = record.abortReason;
+    } else if (record.signal && record.signal.aborted) {
+      reason = record.signal.reason ||
+        new DOMException('The operation was aborted.', 'AbortError');
+    } else {
+      reason = new TypeError(message || 'Failed to fetch');
+    }
+    if (!record.headersResolved) {
+      record.reject(reason);
+    } else if (record.controller) {
+      try { record.controller.error(reason); } catch (_e) {}
+    }
+  };
 
   // -------------------------------------------------------------------
   // XMLHttpRequest
@@ -13397,6 +14090,7 @@
   windowObj.ProgressEvent = ProgressEvent;
   windowObj.EventTarget = EventTarget;
   windowObj.DOMException = DOMException;
+  windowObj.MediaError = MediaError;
   windowObj.Range = Range;
   windowObj.Selection = Selection;
   windowObj.NodeFilter = NodeFilter;
@@ -13451,6 +14145,8 @@
   windowObj.URLSearchParams = URLSearchParams;
   windowObj.TextEncoder = TextEncoder;
   windowObj.TextDecoder = TextDecoder;
+  windowObj.ReadableStream = ReadableStream;
+  windowObj.ReadableStreamDefaultReader = ReadableStreamDefaultReader;
   windowObj.Blob = Blob;
   windowObj.File = File;
   windowObj.FormData = FormData;

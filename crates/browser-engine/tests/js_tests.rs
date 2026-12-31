@@ -392,8 +392,21 @@ Promise.all(pending).then(function (values) {{
         .to_string();
     let mut engine = make_engine(js_config(JsMode::Enabled, 400));
     let _ = engine.navigate(page_server.url("/fetch"), None);
-    let dom = engine.dump_dom();
     let expected = "200:basic:same|err|0:opaque:|200:cors:wild|200:cors:exact|err|200:cors:cred-ok|200:cors:put:body|err|200:OK:xhr-body:yes:true:true";
+    // Streaming fetch resolves asynchronously through the tab worker wake /
+    // tick loop; pump the engine until the Promise.all result lands.
+    let mut dom = engine.dump_dom();
+    for _ in 0..400 {
+        if dom.contains(&format!("id=\"out\">{expected}<")) {
+            break;
+        }
+        let _ = engine.tick(now_ms());
+        dom = engine.dump_dom();
+        if dom.contains(&format!("id=\"out\">{expected}<")) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(dom.contains(&format!("id=\"out\">{expected}<")), "{dom}");
     assert_eq!(page_server.requests_for("/data").len(), 1);
     let plain = asset_server.requests_for("/plain");
