@@ -119,7 +119,7 @@ impl BrowserUi {
         self.theme
     }
 
-    /// Geometry from the most recent [`BrowserUi::build_display_list`] call.
+    /// Geometry from the most recent [`BrowserUi::build_display_list_arc`] call.
     pub fn layout(&self) -> &ChromeLayout {
         &self.layout
     }

@@ -5674,3 +5674,400 @@ fn child_selection_rect_partial_invalidates_only_mapped_tiles() {
         "child selection clear must preserve offscreen tiles: before {after_clear:?} after {after_down:?}"
     );
 }
+
+#[test]
+fn focus_ring_paint_only_preserves_offscreen_tiles_and_parity() {
+    let server = data_server(
+        "<!doctype html><style>\
+         html,body{margin:0;padding:0;background:#ffffff}\
+         #a{position:absolute;left:20px;top:20px;width:100px;height:60px;background:#00ff00}\
+         #a:focus{background:#ff0000;outline:4px solid #0000ff}\
+         #b{position:absolute;left:160px;top:20px;width:100px;height:60px;background:#00ff00}\
+         #b:focus{background:#ffff00;outline:4px solid #0000ff}\
+         #tall{position:absolute;left:0;top:300px;width:320px;height:2200px;background:#eeeeee}\
+         </style><body>\
+         <div id=\"a\" tabindex=\"0\"></div><div id=\"b\" tabindex=\"0\"></div>\
+         <div id=\"tall\"></div></body>",
+    );
+    let mut engine = make_engine(Size::new(320.0, 240.0), 1.0);
+    let load = engine.navigate(server.url("/page"), None);
+    let initial = last_frame(&load).expect("load frame");
+    assert_eq!(pixel(&initial, 60, 50), [0, 255, 0, 255]);
+
+    // Populate offscreen tiles, then return to the top.
+    let down = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(last_frame(&up).is_some());
+    let before = engine.scroll_tile_stats();
+    let epoch = engine.layout().layout_epoch();
+
+    // Focus #a: paint-only background + outline update, no relayout.
+    let mut focus_a = engine.handle_command(UiToEngine::PointerDown {
+        tab_id: tab(),
+        x: 60.0,
+        y: 50.0,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    focus_a.extend(engine.handle_command(UiToEngine::PointerUp {
+        tab_id: tab(),
+        x: 60.0,
+        y: 50.0,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    }));
+    let frame_a = last_frame(&focus_a).expect("focus frame for #a");
+    assert_eq!(
+        engine.layout().layout_epoch(),
+        epoch,
+        "paint-only :focus must not relayout"
+    );
+    assert_matches_reference(&engine, &frame_a, "focus ring on #a");
+    assert_eq!(pixel(&frame_a, 60, 50), [255, 0, 0, 255]);
+    assert_eq!(
+        pixel(&frame_a, 17, 50),
+        [0, 0, 255, 255],
+        "focus outline must paint outside the border box"
+    );
+    let after_a = engine.scroll_tile_stats();
+    assert_eq!(
+        after_a.tiles_seeded, before.tiles_seeded,
+        "partial focus repaint must not seed tiles"
+    );
+    let rendered = after_a.tiles_rendered - before.tiles_rendered;
+    assert!(
+        rendered <= 2,
+        "focus style should only re-render the focus box tile, got {rendered}"
+    );
+
+    // Move focus to #b: #a's ring is removed and #b's is added.
+    let mut focus_b = engine.handle_command(UiToEngine::PointerDown {
+        tab_id: tab(),
+        x: 210.0,
+        y: 50.0,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    focus_b.extend(engine.handle_command(UiToEngine::PointerUp {
+        tab_id: tab(),
+        x: 210.0,
+        y: 50.0,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    }));
+    let frame_b = last_frame(&focus_b).expect("focus frame for #b");
+    assert_eq!(engine.layout().layout_epoch(), epoch);
+    assert_matches_reference(&engine, &frame_b, "focus ring transition to #b");
+    assert_eq!(pixel(&frame_b, 210, 50), [255, 255, 0, 255]);
+    assert_eq!(pixel(&frame_b, 60, 50), [0, 255, 0, 255]);
+    assert_eq!(
+        pixel(&frame_b, 17, 50),
+        [255, 255, 255, 255],
+        "old focus outline must be cleared"
+    );
+    let after_b = engine.scroll_tile_stats();
+    let rendered_b = after_b.tiles_rendered - after_a.tiles_rendered;
+    assert!(
+        rendered_b <= 4,
+        "focus transition should only re-render the two focus boxes, got {rendered_b}"
+    );
+
+    // Clicking blank page space clears focus with the same paint-only path.
+    let mut blur = engine.handle_command(UiToEngine::PointerDown {
+        tab_id: tab(),
+        x: 300.0,
+        y: 200.0,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    blur.extend(engine.handle_command(UiToEngine::PointerUp {
+        tab_id: tab(),
+        x: 300.0,
+        y: 200.0,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    }));
+    let blur_frame = last_frame(&blur).expect("blur frame");
+    assert_eq!(engine.layout().layout_epoch(), epoch);
+    assert_matches_reference(&engine, &blur_frame, "focus clear");
+    assert_eq!(pixel(&blur_frame, 210, 50), [0, 255, 0, 255]);
+    let after_blur = engine.scroll_tile_stats();
+
+    // Offscreen tiles survive the focus transitions.
+    let down_again = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    let down_frame = last_frame(&down_again).expect("scroll after focus changes");
+    assert_matches_reference(&engine, &down_frame, "scroll after focus changes");
+    let after_down = engine.scroll_tile_stats();
+    assert!(
+        after_down.tile_hits > after_blur.tile_hits,
+        "focus changes must preserve offscreen tiles: {after_blur:?} -> {after_down:?}"
+    );
+    let rendered_after = after_down.tiles_rendered - after_blur.tiles_rendered;
+    assert!(
+        rendered_after <= 8,
+        "focus changes should not re-render offscreen tiles, got {rendered_after}"
+    );
+}
+
+#[test]
+fn hover_background_image_url_is_prefetched_at_load_without_hover_fetch() {
+    let png = std::fs::read(fixture_path("red.png")).expect("red.png fixture");
+    let page = "<!doctype html><title>HoverBackgroundPrefetch</title><style>\
+         html,body{margin:0;padding:0;background:#ffffff}\
+         #b{position:absolute;left:0;top:0;width:80px;height:80px;\
+            background-color:#00ff00;background-size:80px 80px;\
+            background-repeat:no-repeat;background-position:0 0}\
+         #b:hover{background-image:url(/hover.png)}\
+         #tall{position:absolute;left:0;top:120px;width:320px;height:2200px;background:#eeeeee}\
+         </style><body><div id=\"b\"></div><div id=\"tall\"></div></body>";
+    let full = page.replace(
+        "#b:hover{background-image:url(/hover.png)}",
+        "#b{background-image:url(/hover.png)}",
+    );
+    let server = TestServer::start(move |request| match request.path() {
+        "/page" => TestResponse::html(page.to_string()),
+        "/full" => TestResponse::html(full.to_string()),
+        "/hover.png" => TestResponse::bytes(png.clone(), "image/png"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Size::new(320.0, 240.0), 1.0);
+    let load = engine.navigate(server.url("/page"), None);
+    let initial = last_frame(&load).expect("load frame");
+    assert_eq!(
+        server.requests_for("/hover.png").len(),
+        1,
+        "hover-only background-image URL must be prefetched at page load"
+    );
+    assert_eq!(pixel(&initial, 40, 40), [0, 255, 0, 255]);
+    let mut reference_engine = make_engine(Size::new(320.0, 240.0), 1.0);
+    let full_load = reference_engine.navigate(server.url("/full"), None);
+    let full_frame = last_frame(&full_load).expect("full reference frame");
+    assert_eq!(pixel(&full_frame, 40, 40), [255, 0, 0, 255]);
+
+    // Populate offscreen tiles, then return to the top.
+    let down = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1000.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1000.0,
+    });
+    assert!(last_frame(&up).is_some());
+    let before = engine.scroll_tile_stats();
+    let epoch = engine.layout().layout_epoch();
+    let requests_before = server.requests_for("/hover.png").len();
+
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 40.0,
+        y: 40.0,
+    });
+    let tick = engine.tick(1_000);
+    let frame = last_frame(&tick).expect("prefetched background url hover frame");
+    assert_eq!(
+        engine.layout().layout_epoch(),
+        epoch,
+        "prefetched hover background-image must not relayout"
+    );
+    assert_eq!(pixel(&frame, 40, 40), [255, 0, 0, 255]);
+    assert_eq!(
+        frame.pixels, full_frame.pixels,
+        "prefetched hover background must match a full relayout render"
+    );
+    assert_eq!(
+        server.requests_for("/hover.png").len(),
+        requests_before,
+        "hovering must not trigger a network fetch"
+    );
+    let after_hover = engine.scroll_tile_stats();
+    assert_eq!(after_hover.tiles_seeded, before.tiles_seeded);
+    let rendered = after_hover.tiles_rendered - before.tiles_rendered;
+    assert!(
+        rendered <= 2,
+        "hover background url should only invalidate the changed box tile, got {rendered}"
+    );
+
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 300.0,
+        y: 220.0,
+    });
+    let off = engine.tick(2_000);
+    let off_frame = last_frame(&off).expect("hover-off frame");
+    assert_eq!(engine.layout().layout_epoch(), epoch);
+    assert_eq!(pixel(&off_frame, 40, 40), [0, 255, 0, 255]);
+    assert_eq!(off_frame.pixels, initial.pixels);
+
+    let down_again = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1000.0,
+    });
+    assert_matches_reference(
+        &engine,
+        &last_frame(&down_again).unwrap(),
+        "scroll after prefetched background hover",
+    );
+    let after_down = engine.scroll_tile_stats();
+    assert!(
+        after_down.tile_hits > after_hover.tile_hits,
+        "prefetched background hover must preserve offscreen tiles: {after_hover:?} -> {after_down:?}"
+    );
+}
+
+#[test]
+fn hover_background_image_prefetch_respects_csp_and_does_not_fetch_on_hover() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             #b{position:absolute;left:0;top:0;width:80px;height:80px;background:#00ff00}\
+             #b:hover{background-image:url(/blocked.png)}\
+             </style><body><div id=\"b\"></div></body>",
+        )
+        .with_header("Content-Security-Policy", "img-src 'none'"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Size::new(200.0, 150.0), 1.0);
+    let load = engine.navigate(server.url("/page"), None);
+    let initial = last_frame(&load).expect("load frame");
+    assert!(
+        server.requests_for("/blocked.png").is_empty(),
+        "CSP-blocked hover background URL must not be fetched"
+    );
+    let epoch = engine.layout().layout_epoch();
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 40.0,
+        y: 40.0,
+    });
+    let tick = engine.tick(1_000);
+    let frame = last_frame(&tick).expect("hover frame");
+    assert_eq!(engine.layout().layout_epoch(), epoch);
+    assert_eq!(pixel(&frame, 40, 40), [0, 255, 0, 255]);
+    assert_eq!(frame.pixels, initial.pixels);
+    assert!(
+        server.requests_for("/blocked.png").is_empty(),
+        "hover must not fetch CSP-blocked background URL"
+    );
+}
+
+#[test]
+fn focus_layout_change_preserves_offscreen_tiles_and_parity() {
+    let server = data_server(
+        "<!doctype html><style>\
+         html,body{margin:0;padding:0;background:#ffffff}\
+         #x{position:absolute;left:20px;top:20px;width:80px;height:60px;background:#00ff00}\
+         #x:focus{width:200px;background:#ff0000}\
+         #tall{position:absolute;left:0;top:300px;width:320px;height:2200px;background:#eeeeee}\
+         </style><body><div id=\"x\" tabindex=\"0\"></div><div id=\"tall\"></div></body>",
+    );
+    let mut engine = make_engine(Size::new(320.0, 240.0), 1.0);
+    let load = engine.navigate(server.url("/page"), None);
+    let initial = last_frame(&load).expect("load frame");
+    assert_eq!(pixel(&initial, 150, 50), [255, 255, 255, 255]);
+
+    let down = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(last_frame(&up).is_some());
+    let before = engine.scroll_tile_stats();
+    let epoch = engine.layout().layout_epoch();
+
+    let mut focus = engine.handle_command(UiToEngine::PointerDown {
+        tab_id: tab(),
+        x: 60.0,
+        y: 50.0,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    focus.extend(engine.handle_command(UiToEngine::PointerUp {
+        tab_id: tab(),
+        x: 60.0,
+        y: 50.0,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    }));
+    let frame = last_frame(&focus).expect("focus layout frame");
+    assert_ne!(
+        engine.layout().layout_epoch(),
+        epoch,
+        "layout-affecting :focus must relayout"
+    );
+    assert_matches_reference(&engine, &frame, "layout-affecting focus");
+    assert_eq!(pixel(&frame, 60, 50), [255, 0, 0, 255]);
+    assert_eq!(
+        pixel(&frame, 150, 50),
+        [255, 0, 0, 255],
+        "focused width should expand the box"
+    );
+    let after_focus = engine.scroll_tile_stats();
+    assert_eq!(after_focus.tiles_seeded, before.tiles_seeded);
+    let rendered = after_focus.tiles_rendered - before.tiles_rendered;
+    assert!(
+        rendered <= 2,
+        "bounded focus layout change should only re-render the changed box tile, got {rendered}"
+    );
+
+    // Blurring shrinks the box back with the same bounded invalidation.
+    let mut blur = engine.handle_command(UiToEngine::PointerDown {
+        tab_id: tab(),
+        x: 300.0,
+        y: 200.0,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    blur.extend(engine.handle_command(UiToEngine::PointerUp {
+        tab_id: tab(),
+        x: 300.0,
+        y: 200.0,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    }));
+    let blur_frame = last_frame(&blur).expect("blur layout frame");
+    assert_matches_reference(&engine, &blur_frame, "layout-affecting blur");
+    assert_eq!(pixel(&blur_frame, 150, 50), [255, 255, 255, 255]);
+    let after_blur = engine.scroll_tile_stats();
+
+    let down_again = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    let down_frame = last_frame(&down_again).expect("scroll after focus layout");
+    assert_matches_reference(&engine, &down_frame, "scroll after focus layout");
+    let after_down = engine.scroll_tile_stats();
+    assert!(
+        after_down.tile_hits > after_blur.tile_hits,
+        "focus layout change must preserve offscreen tiles: {after_blur:?} -> {after_down:?}"
+    );
+    let rendered_after = after_down.tiles_rendered - after_blur.tiles_rendered;
+    assert!(
+        rendered_after <= 8,
+        "focus layout change should not re-render offscreen tiles, got {rendered_after}"
+    );
+}

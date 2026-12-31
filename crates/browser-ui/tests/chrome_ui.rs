@@ -3,6 +3,8 @@
 use browser_common::{
     Color, ImageId, KeyEvent, Modifiers, MouseButton, Point, Rect, SecurityState, Size, TabId,
 };
+use std::sync::Arc;
+
 use browser_gfx::{DisplayItem, DisplayList, TextEngine};
 use browser_platform::theme::{PRIMARY_MOD_IS_SUPER, Theme};
 use browser_ui::{
@@ -62,8 +64,8 @@ fn sample_state() -> UiState {
     state
 }
 
-fn build(ui: &mut BrowserUi, state: &UiState, engine: &mut TextEngine) -> DisplayList {
-    ui.build_display_list(state, Size::new(W, H), engine)
+fn build(ui: &mut BrowserUi, state: &UiState, engine: &mut TextEngine) -> Arc<DisplayList> {
+    ui.build_display_list_arc(state, Size::new(W, H), engine)
 }
 
 fn build_size(
@@ -72,8 +74,8 @@ fn build_size(
     engine: &mut TextEngine,
     w: f32,
     h: f32,
-) -> DisplayList {
-    ui.build_display_list(state, Size::new(w, h), engine)
+) -> Arc<DisplayList> {
+    ui.build_display_list_arc(state, Size::new(w, h), engine)
 }
 
 fn texts(list: &DisplayList) -> Vec<String> {

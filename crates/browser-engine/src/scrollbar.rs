@@ -437,7 +437,8 @@ impl PageEngine {
             self.sync_current_history_frames();
         }
         self.notify_js_observers();
-        let lazy_changed = self.check_lazy_frames_and_trim();
+        let lazy_frames = self.check_lazy_frames_and_trim();
+        let lazy_changed = !lazy_frames.is_empty();
         if let Some((frame, _)) = changed_inner
             && frame != FrameId::ROOT
             && let Some(doc) = self.frames.get_mut(frame)
@@ -448,25 +449,27 @@ impl PageEngine {
         let frame = if self.dom.generation() != self.last_built_generation {
             self.relayout_and_paint()
         } else if rebuild {
-            if lazy_changed {
-                self.rebuild_display_list();
-            } else {
-                let mut root_nodes: Vec<NodeId> = Vec::new();
-                let mut child_frames: Vec<FrameId> = Vec::new();
-                if let Some((frame, node)) = changed_inner {
-                    if frame == FrameId::ROOT {
-                        root_nodes.push(node);
-                    } else {
-                        child_frames.push(frame);
-                    }
-                }
-                if let Some(frame) = changed_page
-                    && frame != FrameId::ROOT
-                {
+            let mut root_nodes: Vec<NodeId> = Vec::new();
+            let mut child_frames: Vec<FrameId> = Vec::new();
+            if let Some((frame, node)) = changed_inner {
+                if frame == FrameId::ROOT {
+                    root_nodes.push(node);
+                } else {
                     child_frames.push(frame);
                 }
-                self.rebuild_display_list_for_scroll_changes(&root_nodes, &child_frames, false);
             }
+            if let Some(frame) = changed_page
+                && frame != FrameId::ROOT
+                && !child_frames.contains(&frame)
+            {
+                child_frames.push(frame);
+            }
+            for &frame in &lazy_frames {
+                if frame != FrameId::ROOT && !child_frames.contains(&frame) {
+                    child_frames.push(frame);
+                }
+            }
+            self.rebuild_display_list_for_scroll_changes(&root_nodes, &child_frames, false);
             self.paint_scroll_frame()
         } else {
             self.paint_scroll_frame()

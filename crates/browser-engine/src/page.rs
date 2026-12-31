@@ -84,7 +84,6 @@ impl PersistCommand {
 struct PersistQueueState {
     queue: VecDeque<PersistCommand>,
     closed: bool,
-    dropped: u64,
 }
 
 /// Non-blocking bounded coalescing queue shared with the writer thread.
@@ -101,7 +100,6 @@ impl PersistQueue {
             state: Mutex::new(PersistQueueState {
                 queue: VecDeque::new(),
                 closed: false,
-                dropped: 0,
             }),
             ready: Condvar::new(),
             capacity: capacity.max(1),
@@ -116,7 +114,8 @@ impl PersistQueue {
     }
 
     /// Enqueue without blocking. Returns `Err(command)` when the writer is
-    /// closed or gone so the caller can persist synchronously.
+    /// closed, gone, or the bounded queue is saturated so the caller can
+    /// persist synchronously instead of losing the command.
     fn enqueue(&self, command: PersistCommand) -> Result<(), PersistCommand> {
         if !self.worker_alive.load(Ordering::Acquire) {
             return Err(command);
@@ -136,9 +135,10 @@ impl PersistQueue {
         }
         if state.queue.len() >= self.capacity {
             // Overflow policy: coalesce a duplicate URL visit in place
-            // (latest title wins, FIFO position kept), else drop the oldest
-            // pending visit; if only site settings are queued, drop the
-            // oldest entry. Enqueue never blocks the tab worker.
+            // (latest title wins, FIFO position kept); otherwise let the
+            // caller apply the command synchronously so no visit/setting is
+            // dropped. The tab worker only blocks on storage when the queue
+            // is saturated.
             if let PersistCommand::RecordVisit { url, title } = &command
                 && let Some(PersistCommand::RecordVisit {
                     title: existing, ..
@@ -149,23 +149,7 @@ impl PersistQueue {
                 existing.clone_from(title);
                 return Ok(());
             }
-            let drop_index = state
-                .queue
-                .iter()
-                .position(|pending| matches!(pending, PersistCommand::RecordVisit { .. }))
-                .unwrap_or(0);
-            if let Some(dropped) = state.queue.remove(drop_index) {
-                state.dropped = state.dropped.saturating_add(1);
-                let kind = if matches!(dropped, PersistCommand::RecordVisit { .. }) {
-                    "visit"
-                } else {
-                    "site setting"
-                };
-                tracing::warn!(
-                    command_kind = kind,
-                    "persistence queue saturated; dropped oldest pending command"
-                );
-            }
+            return Err(command);
         }
         state.queue.push_back(command);
         self.ready.notify_one();
@@ -247,8 +231,8 @@ impl PersistWriter {
     fn enqueue(&self, command: PersistCommand) {
         if let Some(queue) = &self.queue {
             if let Err(command) = queue.enqueue(command) {
-                // Writer disconnected unexpectedly; fall back to a
-                // synchronous write so the change is not lost.
+                // Writer disconnected or the bounded queue saturated; fall
+                // back to a synchronous write so the change is not lost.
                 self.apply_sync(command);
             }
         } else {
@@ -848,6 +832,8 @@ pub struct PageEngine {
     pub(crate) cached_sheets: Option<Vec<StyleSheet>>,
     /// Compiled selector/property index for `cached_sheets`.
     pub(crate) cached_style_index: Option<browser_css::StyleIndex>,
+    /// Whether `cached_sheets` contains any `:focus`/`:focus-visible` selector.
+    cached_sheets_use_focus: bool,
     /// Laid-out query-container content sizes from the last layout pass.
     pub(crate) container_sizes: browser_css::ContainerSizeMap,
     pub(crate) layout: LayoutTree,
@@ -909,6 +895,10 @@ pub struct PageEngine {
     /// been styled/painted. Coalesced in `tick` so rapid pointer moves cause at
     /// most one style/layout pass and paint-only changes can skip layout.
     pub(crate) pending_hover_generation: Option<u64>,
+    /// DOM generation produced by a root-only `:focus` flag transition (no
+    /// other unbuilt DOM mutation) so callers can attempt a paint-only/partial
+    /// repaint instead of a full root relayout.
+    pub(crate) pending_focus_generation: Option<u64>,
 
     // Navigation / history
     pub(crate) loading: bool,
@@ -1071,6 +1061,7 @@ impl PageEngine {
             styles,
             cached_sheets: None,
             cached_style_index: None,
+            cached_sheets_use_focus: false,
             container_sizes: browser_css::ContainerSizeMap::default(),
             layout,
             display_list: DisplayList::new(),
@@ -1105,6 +1096,7 @@ impl PageEngine {
             last_frame: None,
             retain_last_frame: true,
             pending_hover_generation: None,
+            pending_focus_generation: None,
             frames: FrameTree::new(frame_budget),
             loading: false,
             cancellation: None,
@@ -1826,9 +1818,11 @@ impl PageEngine {
         self.styles = browser_css::compute_styles_with_index_and_container_sizes(
             &self.dom, &sheets, &media, &index, None,
         );
+        self.cached_sheets_use_focus = sheets_use_focus(&sheets);
         self.cached_sheets = Some(sheets);
         self.cached_style_index = Some(index);
         self.pending_hover_generation = None;
+        self.pending_focus_generation = None;
     }
 
     /// Recompute styles for a geometry/media change (resize, zoom, visibility)
@@ -1877,6 +1871,7 @@ impl PageEngine {
         self.cached_sheets = Some(sheets);
         self.cached_style_index = Some(index);
         self.pending_hover_generation = None;
+        self.pending_focus_generation = None;
     }
 
     fn has_media_style_elements(&self) -> bool {
@@ -2015,6 +2010,24 @@ impl PageEngine {
             self.pending_hover_generation = None;
             return HoverStyleChange::Unchanged;
         }
+        self.recompute_cached_flag_styles()
+    }
+
+    /// Recompute root styles after a root-only `:focus` flag transition using
+    /// the cached parsed stylesheets and reusing equal computed styles. Skips
+    /// all work when no stylesheet uses focus selectors.
+    pub(crate) fn recompute_focus_styles(&mut self) -> HoverStyleChange {
+        if self.cached_sheets.is_none() {
+            self.rebuild_styles();
+            return HoverStyleChange::Layout;
+        }
+        if !self.cached_sheets_use_focus {
+            return HoverStyleChange::Unchanged;
+        }
+        self.recompute_cached_flag_styles()
+    }
+
+    fn recompute_cached_flag_styles(&mut self) -> HoverStyleChange {
         let media = self.media_context();
         let Some(sheets) = self.cached_sheets.take() else {
             self.rebuild_styles();
@@ -2084,6 +2097,43 @@ impl PageEngine {
 
     pub(crate) fn rebuild_layout(&mut self) {
         self.clamp_scroll();
+        let layout = self.compute_layout();
+        self.layout = layout;
+        self.clamp_scroll();
+        self.sync_inner_scroll_offsets();
+        self.refresh_find_matches();
+        self.display_list_valid = false;
+        self.geometry_dirty = false;
+        self.last_built_generation = self.dom.generation();
+        self.scroll_tiles.reset();
+        self.pending_hover_generation = None;
+        self.pending_focus_generation = None;
+        self.sync_frames_after_layout();
+    }
+
+    /// Rebuild root layout after a root-only style change (for example a
+    /// layout-affecting `:focus` rule), returning visual invalidation rects
+    /// for changed pixels while keeping the scroll tile cache intact. Returns
+    /// `None` when changed pixels cannot be bounded safely; the layout has
+    /// still been rebuilt and the caller must reset tiles.
+    pub(crate) fn rebuild_layout_after_style_change(&mut self) -> Option<Vec<Rect>> {
+        self.clamp_scroll();
+        let layout = self.compute_layout();
+        let old_layout = std::mem::replace(&mut self.layout, layout);
+        self.clamp_scroll();
+        self.sync_inner_scroll_offsets();
+        let viewport = browser_layout::VisualViewport::root(self.scroll);
+        let rects = old_layout.visual_diff_rects(&self.layout, viewport);
+        self.refresh_find_matches();
+        self.geometry_dirty = false;
+        self.last_built_generation = self.dom.generation();
+        self.pending_hover_generation = None;
+        self.pending_focus_generation = None;
+        self.sync_frames_after_layout();
+        rects
+    }
+
+    fn compute_layout(&mut self) -> LayoutTree {
         let mut layout = self.layout_pass();
         let uses_container = self
             .cached_style_index
@@ -2132,16 +2182,7 @@ impl PageEngine {
         } else {
             self.container_sizes.clear();
         }
-        self.layout = layout;
-        self.clamp_scroll();
-        self.sync_inner_scroll_offsets();
-        self.refresh_find_matches();
-        self.display_list_valid = false;
-        self.geometry_dirty = false;
-        self.last_built_generation = self.dom.generation();
-        self.scroll_tiles.reset();
-        self.pending_hover_generation = None;
-        self.sync_frames_after_layout();
+        layout
     }
 
     fn layout_pass(&mut self) -> LayoutTree {
@@ -2585,16 +2626,17 @@ impl PageEngine {
 
     /// Rebuild the composed display list after root inner-container and/or
     /// child-frame scroll changes, preserving tiles outside the affected
-    /// container/frame rectangles when safe.
+    /// container/frame rectangles when safe. Returns whether partial tile
+    /// invalidation was used (false means a full display-list/tile reset).
     pub(crate) fn rebuild_display_list_for_scroll_changes(
         &mut self,
         root_inner_nodes: &[NodeId],
         child_frames: &[FrameId],
         force_full: bool,
-    ) {
+    ) -> bool {
         if force_full {
             self.rebuild_display_list();
-            return;
+            return false;
         }
         let mut rects = Vec::new();
         for &node in root_inner_nodes {
@@ -2602,7 +2644,7 @@ impl PageEngine {
                 Some(rect) => rects.push(rect),
                 None => {
                     self.rebuild_display_list();
-                    return;
+                    return false;
                 }
             }
         }
@@ -2614,7 +2656,7 @@ impl PageEngine {
                 Some(rect) => rects.push(rect),
                 None => {
                     self.rebuild_display_list();
-                    return;
+                    return false;
                 }
             }
         }
@@ -2624,7 +2666,7 @@ impl PageEngine {
                 allowed.push(frame);
             }
         }
-        let _ = self.rebuild_display_list_after_scroll(&rects, &allowed);
+        self.rebuild_display_list_after_scroll(&rects, &allowed)
     }
 
     pub(crate) fn ensure_display_list(&mut self) {
@@ -3252,6 +3294,7 @@ impl PageEngine {
         if previous == target {
             return false;
         }
+        let clean_before = self.dom.generation() == self.last_built_generation;
         if let Some(old) = previous
             && let Some(node) = self.dom.node_mut(old)
         {
@@ -3264,7 +3307,17 @@ impl PageEngine {
         }
         self.focused = target;
         self.dom.bump_generation();
+        self.pending_focus_generation = clean_before.then_some(self.dom.generation());
         true
+    }
+
+    /// Pending root-only `:focus` generation, when no other unbuilt DOM
+    /// mutation has occurred since the focus flag transition.
+    pub(crate) fn pending_root_focus_generation(&self) -> Option<u64> {
+        let generation = self.dom.generation();
+        (self.pending_focus_generation == Some(generation)
+            && generation != self.last_built_generation)
+            .then_some(generation)
     }
 
     pub(crate) fn persist_site_blocker(&self, host: &str, override_value: Option<bool>) {
@@ -3295,6 +3348,51 @@ impl PageEngine {
             url: url.as_str().to_owned(),
             title: title.to_owned(),
         });
+    }
+}
+
+/// Whether any selector in `sheets` depends on `:focus`/`:focus-visible`.
+fn sheets_use_focus(sheets: &[StyleSheet]) -> bool {
+    sheets.iter().any(|sheet| {
+        sheet.rules.iter().any(|rule| {
+            rule.selectors
+                .selectors
+                .iter()
+                .any(complex_selector_uses_focus)
+        })
+    })
+}
+
+fn selector_list_uses_focus(list: &browser_css::SelectorList) -> bool {
+    list.selectors.iter().any(complex_selector_uses_focus)
+}
+
+fn complex_selector_uses_focus(selector: &browser_css::ComplexSelector) -> bool {
+    selector.compounds.iter().any(compound_uses_focus)
+        || selector
+            .slotted
+            .as_ref()
+            .is_some_and(selector_list_uses_focus)
+}
+
+fn compound_uses_focus(compound: &browser_css::CompoundSelector) -> bool {
+    compound.pseudos.iter().any(pseudo_class_uses_focus)
+}
+
+fn pseudo_class_uses_focus(pseudo: &browser_css::PseudoClass) -> bool {
+    use browser_css::PseudoClass;
+    match pseudo {
+        PseudoClass::Focus | PseudoClass::FocusVisible => true,
+        PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
+            selector_list_uses_focus(list)
+        }
+        PseudoClass::Has(relative) => relative
+            .iter()
+            .any(|entry| complex_selector_uses_focus(&entry.selector)),
+        PseudoClass::Host(Some(list)) | PseudoClass::HostContext(list) => {
+            selector_list_uses_focus(list)
+        }
+        _ => false,
     }
 }
 
@@ -3842,12 +3940,11 @@ mod tests {
             ]
         );
         let state = queue.lock_state();
-        assert_eq!(state.dropped, 0);
         assert_eq!(state.queue.len(), 6);
     }
 
     #[test]
-    fn persist_queue_overflow_coalesces_duplicate_visits_and_drops_oldest() {
+    fn persist_queue_overflow_coalesces_duplicate_visits_and_reports_full() {
         let queue = PersistQueue::new(4);
         for (url, title) in [
             ("https://a/", "A"),
@@ -3868,53 +3965,69 @@ mod tests {
                 "visit:https://d/:D".to_string(),
             ]
         );
-        // New visit at capacity drops the oldest pending visit.
-        assert!(queue.enqueue(visit("https://e/", "E")).is_ok());
+        // New visit at capacity is handed back to the caller instead of
+        // dropping the oldest pending visit.
+        assert!(queue.enqueue(visit("https://e/", "E")).is_err());
         assert_eq!(
             drain_queue(&queue),
             vec![
+                "visit:https://a/:A".to_string(),
                 "visit:https://b/:B2".to_string(),
                 "visit:https://c/:C".to_string(),
                 "visit:https://d/:D".to_string(),
-                "visit:https://e/:E".to_string(),
             ]
         );
-        assert_eq!(queue.lock_state().dropped, 1);
 
-        // A site setting at capacity drops the oldest visit, never a site
-        // setting; repeated toggles coalesce without growing the queue.
-        assert!(queue.enqueue(blocker("a.test", Some(true))).is_ok());
-        assert_eq!(
-            drain_queue(&queue),
-            vec![
-                "visit:https://c/:C".to_string(),
-                "visit:https://d/:D".to_string(),
-                "visit:https://e/:E".to_string(),
-                "blocker:a.test:Some(true)".to_string(),
-            ]
-        );
-        assert!(queue.enqueue(blocker("a.test", None)).is_ok());
-        assert_eq!(queue.lock_state().queue.len(), 4);
-        assert_eq!(
-            drain_queue(&queue).last().map(String::as_str),
-            Some("blocker:a.test:None")
-        );
-        assert_eq!(queue.lock_state().dropped, 2);
-
-        // Once every pending entry is a site setting, overflow drops the
-        // oldest entry to keep memory bounded.
+        // Site settings still coalesce in place at capacity; a new site
+        // setting when the queue is full is returned for synchronous apply.
+        assert!(queue.enqueue(blocker("a.test", Some(true))).is_err());
         let queue = PersistQueue::new(2);
         assert!(queue.enqueue(blocker("h1", Some(true))).is_ok());
         assert!(queue.enqueue(blocker("h2", Some(true))).is_ok());
-        assert!(queue.enqueue(blocker("h3", Some(true))).is_ok());
+        assert!(queue.enqueue(blocker("h2", None)).is_ok());
+        assert!(queue.enqueue(blocker("h3", Some(true))).is_err());
         assert_eq!(
             drain_queue(&queue),
             vec![
-                "blocker:h2:Some(true)".to_string(),
-                "blocker:h3:Some(true)".to_string(),
+                "blocker:h1:Some(true)".to_string(),
+                "blocker:h2:None".to_string(),
             ]
         );
-        assert_eq!(queue.lock_state().dropped, 1);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    fn persist_writer_applies_overflow_synchronously_without_dropping_queue() {
+        let storage = Arc::new(Mutex::new(
+            browser_storage::Storage::open_in_memory().unwrap(),
+        ));
+        let queue = Arc::new(PersistQueue::new(1));
+        let writer = PersistWriter {
+            queue: Some(Arc::clone(&queue)),
+            handle: None,
+            storage: Some(Arc::clone(&storage)),
+        };
+        writer.enqueue(blocker("queued.test", Some(true)));
+        assert_eq!(
+            drain_queue(&queue),
+            vec!["blocker:queued.test:Some(true)".to_string()]
+        );
+        // Overflow is persisted synchronously while the queued command stays.
+        writer.enqueue(blocker("overflow.test", Some(false)));
+        {
+            let guard = storage.lock().unwrap();
+            let settings = guard
+                .site_settings("overflow.test")
+                .unwrap()
+                .expect("overflow setting persisted synchronously");
+            assert_eq!(settings.blocker_enabled, Some(false));
+            assert!(guard.site_settings("queued.test").unwrap().is_none());
+        }
+        assert_eq!(
+            drain_queue(&queue),
+            vec!["blocker:queued.test:Some(true)".to_string()]
+        );
+        drop(writer);
     }
 
     #[test]

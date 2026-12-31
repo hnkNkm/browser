@@ -3,10 +3,11 @@
 //!
 //! Initializes the mimalloc global allocator and tracing subscriber, parses
 //! CLI options and either runs a headless command (`--dump-dom`,
-//! `--dump-layout`, `--headless-render`) before any windowing initialization or
-//! starts the `winit` GUI event loop.
+//! `--dump-layout`, `--headless-render`, `--bench-tabs`, `--bench-scroll`)
+//! before any windowing initialization or starts the `winit` GUI event loop.
 
 mod app;
+mod bench;
 mod cli;
 mod compose;
 mod session;
@@ -134,6 +135,12 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::from(0))
 }
 
+fn required_input(cli: &Cli) -> anyhow::Result<&str> {
+    cli.input
+        .as_deref()
+        .ok_or_else(|| anyhow!("missing URL_OR_PATH argument"))
+}
+
 fn run_headless(cli: &Cli) -> anyhow::Result<()> {
     let (width, height) = cli.headless_viewport();
     let opts = HeadlessOptions {
@@ -143,23 +150,38 @@ fn run_headless(cli: &Cli) -> anyhow::Result<()> {
         config: load_config(),
         use_disk_cache: false,
     };
-    let input = cli
-        .input
-        .as_deref()
-        .ok_or_else(|| anyhow!("missing URL_OR_PATH argument"))?;
     match &cli.mode {
         Mode::DumpDom => {
+            let input = required_input(cli)?;
             let dom = headless::dump_dom(input, &opts).map_err(|error| anyhow!("{error}"))?;
             write_stdout(&dom)?;
         }
         Mode::DumpLayout => {
+            let input = required_input(cli)?;
             let layout = headless::dump_layout(input, &opts).map_err(|error| anyhow!("{error}"))?;
             write_stdout(&layout)?;
         }
         Mode::HeadlessRender(path) => {
+            let input = required_input(cli)?;
             let png = headless::render_png(input, &opts).map_err(|error| anyhow!("{error}"))?;
             std::fs::write(path, &png)
                 .with_context(|| format!("failed to write {}", path.display()))?;
+        }
+        Mode::BenchTabs(count) => {
+            let report = bench::run_bench_tabs(cli.input.as_deref(), *count, &opts)
+                .map_err(|error| anyhow!("{error}"))?;
+            write_stdout(&report.format())?;
+            if !report.is_ok() {
+                return Err(anyhow!(
+                    "bench-tabs failed: {} tab(s) failed",
+                    report.failures.len()
+                ));
+            }
+        }
+        Mode::BenchScroll(frames) => {
+            let report = bench::run_bench_scroll(cli.input.as_deref(), *frames, &opts)
+                .map_err(|error| anyhow!("{error}"))?;
+            write_stdout(&report.format())?;
         }
         Mode::Gui => {}
     }

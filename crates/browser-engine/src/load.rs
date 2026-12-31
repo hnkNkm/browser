@@ -8,6 +8,7 @@ use browser_common::{
 };
 use browser_css::{
     BackgroundImage, Display, FontFace, FontFaceSource, LengthValue, MediaContext, Origin,
+    StyleSheet, Token,
 };
 use browser_dom::DomTree;
 use browser_gfx::Rasterizer;
@@ -1058,6 +1059,8 @@ impl PageEngine {
         DocumentImageLoader {
             dom: &self.dom,
             styles: &self.styles,
+            sheets: self.cached_sheets.as_deref(),
+            media: self.media_context(),
             base_url: &self.base_url,
             csp: self.csp.as_ref(),
             doc_url,
@@ -1612,6 +1615,7 @@ impl PageEngine {
         let local_url = self.url.to_string();
         let local_title = self.title.clone();
         let layout_valid = self.dom.generation() == self.last_built_generation;
+        let generation_before = self.dom.generation();
         let js = self.js.as_mut()?;
         let storage_map = self.local_storage.entry(key).or_default();
         let mut host = JsHost {
@@ -1671,9 +1675,7 @@ impl PageEngine {
         let result = f(js.as_mut(), &mut host);
         let world = host.world.take();
         let active = host.active;
-        if active != self.focused {
-            self.focused = active;
-        }
+        let generation_after = host.dom.generation();
         let navs = std::mem::take(&mut host.nav_requests);
         let title = host.title.take();
         let dynamic_scripts = std::mem::take(&mut host.dynamic_scripts);
@@ -1681,6 +1683,11 @@ impl PageEngine {
         let scroll_requests = std::mem::take(&mut host.scroll_requests);
         let canvas_commits = std::mem::take(&mut host.canvas_commits);
         drop(host);
+        if active != self.focused {
+            let only_focus = layout_valid && generation_after == generation_before.wrapping_add(1);
+            self.focused = active;
+            self.pending_focus_generation = only_focus.then_some(generation_after);
+        }
         let world_side = world.map(|mut world| {
             let messages = std::mem::take(&mut world.messages);
             let remote_navs = std::mem::take(&mut world.remote_navs);
@@ -2747,6 +2754,11 @@ pub(crate) fn load_document_web_fonts_into(input: WebFontLoadInput<'_>) {
 pub(crate) struct DocumentImageLoader<'a> {
     pub dom: &'a DomTree,
     pub styles: &'a browser_css::StyleTree,
+    /// Parsed stylesheets used to prefetch `background-image` URLs declared by
+    /// rules that are not currently matched (for example `:hover` rules) so
+    /// paint-only hover can resolve them without network access.
+    pub sheets: Option<&'a [StyleSheet]>,
+    pub media: MediaContext,
     pub base_url: &'a Url,
     pub csp: Option<&'a CspPolicy>,
     pub doc_url: &'a Url,
@@ -3107,6 +3119,51 @@ impl DocumentImageLoader<'_> {
                 }
             }
         }
+        if pending.len() < MAX_BACKGROUND_IMAGES
+            && let Some(sheets) = self.sheets
+        {
+            'sheets: for sheet in sheets {
+                let sheet_base = sheet
+                    .base_url
+                    .as_deref()
+                    .and_then(|base| Url::parse(base).ok());
+                for rule in &sheet.rules {
+                    if rule
+                        .media
+                        .as_ref()
+                        .is_some_and(|query| !query.matches(&self.media))
+                    {
+                        continue;
+                    }
+                    for decl in &rule.declarations {
+                        if !decl.name.eq_ignore_ascii_case("background-image")
+                            && !decl.name.eq_ignore_ascii_case("background")
+                        {
+                            continue;
+                        }
+                        let base_url = sheet_base.clone().unwrap_or_else(|| self.base_url.clone());
+                        let mut urls = Vec::new();
+                        collect_background_urls(&decl.value, &mut urls);
+                        for raw in urls {
+                            let Some(abs) = resolve_url(&base_url, &raw) else {
+                                continue;
+                            };
+                            let key = abs.as_str().to_string();
+                            if self.url_images.contains_key(&key)
+                                || self.failed_background_urls.contains(&key)
+                                || !seen.insert(key.clone())
+                            {
+                                continue;
+                            }
+                            pending.push((key, abs));
+                            if pending.len() >= MAX_BACKGROUND_IMAGES {
+                                break 'sheets;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut eligible: Vec<(String, Url, FetchRequest)> = Vec::new();
         for (count, (key, abs)) in pending.into_iter().enumerate() {
             if count >= MAX_BACKGROUND_IMAGES
@@ -3242,6 +3299,40 @@ fn fixed_px_length(lv: &LengthValue) -> Option<f32> {
         _ => return None,
     };
     (v.is_finite() && v > 0.0).then_some(v)
+}
+
+/// Extract raw URL arguments from a `background`/`background-image`
+/// declaration value token stream (`url(...)` or function form).
+fn collect_background_urls(tokens: &[Token], out: &mut Vec<String>) {
+    let mut index = 0usize;
+    while index < tokens.len() {
+        match &tokens[index] {
+            Token::Url(url) => {
+                let trimmed = url.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+                index += 1;
+            }
+            Token::Function(name) if name.eq_ignore_ascii_case("url") => {
+                let mut next = index + 1;
+                while tokens.get(next).is_some_and(Token::is_whitespace) {
+                    next += 1;
+                }
+                match tokens.get(next) {
+                    Some(Token::String(url)) | Some(Token::Url(url)) => {
+                        let trimmed = url.trim();
+                        if !trimmed.is_empty() {
+                            out.push(trimmed.to_string());
+                        }
+                        index = next + 1;
+                    }
+                    _ => index += 1,
+                }
+            }
+            _ => index += 1,
+        }
+    }
 }
 
 pub(crate) fn resolve_url(base: &Url, raw: &str) -> Option<Url> {

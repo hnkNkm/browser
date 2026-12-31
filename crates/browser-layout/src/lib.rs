@@ -1439,6 +1439,94 @@ impl LayoutTree {
         rect_is_usable(out).then_some(out)
     }
 
+    /// Visual invalidation rectangles covering every pixel that can differ
+    /// between this layout pass and `other` after a style-only change (for
+    /// example a layout-affecting `:focus` rule) without a DOM mutation.
+    ///
+    /// Returns `Some(rects)` in unzoomed root visual content coordinates
+    /// (inner-scroll adjusted, transforms and sticky/fixed applied) when both
+    /// trees have identical box structure. Returns `None` when the trees are
+    /// structurally different, contain canvas boxes, exceed the defensive box
+    /// cap, or bounds cannot be resolved safely; callers must then fall back
+    /// to a full tile reset.
+    pub fn visual_diff_rects(
+        &self,
+        other: &LayoutTree,
+        viewport: VisualViewport,
+    ) -> Option<Vec<Rect>> {
+        const MAX_CHANGED_BOXES: usize = 256;
+        if self.viewport != other.viewport
+            || self.logical_viewport != other.logical_viewport
+            || self.zoom != other.zoom
+            || self.boxes.len() != other.boxes.len()
+            || self.fragments.len() != other.fragments.len()
+        {
+            return None;
+        }
+        let mut changed: Vec<usize> = Vec::new();
+        for (idx, (a, b)) in self.boxes.iter().zip(other.boxes.iter()).enumerate() {
+            if a.laid_out != b.laid_out
+                || a.node != b.node
+                || a.kind != b.kind
+                || a.parent != b.parent
+                || a.children != b.children
+            {
+                return None;
+            }
+            if !a.laid_out {
+                continue;
+            }
+            let style_changed = !Arc::ptr_eq(&a.style, &b.style)
+                && !browser_css::computed_style_eq(&a.style, &b.style);
+            let geometry_changed = a.rect != b.rect
+                || a.inline_fragments != b.inline_fragments
+                || a.frag_indices != b.frag_indices
+                || a.clips != b.clips
+                || a.text != b.text;
+            let marker_changed = match (&a.marker, &b.marker) {
+                (None, None) => false,
+                (Some(ma), Some(mb)) => ma.text != mb.text || ma.rect != mb.rect,
+                _ => true,
+            };
+            let fragments_changed =
+                a.frag_indices
+                    .iter()
+                    .zip(b.frag_indices.iter())
+                    .any(|(&ia, &ib)| {
+                        let (Some(fa), Some(fb)) =
+                            (self.fragments.get(ia), other.fragments.get(ib))
+                        else {
+                            return true;
+                        };
+                        fa.node != fb.node
+                            || fa.text != fb.text
+                            || fa.rect != fb.rect
+                            || fa.baseline != fb.baseline
+                            || fa.visible != fb.visible
+                            || !Arc::ptr_eq(&fa.style, &fb.style)
+                    });
+            if !(style_changed || geometry_changed || marker_changed || fragments_changed) {
+                continue;
+            }
+            if changed.len() >= MAX_CHANGED_BOXES {
+                return None;
+            }
+            changed.push(idx);
+        }
+        let mut rects = Vec::with_capacity(changed.len().saturating_mul(2));
+        for idx in changed {
+            let old_bounds = self.subtree_visual_bounds(idx, None, viewport)?;
+            let new_bounds = other.subtree_visual_bounds(idx, None, viewport)?;
+            for bounds in [old_bounds, new_bounds] {
+                if !rect_is_usable(bounds) {
+                    return None;
+                }
+                rects.push(bounds);
+            }
+        }
+        Some(rects)
+    }
+
     /// Matrix mapping a `<frame>`/`<iframe>` element's content-box local
     /// coordinates (origin at the content box top-left, before child page
     /// scroll) into root visual content coordinates of this layout tree.

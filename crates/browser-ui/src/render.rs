@@ -46,20 +46,8 @@ impl BrowserUi {
     /// Layers whose render inputs are unchanged since the previous build are
     /// reused from the per-layer cache; only changed layers are re-rendered.
     ///
-    /// This returns an owned [`DisplayList`], which shallow-clones every cached
-    /// item. Hot paths should prefer [`BrowserUi::build_display_list_arc`].
-    pub fn build_display_list(
-        &mut self,
-        state: &UiState,
-        viewport: Size,
-        text: &mut TextEngine,
-    ) -> DisplayList {
-        self.update_chrome_layers(state, viewport, text);
-        self.owned_display_list()
-    }
-
-    /// Like [`BrowserUi::build_display_list`] but returns the cached combined
-    /// display list behind an [`Arc`], avoiding a clone of every item.
+    /// Returns the cached combined display list behind an [`Arc`]; no item is
+    /// cloned. Repeated builds with unchanged inputs return the same `Arc`.
     pub fn build_display_list_arc(
         &mut self,
         state: &UiState,
@@ -74,24 +62,8 @@ impl BrowserUi {
     /// theme changed since the previous build. Returns `None` when the
     /// previously built display list is still current.
     ///
-    /// This returns an owned [`DisplayList`], which shallow-clones every cached
-    /// item. Hot paths should prefer
-    /// [`BrowserUi::build_display_list_if_changed_arc`].
-    pub fn build_display_list_if_changed(
-        &mut self,
-        state: &UiState,
-        viewport: Size,
-        text: &mut TextEngine,
-    ) -> Option<DisplayList> {
-        if self.update_chrome_layers(state, viewport, text) {
-            Some(self.owned_display_list())
-        } else {
-            None
-        }
-    }
-
-    /// Like [`BrowserUi::build_display_list_if_changed`] but returns a shared
-    /// display list, avoiding a shallow clone of every cached layer item.
+    /// Returns the cached combined display list behind an [`Arc`]; no item is
+    /// cloned.
     pub fn build_display_list_if_changed_arc(
         &mut self,
         state: &UiState,
@@ -112,14 +84,6 @@ impl BrowserUi {
             Arc::new(DisplayList::new())
         } else {
             self.layers.materialized_arc()
-        }
-    }
-
-    fn owned_display_list(&self) -> DisplayList {
-        if self.layers.empty {
-            DisplayList::new()
-        } else {
-            (*self.layers.materialized).clone()
         }
     }
 

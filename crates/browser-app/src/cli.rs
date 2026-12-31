@@ -1,7 +1,8 @@
 //! Manual command-line parsing (no clap dependency).
 //!
 //! Supports the GUI launch plus the headless verification modes described in
-//! docs/09: `--dump-dom`, `--dump-layout` and `--headless-render <png>`.
+//! docs/09: `--dump-dom`, `--dump-layout`, `--headless-render <png>` and the
+//! headless benchmark modes `--bench-tabs <N>` / `--bench-scroll <FRAMES>`.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -18,6 +19,10 @@ pub const DEFAULT_WINDOW_HEIGHT: u32 = 800;
 pub const HEADLESS_DEFAULT_WIDTH: u32 = 1024;
 /// Default headless viewport height when `--window-size` is omitted.
 pub const HEADLESS_DEFAULT_HEIGHT: u32 = 768;
+/// Maximum tab count accepted by `--bench-tabs` (defensive cap).
+pub const MAX_BENCH_TABS: usize = 64;
+/// Maximum frame count accepted by `--bench-scroll` (defensive cap).
+pub const MAX_BENCH_FRAMES: usize = 100_000;
 
 /// Logical window / headless viewport size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +51,10 @@ pub enum Mode {
     DumpLayout,
     /// Render the page headlessly and write PNG bytes to this path.
     HeadlessRender(PathBuf),
+    /// Load the input in N tab engines and report per-tab memory.
+    BenchTabs(usize),
+    /// Load the input, scroll for N frames and report frame timing.
+    BenchScroll(usize),
 }
 
 /// Parsed command-line options.
@@ -130,11 +139,19 @@ Usage:
   {bin} --dump-dom [OPTIONS] URL_OR_PATH
   {bin} --dump-layout [OPTIONS] URL_OR_PATH
   {bin} --headless-render <OUT.png> [OPTIONS] URL_OR_PATH
+  {bin} --bench-tabs <N> [OPTIONS] [URL_OR_PATH]
+  {bin} --bench-scroll <FRAMES> [OPTIONS] [URL_OR_PATH]
 
 Options:
   --dump-dom                  Print the loaded document's DOM to stdout and exit
   --dump-layout               Print the layout tree as JSON to stdout and exit
   --headless-render <OUT.png> Render the page headlessly and write a PNG file
+  --bench-tabs <N>            Headless: load the input in N tabs (1..=64) and
+                              print per-tab and total engine memory
+                              (default input: browser-engine basic.html fixture)
+  --bench-scroll <FRAMES>     Headless: load the input, send FRAMES scroll
+                              steps (1..=100000) and print frame timing and
+                              scroll tile counters (default input: long.html)
   --window-size <WxH>         Window inner size in logical pixels (GUI default
                               1200x800; headless viewport defaults to 1024x768
                               and uses WxH directly when given)
@@ -192,6 +209,29 @@ fn parse_zoom(value: &str) -> Result<f32, CliError> {
     Ok(zoom)
 }
 
+fn parse_positive_count(flag: &str, value: &str, max: usize) -> Result<usize, CliError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.starts_with("--") {
+        return Err(CliError::new(format!("{flag} requires a positive count")));
+    }
+    let count = trimmed.parse::<usize>().map_err(|_| {
+        CliError::new(format!(
+            "invalid {flag} value '{value}' (expected a positive integer)"
+        ))
+    })?;
+    if count == 0 {
+        return Err(CliError::new(format!(
+            "invalid {flag} value '{value}' (count must be > 0)"
+        )));
+    }
+    if count > max {
+        return Err(CliError::new(format!(
+            "invalid {flag} value '{value}' (maximum is {max})"
+        )));
+    }
+    Ok(count)
+}
+
 /// Parse arguments (excluding argv[0]).
 ///
 /// Options and the positional input may appear in any order; `--` ends option
@@ -205,6 +245,8 @@ where
     let mut dump_dom = false;
     let mut dump_layout = false;
     let mut render_out: Option<PathBuf> = None;
+    let mut bench_tabs: Option<usize> = None;
+    let mut bench_scroll: Option<usize> = None;
     let mut window_size: Option<WindowSize> = None;
     let mut zoom = DEFAULT_ZOOM;
     let mut input: Option<String> = None;
@@ -246,6 +288,30 @@ where
                     render_out = Some(PathBuf::from(value));
                     continue;
                 }
+                "--bench-tabs" => {
+                    if bench_tabs.is_some() {
+                        return Err(CliError::new("--bench-tabs specified more than once"));
+                    }
+                    let value = take_value(&mut iter, "--bench-tabs <N>")?;
+                    bench_tabs = Some(parse_positive_count(
+                        "--bench-tabs",
+                        &value,
+                        MAX_BENCH_TABS,
+                    )?);
+                    continue;
+                }
+                "--bench-scroll" => {
+                    if bench_scroll.is_some() {
+                        return Err(CliError::new("--bench-scroll specified more than once"));
+                    }
+                    let value = take_value(&mut iter, "--bench-scroll <FRAMES>")?;
+                    bench_scroll = Some(parse_positive_count(
+                        "--bench-scroll",
+                        &value,
+                        MAX_BENCH_FRAMES,
+                    )?);
+                    continue;
+                }
                 "--window-size" => {
                     let value = take_value(&mut iter, "--window-size <WxH>")?;
                     window_size = Some(parse_window_size(&value)?);
@@ -270,11 +336,14 @@ where
         input = Some(arg);
     }
 
-    let mode_count =
-        usize::from(dump_dom) + usize::from(dump_layout) + usize::from(render_out.is_some());
+    let mode_count = usize::from(dump_dom)
+        + usize::from(dump_layout)
+        + usize::from(render_out.is_some())
+        + usize::from(bench_tabs.is_some())
+        + usize::from(bench_scroll.is_some());
     if mode_count > 1 {
         return Err(CliError::new(
-            "--dump-dom, --dump-layout and --headless-render are mutually exclusive",
+            "--dump-dom, --dump-layout, --headless-render, --bench-tabs and --bench-scroll are mutually exclusive",
         ));
     }
     let mode = if dump_dom {
@@ -283,10 +352,18 @@ where
         Mode::DumpLayout
     } else if let Some(path) = render_out {
         Mode::HeadlessRender(path)
+    } else if let Some(count) = bench_tabs {
+        Mode::BenchTabs(count)
+    } else if let Some(frames) = bench_scroll {
+        Mode::BenchScroll(frames)
     } else {
         Mode::Gui
     };
-    if mode != Mode::Gui && input.is_none() {
+    if matches!(
+        mode,
+        Mode::DumpDom | Mode::DumpLayout | Mode::HeadlessRender(_)
+    ) && input.is_none()
+    {
         return Err(CliError::new("missing URL_OR_PATH argument"));
     }
 
@@ -405,5 +482,51 @@ mod tests {
         assert!(parse_args(&["--zoom", "nan", "page.html"]).is_err());
         assert!(parse_args(&["--zoom"]).is_err());
         assert!(parse_args(&["--dump-dom", "--dump-dom", "page.html"]).is_err());
+    }
+
+    #[test]
+    fn bench_flags_parse_with_optional_input() {
+        let cli = run(&["--bench-tabs", "10"]);
+        assert_eq!(cli.mode, Mode::BenchTabs(10));
+        assert_eq!(cli.input, None);
+        assert_eq!(cli.headless_viewport(), (1024.0, 768.0));
+
+        let cli = run(&["--bench-tabs", "3", "page.html"]);
+        assert_eq!(cli.mode, Mode::BenchTabs(3));
+        assert_eq!(cli.input.as_deref(), Some("page.html"));
+
+        let cli = run(&[
+            "page.html",
+            "--bench-scroll",
+            "60",
+            "--window-size",
+            "3840x2160",
+        ]);
+        assert_eq!(cli.mode, Mode::BenchScroll(60));
+        assert_eq!(cli.input.as_deref(), Some("page.html"));
+        assert_eq!(cli.window_size, Some(WindowSize::new(3840, 2160)));
+        assert_eq!(cli.headless_viewport(), (3840.0, 2160.0));
+
+        assert!(usage().contains("--bench-tabs"));
+        assert!(usage().contains("--bench-scroll"));
+    }
+
+    #[test]
+    fn bench_flags_reject_bad_usage() {
+        assert!(parse_args(&["--bench-tabs"]).is_err());
+        assert!(parse_args(&["--bench-tabs", "--bench-scroll", "2"]).is_err());
+        assert!(parse_args(&["--bench-tabs", "0"]).is_err());
+        assert!(parse_args(&["--bench-tabs", "-1"]).is_err());
+        assert!(parse_args(&["--bench-tabs", "abc"]).is_err());
+        assert!(parse_args(&["--bench-tabs", "65"]).is_err());
+        assert!(parse_args(&["--bench-tabs", "2", "--bench-tabs", "3"]).is_err());
+        assert!(parse_args(&["--bench-scroll"]).is_err());
+        assert!(parse_args(&["--bench-scroll", "0"]).is_err());
+        assert!(parse_args(&["--bench-scroll", "x"]).is_err());
+        assert!(parse_args(&["--bench-scroll", "100001"]).is_err());
+        assert!(parse_args(&["--bench-scroll", "2", "--bench-scroll", "3"]).is_err());
+        assert!(parse_args(&["--bench-tabs", "2", "--dump-dom", "page.html"]).is_err());
+        assert!(parse_args(&["--bench-scroll", "2", "--headless-render", "out.png", "p"]).is_err());
+        assert!(parse_args(&["--bench-tabs", "2", "--bench-scroll", "3"]).is_err());
     }
 }

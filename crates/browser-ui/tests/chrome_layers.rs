@@ -27,8 +27,13 @@ fn sample_state() -> UiState {
     state
 }
 
-fn build(ui: &mut BrowserUi, state: &UiState, size: Size, text: &mut TextEngine) -> DisplayList {
-    ui.build_display_list(state, size, text)
+fn build(
+    ui: &mut BrowserUi,
+    state: &UiState,
+    size: Size,
+    text: &mut TextEngine,
+) -> Arc<DisplayList> {
+    ui.build_display_list_arc(state, size, text)
 }
 
 #[test]
@@ -39,7 +44,7 @@ fn unchanged_chrome_state_does_not_rebuild_layers() {
     let mut text = TextEngine::new();
 
     let first = ui
-        .build_display_list_if_changed(&state, size, &mut text)
+        .build_display_list_if_changed_arc(&state, size, &mut text)
         .unwrap();
     let initial = ui.build_stats();
     assert_eq!(initial.layer_rebuilds, 7);
@@ -49,7 +54,7 @@ fn unchanged_chrome_state_does_not_rebuild_layers() {
     // Identical state (including repeated identical hover-URL events) is a
     // complete layer cache hit and reports no change.
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_none()
     );
     let after = ui.build_stats();
@@ -58,7 +63,7 @@ fn unchanged_chrome_state_does_not_rebuild_layers() {
 
     state.status_url = Some("https://example.com/hovered".to_string());
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_some()
     );
     let hovered = ui.build_stats();
@@ -68,18 +73,18 @@ fn unchanged_chrome_state_does_not_rebuild_layers() {
     // Same hover URL again: no rebuild at all.
     state.status_url = Some("https://example.com/hovered".to_string());
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_none()
     );
     let repeated = ui.build_stats();
     assert_eq!(repeated.layer_rebuilds, 8);
     assert_eq!(repeated.layer_reuses, 20);
 
-    // The plain build API still returns the complete display list.
+    // The unconditional build API still returns the complete display list.
     let rebuilt = build(&mut ui, &state, size, &mut text);
     assert_eq!(
         rebuilt,
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .unwrap_or_else(|| build(&mut BrowserUi::new(Theme::Light), &state, size, &mut text))
     );
 }
@@ -97,7 +102,7 @@ fn hover_url_change_rebuilds_only_status_layer() {
 
     state.status_url = Some("https://example.com/first".to_string());
     let with_status = ui
-        .build_display_list_if_changed(&state, size, &mut text)
+        .build_display_list_if_changed_arc(&state, size, &mut text)
         .unwrap();
     let after = ui.build_stats();
     assert_eq!(after.layer_rebuilds - before.layer_rebuilds, 1);
@@ -116,7 +121,7 @@ fn hover_url_change_rebuilds_only_status_layer() {
     let before_text = ui.build_stats();
     state.status_url = Some("https://example.com/second".to_string());
     let changed = ui
-        .build_display_list_if_changed(&state, size, &mut text)
+        .build_display_list_if_changed_arc(&state, size, &mut text)
         .unwrap();
     let after_text = ui.build_stats();
     assert_eq!(after_text.layer_rebuilds - before_text.layer_rebuilds, 1);
@@ -143,7 +148,7 @@ fn find_tabs_and_omnibox_changes_rebuild_only_their_layer() {
     let before = ui.build_stats();
     state.tabs[0].title = "Rust Lang".to_string();
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_some()
     );
     let after = ui.build_stats();
@@ -160,7 +165,7 @@ fn find_tabs_and_omnibox_changes_rebuild_only_their_layer() {
         ..FindUiState::new()
     });
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_some()
     );
     let after = ui.build_stats();
@@ -174,7 +179,7 @@ fn find_tabs_and_omnibox_changes_rebuild_only_their_layer() {
     state.omnibox.text = "rust".to_string();
     state.omnibox.cursor = 4;
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_some()
     );
     let after = ui.build_stats();
@@ -188,7 +193,7 @@ fn find_tabs_and_omnibox_changes_rebuild_only_their_layer() {
     };
     let before = ui.build_stats();
     let _ = ui.handle_pointer_move_ex(tab_center, &mut state);
-    let _ = ui.build_display_list_if_changed(&state, size, &mut text);
+    let _ = ui.build_display_list_if_changed_arc(&state, size, &mut text);
     let after = ui.build_stats();
     assert_eq!(after.layer_rebuilds - before.layer_rebuilds, 1);
     assert_eq!(after.layer_reuses - before.layer_reuses, 6);
@@ -206,7 +211,7 @@ fn theme_viewport_and_empty_viewport_invalidate_all_layers() {
     let before = ui.build_stats();
     ui.set_theme(Theme::Dark);
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_some()
     );
     let after = ui.build_stats();
@@ -217,7 +222,7 @@ fn theme_viewport_and_empty_viewport_invalidate_all_layers() {
     let before = ui.build_stats();
     let resized = Size::new(800.0, 600.0);
     assert!(
-        ui.build_display_list_if_changed(&state, resized, &mut text)
+        ui.build_display_list_if_changed_arc(&state, resized, &mut text)
             .is_some()
     );
     let after = ui.build_stats();
@@ -226,17 +231,17 @@ fn theme_viewport_and_empty_viewport_invalidate_all_layers() {
 
     // Empty viewport returns an empty list and is idempotent.
     let empty = ui
-        .build_display_list_if_changed(&state, Size::ZERO, &mut text)
+        .build_display_list_if_changed_arc(&state, Size::ZERO, &mut text)
         .unwrap();
     assert!(empty.is_empty());
     assert!(ui.layout().tab_bar.is_empty());
     assert!(
-        ui.build_display_list_if_changed(&state, Size::ZERO, &mut text)
+        ui.build_display_list_if_changed_arc(&state, Size::ZERO, &mut text)
             .is_none()
     );
     // Returning to a non-empty viewport reports a change and restores layout.
     assert!(
-        ui.build_display_list_if_changed(&state, resized, &mut text)
+        ui.build_display_list_if_changed_arc(&state, resized, &mut text)
             .is_some()
     );
     assert!(!ui.layout().tab_bar.is_empty());
@@ -406,7 +411,7 @@ fn signature_precision_skips_unrendered_changes_and_keeps_fresh_parity() {
     // Tab URL is hidden behind a non-empty title.
     state.tabs[0].url = "https://other.example/".to_string();
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_none()
     );
 
@@ -415,25 +420,25 @@ fn signature_precision_skips_unrendered_changes_and_keeps_fresh_parity() {
     state.loading_progress = 0.6;
     state.downloads_progress = Some((0, 3));
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_none()
     );
 
     // Status text is compared trimmed; blank text matches no status.
     state.status_url = Some("   ".to_string());
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_none()
     );
     state.status_url = Some(" https://example.com/hover ".to_string());
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_some()
     );
     let after_status = ui.build_stats();
     state.status_url = Some("https://example.com/hover".to_string());
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_none()
     );
     assert_eq!(ui.build_stats().layer_rebuilds, after_status.layer_rebuilds);
@@ -450,7 +455,7 @@ fn signature_precision_skips_unrendered_changes_and_keeps_fresh_parity() {
         UiAction::NavigateUrl("https://rust-lang.org/".into()),
     )];
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_none()
     );
 
@@ -459,7 +464,7 @@ fn signature_precision_skips_unrendered_changes_and_keeps_fresh_parity() {
     let before = ui.build_stats();
     state.omnibox.focused = true;
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_some()
     );
     assert_eq!(ui.build_stats().layer_rebuilds - before.layer_rebuilds, 1);
@@ -467,7 +472,7 @@ fn signature_precision_skips_unrendered_changes_and_keeps_fresh_parity() {
     // Placeholder is not painted while the field has text.
     state.omnibox.placeholder = "Search".to_string();
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_none()
     );
 
@@ -475,7 +480,7 @@ fn signature_precision_skips_unrendered_changes_and_keeps_fresh_parity() {
     let before = ui.build_stats();
     state.omnibox.cursor = 1;
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_some()
     );
     assert_eq!(ui.build_stats().layer_rebuilds - before.layer_rebuilds, 1);
@@ -484,7 +489,7 @@ fn signature_precision_skips_unrendered_changes_and_keeps_fresh_parity() {
     let before = ui.build_stats();
     state.omnibox.focused = false;
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_some()
     );
     assert_eq!(ui.build_stats().layer_rebuilds - before.layer_rebuilds, 1);
@@ -493,14 +498,14 @@ fn signature_precision_skips_unrendered_changes_and_keeps_fresh_parity() {
     state.omnibox.selection = Some((0, 2));
     state.omnibox.preedit = Some("ka".to_string());
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_none()
     );
     assert_eq!(ui.build_stats().layer_rebuilds, unfocused.layer_rebuilds);
 
     // Focus, then show suggestions: only the suggestions layer rebuilds.
     state.omnibox.focused = true;
-    let _ = ui.build_display_list_if_changed(&state, size, &mut text);
+    let _ = ui.build_display_list_if_changed_arc(&state, size, &mut text);
     let before = ui.build_stats();
     state.panel = Panel::Suggestions;
     state.omnibox.suggestions = vec![
@@ -508,7 +513,7 @@ fn signature_precision_skips_unrendered_changes_and_keeps_fresh_parity() {
         SuggestionItem::new("rust", "rust - Search", SuggestionKind::Search),
     ];
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_some()
     );
     assert_eq!(ui.build_stats().layer_rebuilds - before.layer_rebuilds, 1);
@@ -517,7 +522,7 @@ fn signature_precision_skips_unrendered_changes_and_keeps_fresh_parity() {
     let before = ui.build_stats();
     state.omnibox.selected_suggestion = Some(9);
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_none()
     );
     assert_eq!(ui.build_stats().layer_rebuilds, before.layer_rebuilds);
@@ -525,7 +530,7 @@ fn signature_precision_skips_unrendered_changes_and_keeps_fresh_parity() {
     // In-range selection rebuilds the suggestions layer.
     state.omnibox.selected_suggestion = Some(1);
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_some()
     );
     assert_eq!(ui.build_stats().layer_rebuilds - before.layer_rebuilds, 1);
@@ -534,7 +539,7 @@ fn signature_precision_skips_unrendered_changes_and_keeps_fresh_parity() {
     state.omnibox.focused = false;
     state.panel = Panel::None;
     state.omnibox.suggestions.clear();
-    let _ = ui.build_display_list_if_changed(&state, size, &mut text);
+    let _ = ui.build_display_list_if_changed_arc(&state, size, &mut text);
     let before = ui.build_stats();
     state.find = Some(FindUiState {
         query: "rust".to_string(),
@@ -544,7 +549,7 @@ fn signature_precision_skips_unrendered_changes_and_keeps_fresh_parity() {
         ..FindUiState::new()
     });
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_some()
     );
     assert_eq!(ui.build_stats().layer_rebuilds - before.layer_rebuilds, 1);
@@ -552,7 +557,7 @@ fn signature_precision_skips_unrendered_changes_and_keeps_fresh_parity() {
     // History panel: bookmarks/menu data changes do not rebuild it.
     let before = ui.build_stats();
     state.panel = Panel::History;
-    let _ = ui.build_display_list_if_changed(&state, size, &mut text);
+    let _ = ui.build_display_list_if_changed_arc(&state, size, &mut text);
     assert_eq!(ui.build_stats().layer_rebuilds - before.layer_rebuilds, 1);
     let history_built = ui.build_stats();
     state.panel_state.bookmarks = vec![PanelRow::new(
@@ -561,7 +566,7 @@ fn signature_precision_skips_unrendered_changes_and_keeps_fresh_parity() {
         UiAction::NavigateUrl("https://other.example/".into()),
     )];
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_none()
     );
     assert_eq!(
@@ -570,7 +575,7 @@ fn signature_precision_skips_unrendered_changes_and_keeps_fresh_parity() {
     );
     state.panel_state.history[0].label = "Rust Language".to_string();
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_some()
     );
     assert_eq!(
@@ -591,12 +596,12 @@ fn signature_precision_skips_unrendered_changes_and_keeps_fresh_parity() {
             action: DownloadAction::Cancel,
         },
     )];
-    let _ = ui.build_display_list_if_changed(&state, size, &mut text);
+    let _ = ui.build_display_list_if_changed_arc(&state, size, &mut text);
     assert_eq!(ui.build_stats().layer_rebuilds - before.layer_rebuilds, 1);
     let downloads_built = ui.build_stats();
     state.panel_state.downloads[0].id = 8;
     assert!(
-        ui.build_display_list_if_changed(&state, size, &mut text)
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_none()
     );
     assert_eq!(
@@ -614,7 +619,7 @@ fn signature_precision_skips_unrendered_changes_and_keeps_fresh_parity() {
 }
 
 #[test]
-fn shared_display_list_matches_owned_build_and_reuses_content() {
+fn shared_display_list_matches_fresh_build_and_reuses_content() {
     let mut ui = BrowserUi::new(Theme::Light);
     let mut state = sample_state();
     let size = Size::new(W, H);
@@ -628,9 +633,9 @@ fn shared_display_list_matches_owned_build_and_reuses_content() {
         ui.build_display_list_if_changed_arc(&state, size, &mut text)
             .is_none()
     );
-    let owned = build(&mut ui, &state, size, &mut text);
-    assert_eq!(*first, owned);
-    assert_eq!(*ui.current_display_list_arc(), owned);
+    let rebuilt = build(&mut ui, &state, size, &mut text);
+    assert_eq!(*first, *rebuilt);
+    assert_eq!(*ui.current_display_list_arc(), *rebuilt);
 
     state.status_url = Some("https://example.com/hover".to_string());
     let second = ui
@@ -644,7 +649,7 @@ fn shared_display_list_matches_owned_build_and_reuses_content() {
     let mut fresh = BrowserUi::new(Theme::Light);
     let mut fresh_text = TextEngine::new();
     let fresh_dl = build(&mut fresh, &state, size, &mut fresh_text);
-    assert_eq!(*second, fresh_dl);
+    assert_eq!(*second, *fresh_dl);
     assert_eq!(ui.layout(), fresh.layout());
 
     // Closing a layer in the middle (panel) must keep later layers intact.
@@ -667,7 +672,7 @@ fn shared_display_list_matches_owned_build_and_reuses_content() {
     let mut fresh = BrowserUi::new(Theme::Light);
     let mut fresh_text = TextEngine::new();
     let fresh_dl = build(&mut fresh, &state, size, &mut fresh_text);
-    assert_eq!(*closed, fresh_dl);
+    assert_eq!(*closed, *fresh_dl);
     assert_eq!(ui.layout(), fresh.layout());
 }
 
@@ -696,15 +701,18 @@ fn arc_build_reuses_arc_and_splices_only_changed_layer() {
     );
     assert!(Arc::ptr_eq(&first, &ui.current_display_list_arc()));
 
-    // The owned API stays content-compatible with the shared one.
-    let owned = ui.build_display_list(&state, size, &mut text);
-    assert_eq!(*first, owned);
+    // The current shared list stays content-compatible with the built one.
+    let current = ui.current_display_list_arc();
+    assert!(Arc::ptr_eq(&first, &current));
+    assert_eq!(*first, *current);
     assert_eq!(ui.build_stats().layer_rebuilds, 7);
+    let base_items = first.items().to_vec();
 
     // With no other holder, the changed status layer is spliced into the same
     // combined-list allocation instead of cloning every unchanged layer.
     drop(same);
     drop(first);
+    drop(current);
     state.status_url = Some("https://example.com/hover".to_string());
     let changed = ui.build_display_list_arc(&state, size, &mut text);
     assert_eq!(Arc::as_ptr(&changed), ptr);
@@ -712,7 +720,7 @@ fn arc_build_reuses_arc_and_splices_only_changed_layer() {
     assert!(changed.len() > base_len);
     assert_eq!(
         &changed.items()[..base_len],
-        &owned.items()[..base_len],
+        base_items.as_slice(),
         "unchanged prefix layers keep their items"
     );
 

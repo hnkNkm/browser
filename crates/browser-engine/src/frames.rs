@@ -2302,6 +2302,8 @@ fn build_frame_document(
         let mut loader = crate::load::DocumentImageLoader {
             dom: &dom,
             styles: &styles,
+            sheets: Some(&sheets),
+            media,
             base_url: &base_url,
             csp: csp.as_ref(),
             doc_url: &url,
@@ -3893,7 +3895,6 @@ impl crate::page::PageEngine {
         }
         self.frames = tree;
         self.init_pending_child_js();
-        self.invalidate_frame_composition();
         self.sync_current_history_frames();
         true
     }
@@ -4085,6 +4086,7 @@ pub(crate) struct ScrollIntoViewChanges {
 }
 
 /// One child-frame invalidation request for the partial composition path.
+#[derive(Clone)]
 pub(crate) struct ChildRectChange {
     pub frame: FrameId,
     /// Child-local visual content rects (unzoomed child CSS px) whose pixels
@@ -4971,7 +4973,8 @@ impl crate::page::PageEngine {
             return Vec::new();
         }
         let mut events = Vec::new();
-        if self.dom.generation() != self.last_built_generation {
+        let root_dirty = self.dom.generation() != self.last_built_generation;
+        if root_dirty {
             forms::ensure_form_states(&mut self.dom);
             self.rebuild_styles();
             self.rebuild_layout();
@@ -4979,9 +4982,23 @@ impl crate::page::PageEngine {
         if !self.find_query.is_empty() {
             self.refresh_find_matches();
         }
-        self.invalidate_child_display_lists();
-        self.rebuild_display_list();
-        let frame = self.paint_frame();
+        let frame = if root_dirty || !self.find_query.is_empty() {
+            // Root layout or find highlights changed: rebuild every child
+            // display list and the whole composition.
+            self.invalidate_child_display_lists();
+            self.rebuild_display_list();
+            self.paint_frame()
+        } else {
+            // Only the navigated child's display list changed; invalidate the
+            // mapped child frame viewport and preserve unaffected root tiles.
+            self.invalidate_child_display_list(frame_id);
+            let partial = self.rebuild_display_list_for_scroll_changes(&[], &[frame_id], false);
+            if partial {
+                self.paint_scroll_frame()
+            } else {
+                self.paint_frame()
+            }
+        };
         self.blocked_event_if_changed(&mut events);
         events.push(browser_common::EngineToUi::LoadFinished {
             tab_id: self.tab_id,
@@ -5048,12 +5065,22 @@ impl crate::page::PageEngine {
         if scroll_changed {
             self.queue_page_scroll_event(frame_id);
         }
-        self.invalidate_frame_composition();
         self.sync_current_history_frames();
         let mut events = Vec::new();
-        self.invalidate_child_display_lists();
-        self.rebuild_display_list();
-        let frame = self.paint_frame();
+        let frame = if scroll_changed {
+            self.invalidate_child_display_list(frame_id);
+            let partial = self.rebuild_display_list_for_scroll_changes(&[], &[frame_id], false);
+            if partial {
+                self.paint_scroll_frame()
+            } else {
+                self.paint_frame()
+            }
+        } else if self.display_list_valid {
+            self.paint_scroll_frame()
+        } else {
+            self.rebuild_display_list();
+            self.paint_frame()
+        };
         events.push(browser_common::EngineToUi::LoadFinished {
             tab_id: self.tab_id,
             final_url: self.url.clone(),
@@ -5077,6 +5104,16 @@ impl crate::page::PageEngine {
             doc.display_list_valid = false;
         }
         self.frames = tree;
+    }
+
+    /// Mark one child frame's display list invalid so the next composition
+    /// rebuilds only that child's list.
+    pub(crate) fn invalidate_child_display_list(&mut self, frame: FrameId) {
+        if frame != FrameId::ROOT
+            && let Some(doc) = self.frames.get_mut(frame)
+        {
+            doc.display_list_valid = false;
+        }
     }
 
     /// Scroll the enclosing inner containers and page for `node` using the
@@ -5307,35 +5344,48 @@ impl crate::page::PageEngine {
     }
 
     /// Load near-viewport lazy frames and trim long-offscreen child display
-    /// lists. Returns whether a lazy frame loaded (root composition changed).
-    pub(crate) fn check_lazy_frames_and_trim(&mut self) -> bool {
-        let mut loaded_changed = false;
+    /// lists. Returns the child frames whose display lists/composition changed
+    /// (newly loaded or visible-but-invalid) so callers can apply partial
+    /// viewport invalidation instead of resetting the whole composition.
+    pub(crate) fn check_lazy_frames_and_trim(&mut self) -> Vec<FrameId> {
+        let mut changed_frames: Vec<FrameId> = Vec::new();
         let has_deferred = self
             .frames
             .iter()
             .any(|doc| doc.load == FrameLoadState::LazyDeferred);
         if has_deferred && self.visible {
-            let before = self
+            let before: Vec<FrameId> = self
                 .frames
                 .iter()
                 .filter(|doc| doc.load == FrameLoadState::Loaded)
-                .count();
+                .map(|doc| doc.id)
+                .collect();
             self.sync_frames_after_layout();
-            let after = self
+            let after: Vec<FrameId> = self
                 .frames
                 .iter()
                 .filter(|doc| doc.load == FrameLoadState::Loaded)
-                .count();
-            if after > before {
-                loaded_changed = true;
-                self.invalidate_frame_composition();
+                .map(|doc| doc.id)
+                .collect();
+            for id in &after {
+                if !before.contains(id) && !changed_frames.contains(id) {
+                    changed_frames.push(*id);
+                }
+            }
+            if after.len() != before.len() && changed_frames.is_empty() {
+                // A loaded frame was replaced in place; conservatively
+                // invalidate every loaded child viewport.
+                for id in after {
+                    if !changed_frames.contains(&id) {
+                        changed_frames.push(id);
+                    }
+                }
             }
         }
         let now = Instant::now();
         let order = self.frames.document_order();
         let root_list_valid = self.display_list_valid;
         let mut visible_map: FxHashMap<FrameId, bool> = FxHashMap::default();
-        let mut visible_invalid = false;
         for id in order {
             let Some(doc) = self.frames.get(id) else {
                 continue;
@@ -5380,8 +5430,9 @@ impl crate::page::PageEngine {
                     if root_list_valid
                         && !doc.display_list_valid
                         && doc.load == FrameLoadState::Loaded
+                        && !changed_frames.contains(&id)
                     {
-                        visible_invalid = true;
+                        changed_frames.push(id);
                     }
                 } else {
                     let since = doc.last_visible.unwrap_or(now);
@@ -5401,11 +5452,7 @@ impl crate::page::PageEngine {
             }
             let _ = trimmed;
         }
-        if visible_invalid {
-            self.invalidate_frame_composition();
-            loaded_changed = true;
-        }
-        loaded_changed
+        changed_frames
     }
 }
 
@@ -6163,6 +6210,8 @@ impl crate::page::PageEngine {
         let mut loader = crate::load::DocumentImageLoader {
             dom: &doc.dom,
             styles: &doc.styles,
+            sheets: doc.sheets.as_deref(),
+            media: media_context_for(doc.viewport, self.cfg.prefers_dark),
             base_url: &doc.base_url,
             csp: doc.csp.as_ref(),
             doc_url: &doc.url,
@@ -6551,9 +6600,11 @@ impl crate::page::PageEngine {
         if !changed {
             return;
         }
-        if root_changed || !self.visible {
+        // A root `:focus` flag change leaves tile/display-list invalidation
+        // to the caller's generation check so paint-only focus stays partial.
+        if !self.visible {
             self.invalidate_frame_composition();
-        } else {
+        } else if !root_changed {
             self.rebuild_after_child_frame_changes(&child_frames);
         }
     }

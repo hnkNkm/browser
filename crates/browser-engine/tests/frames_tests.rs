@@ -3422,3 +3422,329 @@ fn child_js_focus_change_preserves_root_tiles_and_parity() {
         "child JS focus change should not re-render offscreen tiles, got {rendered}"
     );
 }
+
+#[test]
+fn child_navigation_preserves_offscreen_root_tiles_and_parity() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             iframe{display:block;width:260px;height:120px;border:0}\
+             #tall{height:2400px;background:#eeeeee}</style>\
+             <iframe name=\"child\" src=\"/child\"></iframe><div id=\"tall\"></div>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#00ff00}</style>\
+             <a id=\"go\" href=\"/next\" style=\"display:block;width:260px;height:120px\">go</a>",
+        ),
+        "/next" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#ff0000}</style>\
+             <div style=\"width:260px;height:120px\"></div>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let config = Config::default();
+    let mut engine = make_engine_with_config(
+        config.clone(),
+        EngineConfig::from_config(config).with_viewport(Size::new(320.0, 240.0)),
+    );
+    let load = engine.navigate(server.url("/page"), None);
+    assert!(last_frame(&load).is_some());
+    let child_id = frame_id_by_name(&engine, "child");
+    let root_epoch = engine.layout().layout_epoch();
+
+    // Populate offscreen root tiles, then return to the top.
+    let down = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert!(frame_matches_full_render(
+        &engine,
+        &last_frame(&down).unwrap()
+    ));
+    let up = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(frame_matches_full_render(
+        &engine,
+        &last_frame(&up).unwrap()
+    ));
+
+    let before = engine.scroll_tile_stats();
+    let go = engine
+        .frame_document(child_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("go")
+        .unwrap();
+    let (x, y) = child_center(&engine, child_id, go);
+    let click = click_at(&mut engine, x, y, MouseButton::Left, Modifiers::NONE);
+    assert!(
+        click
+            .iter()
+            .any(|event| matches!(event, EngineToUi::FrameReady { .. })),
+        "child navigation must emit a composed frame"
+    );
+    let doc = engine.frame_document(child_id).unwrap();
+    assert!(
+        doc.url.as_str().ends_with("/next"),
+        "child should navigate to /next, got {}",
+        doc.url
+    );
+    assert_eq!(
+        engine.layout().layout_epoch(),
+        root_epoch,
+        "child navigation must not relayout the root document"
+    );
+    let frame = last_frame(&click).expect("child navigation frame");
+    assert!(
+        frame_matches_full_render(&engine, &frame),
+        "child navigation frame must match a full render"
+    );
+    assert_eq!(
+        pixel(&frame, 100, 60),
+        [255, 0, 0, 255],
+        "navigated child content should be painted"
+    );
+    let after_nav = engine.scroll_tile_stats();
+    assert_eq!(
+        after_nav.tiles_seeded, before.tiles_seeded,
+        "partial child navigation must not seed tiles"
+    );
+
+    // Offscreen root tiles outside the child viewport survive navigation.
+    let down_again = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1199.0,
+    });
+    let down_frame = last_frame(&down_again).expect("scroll after child navigation");
+    assert!(
+        frame_matches_full_render(&engine, &down_frame),
+        "scroll after child navigation must match full render"
+    );
+    let after_down = engine.scroll_tile_stats();
+    assert!(
+        after_down.tile_hits > after_nav.tile_hits,
+        "child navigation must preserve offscreen tiles: {after_nav:?} -> {after_down:?}"
+    );
+    let rendered = after_down.tiles_rendered - after_nav.tiles_rendered;
+    assert!(
+        rendered <= 8,
+        "child navigation should not re-render offscreen tiles, got {rendered}"
+    );
+}
+
+#[test]
+fn lazy_frame_load_preserves_offscreen_root_tiles_and_parity() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             iframe{display:block;width:200px;height:100px;border:0}\
+             #spacer{height:2000px;background:#eeeeee}#tall{height:2200px;background:#eeeeee}\
+             </style><div id=\"spacer\"></div>\
+             <iframe name=\"lazy\" loading=\"lazy\" src=\"/lazy\"></iframe><div id=\"tall\"></div>",
+        ),
+        "/lazy" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#00ff00}</style>\
+             <div style=\"width:200px;height:100px;background:#00ff00\"></div>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let config = Config::default();
+    let mut engine = make_engine_with_config(
+        config.clone(),
+        EngineConfig::from_config(config).with_viewport(Size::new(320.0, 240.0)),
+    );
+    let load = engine.navigate(server.url("/page"), None);
+    assert!(last_frame(&load).is_some());
+    let child_id = frame_id_by_name(&engine, "lazy");
+    assert_eq!(
+        engine.frame_document(child_id).unwrap().load,
+        browser_engine::FrameLoadState::LazyDeferred
+    );
+    let root_epoch = engine.layout().layout_epoch();
+
+    let far = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert!(frame_matches_full_render(
+        &engine,
+        &last_frame(&far).unwrap()
+    ));
+    assert!(
+        server.requests_for("/lazy").is_empty(),
+        "lazy frame must not fetch before it is near the viewport"
+    );
+    let back = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(frame_matches_full_render(
+        &engine,
+        &last_frame(&back).unwrap()
+    ));
+
+    // Scrolling near the lazy frame loads it; the frame viewport is partially
+    // invalidated while offscreen root tiles stay cached.
+    let near = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1800.0,
+    });
+    let near_frame = last_frame(&near).expect("lazy load scroll frame");
+    assert_eq!(server.requests_for("/lazy").len(), 1);
+    assert!(engine.frame_document(child_id).unwrap().is_loaded());
+    assert_eq!(
+        engine.layout().layout_epoch(),
+        root_epoch,
+        "lazy frame load must not relayout the root document"
+    );
+    assert!(
+        frame_matches_full_render(&engine, &near_frame),
+        "lazy frame load frame must match a full render"
+    );
+    assert_eq!(
+        pixel(&near_frame, 50, 220),
+        [0, 255, 0, 255],
+        "lazy frame content should paint once loaded"
+    );
+    let after_load = engine.scroll_tile_stats();
+
+    let back_near = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -600.0,
+    });
+    let back_frame = last_frame(&back_near).expect("scroll after lazy load");
+    assert!(
+        frame_matches_full_render(&engine, &back_frame),
+        "scroll after lazy load must match full render"
+    );
+    let after_back = engine.scroll_tile_stats();
+    assert!(
+        after_back.tile_hits > after_load.tile_hits,
+        "lazy load must preserve offscreen tiles: {after_load:?} -> {after_back:?}"
+    );
+    let rendered = after_back.tiles_rendered - after_load.tiles_rendered;
+    assert!(
+        rendered <= 8,
+        "lazy load should not re-render offscreen tiles, got {rendered}"
+    );
+}
+
+#[test]
+fn offscreen_child_trim_rebuild_preserves_root_tiles_and_parity() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             iframe{display:block;width:200px;height:100px;border:0}\
+             #spacer{height:2000px;background:#eeeeee}#tall{height:2200px;background:#eeeeee}\
+             </style><div id=\"spacer\"></div>\
+             <iframe name=\"far\" src=\"/child\"></iframe><div id=\"tall\"></div>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#00ff00}</style>\
+             <div style=\"width:200px;height:100px;background:#00ff00\"></div>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let config = Config::default();
+    let mut engine = make_engine_with_config(
+        config.clone(),
+        EngineConfig::from_config(config)
+            .with_viewport(Size::new(320.0, 240.0))
+            .with_offscreen_frame_trim_ms(0),
+    );
+    let load = engine.navigate(server.url("/page"), None);
+    assert!(last_frame(&load).is_some());
+    let child_id = frame_id_by_name(&engine, "far");
+    assert!(engine.frame_document(child_id).unwrap().display_list_valid);
+
+    let tick = engine.tick(1_000);
+    assert!(tick.is_empty() || last_frame(&tick).is_some());
+    assert!(
+        engine
+            .frame_document(child_id)
+            .unwrap()
+            .display_list
+            .is_empty(),
+        "offscreen child display list should be trimmed"
+    );
+    assert!(!engine.frame_document(child_id).unwrap().display_list_valid);
+
+    // Populate offscreen root tiles while the child stays trimmed/offscreen.
+    let far = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    let far_frame = last_frame(&far).expect("scroll while child trimmed");
+    assert!(frame_matches_full_render(&engine, &far_frame));
+    assert!(
+        engine
+            .frame_document(child_id)
+            .unwrap()
+            .display_list
+            .is_empty(),
+        "offscreen child must stay trimmed"
+    );
+    let back = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(frame_matches_full_render(
+        &engine,
+        &last_frame(&back).unwrap()
+    ));
+
+    // Scrolling the trimmed child into view rebuilds its display list and
+    // invalidates only the mapped child viewport tiles.
+    let near = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1800.0,
+    });
+    let near_frame = last_frame(&near).expect("trim rebuild scroll frame");
+    assert!(
+        engine.frame_document(child_id).unwrap().display_list_valid,
+        "visible child display list must rebuild"
+    );
+    assert!(
+        frame_matches_full_render(&engine, &near_frame),
+        "trim rebuild frame must match a full render"
+    );
+    assert_eq!(
+        pixel(&near_frame, 50, 220),
+        [0, 255, 0, 255],
+        "rebuilt child content should paint"
+    );
+    let after_rebuild = engine.scroll_tile_stats();
+
+    let back_near = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -600.0,
+    });
+    let back_frame = last_frame(&back_near).expect("scroll after trim rebuild");
+    assert!(
+        frame_matches_full_render(&engine, &back_frame),
+        "scroll after trim rebuild must match full render"
+    );
+    let after_back = engine.scroll_tile_stats();
+    assert!(
+        after_back.tile_hits > after_rebuild.tile_hits,
+        "trim rebuild must preserve offscreen tiles: {after_rebuild:?} -> {after_back:?}"
+    );
+    let rendered = after_back.tiles_rendered - after_rebuild.tiles_rendered;
+    assert!(
+        rendered <= 8,
+        "trim rebuild should not re-render offscreen tiles, got {rendered}"
+    );
+}

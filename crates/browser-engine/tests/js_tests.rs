@@ -3982,6 +3982,75 @@ fn js_child_local_scroll_under_root_transform_preserves_unaffected_tiles() {
     );
 }
 
+#[test]
+fn js_root_focus_change_preserves_root_tiles_and_parity() {
+    let html = r#"<!doctype html><title>JsFocusTiles</title><style>
+html,body{margin:0;padding:0;background:#fff}
+#x{position:absolute;left:20px;top:20px;width:100px;height:60px;background:#00ff00}
+#x:focus{background:#ff0000}
+#tall{position:absolute;left:0;top:300px;width:1024px;height:2400px;background:#eeeeee}
+</style><body><div id="x" tabindex="0"></div><div id="tall"></div>
+<script>setTimeout(function () { document.getElementById('x').focus(); }, 10);</script></body>"#;
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let load = engine.navigate(server.url("/js"), None);
+    assert!(last_frame(&load).is_some());
+
+    let down = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(last_frame(&up).is_some());
+    let before = engine.scroll_tile_stats();
+    let epoch = engine.layout().layout_epoch();
+
+    let events = engine.tick(now_ms().saturating_add(50));
+    let frame = last_frame(&events).expect("JS focus frame");
+    let x = engine.dom().get_element_by_id("x").unwrap();
+    assert!(engine.dom().flags(x).unwrap().focused());
+    assert_eq!(
+        engine.layout().layout_epoch(),
+        epoch,
+        "paint-only JS :focus must not relayout"
+    );
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "JS focus frame must match full render"
+    );
+    let after_focus = engine.scroll_tile_stats();
+    assert_eq!(after_focus.tiles_seeded, before.tiles_seeded);
+    let rendered = after_focus.tiles_rendered - before.tiles_rendered;
+    assert!(
+        rendered <= 2,
+        "JS focus should only re-render the focus box tile, got {rendered}"
+    );
+
+    let down_again = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    let down_frame = last_frame(&down_again).expect("scroll after JS focus");
+    assert_eq!(
+        down_frame.pixels,
+        full_render(&engine).pixels,
+        "scroll after JS focus must match full render"
+    );
+    let after_down = engine.scroll_tile_stats();
+    assert!(
+        after_down.tile_hits > after_focus.tile_hits,
+        "JS focus must preserve offscreen tiles: {after_focus:?} -> {after_down:?}"
+    );
+}
+
 fn full_render(engine: &PageEngine) -> browser_common::RenderedFrame {
     let scale = engine.scale_factor();
     let zoom = engine.zoom();
