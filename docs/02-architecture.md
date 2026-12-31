@@ -62,7 +62,7 @@ browser/
 ├── Cargo.toml                      # Workspace ルート
 ├── crates/
 │   ├── browser-common/             # 共通型（Url, Color, Rect, Size, NodeId, TabId, Error, 文字列インターン）
-│   ├── browser-platform/           # OS 抽象化（ディレクトリパス、システムフォント検出、クリップボード、ファイルダイアログ、修飾キー）
+│   ├── browser-platform/           # OS 抽象化（ディレクトリパス、システムフォント検出、クリップボード、ファイルダイアログ、修飾キー、macOS ウィンドウ色空間一致）
 │   ├── browser-dom/                # Arena ベース DOM ツリー、ノード操作、イベント型、DOM 変更追跡
 │   ├── browser-html/               # フルスクラッチ HTML5 トークナイザ＆ツリービルダー
 │   ├── browser-css/                # フルスクラッチ CSS3 トークナイザ、パーサ、セレクタ、カスケード、ComputedStyle
@@ -128,6 +128,8 @@ graph BT
 
 > [!NOTE]
 > `browser-dom`, `browser-html`, `browser-css`, `browser-layout`, `browser-blocker` は OS・ウィンドウ・ネットワークに一切依存しない純粋 Rust クレートである。これにより、ヘッドレス環境（CI や Linux ターミナル上）で高速なユニットテスト・ファズテスト・ベンチマークを実行できる。
+
+`browser-platform` は macOS でのみ `objc2` / `objc2-app-kit` / `objc2-foundation` を依存し（`raw-window-handle` は共通）、`softbuffer` が提示する deviceRGB の `CGImage` に合わせて `NSWindow` の色空間を deviceRGB に設定する（[ADR-0008](./adr/0008-macos-window-color-space.md)）。`browser-platform` は `#![deny(unsafe_code)]` とし、AppKit の `NSView` 参照 1 箇所だけに `#[allow(unsafe_code)]` と `SAFETY:` コメントを付ける（他のライブラリクレートは `#![forbid(unsafe_code)]` を維持）。
 
 ---
 
