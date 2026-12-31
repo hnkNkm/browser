@@ -1750,7 +1750,6 @@ impl PageEngine {
                 if !full_invalid
                     && self.display_list_valid
                     && self.dom.generation() == self.last_built_generation
-                    && !self.layout.has_transforms()
                 {
                     self.rebuild_display_list_for_scroll_changes(
                         &scroll_root_nodes,

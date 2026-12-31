@@ -35,6 +35,7 @@
 mod config;
 mod error;
 mod forms;
+mod frame_pool;
 pub mod frames;
 pub mod headless;
 mod interact;
@@ -48,6 +49,10 @@ mod worker;
 
 pub use config::EngineConfig;
 pub use error::EngineError;
+pub use frame_pool::{
+    FRAME_BUFFER_MAX_BYTES, FRAME_BUFFER_POOL_MAX_BUFFERS, FRAME_BUFFER_POOL_MAX_BYTES,
+    FrameBufferPoolStats,
+};
 pub use frames::{
     FrameBudget, FrameDocument, FrameFailure, FrameKind, FrameLoadState, FrameOrigin, FrameTree,
     HitTarget, LazyState,

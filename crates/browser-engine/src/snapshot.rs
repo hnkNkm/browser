@@ -203,6 +203,7 @@ impl PageEngine {
             &NoImages,
         );
         self.rasterizer.trim_memory();
+        self.frame_pool.clear();
         self.last_built_generation = self.dom.generation();
     }
 }

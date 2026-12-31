@@ -3870,6 +3870,118 @@ fn js_child_local_element_scroll_preserves_unaffected_tiles_and_scrollbar_cache(
     });
 }
 
+#[test]
+fn js_child_local_scroll_under_root_transform_preserves_unaffected_tiles() {
+    let server = TestServer::start(|request| match request.path() {
+        "/" => TestResponse::html(
+            "<!doctype html><title>ChildLocalScrollTransform</title><style>\
+             html,body{margin:0;padding:0;background:#fff}\
+             body{transform:translate(6px,4px)}\
+             #wrap{width:300px;transform:translate(15px,10px) rotate(3deg)}\
+             iframe{display:block;width:260px;height:170px;border:0;\
+                    transform:translate(4px,2px)}\
+             #tall{height:1800px;background:#fff}</style>\
+             <div id=\"wrap\"><iframe name=\"child\" src=\"/child\"></iframe></div>\
+             <div id=\"tall\"></div>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><title>Child</title><style>\
+             html,body{margin:0;padding:0;background:#fff}\
+             #scroller{width:200px;height:90px;overflow:auto;background:#fff}\
+             #content{height:500px;background:#ddeeff}</style>\
+             <div id=\"scroller\"><div id=\"content\"></div></div>\
+             <script type=\"module\">\
+             setTimeout(function(){ document.getElementById('scroller').scrollTop = 120; }, 10);\
+             </script>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let load = engine.navigate(server.url("/"), None);
+    assert!(last_frame(&load).is_some());
+    let child_id = engine
+        .frames()
+        .document_order()
+        .into_iter()
+        .find(|id| engine.frame_document(*id).unwrap().name == "child")
+        .expect("child frame");
+    let scroller = engine
+        .frame_document(child_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("scroller")
+        .unwrap();
+
+    // Populate root tiles at a non-zero page scroll, then scroll back up so
+    // offscreen tiles exist outside the transformed child frame.
+    let down = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 900.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -900.0,
+    });
+    assert!(last_frame(&up).is_some());
+    let before = engine.scroll_tile_stats();
+    let epoch_before = engine.layout().layout_epoch();
+
+    let base = now_ms();
+    let tick = engine.tick(base.saturating_add(50));
+    let frame = last_frame(&tick).expect("transformed child local JS scroll frame");
+    let offset = engine
+        .frame_document(child_id)
+        .unwrap()
+        .inner_scroll
+        .get(&scroller)
+        .copied()
+        .unwrap_or(browser_common::Point::ZERO)
+        .y;
+    assert_eq!(offset, 120.0);
+    assert_eq!(
+        engine.layout().layout_epoch(),
+        epoch_before,
+        "child local element scroll must not relayout root"
+    );
+    assert_eq!(
+        frame.pixels,
+        full_render(&engine).pixels,
+        "transformed child local scroll frame must match full render"
+    );
+    let after = engine.scroll_tile_stats();
+    assert_eq!(
+        after.tiles_seeded, before.tiles_seeded,
+        "partial child scroll must not seed tiles"
+    );
+    assert_eq!(after.fallback_frames, before.fallback_frames);
+    let rendered = after.tiles_rendered - before.tiles_rendered;
+    assert!(
+        (1..=10).contains(&rendered),
+        "transformed child local scroll should only re-render child frame tiles, got {rendered}: {after:?}"
+    );
+
+    // Unaffected root tiles outside the transformed frame remain cached.
+    let events = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 900.0,
+    });
+    let scroll_frame = last_frame(&events).expect("root scroll after transformed child JS scroll");
+    assert_eq!(scroll_frame.pixels, full_render(&engine).pixels);
+    let after_scroll = engine.scroll_tile_stats();
+    assert!(
+        after_scroll.tile_hits > after.tile_hits,
+        "transformed child JS scroll must preserve unaffected root tiles: after {after:?} scroll {after_scroll:?}"
+    );
+    assert!(
+        after_scroll.tiles_rendered - after.tiles_rendered <= 8,
+        "transformed child JS scroll should not re-render offscreen root tiles"
+    );
+}
+
 fn full_render(engine: &PageEngine) -> browser_common::RenderedFrame {
     let scale = engine.scale_factor();
     let zoom = engine.zoom();

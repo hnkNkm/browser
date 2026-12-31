@@ -1104,7 +1104,7 @@ struct App {
     ui: BrowserUi,
     ui_state: UiState,
     chrome_rasterizer: Rasterizer,
-    chrome_dl: DisplayList,
+    chrome_dl: Option<Arc<DisplayList>>,
     chrome_cache: ChromeOverlayCache,
     pending_scroll: ScrollAccumulator,
     tabs: TabManager,
@@ -1246,7 +1246,7 @@ impl App {
             ui,
             ui_state: UiState::new(),
             chrome_rasterizer,
-            chrome_dl: DisplayList::new(),
+            chrome_dl: None,
             chrome_cache: ChromeOverlayCache {
                 dirty: true,
                 ..ChromeOverlayCache::default()
@@ -1328,29 +1328,39 @@ impl App {
 
     fn rebuild_chrome(&mut self) {
         let size = self.logical_size;
+        // Drop our reference to the previous list before rebuilding so the UI
+        // layer cache can splice changed layers into its combined list in
+        // place; copy-on-write only clones when another holder exists.
+        self.chrome_dl = None;
         // `browser-ui` caches chrome layers by state signature; only layers
         // whose render inputs changed are re-rendered, and when nothing
         // changed the previous display list (and rasterized regions) stay
         // valid without marking the overlay cache dirty.
-        let Some(display_list) = self.ui.build_display_list_if_changed(
+        match self.ui.build_display_list_if_changed_arc(
             &self.ui_state,
             size,
             self.chrome_rasterizer.text_engine_mut(),
-        ) else {
-            return;
-        };
-        self.chrome_dl = display_list;
-        self.chrome_cache.dirty = true;
+        ) {
+            Some(display_list) => {
+                self.chrome_dl = Some(display_list);
+                self.chrome_cache.dirty = true;
+            }
+            None => {
+                self.chrome_dl = Some(self.ui.current_display_list_arc());
+            }
+        }
     }
 
     /// Rasterize occupied chrome regions if the chrome display list, window
     /// size, scale or theme changed since the cached overlay was built.
     fn ensure_chrome_cache(&mut self, logical: Size, scale: f32) {
         let theme = self.ui.theme();
+        let empty = DisplayList::new();
+        let display_list = self.chrome_dl.as_deref().unwrap_or(&empty);
         update_chrome_cache(
             &mut self.chrome_cache,
             &self.ui,
-            &self.chrome_dl,
+            display_list,
             logical,
             scale,
             theme,
@@ -2159,22 +2169,28 @@ impl App {
                 }
             }
             EngineToUi::FrameReady { frame, .. } => {
-                if is_active {
-                    if page_frame_matches_geometry(&frame, self.page_rect, self.scale_factor) {
-                        if let Some(slot) = self.tabs.slots.get_mut(idx) {
-                            slot.frame = Some(frame);
-                        }
-                        self.request_redraw();
+                let width = frame.width;
+                let height = frame.height;
+                let page_rect = self.page_rect;
+                let scale = self.scale_factor;
+                let accepted = if let Some(slot) = self.tabs.slots.get_mut(idx) {
+                    if is_active && page_frame_matches_geometry(&frame, page_rect, scale) {
+                        slot.replace_frame(frame);
+                        true
                     } else {
-                        debug!(
-                            width = frame.width,
-                            height = frame.height,
-                            "ignoring stale page frame from old geometry"
-                        );
+                        // Stale or background frames are not presented; return
+                        // the buffer to the owning worker for reuse.
+                        let _ = slot.recycle_frame(frame);
+                        false
                     }
+                } else {
+                    false
+                };
+                if accepted {
+                    self.request_redraw();
+                } else if is_active {
+                    debug!(width, height, "ignoring stale page frame from old geometry");
                 }
-                // Background frames are intentionally dropped to save memory;
-                // selecting the tab triggers a fresh repaint via SetVisibility.
             }
             EngineToUi::TabSuspended { snapshot, .. } => {
                 let was_active = idx == self.tabs.active;
@@ -2850,8 +2866,17 @@ impl App {
                         if let EngineToUi::FrameReady { tab_id, .. } = &event {
                             let tab_id = *tab_id;
                             if let Some(&index) = frame_slots.get(&tab_id) {
-                                // Retain only the newest queued frame per tab.
-                                events[index] = event;
+                                // Retain only the newest queued frame per tab
+                                // and return the superseded buffer to the worker.
+                                let old = std::mem::replace(&mut events[index], event);
+                                if let EngineToUi::FrameReady { tab_id, frame } = old
+                                    && !frame.pixels.is_empty()
+                                {
+                                    let _ = worker.commands.send(UiToEngine::RecycleFrameBuffer {
+                                        tab_id,
+                                        pixels: frame.pixels,
+                                    });
+                                }
                             } else {
                                 frame_slots.insert(tab_id, events.len());
                                 events.push(event);

@@ -28,6 +28,10 @@ struct FindScrollChanges {
     child_frames: Vec<FrameId>,
 }
 
+/// Cleared child-frame selection: frame plus old/new highlight rects (child
+/// local coordinates) for partial invalidation.
+type ClearedChildSelection = (FrameId, Option<Vec<Rect>>, Option<Vec<Rect>>);
+
 impl FindScrollChanges {
     fn add_root_inner(&mut self, node: NodeId) {
         if !self.root_inner_nodes.contains(&node) {
@@ -145,11 +149,16 @@ impl PageEngine {
                 self.scrollbar_drag = None;
                 self.find_match_frames.clear();
                 self.scroll_tiles.reset();
+                self.frame_pool.clear();
                 self.scrollbar_hits_cache = None;
                 Vec::new()
             }
             UiToEngine::CaptureSnapshot { .. } => Vec::new(),
             UiToEngine::FileInputResult { path, .. } => self.apply_file_input_result(path),
+            UiToEngine::RecycleFrameBuffer { pixels, .. } => {
+                self.recycle_frame_buffer(pixels);
+                Vec::new()
+            }
         };
         events.append(&mut produced);
         self.flush_scroll_events(&mut events);
@@ -235,13 +244,10 @@ impl PageEngine {
                     if child_hover_changed || lazy_changed {
                         if !lazy_changed
                             && !child_hover.layout_changed
-                            && !child_hover.paint_only_frames.is_empty()
+                            && !child_hover.paint_only.is_empty()
                             && self.find_query.is_empty()
                         {
-                            self.apply_child_scroll_composition(
-                                &child_hover.paint_only_frames,
-                                &mut events,
-                            );
+                            self.apply_child_rect_composition(&child_hover.paint_only, &mut events);
                         } else {
                             self.rebuild_display_list();
                             let frame = self.paint_frame_with_seed(false);
@@ -325,10 +331,10 @@ impl PageEngine {
             }
             if !lazy_changed
                 && !child_hover.layout_changed
-                && !child_hover.paint_only_frames.is_empty()
+                && !child_hover.paint_only.is_empty()
                 && self.find_query.is_empty()
             {
-                self.apply_child_scroll_composition(&child_hover.paint_only_frames, &mut events);
+                self.apply_child_rect_composition(&child_hover.paint_only, &mut events);
             } else {
                 self.rebuild_display_list();
                 let frame = self.paint_frame_with_seed(false);
@@ -390,10 +396,7 @@ impl PageEngine {
                 break;
             };
             entry_node = doc.owner_node;
-            let Some(parent) = doc.parent else {
-                break;
-            };
-            frame = parent;
+            frame = doc.parent.unwrap_or(FrameId::ROOT);
         }
         targets
     }
@@ -590,6 +593,7 @@ impl PageEngine {
             self.overlay_display_list = None;
             self.clear_overlay_layer();
             self.scroll_tiles.reset();
+            self.frame_pool.clear();
             self.last_frame = None;
             return Vec::new();
         }
@@ -758,7 +762,10 @@ impl PageEngine {
                 continue;
             };
             for rect in &found.rects {
-                rects.push(self.layout.visual_rect_for_node_rect(found.node, *rect));
+                match self.layout.visual_rect_for_node_rect(found.node, *rect) {
+                    Some(mapped) => rects.push(mapped),
+                    None => full = true,
+                }
             }
         }
         let partial = if full {
@@ -930,6 +937,7 @@ impl PageEngine {
             self.rasterizer.trim_memory();
             self.last_frame = None;
             self.scroll_tiles.reset();
+            self.frame_pool.clear();
             self.clear_overlay_layer();
             self.pending_hover_generation = None;
             self.drop_child_display_lists();
@@ -942,6 +950,7 @@ impl PageEngine {
 
     pub(crate) fn trim_memory(&mut self, level: MemoryTrimLevel) -> Vec<EngineToUi> {
         self.rasterizer.trim_memory();
+        self.frame_pool.clear();
         match level {
             MemoryTrimLevel::Warm => {
                 self.clear_overlay_layer();
@@ -1032,17 +1041,43 @@ impl PageEngine {
         false
     }
 
-    fn clear_child_selections(&mut self) -> Vec<FrameId> {
+    fn clear_child_selections(&mut self) -> Vec<(FrameId, Option<Vec<Rect>>)> {
         let mut tree = std::mem::take(&mut self.frames);
         let mut cleared = Vec::new();
         for doc in tree.iter_mut() {
-            if doc.selection.take().is_some() {
+            if let Some(selection) = doc.selection.take() {
+                let rects = doc
+                    .layout
+                    .selection_highlight(selection)
+                    .and_then(|highlight| doc.layout.selection_visual_rects(&highlight));
                 doc.display_list_valid = false;
-                cleared.push(doc.id);
+                cleared.push((doc.id, rects));
             }
         }
         self.frames = tree;
         cleared
+    }
+
+    fn child_invalidation_changes(
+        &self,
+        cleared: &[(FrameId, Option<Vec<Rect>>)],
+        invalid: &[FrameId],
+    ) -> Vec<crate::frames::ChildRectChange> {
+        let mut changes: Vec<crate::frames::ChildRectChange> = Vec::new();
+        for (frame, rects) in cleared {
+            if invalid.contains(frame) {
+                changes.push(crate::frames::ChildRectChange {
+                    frame: *frame,
+                    rects: rects.clone().filter(|rects| !rects.is_empty()),
+                });
+            }
+        }
+        for &frame in invalid {
+            if !changes.iter().any(|change| change.frame == frame) {
+                changes.push(crate::frames::ChildRectChange { frame, rects: None });
+            }
+        }
+        changes
     }
 
     fn invalid_child_frames(&self) -> Vec<FrameId> {
@@ -1216,9 +1251,16 @@ impl PageEngine {
     }
 
     /// Repaint a child-frame selection change through the partial child
-    /// display-list/tile invalidation path (root tiles outside the child frame
-    /// stay cached).
-    fn repaint_child_selection_partial(&mut self, frame: FrameId, events: &mut Vec<EngineToUi>) {
+    /// display-list/tile invalidation path, mapping old/new child-local
+    /// highlight rects into root coordinates so only intersecting root tiles
+    /// are invalidated.
+    fn repaint_child_selection_rects(
+        &mut self,
+        frame: FrameId,
+        old: Option<Vec<Rect>>,
+        new: Option<Vec<Rect>>,
+        events: &mut Vec<EngineToUi>,
+    ) {
         if !self.visible || has_navigation(events) {
             return;
         }
@@ -1230,7 +1272,23 @@ impl PageEngine {
             });
             return;
         }
-        self.apply_child_scroll_composition(&[frame], events);
+        let mut rects = Vec::new();
+        let mut unresolved = false;
+        for part in [old, new] {
+            match part {
+                Some(list) => rects.extend(list),
+                None => unresolved = true,
+            }
+        }
+        let change = crate::frames::ChildRectChange {
+            frame,
+            rects: if unresolved || rects.is_empty() {
+                None
+            } else {
+                Some(rects)
+            },
+        };
+        self.apply_child_rect_composition(&[change], events);
     }
 
     fn set_selection(
@@ -1411,6 +1469,8 @@ impl PageEngine {
                 self.selection_drag = false;
                 return events;
             }
+            let previous = self.frames.get(frame).and_then(|doc| doc.selection);
+            let old_rects = self.child_selection_visual_rects(frame, previous);
             let mut changed = false;
             if let Some(local) = self.point_in_frame(frame, x, y)
                 && let Some(position) = self.child_selection_position(frame, local)
@@ -1427,7 +1487,9 @@ impl PageEngine {
                 }
             }
             if changed {
-                self.repaint_child_selection_partial(frame, &mut events);
+                let current = self.frames.get(frame).and_then(|doc| doc.selection);
+                let new_rects = self.child_selection_visual_rects(frame, current);
+                self.repaint_child_selection_rects(frame, old_rects, new_rects, &mut events);
             }
             return events;
         }
@@ -1611,11 +1673,13 @@ impl PageEngine {
                 return events;
             }
             let mut changed = false;
+            let mut cleared_rects: Vec<(FrameId, Option<Vec<Rect>>)> = Vec::new();
             if button == MouseButton::Left {
                 if self.selection.is_some() {
                     self.clear_selection_without_repaint(&mut events);
                 }
-                if !self.clear_child_selections().is_empty() {
+                cleared_rects = self.clear_child_selections();
+                if !cleared_rects.is_empty() {
                     changed = true;
                 }
                 let focus_target = self.frames.get(frame).and_then(|doc| {
@@ -1657,7 +1721,8 @@ impl PageEngine {
                 if invalid.is_empty() {
                     self.repaint_composed(&mut events);
                 } else {
-                    self.apply_child_scroll_composition(&invalid, &mut events);
+                    let changes = self.child_invalidation_changes(&cleared_rects, &invalid);
+                    self.apply_child_rect_composition(&changes, &mut events);
                 }
             }
             return events;
@@ -1694,6 +1759,7 @@ impl PageEngine {
         let hit = target.map(HitTarget::node_id);
         self.pressed = hit;
         let mut cleared_child = false;
+        let mut cleared_child_rects: Vec<(FrameId, Option<Vec<Rect>>)> = Vec::new();
         let frame_element_child = match target {
             Some(HitTarget::Frame(FrameId::ROOT, owner)) => {
                 self.frames.child_for_owner(FrameId::ROOT, owner)
@@ -1715,7 +1781,8 @@ impl PageEngine {
                     self.set_focus_in_frame(FrameId::ROOT, None);
                 }
                 self.selection_frame = FrameId::ROOT;
-                if !self.clear_child_selections().is_empty() {
+                cleared_child_rects = self.clear_child_selections();
+                if !cleared_child_rects.is_empty() {
                     cleared_child = true;
                 }
                 let focus_target = hit.and_then(|node| {
@@ -1786,7 +1853,8 @@ impl PageEngine {
                     frame,
                 });
             } else {
-                self.apply_child_scroll_composition(&invalid, &mut events);
+                let changes = self.child_invalidation_changes(&cleared_child_rects, &invalid);
+                self.apply_child_rect_composition(&changes, &mut events);
             }
         }
         events
@@ -1814,11 +1882,12 @@ impl PageEngine {
         let pressed = self.pressed.take();
         let pressed_target = self.pressed_target.take();
         let mut selection_cleared = false;
-        let mut cleared_child_frame: Option<FrameId> = None;
+        let mut cleared_child_frame: Option<ClearedChildSelection> = None;
         if self.selection_drag && self.selection_frame != FrameId::ROOT {
             let frame = self.selection_frame;
             self.selection_drag = false;
             let previous = self.frames.get(frame).and_then(|doc| doc.selection);
+            let old_rects = self.child_selection_visual_rects(frame, previous);
             if let Some(local) = self.point_in_frame(frame, x, y)
                 && let Some(position) = self.child_selection_position(frame, local)
                 && let Some(doc) = self.frames.get_mut(frame)
@@ -1827,6 +1896,7 @@ impl PageEngine {
                 selection.focus = position;
             }
             let current = self.frames.get(frame).and_then(|doc| doc.selection);
+            let new_rects = self.child_selection_visual_rects(frame, current);
             if current != previous
                 && let Some(doc) = self.frames.get_mut(frame)
             {
@@ -1844,7 +1914,7 @@ impl PageEngine {
                 }
             };
             if !collapsed {
-                self.repaint_child_selection_partial(frame, &mut events);
+                self.repaint_child_selection_rects(frame, old_rects, new_rects, &mut events);
                 return events;
             }
             if current.is_some() {
@@ -1853,7 +1923,7 @@ impl PageEngine {
                     doc.display_list_valid = false;
                 }
                 selection_cleared = true;
-                cleared_child_frame = Some(frame);
+                cleared_child_frame = Some((frame, old_rects, new_rects));
             }
         }
         if self.selection_drag {
@@ -1894,8 +1964,8 @@ impl PageEngine {
         {
             Some(target) => target,
             None => {
-                if let Some(frame) = cleared_child_frame {
-                    self.repaint_child_selection_partial(frame, &mut events);
+                if let Some((frame, old, new)) = cleared_child_frame {
+                    self.repaint_child_selection_rects(frame, old, new, &mut events);
                 } else if selection_cleared {
                     self.repaint_composed(&mut events);
                 }
@@ -1939,8 +2009,8 @@ impl PageEngine {
                         tab_id: self.tab_id,
                         frame: frame_img,
                     });
-                } else if let Some(cleared) = cleared_child_frame {
-                    self.repaint_child_selection_partial(cleared, &mut events);
+                } else if let Some((cleared, old, new)) = cleared_child_frame {
+                    self.repaint_child_selection_rects(cleared, old, new, &mut events);
                 } else {
                     self.repaint_composed(&mut events);
                 }
@@ -1950,8 +2020,8 @@ impl PageEngine {
         if let HitTarget::Frame(frame, _) = target
             && frame != FrameId::ROOT
         {
-            if let Some(cleared) = cleared_child_frame {
-                self.repaint_child_selection_partial(cleared, &mut events);
+            if let Some((cleared, old, new)) = cleared_child_frame {
+                self.repaint_child_selection_rects(cleared, old, new, &mut events);
             } else if selection_cleared {
                 self.repaint_composed(&mut events);
             }
@@ -1979,8 +2049,8 @@ impl PageEngine {
                 frame,
             });
         } else if !has_navigation(&events) && selection_cleared {
-            if let Some(cleared) = cleared_child_frame {
-                self.repaint_child_selection_partial(cleared, &mut events);
+            if let Some((cleared, old, new)) = cleared_child_frame {
+                self.repaint_child_selection_rects(cleared, old, new, &mut events);
             } else {
                 self.repaint_composed(&mut events);
             }
@@ -3215,13 +3285,17 @@ impl PageEngine {
             raw_key_name
         };
         if key_name.eq_ignore_ascii_case("Escape") {
+            let previous = self.frames.get(frame).and_then(|doc| doc.selection);
+            let old_rects = self.child_selection_visual_rects(frame, previous);
             let had = self
                 .frames
                 .get_mut(frame)
                 .is_some_and(|doc| doc.selection.take().is_some());
             if had {
-                self.invalidate_frame_composition();
-                self.repaint_composed(&mut events);
+                if let Some(doc) = self.frames.get_mut(frame) {
+                    doc.display_list_valid = false;
+                }
+                self.repaint_child_selection_rects(frame, old_rects, Some(Vec::new()), &mut events);
             }
             return events;
         }
@@ -3269,12 +3343,14 @@ impl PageEngine {
                     .get(frame)
                     .and_then(|doc| doc.layout.select_all_text());
                 if let Some(selection) = selection {
+                    let previous = self.frames.get(frame).and_then(|doc| doc.selection);
+                    let old_rects = self.child_selection_visual_rects(frame, previous);
+                    let new_rects = self.child_selection_visual_rects(frame, Some(selection));
                     if let Some(doc) = self.frames.get_mut(frame) {
                         doc.selection = Some(selection);
                         doc.display_list_valid = false;
                     }
-                    self.invalidate_frame_composition();
-                    self.repaint_composed(&mut events);
+                    self.repaint_child_selection_rects(frame, old_rects, new_rects, &mut events);
                     return events;
                 }
             }

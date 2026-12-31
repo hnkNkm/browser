@@ -1,5 +1,7 @@
 //! Chrome UI state, editing models, panels and actions.
 
+use std::hash::{Hash, Hasher};
+
 use browser_common::{ImageId, Point, Rect, SecurityState, Size, TabId};
 use browser_storage::{Suggestion as StorageSuggestion, SuggestionKind as StorageSuggestionKind};
 
@@ -878,6 +880,74 @@ impl UiAction {
     /// Convenience constructor for [`UiAction::NewTab`] without a URL.
     pub const fn new_tab() -> Self {
         Self::NewTab { url: None }
+    }
+}
+
+fn hash_point<H: Hasher>(point: Point, state: &mut H) {
+    let x = if point.x == 0.0 { 0.0 } else { point.x };
+    let y = if point.y == 0.0 { 0.0 } else { point.y };
+    x.to_bits().hash(state);
+    y.to_bits().hash(state);
+}
+
+impl Hash for UiAction {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::NewTab { url } => url.hash(state),
+            Self::CloseTab(id) | Self::SelectTab(id) => id.hash(state),
+            Self::NextTab
+            | Self::PrevTab
+            | Self::UndoCloseTab
+            | Self::Back
+            | Self::Forward
+            | Self::Reload
+            | Self::ReloadIgnoringCache
+            | Self::Stop
+            | Self::FocusOmnibox
+            | Self::BlurOmnibox
+            | Self::ToggleBookmark
+            | Self::ToggleBlockerForHost
+            | Self::ToggleJsForHost
+            | Self::OpenFind
+            | Self::CloseFind
+            | Self::FindNext
+            | Self::FindPrev
+            | Self::FindToggleCase
+            | Self::ZoomIn
+            | Self::ZoomOut
+            | Self::ZoomReset
+            | Self::ClosePanel
+            | Self::OpenSettings
+            | Self::OpenMemory
+            | Self::OpenDownloadsDir
+            | Self::Quit
+            | Self::CopyAddress
+            | Self::SelectAllOmnibox => {}
+            Self::MoveTabTo(index) => index.hash(state),
+            Self::PinTab(id, pinned) => {
+                id.hash(state);
+                pinned.hash(state);
+            }
+            Self::Navigate(text)
+            | Self::NavigateUrl(text)
+            | Self::FindQuery(text)
+            | Self::OmniboxTextChanged(text)
+            | Self::DeleteHistory(text) => text.hash(state),
+            Self::OpenUrlInNewTab { url, background } => {
+                url.hash(state);
+                background.hash(state);
+            }
+            Self::OpenPanel(panel) => panel.hash(state),
+            Self::TabContextMenu(id, point) => {
+                id.hash(state);
+                hash_point(*point, state);
+            }
+            Self::DownloadAction { id, action } => {
+                id.hash(state);
+                action.hash(state);
+            }
+        }
     }
 }
 

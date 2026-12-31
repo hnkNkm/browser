@@ -949,11 +949,27 @@ fn site_js_policy_overrides_and_storage_persistence() {
     let mut engine = PageEngine::new(TabId(1), cfg, net, Some(Arc::clone(&storage)));
     engine.set_host_js_enabled("example.com", true);
     engine.set_host_blocker_enabled("example.com", false);
-    {
-        let guard = storage.lock().unwrap();
-        let settings = guard.site_settings("example.com").unwrap().unwrap();
-        assert_eq!(settings.js_enabled, Some(true));
-        assert_eq!(settings.blocker_enabled, Some(false));
+    // Site-setting writes are persisted by the ordered background writer;
+    // the in-memory policy above takes effect immediately.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let persisted = {
+            let guard = storage.lock().unwrap();
+            guard
+                .site_settings("example.com")
+                .unwrap()
+                .is_some_and(|settings| {
+                    settings.js_enabled == Some(true) && settings.blocker_enabled == Some(false)
+                })
+        };
+        if persisted {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "site settings were not persisted asynchronously"
+        );
+        std::thread::sleep(Duration::from_millis(5));
     }
     let net2 = make_net(&config);
     let cfg2 = EngineConfig::from_config(config);
@@ -1654,6 +1670,50 @@ fn file_visits_are_recorded_in_history_and_suggestions() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn background_persistence_writer_preserves_order_and_drains_on_drop() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let counter = Arc::new(AtomicUsize::new(0));
+    let server_counter = Arc::clone(&counter);
+    let server = TestServer::start(move |request| match request.path() {
+        "/visit" => {
+            let n = server_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            TestResponse::html(format!("<!doctype html><title>Visit {n}</title><p>{n}</p>"))
+        }
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    let storage = Arc::new(std::sync::Mutex::new(
+        browser_storage::Storage::open_in_memory().unwrap(),
+    ));
+    let net = make_net(&config);
+    let cfg = EngineConfig::from_config(config);
+    let mut engine = PageEngine::new(TabId(1), cfg, net, Some(Arc::clone(&storage)));
+    let url = server.url("/visit");
+    for _ in 0..3 {
+        let _ = engine.navigate(url.clone(), None);
+    }
+    engine.set_host_js_enabled("example.com", true);
+    assert!(engine.js_enabled_for_host("example.com"));
+    engine.set_host_blocker_enabled("example.com", false);
+    engine.set_host_js_enabled("example.com", false);
+    assert!(!engine.js_enabled_for_host("example.com"));
+    // Dropping the engine drains the ordered writer before returning.
+    drop(engine);
+    let guard = storage.lock().unwrap();
+    let entries = guard.list_recent_history(10).unwrap();
+    let entry = entries
+        .iter()
+        .find(|entry| entry.url == url.as_str())
+        .expect("visit recorded");
+    assert_eq!(entry.visit_count, 3);
+    assert_eq!(entry.title, "Visit 3", "visits must persist in FIFO order");
+    let settings = guard.site_settings("example.com").unwrap().unwrap();
+    assert_eq!(settings.js_enabled, Some(false));
+    assert_eq!(settings.blocker_enabled, Some(false));
 }
 
 #[test]

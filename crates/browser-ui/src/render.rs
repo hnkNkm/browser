@@ -1,5 +1,7 @@
 //! Display-list rendering for the chrome UI.
 
+use std::sync::Arc;
+
 use browser_common::{Affine2D, BorderRadii, Color, EdgeSizes, Point, Rect, Size};
 use browser_gfx::{
     BorderColors, BorderLineStyle, BorderStyles, DisplayItem, DisplayList, ImageSampling,
@@ -30,7 +32,7 @@ const TAB_HEIGHT: f32 = 30.0;
 const NAV_BUTTON_SIZE: f32 = 30.0;
 const NAV_BUTTON_GAP: f32 = 2.0;
 const OMNIBOX_INSET: f32 = 4.0;
-const SUGGESTION_ROW_HEIGHT: f32 = 44.0;
+pub(crate) const SUGGESTION_ROW_HEIGHT: f32 = 44.0;
 const PANEL_ROW_HEIGHT: f32 = 44.0;
 const MENU_ROW_HEIGHT: f32 = 32.0;
 const DOWNLOAD_ROW_HEIGHT: f32 = 54.0;
@@ -50,7 +52,7 @@ impl BrowserUi {
         text: &mut TextEngine,
     ) -> DisplayList {
         self.update_chrome_layers(state, viewport, text);
-        self.materialize_chrome()
+        self.owned_display_list()
     }
 
     /// Build the chrome display list only when the chrome state, viewport or
@@ -63,37 +65,43 @@ impl BrowserUi {
         text: &mut TextEngine,
     ) -> Option<DisplayList> {
         if self.update_chrome_layers(state, viewport, text) {
-            Some(self.materialize_chrome())
+            Some(self.owned_display_list())
         } else {
             None
         }
     }
 
-    fn materialize_chrome(&self) -> DisplayList {
-        let cache = &self.layers;
-        if cache.empty {
-            return DisplayList::new();
+    /// Like [`BrowserUi::build_display_list_if_changed`] but returns a shared
+    /// display list, avoiding a shallow clone of every cached layer item.
+    pub fn build_display_list_if_changed_arc(
+        &mut self,
+        state: &UiState,
+        viewport: Size,
+        text: &mut TextEngine,
+    ) -> Option<Arc<DisplayList>> {
+        if self.update_chrome_layers(state, viewport, text) {
+            Some(self.current_display_list_arc())
+        } else {
+            None
         }
-        let capacity = cache.bars.list.len()
-            + cache.tabs.list.len()
-            + cache.nav.list.len()
-            + cache.find.list.len()
-            + cache.suggestions.list.len()
-            + cache.panel.list.len()
-            + cache.status.list.len();
-        let mut list = DisplayList::with_capacity(capacity);
-        for layer in [
-            &cache.bars.list,
-            &cache.tabs.list,
-            &cache.nav.list,
-            &cache.find.list,
-            &cache.suggestions.list,
-            &cache.panel.list,
-            &cache.status.list,
-        ] {
-            list.items.extend_from_slice(&layer.items);
+    }
+
+    /// Shared display list for the most recent build (empty for an empty
+    /// viewport).
+    pub fn current_display_list_arc(&self) -> Arc<DisplayList> {
+        if self.layers.empty {
+            Arc::new(DisplayList::new())
+        } else {
+            self.layers.materialized.clone()
         }
-        list
+    }
+
+    fn owned_display_list(&self) -> DisplayList {
+        if self.layers.empty {
+            DisplayList::new()
+        } else {
+            (*self.layers.materialized).clone()
+        }
     }
 
     /// Re-render layers whose signature changed and restore cached layout
@@ -142,55 +150,52 @@ impl BrowserUi {
         // Bars (static backgrounds + borders).
         {
             let signature = cache::bars_signature(theme, width, height);
-            let mut entry = std::mem::take(&mut self.layers.bars);
-            if entry.signature == Some(signature) {
-                self.layout.tab_bar = entry.snapshot.tab_bar;
-                self.layout.nav_bar = entry.snapshot.nav_bar;
+            if self.layers.bars.signature == Some(signature) {
+                self.layout.tab_bar = self.layers.bars.snapshot.tab_bar;
+                self.layout.nav_bar = self.layers.bars.snapshot.nav_bar;
                 self.layers.stats.layer_reuses = self.layers.stats.layer_reuses.saturating_add(1);
             } else {
-                entry.list.clear();
-                self.render_bars(&mut entry.list, state, width, height, &palette, &ui_font);
-                entry.snapshot = BarsSnapshot {
+                let mut list = DisplayList::new();
+                self.render_bars(&mut list, state, width, height, &palette, &ui_font);
+                self.layers.bars.snapshot = BarsSnapshot {
                     tab_bar: self.layout.tab_bar,
                     nav_bar: self.layout.nav_bar,
                 };
-                entry.signature = Some(signature);
+                self.layers.bars.signature = Some(signature);
+                self.layers.replace_layer(cache::LAYER_BARS, list.items);
                 self.layers.stats.layer_rebuilds =
                     self.layers.stats.layer_rebuilds.saturating_add(1);
                 changed = true;
             }
-            self.layers.bars = entry;
         }
 
         // Tab strip.
         {
             let signature = cache::tabs_signature(theme, width, height, state, self);
-            let mut entry = std::mem::take(&mut self.layers.tabs);
-            if entry.signature == Some(signature) {
-                self.layout.tabs = entry.snapshot.tabs.clone();
-                self.layout.new_tab = entry.snapshot.new_tab;
+            if self.layers.tabs.signature == Some(signature) {
+                self.layout.tabs = self.layers.tabs.snapshot.tabs.clone();
+                self.layout.new_tab = self.layers.tabs.snapshot.new_tab;
                 self.layers.stats.layer_reuses = self.layers.stats.layer_reuses.saturating_add(1);
             } else {
-                entry.list.clear();
-                self.render_tab_strip(&mut entry.list, state, text, width, height, &palette);
-                entry.snapshot = TabsSnapshot {
+                let mut list = DisplayList::new();
+                self.render_tab_strip(&mut list, state, text, width, height, &palette);
+                self.layers.tabs.snapshot = TabsSnapshot {
                     tabs: self.layout.tabs.clone(),
                     new_tab: self.layout.new_tab,
                 };
-                entry.signature = Some(signature);
+                self.layers.tabs.signature = Some(signature);
+                self.layers.replace_layer(cache::LAYER_TABS, list.items);
                 self.layers.stats.layer_rebuilds =
                     self.layers.stats.layer_rebuilds.saturating_add(1);
                 changed = true;
             }
-            self.layers.tabs = entry;
         }
 
         // Navigation bar + omnibox.
         {
             let signature = cache::nav_signature(theme, width, height, state, self);
-            let mut entry = std::mem::take(&mut self.layers.nav);
-            if entry.signature == Some(signature) {
-                let snapshot = &entry.snapshot;
+            if self.layers.nav.signature == Some(signature) {
+                let snapshot = &self.layers.nav.snapshot;
                 self.layout.back = snapshot.back;
                 self.layout.forward = snapshot.forward;
                 self.layout.reload = snapshot.reload;
@@ -205,9 +210,9 @@ impl BrowserUi {
                 self.layout.loading_bar = snapshot.loading_bar;
                 self.layers.stats.layer_reuses = self.layers.stats.layer_reuses.saturating_add(1);
             } else {
-                entry.list.clear();
-                self.render_nav_bar(&mut entry.list, state, text, width, height, &palette);
-                entry.snapshot = NavSnapshot {
+                let mut list = DisplayList::new();
+                self.render_nav_bar(&mut list, state, text, width, height, &palette);
+                self.layers.nav.snapshot = NavSnapshot {
                     back: self.layout.back,
                     forward: self.layout.forward,
                     reload: self.layout.reload,
@@ -221,100 +226,97 @@ impl BrowserUi {
                     omnibox_char_width: self.layout.omnibox_char_width,
                     loading_bar: self.layout.loading_bar,
                 };
-                entry.signature = Some(signature);
+                self.layers.nav.signature = Some(signature);
+                self.layers.replace_layer(cache::LAYER_NAV, list.items);
                 self.layers.stats.layer_rebuilds =
                     self.layers.stats.layer_rebuilds.saturating_add(1);
                 changed = true;
             }
-            self.layers.nav = entry;
         }
 
         // Find bar.
         {
             let signature = cache::find_signature(theme, width, height, state, self);
-            let mut entry = std::mem::take(&mut self.layers.find);
-            if entry.signature == Some(signature) {
-                self.layout.find_bar = entry.snapshot.find_bar;
-                self.layout.find = entry.snapshot.find;
+            if self.layers.find.signature == Some(signature) {
+                self.layout.find_bar = self.layers.find.snapshot.find_bar;
+                self.layout.find = self.layers.find.snapshot.find;
                 self.layers.stats.layer_reuses = self.layers.stats.layer_reuses.saturating_add(1);
             } else {
-                entry.list.clear();
-                self.render_find_bar(&mut entry.list, state, text, width, height, &palette);
-                entry.snapshot = FindSnapshot {
+                let mut list = DisplayList::new();
+                self.render_find_bar(&mut list, state, text, width, height, &palette);
+                self.layers.find.snapshot = FindSnapshot {
                     find_bar: self.layout.find_bar,
                     find: self.layout.find,
                 };
-                entry.signature = Some(signature);
+                self.layers.find.signature = Some(signature);
+                self.layers.replace_layer(cache::LAYER_FIND, list.items);
                 self.layers.stats.layer_rebuilds =
                     self.layers.stats.layer_rebuilds.saturating_add(1);
                 changed = true;
             }
-            self.layers.find = entry;
         }
 
         // Omnibox suggestions dropdown.
         {
             let signature = cache::suggestions_signature(theme, width, height, state, self);
-            let mut entry = std::mem::take(&mut self.layers.suggestions);
-            if entry.signature == Some(signature) {
-                self.layout.suggestions = entry.snapshot.suggestions.clone();
+            if self.layers.suggestions.signature == Some(signature) {
+                self.layout.suggestions = self.layers.suggestions.snapshot.suggestions.clone();
                 self.layers.stats.layer_reuses = self.layers.stats.layer_reuses.saturating_add(1);
             } else {
-                entry.list.clear();
-                self.render_suggestions(&mut entry.list, state, text, width, height, &palette);
-                entry.snapshot = SuggestionsSnapshot {
+                let mut list = DisplayList::new();
+                self.render_suggestions(&mut list, state, text, width, height, &palette);
+                self.layers.suggestions.snapshot = SuggestionsSnapshot {
                     suggestions: self.layout.suggestions.clone(),
                 };
-                entry.signature = Some(signature);
+                self.layers.suggestions.signature = Some(signature);
+                self.layers
+                    .replace_layer(cache::LAYER_SUGGESTIONS, list.items);
                 self.layers.stats.layer_rebuilds =
                     self.layers.stats.layer_rebuilds.saturating_add(1);
                 changed = true;
             }
-            self.layers.suggestions = entry;
         }
 
         // Popover panels.
         {
             let signature = cache::panel_signature(theme, width, height, state, self);
-            let mut entry = std::mem::take(&mut self.layers.panel);
-            if entry.signature == Some(signature) {
-                self.layout.panel = entry.snapshot.panel.clone();
-                self.layout.scroll_offset = entry.snapshot.scroll_offset;
+            if self.layers.panel.signature == Some(signature) {
+                self.layout.panel = self.layers.panel.snapshot.panel.clone();
+                self.layout.scroll_offset = self.layers.panel.snapshot.scroll_offset;
                 self.layers.stats.layer_reuses = self.layers.stats.layer_reuses.saturating_add(1);
             } else {
-                entry.list.clear();
-                self.render_panel(&mut entry.list, state, text, width, height, &palette);
-                entry.snapshot = PanelSnapshot {
+                let mut list = DisplayList::new();
+                self.render_panel(&mut list, state, text, width, height, &palette);
+                self.layers.panel.snapshot = PanelSnapshot {
                     panel: self.layout.panel.clone(),
                     scroll_offset: self.layout.scroll_offset,
                 };
-                entry.signature = Some(signature);
+                self.layers.panel.signature = Some(signature);
+                self.layers.replace_layer(cache::LAYER_PANEL, list.items);
                 self.layers.stats.layer_rebuilds =
                     self.layers.stats.layer_rebuilds.saturating_add(1);
                 changed = true;
             }
-            self.layers.panel = entry;
         }
 
         // Floating status overlay.
         {
             let signature = cache::status_signature(theme, width, height, state);
-            let mut entry = std::mem::take(&mut self.layers.status);
-            if entry.signature == Some(signature) {
-                self.layout.status = entry.snapshot.status;
+            if self.layers.status.signature == Some(signature) {
+                self.layout.status = self.layers.status.snapshot.status;
                 self.layers.stats.layer_reuses = self.layers.stats.layer_reuses.saturating_add(1);
             } else {
-                entry.list.clear();
-                self.render_status(&mut entry.list, state, text, width, height, &palette);
-                entry.snapshot = StatusSnapshot {
+                let mut list = DisplayList::new();
+                self.render_status(&mut list, state, text, width, height, &palette);
+                self.layers.status.snapshot = StatusSnapshot {
                     status: self.layout.status,
                 };
-                entry.signature = Some(signature);
+                self.layers.status.signature = Some(signature);
+                self.layers.replace_layer(cache::LAYER_STATUS, list.items);
                 self.layers.stats.layer_rebuilds =
                     self.layers.stats.layer_rebuilds.saturating_add(1);
                 changed = true;
             }
-            self.layers.status = entry;
         }
 
         changed

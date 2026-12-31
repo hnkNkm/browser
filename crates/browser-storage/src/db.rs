@@ -312,7 +312,7 @@ impl Storage {
     ) -> Result<Bookmark, StorageError> {
         let now = unix_now();
         let tags = format_tags(tags);
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT INTO bookmarks (url, title, folder, tags, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5)
              ON CONFLICT(url) DO UPDATE SET
@@ -320,8 +320,8 @@ impl Storage {
                  folder = excluded.folder,
                  tags = excluded.tags,
                  updated_at = excluded.updated_at",
-            params![url, title, folder, tags, now],
         )?;
+        stmt.execute(params![url, title, folder, tags, now])?;
         self.get_bookmark(url)?
             .ok_or(StorageError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
     }
@@ -343,34 +343,31 @@ impl Storage {
         let tags = tags
             .map(format_tags)
             .unwrap_or_else(|| format_tags(&existing.tags));
-        let changed = self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "UPDATE bookmarks
              SET title = ?2, folder = ?3, tags = ?4, updated_at = ?5
              WHERE url = ?1",
-            params![url, title, folder, tags, unix_now()],
         )?;
+        let changed = stmt.execute(params![url, title, folder, tags, unix_now()])?;
         Ok(changed > 0)
     }
 
     /// Remove a bookmark by URL; returns whether a row was deleted.
     pub fn remove_bookmark(&self, url: &str) -> Result<bool, StorageError> {
-        let changed = self
+        let mut stmt = self
             .conn
-            .execute("DELETE FROM bookmarks WHERE url = ?1", params![url])?;
+            .prepare_cached("DELETE FROM bookmarks WHERE url = ?1")?;
+        let changed = stmt.execute(params![url])?;
         Ok(changed > 0)
     }
 
     /// Fetch a bookmark by URL.
     pub fn get_bookmark(&self, url: &str) -> Result<Option<Bookmark>, StorageError> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT id, url, title, folder, tags, created_at, updated_at
-                 FROM bookmarks WHERE url = ?1",
-                params![url],
-                row_to_bookmark,
-            )
-            .optional()?)
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, url, title, folder, tags, created_at, updated_at
+             FROM bookmarks WHERE url = ?1",
+        )?;
+        Ok(stmt.query_row(params![url], row_to_bookmark).optional()?)
     }
 
     /// Whether `url` is bookmarked.
@@ -507,9 +504,10 @@ impl Storage {
 
     /// Delete a history entry by URL (the FTS trigger removes its index row).
     pub fn delete_history(&self, url: &str) -> Result<bool, StorageError> {
-        let changed = self
+        let mut stmt = self
             .conn
-            .execute("DELETE FROM history WHERE url = ?1", params![url])?;
+            .prepare_cached("DELETE FROM history WHERE url = ?1")?;
+        let changed = stmt.execute(params![url])?;
         Ok(changed > 0)
     }
 
@@ -521,9 +519,8 @@ impl Storage {
 
     /// Number of distinct URLs in history.
     pub fn history_count(&self) -> Result<i64, StorageError> {
-        Ok(self
-            .conn
-            .query_row("SELECT COUNT(*) FROM history", [], |row| row.get(0))?)
+        let mut stmt = self.conn.prepare_cached("SELECT COUNT(*) FROM history")?;
+        Ok(stmt.query_row([], |row| row.get(0))?)
     }
 
     // ---------------------------------------------------------------------
@@ -653,19 +650,19 @@ impl Storage {
         total_bytes: Option<u64>,
     ) -> Result<i64, StorageError> {
         let total = total_bytes.map(|value| i64::try_from(value).unwrap_or(i64::MAX));
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT INTO downloads
                 (url, file_path, mime_type, total_bytes, received_bytes, status, error_message, started_at, finished_at)
              VALUES (?1, ?2, ?3, ?4, 0, ?5, NULL, ?6, NULL)",
-            params![
-                url,
-                file_path,
-                mime_type,
-                total,
-                DownloadStatus::InProgress.as_str(),
-                unix_now()
-            ],
         )?;
+        stmt.execute(params![
+            url,
+            file_path,
+            mime_type,
+            total,
+            DownloadStatus::InProgress.as_str(),
+            unix_now()
+        ])?;
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -695,27 +692,23 @@ impl Storage {
         status: DownloadStatus,
         error: Option<&str>,
     ) -> Result<bool, StorageError> {
-        let changed = self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "UPDATE downloads
              SET status = ?2, error_message = ?3, finished_at = ?4
              WHERE id = ?1",
-            params![id, status.as_str(), error, unix_now()],
         )?;
+        let changed = stmt.execute(params![id, status.as_str(), error, unix_now()])?;
         Ok(changed > 0)
     }
 
     /// Fetch a download by id.
     pub fn get_download(&self, id: i64) -> Result<Option<DownloadRecord>, StorageError> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT id, url, file_path, mime_type, total_bytes, received_bytes,
-                        status, error_message, started_at, finished_at
-                 FROM downloads WHERE id = ?1",
-                params![id],
-                row_to_download,
-            )
-            .optional()?)
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, url, file_path, mime_type, total_bytes, received_bytes,
+                    status, error_message, started_at, finished_at
+             FROM downloads WHERE id = ?1",
+        )?;
+        Ok(stmt.query_row(params![id], row_to_download).optional()?)
     }
 
     /// List downloads, newest first.
@@ -733,9 +726,10 @@ impl Storage {
 
     /// Delete a download record.
     pub fn delete_download(&self, id: i64) -> Result<bool, StorageError> {
-        let changed = self
+        let mut stmt = self
             .conn
-            .execute("DELETE FROM downloads WHERE id = ?1", params![id])?;
+            .prepare_cached("DELETE FROM downloads WHERE id = ?1")?;
+        let changed = stmt.execute(params![id])?;
         Ok(changed > 0)
     }
 
@@ -876,16 +870,17 @@ impl Storage {
 
     /// Remove all stored cookies.
     pub fn clear_cookies(&self) -> Result<(), StorageError> {
-        self.conn.execute("DELETE FROM cookies", [])?;
+        let mut stmt = self.conn.prepare_cached("DELETE FROM cookies")?;
+        stmt.execute([])?;
         Ok(())
     }
 
     /// Delete cookies whose expiry is at or before `now`; returns the count.
     pub fn purge_expired_cookies(&self, now: i64) -> Result<usize, StorageError> {
-        let changed = self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "DELETE FROM cookies WHERE expires_at IS NOT NULL AND expires_at <= ?1",
-            params![now],
         )?;
+        let changed = stmt.execute(params![now])?;
         Ok(changed)
     }
 

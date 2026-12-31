@@ -171,14 +171,19 @@ impl Transport {
     }
 
     /// Return the TLS connector, building it (and loading the native root
-    /// store) on first use. The result, including configuration errors, is
-    /// cached so concurrent and repeated TLS handshakes share one connector.
-    fn tls_connector(&self) -> Result<TlsConnector, NetError> {
-        self.tls
-            .get_or_init(build_tls_connector)
-            .as_ref()
-            .cloned()
-            .map_err(Clone::clone)
+    /// store) on first use. The build runs on the blocking pool so loading the
+    /// OS trust store never stalls a Tokio worker. The result, including
+    /// configuration errors, is cached so concurrent and repeated TLS
+    /// handshakes share one connector.
+    async fn tls_connector(&self) -> Result<TlsConnector, NetError> {
+        if let Some(result) = self.tls.get() {
+            return result.as_ref().cloned().map_err(Clone::clone);
+        }
+        let built = tokio::task::spawn_blocking(build_tls_connector)
+            .await
+            .map_err(|error| NetError::Other(format!("TLS connector task failed: {error}")))?;
+        let result = self.tls.get_or_init(|| built);
+        result.as_ref().cloned().map_err(Clone::clone)
     }
 
     /// Whether the TLS root store / connector has been initialized yet.
@@ -561,7 +566,7 @@ impl Transport {
                 NetError::InvalidUrl(format!("invalid TLS server name {host}: {error}"))
             })?
         };
-        let tls = self.tls_connector()?;
+        let tls = self.tls_connector().await?;
         let tls_stream = cancellable(
             cancellation,
             maybe_timeout(connect_timeout, tls.connect(server_name, stream)),
@@ -738,13 +743,17 @@ mod tests {
 
     #[test]
     fn tls_connector_is_built_lazily() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let transport = Transport::new().unwrap();
         assert!(!transport.tls_initialized());
-        let first = transport.tls_connector().unwrap();
+        let first = runtime.block_on(transport.tls_connector()).unwrap();
         assert!(transport.tls_initialized());
         // A second call reuses the cached connector rather than failing or
         // reloading the root store.
-        let second = transport.tls_connector().unwrap();
+        let second = runtime.block_on(transport.tls_connector()).unwrap();
         assert!(transport.tls_initialized());
         drop((first, second));
     }

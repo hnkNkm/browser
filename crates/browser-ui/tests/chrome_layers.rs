@@ -392,3 +392,351 @@ fn hover_reuse_matches_fresh_rebuild() {
     assert_eq!(cached_dl, fresh_dl);
     assert_eq!(cached.layout(), fresh.layout());
 }
+
+#[test]
+fn signature_precision_skips_unrendered_changes_and_keeps_fresh_parity() {
+    let mut ui = BrowserUi::new(Theme::Light);
+    let mut state = sample_state();
+    let size = Size::new(W, H);
+    let mut text = TextEngine::new();
+    let _ = build(&mut ui, &state, size, &mut text);
+
+    // Tab URL is hidden behind a non-empty title.
+    state.tabs[0].url = "https://other.example/".to_string();
+    assert!(
+        ui.build_display_list_if_changed(&state, size, &mut text)
+            .is_none()
+    );
+
+    // Loading progress without loading, and zero active downloads, are not
+    // painted.
+    state.loading_progress = 0.6;
+    state.downloads_progress = Some((0, 3));
+    assert!(
+        ui.build_display_list_if_changed(&state, size, &mut text)
+            .is_none()
+    );
+
+    // Status text is compared trimmed; blank text matches no status.
+    state.status_url = Some("   ".to_string());
+    assert!(
+        ui.build_display_list_if_changed(&state, size, &mut text)
+            .is_none()
+    );
+    state.status_url = Some(" https://example.com/hover ".to_string());
+    assert!(
+        ui.build_display_list_if_changed(&state, size, &mut text)
+            .is_some()
+    );
+    let after_status = ui.build_stats();
+    state.status_url = Some("https://example.com/hover".to_string());
+    assert!(
+        ui.build_display_list_if_changed(&state, size, &mut text)
+            .is_none()
+    );
+    assert_eq!(ui.build_stats().layer_rebuilds, after_status.layer_rebuilds);
+
+    // Suggestions and panel rows are not painted while hidden.
+    state.omnibox.suggestions = vec![SuggestionItem::new(
+        "https://rust-lang.org/",
+        "Rust",
+        SuggestionKind::History,
+    )];
+    state.panel_state.history = vec![PanelRow::new(
+        "Rust",
+        "https://rust-lang.org/",
+        UiAction::NavigateUrl("https://rust-lang.org/".into()),
+    )];
+    assert!(
+        ui.build_display_list_if_changed(&state, size, &mut text)
+            .is_none()
+    );
+
+    // Focusing with non-empty text rebuilds only the nav layer.
+    state.omnibox.suggestions.clear();
+    let before = ui.build_stats();
+    state.omnibox.focused = true;
+    assert!(
+        ui.build_display_list_if_changed(&state, size, &mut text)
+            .is_some()
+    );
+    assert_eq!(ui.build_stats().layer_rebuilds - before.layer_rebuilds, 1);
+
+    // Placeholder is not painted while the field has text.
+    state.omnibox.placeholder = "Search".to_string();
+    assert!(
+        ui.build_display_list_if_changed(&state, size, &mut text)
+            .is_none()
+    );
+
+    // Cursor changes are painted while focused.
+    let before = ui.build_stats();
+    state.omnibox.cursor = 1;
+    assert!(
+        ui.build_display_list_if_changed(&state, size, &mut text)
+            .is_some()
+    );
+    assert_eq!(ui.build_stats().layer_rebuilds - before.layer_rebuilds, 1);
+
+    // Unfocusing rebuilds nav; cursor/selection/preedit are then ignored.
+    let before = ui.build_stats();
+    state.omnibox.focused = false;
+    assert!(
+        ui.build_display_list_if_changed(&state, size, &mut text)
+            .is_some()
+    );
+    assert_eq!(ui.build_stats().layer_rebuilds - before.layer_rebuilds, 1);
+    let unfocused = ui.build_stats();
+    state.omnibox.cursor = 0;
+    state.omnibox.selection = Some((0, 2));
+    state.omnibox.preedit = Some("ka".to_string());
+    assert!(
+        ui.build_display_list_if_changed(&state, size, &mut text)
+            .is_none()
+    );
+    assert_eq!(ui.build_stats().layer_rebuilds, unfocused.layer_rebuilds);
+
+    // Focus, then show suggestions: only the suggestions layer rebuilds.
+    state.omnibox.focused = true;
+    let _ = ui.build_display_list_if_changed(&state, size, &mut text);
+    let before = ui.build_stats();
+    state.panel = Panel::Suggestions;
+    state.omnibox.suggestions = vec![
+        SuggestionItem::new("https://rust-lang.org/", "Rust", SuggestionKind::History),
+        SuggestionItem::new("rust", "rust - Search", SuggestionKind::Search),
+    ];
+    assert!(
+        ui.build_display_list_if_changed(&state, size, &mut text)
+            .is_some()
+    );
+    assert_eq!(ui.build_stats().layer_rebuilds - before.layer_rebuilds, 1);
+
+    // Out-of-range selection is equivalent to no selection.
+    let before = ui.build_stats();
+    state.omnibox.selected_suggestion = Some(9);
+    assert!(
+        ui.build_display_list_if_changed(&state, size, &mut text)
+            .is_none()
+    );
+    assert_eq!(ui.build_stats().layer_rebuilds, before.layer_rebuilds);
+
+    // In-range selection rebuilds the suggestions layer.
+    state.omnibox.selected_suggestion = Some(1);
+    assert!(
+        ui.build_display_list_if_changed(&state, size, &mut text)
+            .is_some()
+    );
+    assert_eq!(ui.build_stats().layer_rebuilds - before.layer_rebuilds, 1);
+
+    // Open find bar: only the find layer rebuilds.
+    state.omnibox.focused = false;
+    state.panel = Panel::None;
+    state.omnibox.suggestions.clear();
+    let _ = ui.build_display_list_if_changed(&state, size, &mut text);
+    let before = ui.build_stats();
+    state.find = Some(FindUiState {
+        query: "rust".to_string(),
+        total: 4,
+        current: 1,
+        cursor: 4,
+        ..FindUiState::new()
+    });
+    assert!(
+        ui.build_display_list_if_changed(&state, size, &mut text)
+            .is_some()
+    );
+    assert_eq!(ui.build_stats().layer_rebuilds - before.layer_rebuilds, 1);
+
+    // History panel: bookmarks/menu data changes do not rebuild it.
+    let before = ui.build_stats();
+    state.panel = Panel::History;
+    let _ = ui.build_display_list_if_changed(&state, size, &mut text);
+    assert_eq!(ui.build_stats().layer_rebuilds - before.layer_rebuilds, 1);
+    let history_built = ui.build_stats();
+    state.panel_state.bookmarks = vec![PanelRow::new(
+        "Other",
+        "https://other.example/",
+        UiAction::NavigateUrl("https://other.example/".into()),
+    )];
+    assert!(
+        ui.build_display_list_if_changed(&state, size, &mut text)
+            .is_none()
+    );
+    assert_eq!(
+        ui.build_stats().layer_rebuilds,
+        history_built.layer_rebuilds
+    );
+    state.panel_state.history[0].label = "Rust Language".to_string();
+    assert!(
+        ui.build_display_list_if_changed(&state, size, &mut text)
+            .is_some()
+    );
+    assert_eq!(
+        ui.build_stats().layer_rebuilds - history_built.layer_rebuilds,
+        1
+    );
+
+    // Downloads panel ignores row ids that are not rendered.
+    let before = ui.build_stats();
+    state.panel = Panel::Downloads;
+    state.panel_state.downloads = vec![DownloadRow::new(
+        7,
+        "archive.tar.gz",
+        Some(0.5),
+        "Downloading",
+        UiAction::DownloadAction {
+            id: 7,
+            action: DownloadAction::Cancel,
+        },
+    )];
+    let _ = ui.build_display_list_if_changed(&state, size, &mut text);
+    assert_eq!(ui.build_stats().layer_rebuilds - before.layer_rebuilds, 1);
+    let downloads_built = ui.build_stats();
+    state.panel_state.downloads[0].id = 8;
+    assert!(
+        ui.build_display_list_if_changed(&state, size, &mut text)
+            .is_none()
+    );
+    assert_eq!(
+        ui.build_stats().layer_rebuilds,
+        downloads_built.layer_rebuilds
+    );
+
+    // Cached output still equals a fresh rebuild after all the cache hits.
+    let mut fresh = BrowserUi::new(Theme::Light);
+    let mut fresh_text = TextEngine::new();
+    let fresh_dl = build(&mut fresh, &state, size, &mut fresh_text);
+    let cached_dl = build(&mut ui, &state, size, &mut text);
+    assert_eq!(cached_dl, fresh_dl);
+    assert_eq!(ui.layout(), fresh.layout());
+}
+
+#[test]
+fn shared_display_list_matches_owned_build_and_reuses_content() {
+    let mut ui = BrowserUi::new(Theme::Light);
+    let mut state = sample_state();
+    let size = Size::new(W, H);
+    let mut text = TextEngine::new();
+
+    let first = ui
+        .build_display_list_if_changed_arc(&state, size, &mut text)
+        .unwrap();
+    assert!(!first.is_empty());
+    assert!(
+        ui.build_display_list_if_changed_arc(&state, size, &mut text)
+            .is_none()
+    );
+    let owned = build(&mut ui, &state, size, &mut text);
+    assert_eq!(*first, owned);
+    assert_eq!(*ui.current_display_list_arc(), owned);
+
+    state.status_url = Some("https://example.com/hover".to_string());
+    let second = ui
+        .build_display_list_if_changed_arc(&state, size, &mut text)
+        .unwrap();
+    assert_eq!(
+        &second.items()[..first.items().len()],
+        first.items(),
+        "unchanged prefix layers must be spliced without modification"
+    );
+    let mut fresh = BrowserUi::new(Theme::Light);
+    let mut fresh_text = TextEngine::new();
+    let fresh_dl = build(&mut fresh, &state, size, &mut fresh_text);
+    assert_eq!(*second, fresh_dl);
+    assert_eq!(ui.layout(), fresh.layout());
+
+    // Closing a layer in the middle (panel) must keep later layers intact.
+    state.panel = Panel::History;
+    state.panel_state.history = vec![PanelRow::new(
+        "Rust",
+        "https://rust-lang.org/",
+        UiAction::NavigateUrl("https://rust-lang.org/".into()),
+    )];
+    let with_panel = ui
+        .build_display_list_if_changed_arc(&state, size, &mut text)
+        .unwrap();
+    state.panel = Panel::None;
+    let closed = ui
+        .build_display_list_if_changed_arc(&state, size, &mut text)
+        .unwrap();
+    assert_eq!(&closed.items()[..second.items().len()], second.items());
+    assert!(with_panel.len() > closed.len());
+
+    let mut fresh = BrowserUi::new(Theme::Light);
+    let mut fresh_text = TextEngine::new();
+    let fresh_dl = build(&mut fresh, &state, size, &mut fresh_text);
+    assert_eq!(*closed, fresh_dl);
+    assert_eq!(ui.layout(), fresh.layout());
+}
+
+#[test]
+fn cached_render_pixels_match_fresh_rebuild() {
+    use browser_common::Color;
+    use browser_gfx::Rasterizer;
+
+    let size = Size::new(W, H);
+    let mut cached = BrowserUi::new(Theme::Light);
+    let mut cached_text = TextEngine::new();
+    let mut state = sample_state();
+
+    let mut states: Vec<UiState> = Vec::new();
+    states.push(state.clone());
+
+    state.omnibox.focused = true;
+    state.omnibox.suggestions = vec![
+        SuggestionItem::new("https://rust-lang.org/", "Rust", SuggestionKind::History),
+        SuggestionItem::new("rust", "rust - Search", SuggestionKind::Search),
+    ];
+    state.panel = Panel::Suggestions;
+    states.push(state.clone());
+
+    state.omnibox.focused = false;
+    state.panel = Panel::History;
+    state.panel_state.history = vec![
+        PanelRow::new(
+            "Rust",
+            "https://rust-lang.org/",
+            UiAction::NavigateUrl("https://rust-lang.org/".into()),
+        )
+        .with_delete(UiAction::DeleteHistory("https://rust-lang.org/".into())),
+    ];
+    state.find = Some(FindUiState {
+        query: "rust".to_string(),
+        total: 3,
+        current: 1,
+        cursor: 4,
+        ..FindUiState::new()
+    });
+    state.status_url = Some("https://example.com/".to_string());
+    states.push(state.clone());
+
+    for state in &states {
+        let cached_dl = build(&mut cached, state, size, &mut cached_text);
+        let mut fresh = BrowserUi::new(Theme::Light);
+        let mut fresh_text = TextEngine::new();
+        let fresh_dl = build(&mut fresh, state, size, &mut fresh_text);
+        let mut rasterizer = Rasterizer::new();
+        let cached_pixels = rasterizer
+            .render_region_pixels(
+                &cached_dl,
+                (0, 0),
+                (W as u32, H as u32),
+                Point::ZERO,
+                1.0,
+                Color::TRANSPARENT,
+            )
+            .pixels;
+        let mut fresh_rasterizer = Rasterizer::new();
+        let fresh_pixels = fresh_rasterizer
+            .render_region_pixels(
+                &fresh_dl,
+                (0, 0),
+                (W as u32, H as u32),
+                Point::ZERO,
+                1.0,
+                Color::TRANSPARENT,
+            )
+            .pixels;
+        assert_eq!(cached_pixels, fresh_pixels);
+    }
+}

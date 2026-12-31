@@ -1,11 +1,11 @@
 //! Two-tier (memory + disk) HTTP cache with LRU eviction and RFC 9111-style
 //! freshness/validation metadata.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use bytes::Bytes;
@@ -112,6 +112,24 @@ struct DiskSlot {
     generation: u64,
 }
 
+/// Latest pending disk write for one cache key. Overwrites coalesce in
+/// `CacheState::l2` (only one `DiskSlot` exists per key), so memory held by
+/// pending bodies is bounded by the disk budget accounting.
+struct PendingWrite {
+    key: String,
+    stem: String,
+    meta: DiskMeta,
+    body: Bytes,
+    generation: u64,
+}
+
+enum DiskWork {
+    Clear(Vec<SyncSender<()>>),
+    Remove(Vec<String>),
+    Write(Box<PendingWrite>),
+    Flush(Vec<SyncSender<()>>),
+}
+
 #[derive(Default)]
 struct CacheState {
     l1: HashMap<String, L1Slot>,
@@ -121,45 +139,38 @@ struct CacheState {
     l2_bytes: usize,
     access: u64,
     generation: u64,
-}
-
-/// Maximum number of queued disk writes/removals before callers apply
-/// backpressure. Bodies are `Bytes` clones, so queued writes do not copy.
-const DISK_QUEUE_CAPACITY: usize = 64;
-
-struct WriteCommand {
-    key: String,
-    stem: String,
-    meta: DiskMeta,
-    body: Bytes,
-    generation: u64,
-}
-
-enum DiskCommand {
-    Write(Box<WriteCommand>),
-    Remove {
-        stems: Vec<String>,
-    },
-    Clear {
-        ack: SyncSender<()>,
-    },
-    #[cfg(test)]
-    Flush {
-        ack: SyncSender<()>,
-    },
-    Shutdown,
+    /// FIFO of cache keys with a pending disk write (coalesced per key).
+    dirty: VecDeque<String>,
+    /// Set of keys currently present in `dirty` (avoids duplicate queue
+    /// entries when a key is overwritten before the writer runs).
+    dirty_set: HashSet<String>,
+    /// Stems whose disk files must be removed (evicted/collided slots).
+    pending_removals: HashSet<String>,
+    /// Waiters signalled once all pending writes/removals have drained.
+    flush_waiters: Vec<SyncSender<()>>,
+    /// Waiters signalled after every cache file has been deleted.
+    clear_waiters: Vec<SyncSender<()>>,
+    /// Set by `DiskWriter::drop`; the writer exits after draining pending work.
+    shutdown: bool,
 }
 
 struct DiskWriter {
-    tx: SyncSender<DiskCommand>,
+    state: Arc<Mutex<CacheState>>,
+    wake: Arc<Condvar>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl Drop for DiskWriter {
     fn drop(&mut self) {
-        // Commands are FIFO: Shutdown arrives after every queued write, so
-        // joining drains pending persistence before the cache is released.
-        let _ = self.tx.send(DiskCommand::Shutdown);
+        // Ask the writer to exit only after draining pending writes/removals.
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            state.shutdown = true;
+            self.wake.notify_all();
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -177,6 +188,8 @@ pub(crate) struct HttpCache {
     /// Serializes the one-time disk index scan.
     load_lock: Mutex<()>,
     state: Arc<Mutex<CacheState>>,
+    /// Wakeup for the background disk writer.
+    wake: Arc<Condvar>,
     /// Background disk writer; `None` when the disk tier is disabled or the
     /// worker thread could not be started (callers then write synchronously).
     writer: Option<DiskWriter>,
@@ -193,9 +206,10 @@ impl HttpCache {
             tracing::warn!(?error, path = %dir.display(), "failed to create HTTP cache directory");
         }
         let state = Arc::new(Mutex::new(CacheState::default()));
+        let wake = Arc::new(Condvar::new());
         let writer = disk_dir
             .as_ref()
-            .and_then(|dir| spawn_disk_writer(dir.clone(), Arc::clone(&state)));
+            .and_then(|dir| spawn_disk_writer(dir.clone(), Arc::clone(&state), Arc::clone(&wake)));
         Self {
             memory_budget,
             disk_budget,
@@ -203,6 +217,7 @@ impl HttpCache {
             disk_index_loaded: AtomicBool::new(false),
             load_lock: Mutex::new(()),
             state,
+            wake,
             writer,
         }
     }
@@ -213,9 +228,15 @@ impl HttpCache {
     }
 
     /// Whether the lazy disk index scan has completed.
-    #[cfg(test)]
     pub(crate) fn disk_index_loaded(&self) -> bool {
         self.disk_index_loaded.load(Ordering::Acquire)
+    }
+
+    /// Whether `put` is purely in-memory bookkeeping (no index scan, no
+    /// synchronous disk fallback) and safe to call directly from async code.
+    pub(crate) fn put_is_nonblocking(&self) -> bool {
+        !self.uses_disk()
+            || (self.disk_index_loaded.load(Ordering::Acquire) && self.writer.is_some())
     }
 
     fn ensure_disk_index(&self) {
@@ -293,7 +314,7 @@ impl HttpCache {
     /// Look up `key` at time `now` (Unix epoch seconds).
     pub(crate) fn get(&self, key: &str, now: u64) -> CacheLookup {
         self.ensure_disk_index();
-        let (dir, stem, meta, access) = {
+        let (dir, stem, meta, access, generation) = {
             let mut state = self
                 .state
                 .lock()
@@ -319,6 +340,7 @@ impl HttpCache {
             };
             let stem = slot.stem.clone();
             let meta = slot.meta.clone();
+            let generation = slot.generation;
             let pending = slot.pending.clone();
             if let Some(entry) = pending {
                 if let Some(slot) = state.l2.get_mut(key) {
@@ -332,30 +354,41 @@ impl HttpCache {
                     CacheLookup::Stale(entry)
                 };
             }
-            (dir, stem, meta, access)
+            (dir, stem, meta, access, generation)
         };
 
         let body_path = dir.join(format!("{stem}.body"));
         let body = match std::fs::read(&body_path) {
             Ok(body) if body.len() as u64 == meta.body_len => Bytes::from(body),
             _ => {
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                if let Some(removed) = state.l2.remove(key) {
-                    state.l2_bytes = state.l2_bytes.saturating_sub(previous_size(&removed));
-                    if state
-                        .stem_to_key
-                        .get(&removed.stem)
-                        .is_some_and(|k| k == key)
-                    {
-                        state.stem_to_key.remove(&removed.stem);
+                // Only evict the slot we actually tried to read; a concurrent
+                // put may have replaced it with a newer pending entry.
+                let removed = {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    let matches = state.l2.get(key).is_some_and(|slot| {
+                        slot.stem == stem && slot.generation == generation && slot.pending.is_none()
+                    });
+                    if matches {
+                        state.l2.remove(key).inspect(|removed| {
+                            state.l2_bytes = state.l2_bytes.saturating_sub(previous_size(removed));
+                            if state
+                                .stem_to_key
+                                .get(&removed.stem)
+                                .is_some_and(|k| k == key)
+                            {
+                                state.stem_to_key.remove(&removed.stem);
+                            }
+                        })
+                    } else {
+                        None
                     }
+                };
+                if removed.is_some() {
+                    remove_disk_stems(&dir, std::slice::from_ref(&stem));
                 }
-                drop(state);
-                let _ = std::fs::remove_file(&body_path);
-                let _ = std::fs::remove_file(dir.join(format!("{stem}.meta")));
                 return CacheLookup::Miss;
             }
         };
@@ -374,7 +407,10 @@ impl HttpCache {
             .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(slot) = state.l2.get_mut(key) {
+        if let Some(slot) = state.l2.get_mut(key)
+            && slot.stem == stem
+            && slot.generation == generation
+        {
             slot.meta.last_access = access;
         }
         insert_l1_locked(&mut state, key, Arc::clone(&entry), self.memory_budget);
@@ -399,7 +435,7 @@ impl HttpCache {
             return;
         }
         let entry = Arc::new(entry);
-        let (dir, stem, meta, generation, collided_stem, evicted) = {
+        let dir = {
             let mut state = self
                 .state
                 .lock()
@@ -426,8 +462,9 @@ impl HttpCache {
             let access = state.access;
             let generation = state.generation;
             let stem = format!("{:016x}", fnv1a64(key.as_bytes()));
-            // O(1) collision detection with a different key.
-            let collided = if let Some(old_key) = state.stem_to_key.get(&stem)
+            // O(1) collision detection with a different key. The collided
+            // stem is reused by the new write, so no file removal is queued.
+            if let Some(old_key) = state.stem_to_key.get(&stem)
                 && old_key != key
             {
                 let old_key = old_key.clone();
@@ -435,11 +472,9 @@ impl HttpCache {
                     state.l2_bytes = state.l2_bytes.saturating_sub(previous_size(&removed));
                 }
                 state.stem_to_key.remove(&stem);
-                Some(stem.clone())
-            } else {
-                None
-            };
+            }
             // Replacing the same key: drop the previous slot's accounting.
+            // The previous pending write (if any) is superseded in place.
             if let Some(previous) = state.l2.remove(key) {
                 state.l2_bytes = state.l2_bytes.saturating_sub(previous_size(&previous));
                 state.stem_to_key.remove(&previous.stem);
@@ -463,68 +498,46 @@ impl HttpCache {
                 key.to_string(),
                 DiskSlot {
                     stem: stem.clone(),
-                    meta: meta.clone(),
+                    meta,
                     pending: Some(Arc::clone(&entry)),
                     generation,
                 },
             );
+            // A new slot now owns this stem; cancel any queued removal.
+            state.pending_removals.remove(&stem);
             let evicted = collect_evicted_l2_locked(&mut state, self.disk_budget);
-            (dir, stem, meta, generation, collided, evicted)
-        };
-
-        // Ordering: remove a collided stem before writing the new entry (same
-        // stem), and remove evicted entries after any queued writes for them.
-        if let Some(old_stem) = collided_stem {
-            self.enqueue_disk(
-                &dir,
-                DiskCommand::Remove {
-                    stems: vec![old_stem],
-                },
-            );
-        }
-        self.enqueue_disk(
-            &dir,
-            DiskCommand::Write(Box::new(WriteCommand {
-                key: key.to_string(),
-                stem,
-                meta,
-                body: entry.body.clone(),
-                generation,
-            })),
-        );
-        if !evicted.is_empty() {
-            self.enqueue_disk(&dir, DiskCommand::Remove { stems: evicted });
-        }
-    }
-
-    fn enqueue_disk(&self, dir: &Path, command: DiskCommand) {
-        let Some(writer) = &self.writer else {
-            execute_disk_command(dir, &self.state, command);
-            return;
-        };
-        match writer.tx.try_send(command) {
-            Ok(()) => {}
-            Err(TrySendError::Full(command)) => {
-                // Bounded queue is saturated: apply backpressure until the
-                // writer makes room, preserving FIFO persistence order.
-                let _ = writer.tx.send(command);
+            state.pending_removals.extend(evicted);
+            if state.dirty_set.insert(key.to_string()) {
+                state.dirty.push_back(key.to_string());
             }
-            Err(TrySendError::Disconnected(command)) => {
-                execute_disk_command(dir, &self.state, command);
-            }
+            dir
+        };
+        // Non-blocking: overwrites coalesce in the shared state and the
+        // writer drains at its own pace. Memory for pending bodies is bounded
+        // by the disk budget because every pending slot counts toward it.
+        if let Some(writer) = &self.writer {
+            writer.wake.notify_one();
+        } else {
+            drain_pending_disk_sync(&dir, &self.state);
         }
     }
 
     /// Wait until every previously queued disk write/removal has completed.
     #[cfg(test)]
     pub(crate) fn flush(&self) {
-        let Some(writer) = &self.writer else {
+        if self.writer.is_none() {
             return;
-        };
-        let (ack_tx, ack_rx) = sync_channel::<()>(1);
-        if writer.tx.send(DiskCommand::Flush { ack: ack_tx }).is_ok() {
-            let _ = ack_rx.recv();
         }
+        let (ack_tx, ack_rx) = sync_channel::<()>(1);
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            state.flush_waiters.push(ack_tx);
+        }
+        self.wake.notify_all();
+        let _ = ack_rx.recv();
     }
 
     /// Drop L1 entries until the memory cache is within budget.
@@ -537,27 +550,53 @@ impl HttpCache {
     }
 
     /// Remove all L1 and L2 entries (and their files).
+    ///
+    /// Memory is cleared synchronously and pending disk writes are dropped
+    /// (not flushed), so a saturated write-back cannot delay the clear. The
+    /// call still waits for the worker to delete the files, preserving the
+    /// synchronous `clear_http_cache` contract.
     pub(crate) fn clear(&self) {
         self.ensure_disk_index();
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        state.l1.clear();
-        state.l1_bytes = 0;
-        state.l2.clear();
-        state.stem_to_key.clear();
-        state.l2_bytes = 0;
-        drop(state);
         let Some(dir) = self.disk_dir.clone() else {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            state.l1.clear();
+            state.l1_bytes = 0;
+            state.l2.clear();
+            state.stem_to_key.clear();
+            state.l2_bytes = 0;
+            state.dirty.clear();
+            state.dirty_set.clear();
+            state.pending_removals.clear();
             return;
         };
-        if let Some(writer) = &self.writer {
-            let (ack_tx, ack_rx) = sync_channel::<()>(1);
-            if writer.tx.send(DiskCommand::Clear { ack: ack_tx }).is_ok() {
-                let _ = ack_rx.recv();
-                return;
+        let ack_rx = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            state.l1.clear();
+            state.l1_bytes = 0;
+            state.l2.clear();
+            state.stem_to_key.clear();
+            state.l2_bytes = 0;
+            state.dirty.clear();
+            state.dirty_set.clear();
+            state.pending_removals.clear();
+            if self.writer.is_some() {
+                let (ack_tx, ack_rx) = sync_channel::<()>(1);
+                state.clear_waiters.push(ack_tx);
+                Some(ack_rx)
+            } else {
+                None
             }
+        };
+        if let Some(ack_rx) = ack_rx {
+            self.wake.notify_all();
+            let _ = ack_rx.recv();
+            return;
         }
         remove_all_cache_files(&dir);
     }
@@ -636,6 +675,26 @@ fn collect_evicted_l2_locked(state: &mut CacheState, budget: usize) -> Vec<Strin
     evicted
 }
 
+fn take_pending_write(state: &mut CacheState) -> Option<PendingWrite> {
+    while let Some(key) = state.dirty.pop_front() {
+        state.dirty_set.remove(&key);
+        let Some(slot) = state.l2.get(&key) else {
+            continue;
+        };
+        let Some(entry) = &slot.pending else {
+            continue;
+        };
+        return Some(PendingWrite {
+            key,
+            stem: slot.stem.clone(),
+            meta: slot.meta.clone(),
+            body: entry.body.clone(),
+            generation: slot.generation,
+        });
+    }
+    None
+}
+
 fn remove_disk_stems(dir: &Path, stems: &[String]) {
     for stem in stems {
         let _ = std::fs::remove_file(dir.join(format!("{stem}.meta")));
@@ -647,34 +706,47 @@ fn write_disk_entry(dir: &Path, stem: &str, meta: &DiskMeta, body: &[u8]) -> std
     std::fs::create_dir_all(dir)?;
     let body_tmp = dir.join(format!("{stem}.body.tmp"));
     let body_path = dir.join(format!("{stem}.body"));
-    std::fs::write(&body_tmp, body)?;
-    std::fs::rename(&body_tmp, &body_path)?;
+    if let Err(error) = std::fs::write(&body_tmp, body) {
+        let _ = std::fs::remove_file(&body_tmp);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&body_tmp, &body_path) {
+        let _ = std::fs::remove_file(&body_tmp);
+        return Err(error);
+    }
 
     let meta_tmp = dir.join(format!("{stem}.meta.tmp"));
     let meta_path = dir.join(format!("{stem}.meta"));
     let meta_json = serde_json::to_vec(meta)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     if let Err(error) = std::fs::write(&meta_tmp, meta_json) {
+        let _ = std::fs::remove_file(&meta_tmp);
         let _ = std::fs::remove_file(&body_path);
-        let _ = std::fs::remove_file(&body_tmp);
         return Err(error);
     }
     if let Err(error) = std::fs::rename(&meta_tmp, &meta_path) {
         let _ = std::fs::remove_file(&meta_tmp);
+        let _ = std::fs::remove_file(&meta_path);
         let _ = std::fs::remove_file(&body_path);
         return Err(error);
     }
     Ok(())
 }
 
-fn spawn_disk_writer(dir: PathBuf, state: Arc<Mutex<CacheState>>) -> Option<DiskWriter> {
-    let (tx, rx) = sync_channel::<DiskCommand>(DISK_QUEUE_CAPACITY);
+fn spawn_disk_writer(
+    dir: PathBuf,
+    state: Arc<Mutex<CacheState>>,
+    wake: Arc<Condvar>,
+) -> Option<DiskWriter> {
+    let thread_state = Arc::clone(&state);
+    let thread_wake = Arc::clone(&wake);
     let handle = std::thread::Builder::new()
         .name("browser-net-cache".to_string())
-        .spawn(move || run_disk_writer(dir, state, rx));
+        .spawn(move || run_disk_writer(dir, thread_state, thread_wake));
     match handle {
         Ok(handle) => Some(DiskWriter {
-            tx,
+            state,
+            wake,
             handle: Some(handle),
         }),
         Err(error) => {
@@ -684,59 +756,112 @@ fn spawn_disk_writer(dir: PathBuf, state: Arc<Mutex<CacheState>>) -> Option<Disk
     }
 }
 
-fn run_disk_writer(dir: PathBuf, state: Arc<Mutex<CacheState>>, rx: Receiver<DiskCommand>) {
-    while let Ok(command) = rx.recv() {
-        if matches!(command, DiskCommand::Shutdown) {
-            break;
-        }
-        execute_disk_command(&dir, &state, command);
+fn run_disk_writer(dir: PathBuf, state: Arc<Mutex<CacheState>>, wake: Arc<Condvar>) {
+    loop {
+        let work = {
+            let mut guard = state.lock().unwrap_or_else(|poison| poison.into_inner());
+            loop {
+                if !guard.clear_waiters.is_empty() {
+                    break DiskWork::Clear(std::mem::take(&mut guard.clear_waiters));
+                }
+                if let Some(write) = take_pending_write(&mut guard) {
+                    break DiskWork::Write(Box::new(write));
+                }
+                if !guard.pending_removals.is_empty() {
+                    break DiskWork::Remove(guard.pending_removals.drain().collect());
+                }
+                if !guard.flush_waiters.is_empty() {
+                    break DiskWork::Flush(std::mem::take(&mut guard.flush_waiters));
+                }
+                if guard.shutdown {
+                    return;
+                }
+                guard = wake
+                    .wait(guard)
+                    .unwrap_or_else(|poison| poison.into_inner());
+            }
+        };
+        perform_disk_work(&dir, &state, work);
     }
 }
 
-fn execute_disk_command(dir: &Path, state: &Mutex<CacheState>, command: DiskCommand) {
-    match command {
-        DiskCommand::Write(command) => {
-            let WriteCommand {
-                key,
-                stem,
-                meta,
-                body,
-                generation,
-            } = *command;
-            match write_disk_entry(dir, &stem, &meta, &body) {
-                Ok(()) => {
-                    let mut state = state.lock().unwrap_or_else(|poison| poison.into_inner());
-                    if let Some(slot) = state.l2.get_mut(&key)
-                        && slot.stem == stem
-                        && slot.generation == generation
-                    {
-                        slot.pending = None;
-                    }
+fn drain_pending_disk_sync(dir: &Path, state: &Mutex<CacheState>) {
+    loop {
+        let work = {
+            let mut guard = state.lock().unwrap_or_else(|poison| poison.into_inner());
+            if let Some(write) = take_pending_write(&mut guard) {
+                DiskWork::Write(Box::new(write))
+            } else if !guard.pending_removals.is_empty() {
+                DiskWork::Remove(guard.pending_removals.drain().collect())
+            } else if !guard.flush_waiters.is_empty() {
+                DiskWork::Flush(std::mem::take(&mut guard.flush_waiters))
+            } else {
+                break;
+            }
+        };
+        perform_disk_work(dir, state, work);
+    }
+}
+
+fn perform_disk_work(dir: &Path, state: &Mutex<CacheState>, work: DiskWork) {
+    match work {
+        DiskWork::Clear(waiters) => {
+            remove_all_cache_files(dir);
+            for ack in waiters {
+                let _ = ack.send(());
+            }
+        }
+        DiskWork::Remove(stems) => remove_disk_stems(dir, &stems),
+        DiskWork::Flush(waiters) => {
+            for ack in waiters {
+                let _ = ack.send(());
+            }
+        }
+        DiskWork::Write(write) => finish_disk_write(dir, state, *write),
+    }
+}
+
+fn finish_disk_write(dir: &Path, state: &Mutex<CacheState>, write: PendingWrite) {
+    match write_disk_entry(dir, &write.stem, &write.meta, &write.body) {
+        Ok(()) => {
+            let matched = {
+                let mut guard = state.lock().unwrap_or_else(|poison| poison.into_inner());
+                if let Some(slot) = guard.l2.get_mut(&write.key)
+                    && slot.stem == write.stem
+                    && slot.generation == write.generation
+                {
+                    slot.pending = None;
+                    true
+                } else {
+                    false
                 }
-                Err(error) => {
-                    tracing::debug!(?error, "failed to write HTTP disk cache entry");
-                    let mut state = state.lock().unwrap_or_else(|poison| poison.into_inner());
-                    if let Some(slot) = state.l2.get(&key)
-                        && slot.stem == stem
-                        && slot.generation == generation
-                        && let Some(removed) = state.l2.remove(&key)
+            };
+            if !matched {
+                // The slot was evicted, cleared or superseded while the write
+                // was in flight; do not leave orphan files behind.
+                remove_disk_stems(dir, std::slice::from_ref(&write.stem));
+            }
+        }
+        Err(error) => {
+            tracing::debug!(?error, "failed to write HTTP disk cache entry");
+            {
+                let mut guard = state.lock().unwrap_or_else(|poison| poison.into_inner());
+                let matches = guard.l2.get(&write.key).is_some_and(|slot| {
+                    slot.stem == write.stem && slot.generation == write.generation
+                });
+                if matches && let Some(removed) = guard.l2.remove(&write.key) {
+                    guard.l2_bytes = guard.l2_bytes.saturating_sub(previous_size(&removed));
+                    if guard
+                        .stem_to_key
+                        .get(&removed.stem)
+                        .is_some_and(|key| key == &write.key)
                     {
-                        state.l2_bytes = state.l2_bytes.saturating_sub(previous_size(&removed));
-                        state.stem_to_key.remove(&removed.stem);
+                        guard.stem_to_key.remove(&removed.stem);
                     }
                 }
             }
+            remove_disk_stems(dir, std::slice::from_ref(&write.stem));
         }
-        DiskCommand::Remove { stems } => remove_disk_stems(dir, &stems),
-        DiskCommand::Clear { ack } => {
-            remove_all_cache_files(dir);
-            let _ = ack.send(());
-        }
-        #[cfg(test)]
-        DiskCommand::Flush { ack } => {
-            let _ = ack.send(());
-        }
-        DiskCommand::Shutdown => {}
     }
 }
 
@@ -1145,6 +1270,121 @@ mod tests {
         assert!(matches!(cache.get(key, 150), CacheLookup::Miss));
         let reopened = HttpCache::new(0, 1024 * 1024, Some(dir.clone()));
         assert_eq!(reopened.stats().disk_entries, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saturated_puts_coalesce_and_keep_latest_body() {
+        let dir = temp_dir("saturation");
+        let budget = 4 * 1024 * 1024;
+        let cache = HttpCache::new(0, budget, Some(dir.clone()));
+        let hot = "https://example.com/hot";
+        for index in 0..1000 {
+            cache.put(hot, entry(hot, format!("v{index}").as_bytes(), 100, 500));
+        }
+        for index in 0..300 {
+            let key = format!("https://example.com/{index}");
+            cache.put(&key, entry(&key, &[b'x'; 64], 100, 500));
+        }
+        let stats = cache.stats();
+        assert_eq!(stats.disk_entries, 301);
+        assert!(stats.disk_bytes <= budget);
+        match cache.get(hot, 150) {
+            CacheLookup::Fresh(hit) => assert_eq!(hit.body.as_ref(), b"v999"),
+            _ => panic!("expected latest coalesced pending body"),
+        }
+        cache.flush();
+        assert_eq!(cache_dir_files(&dir), (301, 301, 0));
+        let reopened = HttpCache::new(0, budget, Some(dir.clone()));
+        assert_eq!(reopened.stats().disk_entries, 301);
+        match reopened.get(hot, 150) {
+            CacheLookup::Fresh(hit) => assert_eq!(hit.body.as_ref(), b"v999"),
+            _ => panic!("expected latest coalesced body on disk"),
+        }
+        reopened.clear();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_failure_drops_pending_slot_and_cleans_up() {
+        let dir = temp_dir("write-failure");
+        std::fs::create_dir_all(&dir).unwrap();
+        let not_a_dir = dir.join("cache-as-file");
+        std::fs::write(&not_a_dir, b"not a directory").unwrap();
+        let cache = HttpCache::new(0, 1024 * 1024, Some(not_a_dir.clone()));
+        let key = "https://example.com/fail.js";
+        cache.put(key, entry(key, b"body", 100, 500));
+        assert_eq!(cache.stats().disk_entries, 1);
+        assert_eq!(
+            cache.stats().disk_bytes,
+            entry(key, b"body", 100, 500).size()
+        );
+        cache.flush();
+        let stats = cache.stats();
+        assert_eq!(stats.disk_entries, 0);
+        assert_eq!(stats.disk_bytes, 0);
+        assert!(matches!(cache.get(key, 150), CacheLookup::Miss));
+        // Only the sentinel file remains in the temp directory.
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("cache-as-file")]);
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_with_saturated_pending_writes_leaves_no_files_after_drop() {
+        let dir = temp_dir("saturated-clear");
+        let budget = 4 * 1024 * 1024;
+        {
+            let cache = HttpCache::new(0, budget, Some(dir.clone()));
+            for index in 0..500 {
+                let key = format!("https://example.com/{index}");
+                cache.put(&key, entry(&key, b"old", 100, 500));
+            }
+            for index in 0..500 {
+                let key = format!("https://example.com/{index}");
+                cache.put(&key, entry(&key, b"new", 100, 500));
+            }
+            cache.clear();
+            let stats = cache.stats();
+            assert_eq!(stats.disk_entries, 0);
+            assert_eq!(stats.disk_bytes, 0);
+            assert_eq!(cache_dir_files(&dir), (0, 0, 0));
+            assert!(matches!(
+                cache.get("https://example.com/0", 150),
+                CacheLookup::Miss
+            ));
+        }
+        assert_eq!(cache_dir_files(&dir), (0, 0, 0));
+        let reopened = HttpCache::new(0, budget, Some(dir.clone()));
+        assert_eq!(reopened.stats().disk_entries, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_drains_saturated_pending_writes() {
+        let dir = temp_dir("drop-drain");
+        let budget = 4 * 1024 * 1024;
+        {
+            let cache = HttpCache::new(0, budget, Some(dir.clone()));
+            for index in 0..200 {
+                let key = format!("https://example.com/{index}");
+                cache.put(&key, entry(&key, &[b'y'; 32], 100, 500));
+            }
+            // Drop without flush: the writer drains pending persistence.
+        }
+        assert_eq!(cache_dir_files(&dir), (200, 200, 0));
+        let reopened = HttpCache::new(0, budget, Some(dir.clone()));
+        assert_eq!(reopened.stats().disk_entries, 200);
+        match reopened.get("https://example.com/199", 150) {
+            CacheLookup::Fresh(hit) => assert_eq!(hit.body.as_ref(), &[b'y'; 32]),
+            _ => panic!("expected drained disk entry"),
+        }
+        reopened.clear();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

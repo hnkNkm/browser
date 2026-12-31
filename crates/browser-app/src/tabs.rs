@@ -155,6 +155,33 @@ impl TabSlot {
     pub fn cancel_active(&self) -> bool {
         self.worker.as_ref().is_some_and(TabWorker::cancel_active)
     }
+
+    /// Return a rendered frame's pixel buffer to this tab's worker for reuse.
+    ///
+    /// Empty buffers and slots without a live worker drop the buffer and
+    /// return `false`.
+    pub fn recycle_frame(&self, frame: RenderedFrame) -> bool {
+        if frame.pixels.is_empty() {
+            return false;
+        }
+        self.send(UiToEngine::RecycleFrameBuffer {
+            tab_id: self.id,
+            pixels: frame.pixels,
+        })
+    }
+
+    /// Recycle the stored frame, if any, and clear the slot's frame.
+    pub fn recycle_stored_frame(&mut self) {
+        if let Some(frame) = self.frame.take() {
+            let _ = self.recycle_frame(frame);
+        }
+    }
+
+    /// Replace the stored frame, recycling the previous buffer to the worker.
+    pub fn replace_frame(&mut self, frame: RenderedFrame) {
+        self.recycle_stored_frame();
+        self.frame = Some(frame);
+    }
 }
 
 /// Closed tab entry kept for Undo close.
@@ -458,7 +485,7 @@ impl TabManager {
             if had_tabs && old_active < index {
                 let old_id = self.slots[old_active].id;
                 let old = &mut self.slots[old_active];
-                old.frame = None;
+                old.recycle_stored_frame();
                 old.last_active = now;
                 old.warm_trimmed = false;
                 let _ = old.send(UiToEngine::SetVisibility {
@@ -493,7 +520,7 @@ impl TabManager {
         {
             let old_slot = &mut self.slots[old];
             let old_id = old_slot.id;
-            old_slot.frame = None;
+            old_slot.recycle_stored_frame();
             old_slot.last_active = now;
             old_slot.warm_trimmed = false;
             let _ = old_slot.send(UiToEngine::SetVisibility {
@@ -514,14 +541,27 @@ impl TabManager {
         }
         let viewport = self.viewport;
         let scale = self.scale_factor;
-        let (id, old_worker, snapshot) = {
+        let (id, old_worker, snapshot, old_frame) = {
             let slot = &mut self.slots[idx];
             if slot.worker.is_some() && !slot.suspended && !slot.suspending {
                 return false;
             }
-            (slot.id, slot.worker.take(), slot.snapshot.take())
+            (
+                slot.id,
+                slot.worker.take(),
+                slot.snapshot.take(),
+                slot.frame.take(),
+            )
         };
         if let Some(worker) = old_worker {
+            if let Some(frame) = old_frame
+                && !frame.pixels.is_empty()
+            {
+                let _ = worker.commands.send(UiToEngine::RecycleFrameBuffer {
+                    tab_id: id,
+                    pixels: frame.pixels,
+                });
+            }
             let _ = worker.commands.send(UiToEngine::CloseTab { tab_id: id });
             worker.shutdown();
         }
@@ -600,6 +640,7 @@ impl TabManager {
         }
 
         let mut removed = self.slots.remove(idx);
+        removed.recycle_stored_frame();
         Self::detach_slot(&mut removed);
 
         if self.slots.is_empty() {
@@ -733,7 +774,7 @@ impl TabManager {
         slot.suspending = false;
         slot.loading = false;
         slot.loading_progress = 1.0;
-        slot.frame = None;
+        slot.recycle_stored_frame();
         slot.last_memory = TabMemoryStats::default();
         Self::shutdown_slot(slot);
     }
@@ -840,6 +881,7 @@ impl TabManager {
     /// Stop all workers (called on exit).
     pub fn shutdown_all(&mut self) {
         for slot in &mut self.slots {
+            slot.recycle_stored_frame();
             Self::detach_slot(slot);
         }
     }
@@ -906,6 +948,25 @@ mod tests {
             if Instant::now() >= deadline {
                 return seen;
             }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_recycled(manager: &TabManager, idx: usize, expected: u64) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let seen = manager
+                .slots
+                .get(idx)
+                .and_then(|slot| slot.worker.as_ref())
+                .map_or(0, TabWorker::recycled_frame_buffers);
+            if seen >= expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "worker {idx} did not process {expected} recycled frames (saw {seen})"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -1378,6 +1439,74 @@ mod tests {
             vec![TabId(1), TabId(2), TabId(3), TabId(4)]
         );
         assert_eq!(manager.active, 2);
+        manager.shutdown_all();
+    }
+
+    #[test]
+    fn frame_recycling_returns_buffers_to_owning_worker() {
+        let config = Config::default();
+        let storage = Arc::new(Mutex::new(Storage::open_in_memory().unwrap()));
+        let net = NetClient::new(NetConfig::default().with_caches_disabled()).unwrap();
+        let mut manager = TabManager::new(
+            config,
+            net,
+            storage,
+            Size::new(800.0, 600.0),
+            1.0,
+            false,
+            1.0,
+        );
+        let blank = Url::parse("about:blank").unwrap();
+        manager.spawn_tab(Some(blank.clone()), None, false);
+        let frame = || RenderedFrame::new(4, 4, 1.0, vec![0xAA; 64]);
+
+        // Direct recycle reaches the owning worker.
+        assert!(manager.slots[0].recycle_frame(frame()));
+        wait_recycled(&manager, 0, 1);
+        assert!(
+            !manager.slots[0].recycle_frame(RenderedFrame::new(0, 0, 1.0, Vec::new())),
+            "empty buffers must not be recycled"
+        );
+        assert_eq!(
+            manager.slots[0]
+                .worker
+                .as_ref()
+                .map_or(0, TabWorker::recycled_frame_buffers),
+            1
+        );
+
+        // Replacing a stored frame recycles the old buffer and keeps the new.
+        manager.slots[0].frame = Some(frame());
+        let new_frame = RenderedFrame::new(4, 4, 1.0, vec![0xBB; 64]);
+        manager.slots[0].replace_frame(new_frame);
+        assert_eq!(
+            manager.slots[0]
+                .frame
+                .as_ref()
+                .map(|stored| stored.pixels[0]),
+            Some(0xBB)
+        );
+        wait_recycled(&manager, 0, 2);
+
+        // Switching tabs recycles the outgoing tab's frame.
+        manager.spawn_tab(Some(blank), None, true);
+        manager.slots[0].frame = Some(frame());
+        assert!(manager.select_tab(1).is_some());
+        assert!(manager.slots[0].frame.is_none());
+        wait_recycled(&manager, 0, 3);
+
+        // Closing a tab with a stored frame and a dead worker drops safely.
+        manager.slots[1].frame = Some(frame());
+        let outcome = manager.close_slot(1);
+        assert!(outcome.was_active);
+        assert!(manager.slots[0].frame.is_none());
+
+        // Suspended slots without a worker drop frames safely.
+        let last = manager.slots.len() - 1;
+        manager.slots[last].worker = None;
+        manager.slots[last].frame = Some(frame());
+        manager.slots[last].recycle_stored_frame();
+        assert!(manager.slots[last].frame.is_none());
         manager.shutdown_all();
     }
 

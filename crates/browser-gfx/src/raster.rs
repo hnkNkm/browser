@@ -51,12 +51,19 @@ pub const DEFAULT_GLYPH_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Rendered sticky/fixed overlay layer cached by the engine.
 ///
-/// Parts hold premultiplied RGBA pixels cropped to disjoint overlay bounds.
-/// The engine only compares/uses this as an opaque cache handle.
+/// Opaque parts hold premultiplied RGBA pixels cropped to disjoint overlay
+/// bounds and can be copied directly. Mixed-alpha regions (for example
+/// transparent-background text or shadows) are tracked separately and drawn
+/// directly onto the opaque frame by
+/// [`Rasterizer::composite_overlay_layer_with_list`] so blending is
+/// bit-identical to a full render.
 pub struct OverlayLayer {
     width: u32,
     height: u32,
     parts: Vec<OverlayLayerPart>,
+    /// Mixed-alpha regions that must be drawn directly onto the opaque frame
+    /// to preserve sequential glyph/blend rounding exactly.
+    direct: Vec<(i32, i32, u32, u32)>,
 }
 
 type PixelBounds = (u32, u32, u32, u32);
@@ -66,9 +73,6 @@ struct OverlayLayerPart {
     x: i32,
     y: i32,
     pixmap: Pixmap,
-    opaque: bool,
-    /// Per-row opacity flags for mixed-alpha parts (empty when fully opaque).
-    row_opaque: Vec<bool>,
 }
 
 impl OverlayLayer {
@@ -82,7 +86,12 @@ impl OverlayLayer {
         for part in &self.parts {
             bytes = bytes.saturating_add(part.pixmap.data().len());
         }
-        bytes
+        bytes.saturating_add(self.direct.capacity().saturating_mul(std::mem::size_of::<(
+            i32,
+            i32,
+            u32,
+            u32,
+        )>()))
     }
 }
 
@@ -376,6 +385,40 @@ impl Rasterizer {
         self.stats.last_frame_bytes = 0;
     }
 
+    /// Physical pixel dimensions of a full-viewport frame for `viewport` and
+    /// `scale_factor`, or `None` when the viewport is invalid or exceeds
+    /// [`MAX_FRAME_DIMENSION`] / [`MAX_FRAME_PIXELS`].
+    pub fn frame_dimensions(viewport: Size, scale_factor: f32) -> Option<(u32, u32)> {
+        let scale = sanitize_scale(scale_factor);
+        if !viewport.width.is_finite()
+            || !viewport.height.is_finite()
+            || viewport.width <= 0.0
+            || viewport.height <= 0.0
+        {
+            return None;
+        }
+        let phys_w = viewport.width * scale;
+        let phys_h = viewport.height * scale;
+        if !phys_w.is_finite() || !phys_h.is_finite() {
+            return None;
+        }
+        let phys_w = phys_w.ceil();
+        let phys_h = phys_h.ceil();
+        if phys_w < 1.0
+            || phys_h < 1.0
+            || phys_w > MAX_FRAME_DIMENSION as f32
+            || phys_h > MAX_FRAME_DIMENSION as f32
+        {
+            return None;
+        }
+        let width = phys_w as u32;
+        let height = phys_h as u32;
+        if (width as usize).saturating_mul(height as usize) > MAX_FRAME_PIXELS {
+            return None;
+        }
+        Some((width, height))
+    }
+
     /// Render `list` for `viewport` (logical pixels) into a physical-pixel
     /// straight RGBA8 frame.
     ///
@@ -392,32 +435,9 @@ impl Rasterizer {
         clear_color: Color,
     ) -> RenderedFrame {
         let scale = sanitize_scale(scale_factor);
-        if !viewport.width.is_finite()
-            || !viewport.height.is_finite()
-            || viewport.width <= 0.0
-            || viewport.height <= 0.0
-        {
+        let Some((width, height)) = Self::frame_dimensions(viewport, scale_factor) else {
             return self.empty_frame(scale);
-        }
-        let phys_w = viewport.width * scale;
-        let phys_h = viewport.height * scale;
-        if !phys_w.is_finite() || !phys_h.is_finite() {
-            return self.empty_frame(scale);
-        }
-        let phys_w = phys_w.ceil();
-        let phys_h = phys_h.ceil();
-        if phys_w < 1.0
-            || phys_h < 1.0
-            || phys_w > MAX_FRAME_DIMENSION as f32
-            || phys_h > MAX_FRAME_DIMENSION as f32
-        {
-            return self.empty_frame(scale);
-        }
-        let width = phys_w as u32;
-        let height = phys_h as u32;
-        if (width as usize).saturating_mul(height as usize) > MAX_FRAME_PIXELS {
-            return self.empty_frame(scale);
-        }
+        };
         self.render_region(
             list,
             width,
@@ -429,6 +449,42 @@ impl Rasterizer {
             clear_color,
             false,
             RenderPass::All,
+            None,
+        )
+    }
+
+    /// Like [`Rasterizer::render`] but renders into a caller-supplied pixel
+    /// buffer instead of allocating a new one.
+    ///
+    /// `pixels` must have exactly `width * height * 4` bytes for the physical
+    /// frame size reported by [`Rasterizer::frame_dimensions`]; a mismatched
+    /// buffer yields an empty frame. The buffer is cleared to `clear_color`
+    /// before drawing, so any prior contents are overwritten.
+    pub fn render_into(
+        &mut self,
+        list: &DisplayList,
+        viewport: Size,
+        scroll: Point,
+        scale_factor: f32,
+        clear_color: Color,
+        pixels: Vec<u8>,
+    ) -> RenderedFrame {
+        let scale = sanitize_scale(scale_factor);
+        let Some((width, height)) = Self::frame_dimensions(viewport, scale_factor) else {
+            return self.empty_frame(scale);
+        };
+        self.render_region(
+            list,
+            width,
+            height,
+            0.0,
+            0.0,
+            scroll,
+            scale,
+            clear_color,
+            false,
+            RenderPass::All,
+            Some(pixels),
         )
     }
 
@@ -503,6 +559,7 @@ impl Rasterizer {
             clear_color,
             true,
             RenderPass::All,
+            None,
         )
     }
 
@@ -1270,6 +1327,7 @@ impl Rasterizer {
                 width,
                 height,
                 parts: Vec::new(),
+                direct: Vec::new(),
             });
         }
         rects.retain(|&(x0, y0, x1, y1)| x1 > x0 && y1 > y0 && x0 < width && y0 < height);
@@ -1278,9 +1336,11 @@ impl Rasterizer {
                 width,
                 height,
                 parts: Vec::new(),
+                direct: Vec::new(),
             });
         }
         let mut parts = Vec::with_capacity(rects.len());
+        let mut direct: Vec<(i32, i32, u32, u32)> = Vec::new();
         for (x0, y0, x1, y1) in rects {
             let part_w = x1 - x0;
             let part_h = y1 - y0;
@@ -1325,21 +1385,25 @@ impl Rasterizer {
             let crop_w = max_x - min_x;
             let crop_h = max_y - min_y;
             let crop_stride = crop_w as usize * 4;
-            let mut pixels = Vec::with_capacity(crop_stride * crop_h as usize);
-            let mut all_opaque = true;
-            let mut row_opaque = Vec::with_capacity(crop_h as usize);
-            for row in min_y..max_y {
+            let all_opaque = (min_y..max_y).all(|row| {
                 let src_start = (row as usize * part_w as usize + min_x as usize) * 4;
                 let src = &data[src_start..src_start + crop_stride];
-                pixels.extend_from_slice(src);
-                let row_is_opaque = src.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
-                row_opaque.push(row_is_opaque);
-                if !row_is_opaque {
-                    all_opaque = false;
-                }
+                src.as_chunks::<4>().0.iter().all(|px| px[3] == 255)
+            });
+            let px = (x0 + min_x) as i32;
+            let py = (y0 + min_y) as i32;
+            if !all_opaque {
+                // Blending multiple translucent glyphs into a transparent
+                // layer and compositing once cannot reproduce the direct
+                // per-glyph integer rounding; draw these bounds directly onto
+                // the opaque frame instead.
+                direct.push((px, py, crop_w, crop_h));
+                continue;
             }
-            if all_opaque {
-                row_opaque = Vec::new();
+            let mut pixels = Vec::with_capacity(crop_stride * crop_h as usize);
+            for row in min_y..max_y {
+                let src_start = (row as usize * part_w as usize + min_x as usize) * 4;
+                pixels.extend_from_slice(&data[src_start..src_start + crop_stride]);
             }
             let Some(part_size) = IntSize::from_wh(crop_w, crop_h) else {
                 continue;
@@ -1348,17 +1412,16 @@ impl Rasterizer {
                 continue;
             };
             parts.push(OverlayLayerPart {
-                x: (x0 + min_x) as i32,
-                y: (y0 + min_y) as i32,
+                x: px,
+                y: py,
                 pixmap,
-                opaque: all_opaque,
-                row_opaque,
             });
         }
         Some(OverlayLayer {
             width,
             height,
             parts,
+            direct,
         })
     }
 
@@ -1375,95 +1438,137 @@ impl Rasterizer {
         if frame.width != layer.width || frame.height != layer.height || !frame.is_valid() {
             return false;
         }
-        if layer.parts.is_empty() {
+        if !layer.direct.is_empty() {
+            // Mixed-alpha regions need the overlay display list for exact
+            // direct rendering; callers with the list use
+            // [`Rasterizer::composite_overlay_layer_with_list`].
+            return false;
+        }
+        composite_opaque_overlay_parts(frame, layer)
+    }
+
+    /// Composite a cached overlay layer onto an opaque frame, drawing any
+    /// mixed-alpha regions directly from `list` so results are bit-identical
+    /// to a full render.
+    pub fn composite_overlay_layer_with_list(
+        &mut self,
+        frame: &mut RenderedFrame,
+        layer: &OverlayLayer,
+        list: &DisplayList,
+        viewport: Size,
+        scroll: Point,
+        scale_factor: f32,
+    ) -> bool {
+        if frame.width != layer.width || frame.height != layer.height || !frame.is_valid() {
+            return false;
+        }
+        for &(x, y, w, h) in &layer.direct {
+            if !self.render_overlay_region_onto_opaque_frame(
+                frame,
+                list,
+                (x, y, w, h),
+                viewport,
+                scroll,
+                scale_factor,
+            ) {
+                return false;
+            }
+        }
+        composite_opaque_overlay_parts(frame, layer)
+    }
+
+    /// Draw an overlay display list directly onto one cropped region of an
+    /// opaque frame, starting from the frame's existing pixels.
+    #[allow(clippy::too_many_arguments)]
+    fn render_overlay_region_onto_opaque_frame(
+        &mut self,
+        frame: &mut RenderedFrame,
+        list: &DisplayList,
+        region: (i32, i32, u32, u32),
+        viewport: Size,
+        scroll: Point,
+        scale_factor: f32,
+    ) -> bool {
+        let (x, y, w, h) = region;
+        if w == 0 || h == 0 {
             return true;
         }
-        let dst_stride = layer.width as usize * 4;
-        for part in &layer.parts {
-            if !part.opaque {
-                continue;
-            }
-            let part_w = part.pixmap.width() as usize;
-            let part_h = part.pixmap.height() as usize;
-            let src_stride = part_w * 4;
-            let Some(dst_x) = usize::try_from(part.x).ok() else {
-                return false;
-            };
-            let Some(dst_y) = usize::try_from(part.y).ok() else {
-                return false;
-            };
-            if dst_x + part_w > layer.width as usize || dst_y + part_h > layer.height as usize {
-                return false;
-            }
-            let src = part.pixmap.data();
-            for row in 0..part_h {
-                let src_start = row * src_stride;
-                let dst_start = (dst_y + row) * dst_stride + dst_x * 4;
-                let Some(dst) = frame.pixels.get_mut(dst_start..dst_start + src_stride) else {
-                    return false;
-                };
-                dst.copy_from_slice(&src[src_start..src_start + src_stride]);
-            }
+        let scale = sanitize_scale(scale_factor);
+        if !viewport.width.is_finite()
+            || !viewport.height.is_finite()
+            || viewport.width <= 0.0
+            || viewport.height <= 0.0
+        {
+            return false;
         }
-        for part in &layer.parts {
-            if part.opaque {
-                continue;
-            }
-            let part_w = part.pixmap.width() as usize;
-            let part_h = part.pixmap.height() as usize;
-            let src_stride = part_w * 4;
-            let Some(dst_x) = usize::try_from(part.x).ok() else {
+        let phys_w = (viewport.width * scale).ceil();
+        let phys_h = (viewport.height * scale).ceil();
+        if !phys_w.is_finite()
+            || !phys_h.is_finite()
+            || phys_w < 1.0
+            || phys_h < 1.0
+            || phys_w > MAX_FRAME_DIMENSION as f32
+            || phys_h > MAX_FRAME_DIMENSION as f32
+        {
+            return false;
+        }
+        if frame.width != phys_w as u32 || frame.height != phys_h as u32 || !frame.is_valid() {
+            return false;
+        }
+        let Some(dst_x) = usize::try_from(x).ok() else {
+            return false;
+        };
+        let Some(dst_y) = usize::try_from(y).ok() else {
+            return false;
+        };
+        let w_usize = w as usize;
+        let h_usize = h as usize;
+        if dst_x + w_usize > frame.width as usize || dst_y + h_usize > frame.height as usize {
+            return false;
+        }
+        let Some(size) = IntSize::from_wh(w, h) else {
+            return false;
+        };
+        let mut pixels = Vec::with_capacity(w_usize.saturating_mul(h_usize).saturating_mul(4));
+        let stride = frame.width as usize * 4;
+        for row in 0..h_usize {
+            let start = (dst_y + row) * stride + dst_x * 4;
+            let Some(src) = frame.pixels.get(start..start + w_usize * 4) else {
                 return false;
             };
-            let Some(dst_y) = usize::try_from(part.y).ok() else {
+            pixels.extend_from_slice(src);
+        }
+        let Some(mut pixmap) = Pixmap::from_vec(pixels, size) else {
+            return false;
+        };
+        let drawn = self.draw_region_items(
+            list,
+            &mut pixmap,
+            w,
+            h,
+            x as f32,
+            y as f32,
+            scroll,
+            scale,
+            RenderPass::All,
+        );
+        if !drawn {
+            return false;
+        }
+        let data = pixmap.take();
+        for row in 0..h_usize {
+            let start = (dst_y + row) * stride + dst_x * 4;
+            let Some(dst) = frame
+                .pixels
+                .get_mut(start..start + w_usize.saturating_mul(4))
+            else {
                 return false;
             };
-            if dst_x + part_w > layer.width as usize || dst_y + part_h > layer.height as usize {
-                return false;
-            }
-            let src = part.pixmap.data();
-            for row in 0..part_h {
-                let src_start = row * src_stride;
-                let dst_start = (dst_y + row) * dst_stride + dst_x * 4;
-                let Some(dst) = frame.pixels.get_mut(dst_start..dst_start + src_stride) else {
-                    return false;
-                };
-                let src_row = &src[src_start..src_start + src_stride];
-                if part.row_opaque.get(row).copied().unwrap_or(false) {
-                    dst.copy_from_slice(src_row);
-                    continue;
-                }
-                for (dst_px, src_px) in dst
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(src_row.as_chunks::<4>().0.iter())
-                {
-                    let alpha = u32::from(src_px[3]);
-                    match alpha {
-                        0 => {}
-                        255 => {
-                            dst_px.copy_from_slice(src_px);
-                        }
-                        _ => {
-                            let inv = 1.0 - alpha as f32 / 255.0;
-                            let blend = |src: u8, dst: u8| -> u8 {
-                                (f32::from(src) + f32::from(dst) * inv)
-                                    .round()
-                                    .clamp(0.0, 255.0) as u8
-                            };
-                            dst_px[0] = blend(src_px[0], dst_px[0]);
-                            dst_px[1] = blend(src_px[1], dst_px[1]);
-                            dst_px[2] = blend(src_px[2], dst_px[2]);
-                            dst_px[3] = 255;
-                        }
-                    }
-                }
-            }
+            let src_start = row * w_usize * 4;
+            dst.copy_from_slice(&data[src_start..src_start + w_usize * 4]);
         }
         true
     }
-
     #[allow(clippy::too_many_arguments)]
     fn render_region_pixels_pass(
         &mut self,
@@ -1504,6 +1609,7 @@ impl Rasterizer {
             clear_color,
             false,
             pass,
+            None,
         )
     }
 
@@ -1602,8 +1708,16 @@ impl Rasterizer {
         clear_color: Color,
         tile: bool,
         pass: RenderPass,
+        pixels: Option<Vec<u8>>,
     ) -> RenderedFrame {
-        let Some(mut pixmap) = Pixmap::new(width, height) else {
+        let Some(size) = IntSize::from_wh(width, height) else {
+            return self.empty_frame(scale);
+        };
+        let pixmap = match pixels {
+            Some(pixels) => Pixmap::from_vec(pixels, size),
+            None => Pixmap::new(width, height),
+        };
+        let Some(mut pixmap) = pixmap else {
             return self.empty_frame(scale);
         };
         pixmap.fill(to_skia_color(clear_color, 1.0));
@@ -2869,27 +2983,23 @@ fn build_path_clip(
     }
 
     // tiny-skia clips path edges to the mask rectangle when the path extends
-    // beyond it, which changes antialiasing coverage for curves even away from
-    // the clipped side. Pad the mask by the corner radius on sides where the
-    // clip path is cut by the current viewport so subregion/tile rendering
-    // matches a full-viewport render.
-    let pad = clip_mask_pad(radii, transform).min(MAX_CLIP_MASK_PAD);
-    let mut pad_left = 0u32;
-    let mut pad_right = 0u32;
-    let mut pad_top = 0u32;
-    let mut pad_bottom = 0u32;
-    if transformed.x < current.rect.x0 {
-        pad_left = pad;
-    }
-    if transformed.right() > current.rect.x1 {
-        pad_right = pad;
-    }
-    if transformed.y < current.rect.y0 {
-        pad_top = pad;
-    }
-    if transformed.bottom() > current.rect.y1 {
-        pad_bottom = pad;
-    }
+    // beyond it, which changes antialiasing coverage even away from the
+    // clipped side (both rounded corners and rotated straight edges). Pad the
+    // mask by at least the corner radius and the actual path overflow on sides
+    // where the clip path is cut by the current viewport so subregion/tile
+    // rendering matches a full-viewport render.
+    let base_pad = clip_mask_pad(radii, transform);
+    let side_pad = |overflow: f32| -> u32 {
+        if !overflow.is_finite() || overflow <= 0.0 {
+            return 0;
+        }
+        let extra = overflow.ceil().clamp(0.0, MAX_CLIP_MASK_PAD as f32) as u32;
+        base_pad.max(extra).min(MAX_CLIP_MASK_PAD)
+    };
+    let pad_left = side_pad(current.rect.x0 - transformed.x);
+    let pad_right = side_pad(transformed.right() - current.rect.x1);
+    let pad_top = side_pad(current.rect.y0 - transformed.y);
+    let pad_bottom = side_pad(transformed.bottom() - current.rect.y1);
     let padded_width = bounds
         .width()
         .checked_add(pad_left)
@@ -3509,12 +3619,44 @@ fn draw_scaled_entry(
 // Geometry / color helpers
 // ---------------------------------------------------------------------------
 
+fn composite_opaque_overlay_parts(frame: &mut RenderedFrame, layer: &OverlayLayer) -> bool {
+    if layer.parts.is_empty() {
+        return true;
+    }
+    let dst_stride = layer.width as usize * 4;
+    for part in &layer.parts {
+        let part_w = part.pixmap.width() as usize;
+        let part_h = part.pixmap.height() as usize;
+        let src_stride = part_w * 4;
+        let Some(dst_x) = usize::try_from(part.x).ok() else {
+            return false;
+        };
+        let Some(dst_y) = usize::try_from(part.y).ok() else {
+            return false;
+        };
+        if dst_x + part_w > layer.width as usize || dst_y + part_h > layer.height as usize {
+            return false;
+        }
+        let src = part.pixmap.data();
+        for row in 0..part_h {
+            let src_start = row * src_stride;
+            let dst_start = (dst_y + row) * dst_stride + dst_x * 4;
+            let Some(dst) = frame.pixels.get_mut(dst_start..dst_start + src_stride) else {
+                return false;
+            };
+            dst.copy_from_slice(&src[src_start..src_start + src_stride]);
+        }
+    }
+    true
+}
+
 /// Whether cached overlay compositing is pixel-exact for this display list.
 ///
 /// Translucent fills/shadows/opacity groups stacked with other overlay items
 /// cannot be composited in two stages without fixed-point rounding differences,
 /// so those lists fall back to direct overlay rendering. Opaque backgrounds
-/// with text/antialiased glyphs and transparent-background text remain exact.
+/// with text remain cacheable as opaque parts; mixed-alpha regions are drawn
+/// directly onto the opaque frame for exact parity.
 fn overlay_cache_supported(list: &DisplayList) -> bool {
     let mut depth = 0u32;
     overlay_cache_supported_inner(list, &mut depth)
@@ -4272,6 +4414,42 @@ fn clip_covers_viewport(
         && transformed.bottom() >= height as f32
 }
 
+/// Tile-independent integer pixel bounds of a transformed shape, or `None`
+/// when the shape is too large for the bounded scratch pixmap.
+fn canonical_shape_bbox(shape: PhysicalRect) -> Option<(i64, i64, u32, u32)> {
+    let x0 = shape.x0.floor();
+    let y0 = shape.y0.floor();
+    let x1 = shape.x1.ceil();
+    let y1 = shape.y1.ceil();
+    if !x0.is_finite()
+        || !y0.is_finite()
+        || !x1.is_finite()
+        || !y1.is_finite()
+        || x0.abs() > 1.0e7
+        || y0.abs() > 1.0e7
+        || x1.abs() > 1.0e7
+        || y1.abs() > 1.0e7
+    {
+        return None;
+    }
+    let x0 = x0 as i64;
+    let y0 = y0 as i64;
+    let x1 = x1 as i64;
+    let y1 = y1 as i64;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let width = u64::try_from(x1 - x0).ok()?;
+    let height = u64::try_from(y1 - y0).ok()?;
+    if width > u64::from(MAX_FRAME_DIMENSION)
+        || height > u64::from(MAX_FRAME_DIMENSION)
+        || width.saturating_mul(height) > MAX_SHAPE_SCRATCH_PIXELS as u64
+    {
+        return None;
+    }
+    Some((x0, y0, width as u32, height as u32))
+}
+
 fn draw_shape_direct(
     pixmap: &mut Pixmap,
     rect: Rect,
@@ -4383,7 +4561,26 @@ fn fill_logical_rect(
         && shape_rect.y0 >= 0.0
         && shape_rect.x1 <= pixmap_w
         && shape_rect.y1 <= pixmap_h;
+    let axis_aligned = transform.b == 0.0 && transform.c == 0.0;
+    // Rotated/skewed shapes are rasterized into a scratch pixmap whose origin
+    // and size depend only on the shape bounds (not the tile/region viewport),
+    // so subregion and full-frame renders produce identical antialiasing.
+    if !axis_aligned
+        && let Some((origin_x, origin_y, bbox_w, bbox_h)) = canonical_shape_bbox(shape_rect)
+    {
+        let shifted = Affine2D::translate(-(origin_x as f32), -(origin_y as f32)) * transform;
+        if scratch
+            .render(bbox_w, bbox_h, |scratch_pixmap| {
+                draw_shape_direct(scratch_pixmap, clamped, radii, &paint, shifted);
+            })
+            .is_some()
+        {
+            scratch.composite_onto(pixmap, origin_x, origin_y, bbox_w, bbox_h, clip);
+            return;
+        }
+    }
     if shape_in_pixmap
+        && axis_aligned
         && (clip.full || (clip.mask.is_none() && clip.contains_physical_rect(shape_rect)))
     {
         draw_shape_direct(pixmap, clamped, radii, &paint, transform);

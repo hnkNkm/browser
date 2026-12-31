@@ -5,6 +5,7 @@
 //! ([`crate::TabWorker`]) or on the caller's thread (headless helpers/tests).
 
 use std::collections::VecDeque;
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -29,6 +30,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::config::EngineConfig;
 use crate::forms;
+use crate::frame_pool::{FrameBufferPool, FrameBufferPoolStats};
 use crate::frames::{
     FrameBudget, FrameDocument, FrameLimits, FrameLoadState, FrameTree, HitTarget, MAX_FRAME_DEPTH,
 };
@@ -38,6 +40,114 @@ use crate::util::{about_blank_url, unix_now_ms};
 /// Height of one row in the native `<select>` dropdown overlay (unzoomed CSS
 /// pixels). Option rows start at the select's bottom edge.
 pub const SELECT_OPTION_HEIGHT: f32 = 24.0;
+
+/// Bounded FIFO queue capacity for per-tab background persistence.
+const PERSIST_QUEUE_CAPACITY: usize = 256;
+
+/// Background storage writes queued by one tab, executed in FIFO order on a
+/// dedicated writer thread. Keeps rapid visits and site-setting toggles
+/// ordered and off the tab worker thread; falls back to synchronous writes
+/// when the writer could not be spawned or has disconnected.
+enum PersistCommand {
+    RecordVisit { url: String, title: String },
+    SetSiteBlocker { host: String, value: Option<bool> },
+    SetSiteJs { host: String, value: Option<bool> },
+}
+
+struct PersistWriter {
+    tx: Option<SyncSender<PersistCommand>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    storage: Option<Arc<Mutex<Storage>>>,
+}
+
+impl PersistWriter {
+    fn new(tab_id: TabId, storage: Option<Arc<Mutex<Storage>>>) -> Self {
+        let Some(storage) = storage else {
+            return Self {
+                tx: None,
+                handle: None,
+                storage: None,
+            };
+        };
+        let (tx, rx) = mpsc::sync_channel::<PersistCommand>(PERSIST_QUEUE_CAPACITY);
+        let worker_storage = Arc::clone(&storage);
+        let spawned = std::thread::Builder::new()
+            .name(format!("persist-writer-{}", tab_id.raw()))
+            .spawn(move || run_persist_writer(rx, worker_storage));
+        match spawned {
+            Ok(handle) => Self {
+                tx: Some(tx),
+                handle: Some(handle),
+                storage: Some(storage),
+            },
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "failed to spawn persistence writer; using synchronous writes"
+                );
+                Self {
+                    tx: None,
+                    handle: None,
+                    storage: Some(storage),
+                }
+            }
+        }
+    }
+
+    fn enqueue(&self, command: PersistCommand) {
+        if let Some(tx) = &self.tx {
+            if let Err(std::sync::mpsc::SendError(command)) = tx.send(command) {
+                // Writer disconnected unexpectedly; fall back to a
+                // synchronous write so the change is not lost.
+                apply_persist_command(&self.storage, command);
+            }
+        } else {
+            apply_persist_command(&self.storage, command);
+        }
+    }
+}
+
+impl Drop for PersistWriter {
+    fn drop(&mut self) {
+        // Closing the channel lets the writer drain every queued command
+        // before exiting; joining guarantees persistence is flushed.
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_persist_writer(rx: Receiver<PersistCommand>, storage: Arc<Mutex<Storage>>) {
+    let storage = Some(storage);
+    while let Ok(command) = rx.recv() {
+        apply_persist_command(&storage, command);
+    }
+}
+
+fn apply_persist_command(storage: &Option<Arc<Mutex<Storage>>>, command: PersistCommand) {
+    let Some(storage) = storage else {
+        return;
+    };
+    let guard = storage.lock().unwrap_or_else(|poison| poison.into_inner());
+    match command {
+        PersistCommand::RecordVisit { url, title } => {
+            if let Err(error) = guard.record_visit(&url, &title) {
+                tracing::warn!(%error, "failed to record history visit");
+            }
+        }
+        PersistCommand::SetSiteBlocker { host, value } => {
+            if let Err(error) = guard.set_blocker_enabled(&host, value) {
+                tracing::warn!(%error, host, "failed to persist blocker site setting");
+            }
+        }
+        PersistCommand::SetSiteJs { host, value } => {
+            if let Err(error) = guard.set_js_enabled(&host, value) {
+                tracing::warn!(%error, host, "failed to persist JS site setting");
+            }
+        }
+    }
+}
 
 struct PageImageResolver<'a> {
     node_images: &'a FxHashMap<NodeId, (ImageId, Size)>,
@@ -461,6 +571,9 @@ impl ScrollTileCache {
 
     /// Assemble a viewport-sized frame at the physical scroll translation
     /// `(shift_x, shift_y)` from cached content-anchored tiles.
+    ///
+    /// Every byte of the returned buffer is overwritten by tile copies, so a
+    /// recycled buffer from `pool` may safely contain stale pixel data.
     fn assemble(
         &self,
         shift_x: i64,
@@ -468,6 +581,7 @@ impl ScrollTileCache {
         width: u32,
         height: u32,
         scale: f32,
+        pool: &mut FrameBufferPool,
     ) -> Option<RenderedFrame> {
         let byte_len = (width as usize)
             .checked_mul(height as usize)?
@@ -511,7 +625,10 @@ impl ScrollTileCache {
         }
 
         let row_bytes = (width as usize).checked_mul(4)?;
-        let mut pixels = vec![0u8; byte_len];
+        let mut pixels = pool.take(byte_len);
+        if pixels.len() != byte_len {
+            return None;
+        }
         let mut tile_row = (shift_y.div_euclid(tile_h) - i64::from(ty0)) as usize;
         let mut local_y = shift_y.rem_euclid(tile_h) as usize;
         for dst_row in pixels.chunks_exact_mut(row_bytes) {
@@ -559,6 +676,7 @@ pub struct PageEngine {
     pub(crate) cfg: EngineConfig,
     pub(crate) net: NetClient,
     pub(crate) storage: Option<Arc<Mutex<Storage>>>,
+    persist: PersistWriter,
     pub(crate) rasterizer: Rasterizer,
 
     // Document state
@@ -589,6 +707,8 @@ pub struct PageEngine {
     pub(crate) geometry_dirty: bool,
     pub(crate) display_list_generation: u64,
     pub(crate) scroll_tiles: ScrollTileCache,
+    /// Bounded pool of recycled viewport frame buffers (filled by the UI).
+    pub(crate) frame_pool: FrameBufferPool,
     pub(crate) tile_stats: ScrollTileStats,
     /// Cached sticky/fixed overlay layer keyed by visual overlay bounds and
     /// display-list generation.
@@ -778,11 +898,13 @@ impl PageEngine {
         );
         let frame_budget = FrameBudget::from_limits(&FrameLimits::from_config(&cfg));
         let dom_generation = dom.generation();
+        let persist = PersistWriter::new(tab_id, storage.clone());
         Self {
             tab_id,
             cfg,
             net,
             storage,
+            persist,
             rasterizer,
             url: blank.clone(),
             base_url: blank,
@@ -802,6 +924,7 @@ impl PageEngine {
             geometry_dirty: false,
             display_list_generation: 0,
             scroll_tiles: ScrollTileCache::default(),
+            frame_pool: FrameBufferPool::new(),
             tile_stats: ScrollTileStats::default(),
             overlay_layer: None,
             overlay_layer_key: None,
@@ -1050,6 +1173,19 @@ impl PageEngine {
     /// Cumulative scroll tile cache counters and the most recent budget.
     pub fn scroll_tile_stats(&self) -> ScrollTileStats {
         self.tile_stats.clone()
+    }
+
+    /// Return a previously delivered frame pixel buffer to the bounded pool.
+    ///
+    /// Invalid, empty or oversized buffers are dropped. This never triggers a
+    /// repaint or emits events.
+    pub fn recycle_frame_buffer(&mut self, pixels: Vec<u8>) {
+        self.frame_pool.recycle(pixels);
+    }
+
+    /// Frame buffer pool counters and current retained size.
+    pub fn frame_pool_stats(&self) -> FrameBufferPoolStats {
+        self.frame_pool.stats()
     }
 
     /// Disable retaining a duplicate copy of non-scroll frames in
@@ -1318,6 +1454,7 @@ impl PageEngine {
             .as_ref()
             .map_or(0, MemoryUsage::estimated_bytes);
         let tile_bytes = self.scroll_tiles.estimated_bytes();
+        let frame_pool_bytes = self.frame_pool.estimated_bytes();
         let css_bytes: usize = self
             .external_css
             .iter()
@@ -1341,6 +1478,7 @@ impl PageEngine {
             .map_or(0, browser_gfx::raster::OverlayLayer::estimated_bytes);
         let other_bytes = frame_bytes
             .saturating_add(tile_bytes)
+            .saturating_add(frame_pool_bytes)
             .saturating_add(overlay_layer_bytes)
             .saturating_add(css_bytes)
             .saturating_add(local_storage_bytes)
@@ -1697,8 +1835,7 @@ impl PageEngine {
         if element_inner_changed {
             let can_partial = !root_inner_nodes.is_empty()
                 && self.display_list_valid
-                && self.dom.generation() == self.last_built_generation
-                && !self.layout.has_transforms();
+                && self.dom.generation() == self.last_built_generation;
             if can_partial {
                 self.rebuild_display_list_for_scroll_changes(&root_inner_nodes, &[], false);
             } else {
@@ -1760,10 +1897,17 @@ impl PageEngine {
             browser_css::StyleTreeDiff::Unchanged => HoverStyleChange::Unchanged,
             browser_css::StyleTreeDiff::LayoutAffecting => HoverStyleChange::Layout,
             browser_css::StyleTreeDiff::PaintOnly => {
-                match self
-                    .layout
-                    .update_styles_paint_only(&self.dom, &self.styles, &changed_nodes)
-                {
+                let resolver = PageImageResolver {
+                    node_images: &self.images,
+                    url_images: &self.url_images,
+                    base_url: &self.base_url,
+                };
+                match self.layout.update_styles_paint_only(
+                    &self.dom,
+                    &self.styles,
+                    &changed_nodes,
+                    &resolver,
+                ) {
                     browser_layout::PaintOnlyUpdate::Unsupported => HoverStyleChange::Layout,
                     browser_layout::PaintOnlyUpdate::Full => HoverStyleChange::PaintOnly {
                         old: None,
@@ -2157,10 +2301,10 @@ impl PageEngine {
     /// keeping unaffected scroll tiles cached.
     ///
     /// `invalid_rects` are unzoomed root content-space rectangles whose pixels
-    /// changed. Falls back to a full tile reset when partial invalidation is
-    /// unsafe: the root list is already invalid, the layout has CSS transforms,
-    /// rects are invalid, or loaded child display lists outside
-    /// `allowed_invalid_frames` are stale.
+    /// changed (already mapped through CSS transforms by the caller). Falls
+    /// back to a full tile reset when partial invalidation is unsafe: the root
+    /// list is already invalid, rects are invalid, or loaded child display
+    /// lists outside `allowed_invalid_frames` are stale.
     pub(crate) fn rebuild_display_list_after_scroll(
         &mut self,
         invalid_rects: &[Rect],
@@ -2180,10 +2324,7 @@ impl PageEngine {
                 && !doc.display_list_valid
                 && !allowed_invalid_frames.contains(&doc.id)
         });
-        let partial = self.display_list_valid
-            && rects_valid
-            && !self.layout.has_transforms()
-            && !other_child_invalid;
+        let partial = self.display_list_valid && rects_valid && !other_child_invalid;
         if partial {
             self.rebuild_display_list_impl(Some(invalid_rects));
         } else {
@@ -2222,9 +2363,10 @@ impl PageEngine {
     }
 
     /// Visual root-content rect of an inner scroll container's border box
-    /// (subtracts ancestor inner-scroll shifts; excludes its own offset).
+    /// (subtracts ancestor inner-scroll shifts, applies ancestor transforms;
+    /// excludes its own offset).
     pub(crate) fn root_inner_scroll_rect(&self, node: NodeId) -> Option<Rect> {
-        let out = self.layout.node_visual_rect(node)?;
+        let out = self.layout.node_visual_bounds(node)?;
         (out.x.is_finite()
             && out.y.is_finite()
             && out.width.is_finite()
@@ -2235,8 +2377,9 @@ impl PageEngine {
     }
 
     /// Root visual-content rect of the top-level frame viewport containing
-    /// `frame_id`. All pixels of a child frame (including nested frames) are
-    /// clipped to this rect, so invalidating it is conservative and safe.
+    /// `frame_id`, mapped through ancestor/root CSS transforms. All pixels of
+    /// a child frame (including nested frames) are clipped to this rect, so
+    /// invalidating its bounding box is conservative and safe.
     pub(crate) fn root_frame_viewport_rect(&self, frame_id: FrameId) -> Option<Rect> {
         if frame_id == FrameId::ROOT {
             return None;
@@ -2252,7 +2395,10 @@ impl PageEngine {
             match doc.parent {
                 None | Some(FrameId::ROOT) => {
                     let owner = doc.owner_node?;
-                    let out = self.layout.frame_content_visual_rect(owner)?;
+                    let content = self.layout.frame_content_rect(owner)?;
+                    let matrix = self.layout.frame_content_matrix(owner)?;
+                    let out =
+                        matrix.transform_rect(Rect::new(0.0, 0.0, content.width, content.height));
                     return (out.x.is_finite()
                         && out.y.is_finite()
                         && out.width.is_finite()
@@ -2346,13 +2492,7 @@ impl PageEngine {
             1.0
         };
         let scroll = snap_physical_scroll(raw_scroll, scale);
-        let frame = self.rasterizer.render(
-            &self.display_list,
-            self.viewport,
-            scroll,
-            self.scale_factor,
-            self.clear_color(),
-        );
+        let frame = self.render_full_frame_with_pool(scroll);
         if self.retain_last_frame {
             self.last_frame = Some(frame.clone());
         }
@@ -2411,15 +2551,31 @@ impl PageEngine {
         self.tile_stats.last_assemble_nanos = 0;
         self.tile_stats.last_overlay_nanos = 0;
         self.tile_stats.last_tiles_missing = 0;
-        let frame = self.rasterizer.render(
+        let frame = self.render_full_frame_with_pool(scroll);
+        self.tile_stats.last_scroll_nanos = duration_nanos(total_start.elapsed());
+        frame
+    }
+
+    /// Render the full viewport into a pooled frame buffer when one of the
+    /// expected physical size is available.
+    fn render_full_frame_with_pool(&mut self, scroll: Point) -> RenderedFrame {
+        let pixels = match Rasterizer::frame_dimensions(self.viewport, self.scale_factor) {
+            Some((width, height)) => {
+                let byte_len = (width as usize)
+                    .saturating_mul(height as usize)
+                    .saturating_mul(4);
+                self.frame_pool.take(byte_len)
+            }
+            None => Vec::new(),
+        };
+        self.rasterizer.render_into(
             &self.display_list,
             self.viewport,
             scroll,
             self.scale_factor,
             self.clear_color(),
-        );
-        self.tile_stats.last_scroll_nanos = duration_nanos(total_start.elapsed());
-        frame
+            pixels,
+        )
     }
 
     /// Composite sticky/fixed overlay scopes onto an assembled scroll frame,
@@ -2477,7 +2633,14 @@ impl PageEngine {
         let Some(layer) = self.overlay_layer.as_ref() else {
             return false;
         };
-        if self.rasterizer.composite_overlay_layer(frame, layer) {
+        if self.rasterizer.composite_overlay_layer_with_list(
+            frame,
+            layer,
+            overlay_list,
+            self.viewport,
+            scroll,
+            scale,
+        ) {
             true
         } else {
             self.rasterizer.render_overlay_onto_opaque_frame(
@@ -2647,7 +2810,7 @@ impl PageEngine {
         let assemble_start = Instant::now();
         let frame = self
             .scroll_tiles
-            .assemble(shift_x, shift_y, width, height, scale)
+            .assemble(shift_x, shift_y, width, height, scale, &mut self.frame_pool)
             .ok_or(ScrollTileFallback::Invalid)?;
         self.tile_stats.last_assemble_nanos = duration_nanos(assemble_start.elapsed());
         Ok(frame)
@@ -2934,55 +3097,33 @@ impl PageEngine {
     }
 
     pub(crate) fn persist_site_blocker(&self, host: &str, override_value: Option<bool>) {
-        if let Some(storage) = &self.storage {
-            let guard = storage.lock().unwrap_or_else(|poison| poison.into_inner());
-            if let Err(error) = guard.set_blocker_enabled(host, override_value) {
-                tracing::warn!(%error, host, "failed to persist blocker site setting");
-            }
+        if self.storage.is_none() {
+            return;
         }
+        self.persist.enqueue(PersistCommand::SetSiteBlocker {
+            host: host.to_owned(),
+            value: override_value,
+        });
     }
 
     pub(crate) fn persist_site_js(&self, host: &str, override_value: Option<bool>) {
-        if let Some(storage) = &self.storage {
-            let guard = storage.lock().unwrap_or_else(|poison| poison.into_inner());
-            if let Err(error) = guard.set_js_enabled(host, override_value) {
-                tracing::warn!(%error, host, "failed to persist JS site setting");
-            }
+        if self.storage.is_none() {
+            return;
         }
+        self.persist.enqueue(PersistCommand::SetSiteJs {
+            host: host.to_owned(),
+            value: override_value,
+        });
     }
 
     pub(crate) fn record_visit(&self, url: &Url, title: &str) {
-        if !matches!(url.scheme(), "http" | "https" | "file") {
+        if !matches!(url.scheme(), "http" | "https" | "file") || self.storage.is_none() {
             return;
         }
-        let Some(storage) = self.storage.as_ref().map(Arc::clone) else {
-            return;
-        };
-        let url = url.as_str().to_owned();
-        let title = title.to_owned();
-        // Never block the tab worker (or winit) on SQLite busy_timeout: hand
-        // the write to a detached background thread holding a cloned storage
-        // handle. SQLite's mutex serializes concurrent visit writes.
-        let writer_storage = Arc::clone(&storage);
-        let writer_url = url.clone();
-        let writer_title = title.clone();
-        let spawned = std::thread::Builder::new()
-            .name("history-visit".to_string())
-            .spawn(move || {
-                let guard = writer_storage
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                if let Err(error) = guard.record_visit(&writer_url, &writer_title) {
-                    tracing::warn!(%error, "failed to record history visit");
-                }
-            });
-        if let Err(error) = spawned {
-            tracing::warn!(%error, "failed to spawn history writer; recording synchronously");
-            let guard = storage.lock().unwrap_or_else(|poison| poison.into_inner());
-            if let Err(error) = guard.record_visit(&url, &title) {
-                tracing::warn!(%error, "failed to record history visit");
-            }
-        }
+        self.persist.enqueue(PersistCommand::RecordVisit {
+            url: url.as_str().to_owned(),
+            title: title.to_owned(),
+        });
     }
 }
 
@@ -3330,6 +3471,50 @@ mod tests {
             "visible hover tick must repaint"
         );
         assert!(engine.pending_hover_generation.is_none());
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn scroll_tile_assemble_overwrites_recycled_sentinel_buffer() {
+        let mut cache = ScrollTileCache::default();
+        let mut tile_pixels = vec![0u8; SCROLL_TILE_BYTES];
+        for y in 0..SCROLL_TILE_HEIGHT {
+            for x in 0..SCROLL_TILE_WIDTH {
+                let offset = (y as usize * SCROLL_TILE_WIDTH as usize + x as usize) * 4;
+                tile_pixels[offset] = x as u8;
+                tile_pixels[offset + 1] = y as u8;
+                tile_pixels[offset + 2] = 0x5A;
+                tile_pixels[offset + 3] = 0xFF;
+            }
+        }
+        let tile = RenderedFrame::new(SCROLL_TILE_WIDTH, SCROLL_TILE_HEIGHT, 1.0, tile_pixels);
+        cache.insert((0, 0), tile);
+
+        let width = 32u32;
+        let height = 16u32;
+        let byte_len = width as usize * height as usize * 4;
+        let mut pool = FrameBufferPool::new();
+        pool.recycle(vec![0xEE; byte_len]);
+        assert_eq!(pool.stats().buffered, 1);
+
+        let frame = cache
+            .assemble(0, 0, width, height, 1.0, &mut pool)
+            .expect("assemble from cached tile");
+        assert_eq!(frame.pixels.len(), byte_len);
+        for y in 0..height {
+            for x in 0..width {
+                let offset = (y as usize * width as usize + x as usize) * 4;
+                assert_eq!(
+                    &frame.pixels[offset..offset + 4],
+                    &[x as u8, y as u8, 0x5A, 0xFF][..],
+                    "stale sentinel pixel at ({x}, {y})"
+                );
+            }
+        }
+        let stats = pool.stats();
+        assert_eq!(stats.reused, 1);
+        assert_eq!(stats.buffered, 0);
+        assert_eq!(stats.buffered_bytes, 0);
     }
 
     #[test]

@@ -63,7 +63,7 @@ mod util;
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use browser_common::{ImageId, MemoryUsage, NodeId, Point, Rect, Size};
+use browser_common::{Affine2D, ImageId, MemoryUsage, NodeId, Point, Rect, Size};
 use browser_css::{MediaContext, StyleTree};
 use browser_dom::DomTree;
 use browser_gfx::{DisplayList, StickyInsets, TextEngine, TextStyle};
@@ -941,19 +941,22 @@ impl LayoutTree {
     /// style change without re-running layout.
     ///
     /// `changed_nodes` lists DOM nodes whose computed style changed; their
-    /// visual bounds (plus affected text fragments and shadow/outline extents)
-    /// are accumulated into old/new invalidation rectangles. Returns
-    /// [`PaintOnlyUpdate::Unsupported`] (without modifying the tree) when the
-    /// update cannot be applied safely: a styled box has no matching style, or
-    /// a background image URL layer changed. Returns
-    /// [`PaintOnlyUpdate::Full`] when the styles were updated but changed
-    /// pixels cannot be bounded safely (transforms, opacity/z-index changes,
-    /// html/body canvas backgrounds, or invalid geometry).
+    /// visual bounds (plus affected text fragments, shadow/outline extents,
+    /// and transformed subtree bounds) are accumulated into old/new
+    /// invalidation rectangles in root visual content coordinates. CSS
+    /// transforms are mapped through ancestor transforms and inner-scroll
+    /// translations. Returns [`PaintOnlyUpdate::Unsupported`] (without
+    /// modifying the tree) when a styled box has no matching style. Returns
+    /// [`PaintOnlyUpdate::Full`] when changed pixels cannot be bounded safely:
+    /// html/body canvas changes or transforms, sticky/fixed descendants of a
+    /// transform/opacity/z-index subtree, oversized subtrees, unresolvable
+    /// clip-escape geometry, or invalid geometry.
     pub fn update_styles_paint_only(
         &mut self,
         dom: &DomTree,
         styles: &StyleTree,
         changed_nodes: &[NodeId],
+        images: &dyn ImageResolver,
     ) -> PaintOnlyUpdate {
         // Validate first so a rejected update leaves the tree untouched.
         for b in &self.boxes {
@@ -965,23 +968,13 @@ impl LayoutTree {
                 boxtree::BoxKind::Pseudo(pe) => styles.get_pseudo(b.node, pe),
                 boxtree::BoxKind::Text | boxtree::BoxKind::Anonymous => continue,
             };
-            let Some(new_style) = new_style else {
-                return PaintOnlyUpdate::Unsupported;
-            };
-            if b.style.box_model.background_layers != new_style.box_model.background_layers
-                && (b
-                    .style
-                    .box_model
-                    .background_layers
-                    .iter()
-                    .chain(new_style.box_model.background_layers.iter())
-                    .any(|layer| matches!(layer, browser_css::BackgroundImage::Url { .. })))
-            {
+            if new_style.is_none() {
                 return PaintOnlyUpdate::Unsupported;
             }
         }
         let changed: FxHashSet<NodeId> = changed_nodes.iter().copied().collect();
-        let mut full_bounds = self.has_transforms;
+        let new_lookup = Some((styles, &changed));
+        let mut full_bounds = false;
         let mut old_union: Option<Rect> = None;
         let mut new_union: Option<Rect> = None;
         // Accumulate old/new paint bounds before mutating box styles.
@@ -1000,34 +993,74 @@ impl LayoutTree {
             if Arc::ptr_eq(&b.style, new_style) {
                 continue;
             }
-            if b.tag.as_deref().is_some_and(|tag| {
-                tag.eq_ignore_ascii_case("html") || tag.eq_ignore_ascii_case("body")
-            }) || b.style.opacity() != new_style.opacity()
-                || b.style.z_index() != new_style.z_index()
-                || b.style.has_transform()
-                || new_style.has_transform()
-            {
+            if is_canvas_box(b) {
                 full_bounds = true;
+                continue;
             }
-            let shift = self.box_visual_scroll_shift(idx as BoxId);
+            let old_tm = crate::util::transform_matrix(&b.style, b.rect);
+            let new_tm = crate::util::transform_matrix(new_style, b.rect);
+            let transform_changed = old_tm != new_tm;
+            let opacity_z_changed = b.style.opacity() != new_style.opacity()
+                || b.style.z_index() != new_style.z_index();
+            if transform_changed || opacity_z_changed {
+                // A transform change moves the whole subtree; opacity and
+                // z-index changes alter compositing/stacking for the whole
+                // subtree without changing layout. Bound the invalidation to
+                // every box, text fragment and marker in that subtree (mapped
+                // through transforms and inner scroll).
+                match (
+                    self.subtree_visual_bounds(idx, None),
+                    self.subtree_visual_bounds(idx, new_lookup),
+                ) {
+                    (Some(old_sub), Some(new_sub)) => {
+                        old_union = Some(union_rect(old_union, old_sub));
+                        new_union = Some(union_rect(new_union, new_sub));
+                    }
+                    _ => full_bounds = true,
+                }
+                if transform_changed {
+                    continue;
+                }
+            }
+            let (Some(old_m), Some(new_m)) = (
+                box_visual_matrix(self, idx, None),
+                box_visual_matrix(self, idx, new_lookup),
+            ) else {
+                full_bounds = true;
+                continue;
+            };
             let fragments: &[Rect] = if !b.inline_fragments.is_empty() {
                 &b.inline_fragments
             } else {
                 std::slice::from_ref(&b.rect)
             };
+            let mut ok = true;
             for rect in fragments {
                 if rect.width <= 0.0 || rect.height <= 0.0 {
                     continue;
                 }
-                let visual = Rect::new(rect.x - shift.x, rect.y - shift.y, rect.width, rect.height);
-                let old_bounds = box_paint_bounds(visual, &b.style);
-                let new_bounds = box_paint_bounds(visual, new_style);
+                let old_bounds = old_m.transform_rect(box_paint_bounds(*rect, &b.style));
+                let new_bounds = new_m.transform_rect(box_paint_bounds(*rect, new_style));
                 if !rect_is_usable(old_bounds) || !rect_is_usable(new_bounds) {
-                    full_bounds = true;
-                    continue;
+                    ok = false;
+                    break;
                 }
                 old_union = Some(union_rect(old_union, old_bounds));
                 new_union = Some(union_rect(new_union, new_bounds));
+            }
+            if let Some(marker) = &b.marker {
+                let local = expand_rect(marker.rect, 2.0);
+                let old_bounds = old_m.transform_rect(local);
+                let new_bounds = new_m.transform_rect(local);
+                if !rect_is_usable(old_bounds) || !rect_is_usable(new_bounds) {
+                    full_bounds = true;
+                } else {
+                    old_union = Some(union_rect(old_union, old_bounds));
+                    new_union = Some(union_rect(new_union, new_bounds));
+                }
+            }
+            if !ok {
+                full_bounds = true;
             }
         }
         let mut changed_boxes: Vec<usize> = Vec::new();
@@ -1044,6 +1077,18 @@ impl LayoutTree {
                 continue;
             }
             b.style = new_style;
+            b.background_images = b
+                .style
+                .box_model
+                .background_layers
+                .iter()
+                .map(|layer| match layer {
+                    browser_css::BackgroundImage::Url { url, base } => images
+                        .background_image(b.node, url, base.as_deref())
+                        .map(|(id, size)| boxtree::ImageInfo { id, size }),
+                    browser_css::BackgroundImage::Gradient(_) => None,
+                })
+                .collect();
             if b.marker.is_some()
                 && let Some(marker) = b.marker.as_mut()
             {
@@ -1113,7 +1158,7 @@ impl LayoutTree {
                 grid: Arc::clone(&b.style.grid),
                 pseudo: b.style.pseudo,
             });
-            let shift = self.box_visual_scroll_shift(idx as BoxId);
+            let matrix = box_visual_matrix(self, idx, None);
             for &fi in &b.frag_indices {
                 let Some(fragment) = self.fragments.get(fi) else {
                     full_bounds = true;
@@ -1122,13 +1167,11 @@ impl LayoutTree {
                 if fragment.rect.width <= 0.0 || fragment.rect.height <= 0.0 {
                     continue;
                 }
-                let visual = Rect::new(
-                    fragment.rect.x - shift.x,
-                    fragment.rect.y - shift.y,
-                    fragment.rect.width,
-                    fragment.rect.height,
-                );
-                let bounds = expand_rect(visual, 2.0);
+                let Some(matrix) = matrix else {
+                    full_bounds = true;
+                    continue;
+                };
+                let bounds = matrix.transform_rect(expand_rect(fragment.rect, 2.0));
                 if !rect_is_usable(bounds) {
                     full_bounds = true;
                     continue;
@@ -1158,9 +1201,6 @@ impl LayoutTree {
                 .boxes
                 .iter()
                 .any(|b| b.laid_out && b.style.has_transform());
-        }
-        if self.has_transforms {
-            full_bounds = true;
         }
         if full_bounds {
             PaintOnlyUpdate::Full
@@ -1337,6 +1377,55 @@ impl LayoutTree {
         ))
     }
 
+    /// Matrix mapping a laid-out box's local layout coordinates into root
+    /// visual content coordinates (unzoomed CSS px, inner-scroll adjusted),
+    /// including the box's own transform, ancestor transforms and clip-escape
+    /// compensation. Returns `None` when the chain cannot be resolved safely
+    /// (sticky/fixed ancestor, html/body transform, or invalid geometry).
+    pub fn node_visual_matrix(&self, node: NodeId) -> Option<Affine2D> {
+        let id = self.primary_box_for_node(node)?;
+        let b = self.boxes.get(id as usize)?;
+        if !b.laid_out {
+            return None;
+        }
+        box_visual_matrix(self, id as usize, None)
+    }
+
+    /// Axis-aligned visual bounds of a laid-out node's border box in root
+    /// visual content coordinates, applying inner scroll and CSS transforms.
+    pub fn node_visual_bounds(&self, node: NodeId) -> Option<Rect> {
+        let id = self.primary_box_for_node(node)?;
+        let b = self.boxes.get(id as usize)?;
+        if !b.laid_out {
+            return None;
+        }
+        let matrix = box_visual_matrix(self, id as usize, None)?;
+        let out = matrix.transform_rect(b.rect);
+        rect_is_usable(out).then_some(out)
+    }
+
+    /// Matrix mapping a `<frame>`/`<iframe>` element's content-box local
+    /// coordinates (origin at the content box top-left, before child page
+    /// scroll) into root visual content coordinates of this layout tree.
+    /// Returns `None` when the node is not a laid-out frame element, the
+    /// transform chain is unresolvable, or the resulting matrix is
+    /// non-invertible.
+    pub fn frame_content_matrix(&self, node: NodeId) -> Option<Affine2D> {
+        let id = self.primary_box_for_node(node)?;
+        let b = self.boxes.get(id as usize)?;
+        if !(b.laid_out
+            && b.kind == boxtree::BoxKind::Element
+            && b.tag.as_deref().is_some_and(crate::util::is_frame_tag))
+        {
+            return None;
+        }
+        let content = b.content_rect();
+        let matrix = box_visual_matrix(self, id as usize, None)?;
+        let out = matrix * Affine2D::translate(content.x, content.y);
+        let det = out.a * out.d - out.b * out.c;
+        (affine_is_finite(out) && det.is_finite() && det.abs() >= 1.0e-9).then_some(out)
+    }
+
     /// Find all occurrences of `query` in visible rendered text.
     ///
     /// Matching is ASCII case-insensitive unless `case_sensitive` is true.
@@ -1432,11 +1521,13 @@ impl LayoutTree {
         fallback
     }
 
-    /// Visual (inner-scroll-adjusted, clip-escape aware) rectangles for every
-    /// range in a selection highlight, in unzoomed content CSS px.
+    /// Visual (inner-scroll-adjusted, clip-escape aware, transform-mapped)
+    /// rectangles for every range in a selection highlight, in unzoomed root
+    /// content CSS px.
     ///
     /// Returns `None` when any range cannot be resolved to a finite positive
-    /// rectangle; callers should fall back to a full tile reset in that case.
+    /// rectangle or a transform cannot be mapped; callers should fall back to
+    /// a full tile reset in that case.
     pub fn selection_visual_rects(&self, highlight: &SelectionHighlight) -> Option<Vec<Rect>> {
         if highlight.ranges.is_empty() {
             return Some(Vec::new());
@@ -1445,7 +1536,7 @@ impl LayoutTree {
         for range in &highlight.ranges {
             wanted.insert(range.fragment);
         }
-        let mut shifts: FxHashMap<usize, Point> = FxHashMap::default();
+        let mut matrices: FxHashMap<usize, Affine2D> = FxHashMap::default();
         for (idx, b) in self.boxes.iter().enumerate() {
             if !b.laid_out || b.frag_indices.is_empty() {
                 continue;
@@ -1453,10 +1544,10 @@ impl LayoutTree {
             if !b.frag_indices.iter().any(|fi| wanted.contains(fi)) {
                 continue;
             }
-            let shift = self.box_visual_scroll_shift(idx as BoxId);
+            let matrix = box_visual_matrix(self, idx, None)?;
             for &fi in &b.frag_indices {
                 if wanted.contains(&fi) {
-                    shifts.insert(fi, shift);
+                    matrices.insert(fi, matrix);
                 }
             }
         }
@@ -1464,9 +1555,11 @@ impl LayoutTree {
         for range in &highlight.ranges {
             let fragment = self.fragments.get(range.fragment)?;
             let rect = crate::inspect::fragment_range_rect(fragment, range.start, range.end)?;
-            let shift = shifts.get(&range.fragment).copied().unwrap_or(Point::ZERO);
-            let visual = Rect::new(rect.x - shift.x, rect.y - shift.y, rect.width, rect.height);
-            let bounds = expand_rect(visual, 2.0);
+            let matrix = matrices
+                .get(&range.fragment)
+                .copied()
+                .unwrap_or(Affine2D::IDENTITY);
+            let bounds = matrix.transform_rect(expand_rect(rect, 2.0));
             if !rect_is_usable(bounds) {
                 return None;
             }
@@ -1475,21 +1568,111 @@ impl LayoutTree {
         Some(rects)
     }
 
-    /// Visual (inner-scroll-adjusted) rectangle of an arbitrary content-space
-    /// rectangle belonging to `node` (for example a find-match highlight box).
-    pub fn visual_rect_for_node_rect(&self, node: NodeId, rect: Rect) -> Rect {
-        let mut shift = Point::ZERO;
-        for (_, _, offset) in self.scroll_chain_with_nodes(node) {
-            shift.x += offset.x;
-            shift.y += offset.y;
-        }
-        Rect::new(rect.x - shift.x, rect.y - shift.y, rect.width, rect.height)
+    /// Visual (inner-scroll-adjusted, transform-mapped) rectangle of an
+    /// arbitrary content-space rectangle belonging to `node` (for example a
+    /// find-match highlight box). Returns `None` when geometry cannot be
+    /// resolved safely.
+    pub fn visual_rect_for_node_rect(&self, node: NodeId, rect: Rect) -> Option<Rect> {
+        let id = self.primary_box_for_node(node)?;
+        let matrix = box_visual_matrix(self, id as usize, None)?;
+        let out = matrix.transform_rect(rect);
+        rect_is_usable(out).then_some(out)
     }
 
     /// Inner-scroll translation that paint applies to `box_id` in root content
     /// coordinates. Positioned boxes that escape an ancestor overflow clip have
     /// that clip's scroll translation compensated (see `paint_box`), so only
     /// non-escaped ancestor scroll containers contribute.
+    /// Conservative visual paint bounds for `root_idx` and all laid-out
+    /// descendants under the given style lookup, in root visual content
+    /// coordinates (unzoomed CSS px, inner-scroll adjusted, transforms
+    /// applied). Old bounds pass `None`; new bounds pass the new style tree
+    /// and changed-node set so changed descendants use their new transforms.
+    ///
+    /// Returns `None` when the subtree contains sticky/fixed descendants,
+    /// html/body canvas boxes, invalid geometry, unresolvable transforms or
+    /// exceeds the walk cap; callers then fall back to a full tile reset.
+    fn subtree_visual_bounds(
+        &self,
+        root_idx: usize,
+        new_lookup: Option<(&StyleTree, &FxHashSet<NodeId>)>,
+    ) -> Option<Rect> {
+        const MAX_SUBTREE_BOXES: usize = 4096;
+        let mut union: Option<Rect> = None;
+        let mut stack: Vec<(usize, u32)> = vec![(root_idx, 0)];
+        let mut visited = 0usize;
+        while let Some((idx, depth)) = stack.pop() {
+            if depth > 2048 || visited >= MAX_SUBTREE_BOXES {
+                return None;
+            }
+            visited += 1;
+            let b = self.boxes.get(idx)?;
+            if !b.laid_out {
+                continue;
+            }
+            let style = box_style_for(self, new_lookup, idx)?;
+            if is_canvas_box(b) {
+                return None;
+            }
+            if idx != root_idx
+                && matches!(
+                    style.position(),
+                    browser_css::Position::Sticky | browser_css::Position::Fixed
+                )
+            {
+                return None;
+            }
+            let matrix = box_visual_matrix(self, idx, new_lookup)?;
+            let fragments: &[Rect] = if !b.inline_fragments.is_empty() {
+                &b.inline_fragments
+            } else {
+                std::slice::from_ref(&b.rect)
+            };
+            for rect in fragments {
+                if rect.width <= 0.0 || rect.height <= 0.0 {
+                    continue;
+                }
+                let local = box_paint_bounds(*rect, style);
+                if !rect_is_usable(local) {
+                    return None;
+                }
+                let mapped = matrix.transform_rect(local);
+                if !rect_is_usable(mapped) {
+                    return None;
+                }
+                union = Some(union_rect(union, mapped));
+            }
+            if b.kind == boxtree::BoxKind::Text {
+                for &fi in &b.frag_indices {
+                    let fragment = self.fragments.get(fi)?;
+                    if !fragment.visible
+                        || fragment.text.is_empty()
+                        || fragment.rect.width <= 0.0
+                        || fragment.rect.height <= 0.0
+                    {
+                        continue;
+                    }
+                    let mapped = matrix.transform_rect(expand_rect(fragment.rect, 2.0));
+                    if !rect_is_usable(mapped) {
+                        return None;
+                    }
+                    union = Some(union_rect(union, mapped));
+                }
+            }
+            if let Some(marker) = &b.marker {
+                let mapped = matrix.transform_rect(expand_rect(marker.rect, 2.0));
+                if !rect_is_usable(mapped) {
+                    return None;
+                }
+                union = Some(union_rect(union, mapped));
+            }
+            for &child in &b.children {
+                stack.push((child as usize, depth + 1));
+            }
+        }
+        union
+    }
+
     fn box_visual_scroll_shift(&self, box_id: BoxId) -> Point {
         let Some(b) = self.boxes.get(box_id as usize) else {
             return Point::ZERO;
@@ -1727,6 +1910,115 @@ impl MemoryUsage for LayoutTree {
     fn estimated_bytes(&self) -> usize {
         LayoutTree::estimated_bytes(self)
     }
+}
+
+fn is_canvas_box(b: &boxtree::LayoutBox) -> bool {
+    b.tag
+        .as_deref()
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("html") || tag.eq_ignore_ascii_case("body"))
+}
+
+fn affine_is_finite(m: Affine2D) -> bool {
+    [m.a, m.b, m.c, m.d, m.e, m.f].iter().all(|v| v.is_finite())
+}
+
+/// Computed style for a box in either the current (old) tree or the new style
+/// tree for changed nodes.
+fn box_style_for<'a>(
+    tree: &'a LayoutTree,
+    new_lookup: Option<(&'a StyleTree, &'a FxHashSet<NodeId>)>,
+    idx: usize,
+) -> Option<&'a browser_css::ComputedStyle> {
+    let b = tree.boxes.get(idx)?;
+    if let Some((styles, changed)) = new_lookup
+        && changed.contains(&b.node)
+    {
+        match b.kind {
+            boxtree::BoxKind::Element => return styles.get(b.node).map(|s| s.as_ref()),
+            boxtree::BoxKind::Pseudo(pe) => {
+                return styles.get_pseudo(b.node, pe).map(|s| s.as_ref());
+            }
+            boxtree::BoxKind::Text | boxtree::BoxKind::Anonymous => {}
+        }
+    }
+    Some(&b.style)
+}
+
+/// Matrix mapping a box's local layout coordinates into root visual content
+/// coordinates, replicating the painter's transform/clip-scroll order.
+fn box_visual_matrix(
+    tree: &LayoutTree,
+    idx: usize,
+    new_lookup: Option<(&StyleTree, &FxHashSet<NodeId>)>,
+) -> Option<Affine2D> {
+    const MAX_CHAIN: usize = 2048;
+    let target = tree.boxes.get(idx)?;
+    if !target.laid_out {
+        return None;
+    }
+    let target_pos = target.style.position();
+    let mut chain: Vec<usize> = Vec::new();
+    let mut current = Some(idx as BoxId);
+    let mut guard = 0usize;
+    while let Some(id) = current {
+        guard += 1;
+        if guard > MAX_CHAIN {
+            return None;
+        }
+        let b = tree.boxes.get(id as usize)?;
+        chain.push(id as usize);
+        current = b.parent;
+    }
+    chain.reverse();
+    let mut matrix = Affine2D::IDENTITY;
+    let mut has_non_translation = false;
+    let mut escaped_scroll = false;
+    let last = chain.len().saturating_sub(1);
+    for (pos, &id) in chain.iter().enumerate() {
+        let b = tree.boxes.get(id)?;
+        if id != tree.root as usize && !b.laid_out {
+            return None;
+        }
+        let style = box_style_for(tree, new_lookup, id)?;
+        if pos < last
+            && matches!(
+                style.position(),
+                browser_css::Position::Sticky | browser_css::Position::Fixed
+            )
+        {
+            return None;
+        }
+        if let Some(local) = crate::util::transform_matrix(style, b.rect) {
+            if !affine_is_finite(local) {
+                return None;
+            }
+            if local.a != 1.0 || local.b != 0.0 || local.c != 0.0 || local.d != 1.0 {
+                has_non_translation = true;
+            }
+            matrix = matrix * local;
+        }
+        if pos < last && b.clips {
+            let scroll = tree.inner_scroll_for_box(b);
+            if scroll.x != 0.0 || scroll.y != 0.0 {
+                let escaped = matches!(
+                    target_pos,
+                    browser_css::Position::Absolute | browser_css::Position::Fixed
+                ) && tree.box_escapes_clip(id as BoxId, idx as BoxId);
+                if escaped {
+                    // The painter compensates escaped inner-scroll translations
+                    // with a later inverse translation; only exact when the
+                    // intervening transforms are pure translations.
+                    escaped_scroll = true;
+                } else {
+                    matrix = matrix * Affine2D::translate(-scroll.x, -scroll.y);
+                }
+            }
+        }
+    }
+    if escaped_scroll && has_non_translation {
+        return None;
+    }
+    affine_is_finite(matrix).then_some(matrix)
 }
 
 fn rect_is_usable(rect: Rect) -> bool {

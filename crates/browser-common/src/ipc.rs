@@ -123,6 +123,12 @@ pub enum UiToEngine {
         tab_id: TabId,
         path: Option<String>,
     },
+    /// Return a previously delivered frame pixel buffer to the owning tab
+    /// engine for reuse. Never triggers a repaint.
+    RecycleFrameBuffer {
+        tab_id: TabId,
+        pixels: Vec<u8>,
+    },
 }
 
 /// Notifications emitted by a tab engine worker to the UI.
@@ -274,5 +280,13 @@ mod tests {
         let json = serde_json::to_string(&notification).unwrap();
         let decoded: EngineToUi = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, notification);
+
+        let recycle = UiToEngine::RecycleFrameBuffer {
+            tab_id: TabId(7),
+            pixels: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        };
+        let json = serde_json::to_string(&recycle).unwrap();
+        let decoded: UiToEngine = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, recycle);
     }
 }

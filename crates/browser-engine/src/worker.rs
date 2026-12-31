@@ -41,6 +41,7 @@ pub struct TabWorker {
     cancel: Arc<Mutex<Option<CancellationToken>>>,
     snapshot: Arc<Mutex<Option<(u64, TabSnapshot)>>>,
     next_snapshot_id: AtomicU64,
+    recycled: Arc<AtomicU64>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -66,6 +67,8 @@ impl TabWorker {
         let thread_cancel = Arc::clone(&cancel);
         let snapshot: Arc<Mutex<Option<(u64, TabSnapshot)>>> = Arc::new(Mutex::new(None));
         let thread_snapshot = Arc::clone(&snapshot);
+        let recycled: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+        let thread_recycled = Arc::clone(&recycled);
         let join = std::thread::Builder::new()
             .name(format!("tab-engine-{}", tab_id.raw()))
             .stack_size(8 * 1024 * 1024)
@@ -80,6 +83,7 @@ impl TabWorker {
                     thread_wake,
                     thread_cancel,
                     thread_snapshot,
+                    thread_recycled,
                 );
             })
             .ok();
@@ -91,8 +95,14 @@ impl TabWorker {
             cancel,
             snapshot,
             next_snapshot_id: AtomicU64::new(1),
+            recycled,
             join,
         }
+    }
+
+    /// Number of `RecycleFrameBuffer` commands processed by this worker.
+    pub fn recycled_frame_buffers(&self) -> u64 {
+        self.recycled.load(Ordering::Relaxed)
     }
 
     /// Register a callback invoked after the worker sends events.
@@ -428,6 +438,7 @@ fn run_worker_loop(
     wake: Arc<Mutex<Option<WakeCallback>>>,
     cancel: Arc<Mutex<Option<CancellationToken>>>,
     snapshot: Arc<Mutex<Option<(u64, TabSnapshot)>>>,
+    recycled: Arc<AtomicU64>,
 ) {
     let mut live_cfg = cfg;
     let mut page = PageEngine::new(tab_id, live_cfg.clone(), net.clone(), storage.clone());
@@ -461,6 +472,9 @@ fn run_worker_loop(
                 Err(_) => break,
             }
         };
+        if matches!(command, UiToEngine::RecycleFrameBuffer { .. }) {
+            recycled.fetch_add(1, Ordering::Relaxed);
+        }
         if matches!(command, UiToEngine::CloseTab { .. }) {
             let events = match catch_unwind(AssertUnwindSafe(|| page.handle_command(command))) {
                 Ok(events) => events,

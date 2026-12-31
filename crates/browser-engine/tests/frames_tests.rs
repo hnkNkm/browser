@@ -5,11 +5,11 @@ mod support;
 use std::sync::Arc;
 
 use browser_common::{
-    EngineToUi, FrameId, KeyEvent, MemoryTrimLevel, MemoryUsage, Modifiers, MouseButton, NodeId,
-    Size, TabId, UiToEngine,
+    Color, EngineToUi, FrameId, KeyEvent, MemoryTrimLevel, MemoryUsage, Modifiers, MouseButton,
+    NodeId, Point, Size, TabId, UiToEngine,
 };
 use browser_engine::{EngineConfig, PageEngine};
-use browser_gfx::{DisplayItem, DisplayList};
+use browser_gfx::{DisplayItem, DisplayList, Rasterizer};
 use browser_net::NetClient;
 use browser_storage::Config;
 use support::{TestResponse, TestServer, has_event, last_frame, make_engine, pixel};
@@ -980,7 +980,7 @@ fn frame_interaction_hit_hover_wheel_find_selection_copy() {
              <p id=\"roottext\">shared root</p><div style=\"height:1500px\">tail</div>",
         ),
         "/child" => TestResponse::html(
-            "<!doctype html><style>body{margin:0}</style>\
+            "<!doctype html><style>body{margin:0}#ctext{display:inline-block}</style>\
              <a id=\"link\" href=\"/next\" style=\"display:block;width:120px;height:30px\">link text</a>\
              <p id=\"ctext\">shared childneedle</p>\
              <div style=\"height:1000px\"></div>",
@@ -1405,7 +1405,8 @@ fn child_hover_style_coalesces_into_tick() {
     let frame = last_frame(&tick).expect("hover tick repaints composed frame");
     let owner = engine.frame_document(child_id).unwrap().owner_node.unwrap();
     let rect = engine.layout().frame_content_rect(owner).unwrap();
-    let px = pixel(&frame, (rect.x + 10.0) as u32, (rect.y + 10.0) as u32);
+    // Sample the link's bottom-right background away from the glyphs.
+    let px = pixel(&frame, (rect.x + 100.0) as u32, (rect.y + 30.0) as u32);
     assert_eq!(px, [255, 0, 0, 255], "hovered child style painted");
 }
 
@@ -2960,6 +2961,211 @@ fn nested_frames_compress_display_lists_render_hit_and_compose_sticky_overlay() 
         pixel(&mid_frame, 10, 10),
         [0xcc, 0, 0xcc, 255],
         "sticky header inside a compressed non-leaf frame segment must stay pinned"
+    );
+}
+
+fn frame_matches_full_render(engine: &PageEngine, frame: &browser_common::RenderedFrame) -> bool {
+    let scale = engine.scale_factor();
+    let zoom = engine.zoom();
+    let scroll = engine.scroll();
+    let phys_x = (scroll.x * zoom * scale).round();
+    let phys_y = (scroll.y * zoom * scale).round();
+    let snapped = Point::new(phys_x / scale, phys_y / scale);
+    let mut raster = Rasterizer::new();
+    let reference = raster.render(
+        engine.display_list(),
+        engine.viewport(),
+        snapped,
+        scale,
+        Color::WHITE,
+    );
+    frame.pixels == reference.pixels
+}
+
+fn nested_frame_point_to_root_viewport(
+    engine: &PageEngine,
+    frame: FrameId,
+    point: Point,
+) -> (f32, f32) {
+    let mut current = frame;
+    let mut mapped = point;
+    loop {
+        let doc = engine.frame_document(current).unwrap();
+        let owner = doc.owner_node.unwrap();
+        let parent = doc.parent.unwrap_or(FrameId::ROOT);
+        mapped = Point::new(mapped.x - doc.scroll.x, mapped.y - doc.scroll.y);
+        let parent_layout = if parent == FrameId::ROOT {
+            engine.layout()
+        } else {
+            &engine.frame_document(parent).unwrap().layout
+        };
+        mapped = parent_layout
+            .frame_content_matrix(owner)
+            .unwrap()
+            .transform_point(mapped);
+        if parent == FrameId::ROOT {
+            let scroll = engine.scroll();
+            let zoom = engine.zoom();
+            return ((mapped.x - scroll.x) * zoom, (mapped.y - scroll.y) * zoom);
+        }
+        current = parent;
+    }
+}
+
+#[test]
+fn nested_frames_inside_open_scopes_compress_and_render_identically() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             iframe{display:block;width:320px;height:240px;border:0}</style>\
+             <iframe name=\"mid\" src=\"/mid\"></iframe>",
+        ),
+        "/mid" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#ddd}\
+             #scoped{width:260px;height:140px;overflow:hidden;\
+                     transform:translate(12px,8px);opacity:0.95;background:#eeeeee}\
+             #sticky{position:sticky;top:0;height:22px;background:#cc00cc}\
+             #sticky iframe{display:block;width:120px;height:18px;border:0}\
+             #scoped>iframe{display:block;width:200px;height:90px;border:0;margin:4px}\
+             #fixed{position:fixed;left:270px;top:8px;width:36px;height:36px}\
+             #fixed iframe{display:block;width:36px;height:36px;border:0}\
+             #tall{height:500px}</style>\
+             <div id=\"scoped\"><div id=\"sticky\">\
+             <iframe name=\"stickyleaf\" src=\"/stickyleaf\"></iframe></div>\
+             <iframe name=\"leaf\" src=\"/leaf\"></iframe></div>\
+             <div id=\"fixed\"><iframe name=\"fixedleaf\" src=\"/fixedleaf\"></iframe></div>\
+             <div id=\"tall\"></div>",
+        ),
+        "/leaf" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             #l{display:block;width:80px;height:30px;background:#00ff00}\
+             #red{width:120px;height:40px;background:#ff0000}\
+             #text{font-size:14px;color:#000}</style>\
+             <a id=\"l\" href=\"/next\">l</a><div id=\"red\"></div>\
+             <div id=\"text\">leaf text</div>",
+        ),
+        "/stickyleaf" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#ffee00}\
+             </style>sticky",
+        ),
+        "/fixedleaf" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#0000ff}\
+             </style>fixed",
+        ),
+        "/next" => TestResponse::html("<!doctype html><p>next</p>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let load = engine.navigate(server.url("/page"), None);
+    let frame = last_frame(&load).expect("load frame");
+    let mid_id = frame_id_by_name(&engine, "mid");
+    let leaf_id = frame_id_by_name(&engine, "leaf");
+    let sticky_id = frame_id_by_name(&engine, "stickyleaf");
+    let fixed_id = frame_id_by_name(&engine, "fixedleaf");
+    assert_eq!(engine.frames().parent_of(leaf_id), Some(mid_id));
+
+    // The mid frame's own display list has DrawFrames inside open clip,
+    // transform, opacity, sticky and fixed scopes; compression must split it
+    // into balanced SubList segments and keep every frame wrapped.
+    let mid_doc = engine.frame_document(mid_id).unwrap();
+    let mid_segments: Vec<Arc<DisplayList>> = mid_doc
+        .display_list
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::SubList(sub) => Some(sub.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !mid_segments.is_empty(),
+        "mid frame inside open scopes must still be compressed"
+    );
+    assert!(
+        mid_doc
+            .display_list
+            .items()
+            .iter()
+            .any(|item| matches!(item, DisplayItem::DrawFrame { .. })),
+        "mid frame owns nested DrawFrames"
+    );
+    assert!(
+        mid_doc
+            .display_list
+            .items()
+            .iter()
+            .any(|item| matches!(item, DisplayItem::PushOpacity { .. })),
+        "opacity scope wraps a nested frame"
+    );
+    assert!(
+        mid_segments
+            .iter()
+            .any(|segment| display_list_contains_arc(engine.display_list(), segment)),
+        "root composition must reuse compressed mid segments via Arc"
+    );
+    let leaf_doc = engine.frame_document(leaf_id).unwrap();
+    assert!(
+        display_list_contains_arc(engine.display_list(), &leaf_doc.display_list),
+        "leaf frame display list must be embedded via Arc"
+    );
+    assert!(display_list_has_sticky(engine.display_list()));
+    let _ = (sticky_id, fixed_id);
+
+    assert!(
+        frame_matches_full_render(&engine, &frame),
+        "compressed open-scope frame composition must match full render"
+    );
+
+    // Hit testing through the scoped/compressed nested frame still resolves
+    // the leaf link.
+    let leaf_node = engine
+        .frame_document(leaf_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("l")
+        .unwrap();
+    let leaf_rect = engine
+        .frame_document(leaf_id)
+        .unwrap()
+        .layout
+        .node_rect(leaf_node)
+        .unwrap();
+    let (x, y) = nested_frame_point_to_root_viewport(
+        &engine,
+        leaf_id,
+        Point::new(
+            leaf_rect.x + leaf_rect.width / 2.0,
+            leaf_rect.y + leaf_rect.height / 2.0,
+        ),
+    );
+    let moved = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x,
+        y,
+    });
+    let hover_url = has_event(&moved, |event| match event {
+        EngineToUi::HoverUrlChanged { url, .. } => Some(url.clone()),
+        _ => None,
+    });
+    assert_eq!(hover_url, Some(Some(server.url("/next"))));
+
+    // Scrolling the mid frame keeps the sticky overlay and compressed child
+    // frames pixel-identical to a full render.
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 40.0,
+        y: 200.0,
+    });
+    let _ = engine.tick(2_000);
+    let scrolled = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 80.0,
+    });
+    let scroll_frame = last_frame(&scrolled).expect("scoped mid scroll frame");
+    assert!(
+        frame_matches_full_render(&engine, &scroll_frame),
+        "scrolled open-scope frame composition must match full render"
     );
 }
 

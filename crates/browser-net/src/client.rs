@@ -1,9 +1,9 @@
 //! `NetClient`: the full fetch pipeline (blocker -> cache -> cookies ->
 //! HTTPS-First -> hyper/rustls -> decompress -> cache/cookie storage).
 
-use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::{Receiver, SendError, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, RwLock};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 use browser_blocker::{BlockDecision, BlockerEngine, RequestContext};
@@ -169,7 +169,13 @@ impl NetClient {
                     NetError::InvalidUrl(format!("unsupported about page: {}", req.url))
                 })
             }
-            "file" => load_file(&req.url, req.source_url.as_ref()),
+            "file" => {
+                let url = req.url.clone();
+                let source_url = req.source_url.clone();
+                tokio::task::spawn_blocking(move || load_file(&url, source_url.as_ref()))
+                    .await
+                    .map_err(|error| NetError::Other(format!("file loader task failed: {error}")))?
+            }
             "data" => load_data_url(&req.url, self.inner.config.max_response_bytes),
             "http" | "https" => self.fetch_network(req).await,
             other => Err(NetError::UnsupportedScheme(other.to_string())),
@@ -350,7 +356,7 @@ impl NetClient {
     /// Cache stats without blocking a Tokio worker on the lazy disk index scan.
     async fn cache_stats_async(&self) -> CacheStats {
         let cache = Arc::clone(&self.inner.cache);
-        if !cache.uses_disk() {
+        if !cache.uses_disk() || cache.disk_index_loaded() {
             return cache.stats();
         }
         match tokio::task::spawn_blocking(move || cache.stats()).await {
@@ -376,6 +382,21 @@ impl NetClient {
                 CacheLookup::Miss
             }
         }
+    }
+
+    /// Persist a cache entry without blocking a Tokio worker. Once the lazy
+    /// disk index is loaded (and the background writer is running), `put` is
+    /// purely in-memory bookkeeping + a condvar notify, so call it directly.
+    async fn cache_store(&self, key: String, entry: CacheEntry) {
+        let cache = Arc::clone(&self.inner.cache);
+        if cache.put_is_nonblocking() {
+            cache.put(&key, entry);
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            cache.put(&key, entry);
+        })
+        .await;
     }
 
     /// Clear both cache tiers and delete disk cache files.
@@ -614,16 +635,7 @@ impl NetClient {
                         etag: etag.clone(),
                         last_modified: last_modified.clone(),
                     };
-                    if config.disk_cache_bytes > 0 && config.cache_dir.is_some() {
-                        let cache = Arc::clone(&self.inner.cache);
-                        let key_owned = key.to_string();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            cache.put(&key_owned, refreshed);
-                        })
-                        .await;
-                    } else {
-                        self.inner.cache.put(key, refreshed);
-                    }
+                    self.cache_store(key.to_string(), refreshed).await;
                 }
             }
             let security = security_for_url(&final_url);
@@ -719,16 +731,7 @@ impl NetClient {
                     etag,
                     last_modified,
                 };
-                if config.disk_cache_bytes > 0 && config.cache_dir.is_some() {
-                    let cache = Arc::clone(&self.inner.cache);
-                    let key_owned = key.to_string();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        cache.put(&key_owned, entry);
-                    })
-                    .await;
-                } else {
-                    self.inner.cache.put(key, entry);
-                }
+                self.cache_store(key.to_string(), entry).await;
             }
         }
 
@@ -1318,10 +1321,13 @@ impl NetClient {
             return;
         };
         if let Some(writer) = &self.inner.cookie_writer {
-            match writer.enqueue(plan) {
-                Some(plan) => apply_cookie_plan(storage, &plan),
-                None => writer.flush(),
+            if let Some(overflow) = writer.enqueue(plan) {
+                // Either the worker is gone (overflow is this plan) or the
+                // bounded pending map evicted an older key; apply it now, then
+                // still flush so this document.cookie write is durable.
+                apply_cookie_plan(storage, &overflow);
             }
+            writer.flush();
         } else {
             apply_cookie_plan(storage, &plan);
         }
@@ -1575,29 +1581,65 @@ fn cookie_from_record(record: CookieRecord) -> Option<Cookie> {
     })
 }
 
-const COOKIE_QUEUE_CAPACITY: usize = 256;
+/// Maximum number of distinct cookie keys kept pending in memory. Repeated
+/// updates for one key coalesce, so normal browsing stays far below this.
+const COOKIE_PENDING_CAPACITY: usize = 1024;
 
-enum CookieCommand {
-    Persist(CookiePersistPlan),
-    Flush(SyncSender<()>),
-    Shutdown,
+/// Semantic cookie identity `(domain, path, name)`: updates (including
+/// host-only vs domain cookie flips and deletions) coalesce to the latest
+/// plan for the same cookie.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CookieKey {
+    domain: String,
+    path: String,
+    name: String,
 }
 
-/// Bounded FIFO background writer for persistent cookie SQLite updates.
+#[derive(Default)]
+struct CookieQueue {
+    pending: HashMap<CookieKey, CookiePersistPlan>,
+    /// FIFO of keys in `pending` (first insertion order; coalesced updates
+    /// keep their original slot).
+    order: VecDeque<CookieKey>,
+    /// Keys currently being applied by the worker. Overflow eviction never
+    /// hands an in-flight key back for synchronous application, so a newer
+    /// write cannot race ahead of an older in-flight write for the same key.
+    in_flight: HashSet<CookieKey>,
+    flush_waiters: Vec<SyncSender<()>>,
+    shutdown: bool,
+    closed: bool,
+}
+
+struct CookieWriterShared {
+    queue: Mutex<CookieQueue>,
+    wake: Condvar,
+}
+
+/// Coalescing background writer for persistent cookie SQLite updates.
+///
+/// `enqueue` never blocks: repeated updates for the same `(domain, path, name)`
+/// overwrite the pending plan so the latest write wins. Cross-key ordering is
+/// FIFO by first insertion, which is sufficient because SQLite rows are keyed
+/// independently by `(host, path, name)`; a host-only/domain flip or deletion
+/// touches the same semantic key and therefore coalesces in order.
 struct CookieWriter {
-    tx: SyncSender<CookieCommand>,
+    shared: Arc<CookieWriterShared>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl CookieWriter {
     fn spawn(storage: Arc<Mutex<Storage>>) -> Option<Self> {
-        let (tx, rx) = sync_channel::<CookieCommand>(COOKIE_QUEUE_CAPACITY);
+        let shared = Arc::new(CookieWriterShared {
+            queue: Mutex::new(CookieQueue::default()),
+            wake: Condvar::new(),
+        });
+        let thread_shared = Arc::clone(&shared);
         let handle = std::thread::Builder::new()
             .name("browser-net-cookie".to_string())
-            .spawn(move || run_cookie_writer(storage, rx));
+            .spawn(move || run_cookie_writer(storage, thread_shared));
         match handle {
             Ok(handle) => Some(Self {
-                tx,
+                shared,
                 handle: Some(handle),
             }),
             Err(error) => {
@@ -1607,50 +1649,164 @@ impl CookieWriter {
         }
     }
 
-    /// Enqueue a write; returns the plan back when the worker is gone so the
-    /// caller can apply it synchronously.
+    /// Enqueue a write without blocking. Returns a plan back when the caller
+    /// must apply it synchronously: either the worker is gone, or the bounded
+    /// pending map was full of distinct keys and its oldest plan was evicted
+    /// (the new plan is still queued).
     fn enqueue(&self, plan: CookiePersistPlan) -> Option<CookiePersistPlan> {
-        match self.tx.try_send(CookieCommand::Persist(plan)) {
-            Ok(()) => None,
-            Err(TrySendError::Full(command)) => match self.tx.send(command) {
-                Ok(()) => None,
-                Err(SendError(CookieCommand::Persist(plan))) => Some(plan),
-                Err(_) => None,
-            },
-            Err(TrySendError::Disconnected(CookieCommand::Persist(plan))) => Some(plan),
-            Err(TrySendError::Disconnected(_)) => None,
+        let key = plan.key();
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if queue.closed {
+            return Some(plan);
         }
+        if !queue.pending.contains_key(&key) && queue.pending.len() >= COOKIE_PENDING_CAPACITY {
+            let mut skipped = Vec::new();
+            let mut evicted = None;
+            while let Some(old_key) = queue.order.pop_front() {
+                if queue.in_flight.contains(&old_key) {
+                    skipped.push(old_key);
+                    continue;
+                }
+                if let Some(old_plan) = queue.pending.remove(&old_key) {
+                    evicted = Some(old_plan);
+                    break;
+                }
+            }
+            for skipped_key in skipped.into_iter().rev() {
+                queue.order.push_front(skipped_key);
+            }
+            if let Some(old_plan) = evicted {
+                queue.pending.insert(key.clone(), plan);
+                queue.order.push_back(key);
+                drop(queue);
+                self.shared.wake.notify_one();
+                return Some(old_plan);
+            }
+            // Every pending key is in flight (bounded by the batch size), so
+            // allow temporary growth rather than reordering an in-flight key.
+        }
+        let existed = queue.pending.insert(key.clone(), plan).is_some();
+        if !existed {
+            queue.order.push_back(key);
+        }
+        drop(queue);
+        self.shared.wake.notify_one();
+        None
     }
 
     /// Block until every previously enqueued write has been applied.
     fn flush(&self) {
         let (ack_tx, ack_rx) = sync_channel::<()>(1);
-        if self.tx.send(CookieCommand::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv();
+        {
+            let mut queue = self
+                .shared
+                .queue
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if queue.closed {
+                return;
+            }
+            queue.flush_waiters.push(ack_tx);
         }
+        self.shared.wake.notify_all();
+        let _ = ack_rx.recv();
     }
 }
 
 impl Drop for CookieWriter {
     fn drop(&mut self) {
-        // FIFO: Shutdown arrives after every queued write, so joining drains
-        // pending persistence before storage is released.
-        let _ = self.tx.send(CookieCommand::Shutdown);
+        // The worker drains pending writes before exiting, so joining makes
+        // pending persistence durable before storage is released.
+        {
+            let mut queue = self
+                .shared
+                .queue
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            queue.shutdown = true;
+            queue.closed = true;
+            self.shared.wake.notify_all();
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
     }
 }
 
-fn run_cookie_writer(storage: Arc<Mutex<Storage>>, rx: Receiver<CookieCommand>) {
-    while let Ok(command) = rx.recv() {
-        match command {
-            CookieCommand::Persist(plan) => apply_cookie_plan(&storage, &plan),
-            CookieCommand::Flush(ack) => {
-                let _ = ack.send(());
+enum CookieWork {
+    Batch(Vec<CookiePersistPlan>),
+    Flush(Vec<SyncSender<()>>),
+}
+
+fn run_cookie_writer(storage: Arc<Mutex<Storage>>, shared: Arc<CookieWriterShared>) {
+    loop {
+        let work = {
+            let mut queue = shared
+                .queue
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            loop {
+                if !queue.order.is_empty() {
+                    let mut batch = Vec::new();
+                    let mut keys = Vec::new();
+                    while let Some(key) = queue.order.pop_front() {
+                        if let Some(plan) = queue.pending.remove(&key) {
+                            keys.push(key);
+                            batch.push(plan);
+                        }
+                    }
+                    if !batch.is_empty() {
+                        queue.in_flight.extend(keys);
+                        break CookieWork::Batch(batch);
+                    }
+                }
+                if !queue.flush_waiters.is_empty() {
+                    break CookieWork::Flush(std::mem::take(&mut queue.flush_waiters));
+                }
+                if queue.shutdown {
+                    return;
+                }
+                queue = shared
+                    .wake
+                    .wait(queue)
+                    .unwrap_or_else(|poison| poison.into_inner());
             }
-            CookieCommand::Shutdown => break,
+        };
+        match work {
+            CookieWork::Batch(plans) => {
+                apply_cookie_batch(&storage, &plans);
+                let mut queue = shared
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                for plan in &plans {
+                    queue.in_flight.remove(&plan.key());
+                }
+            }
+            CookieWork::Flush(waiters) => {
+                for ack in waiters {
+                    let _ = ack.send(());
+                }
+            }
         }
+    }
+}
+
+fn apply_cookie_batch(storage: &Mutex<Storage>, plans: &[CookiePersistPlan]) {
+    let mut ops: Vec<(CookieRecord, bool)> = Vec::with_capacity(plans.len() * 2);
+    for plan in plans {
+        ops.extend(plan.batch_ops());
+    }
+    let result = {
+        let storage = storage.lock().unwrap_or_else(|poison| poison.into_inner());
+        storage.persist_cookies_batch(&ops)
+    };
+    if let Err(error) = result {
+        tracing::warn!(%error, "failed to persist cookies to storage");
     }
 }
 
@@ -1704,6 +1860,37 @@ impl CookiePersistPlan {
             record,
             expired,
         })
+    }
+
+    fn key(&self) -> CookieKey {
+        CookieKey {
+            domain: self.record.host.trim_start_matches('.').to_string(),
+            path: self.record.path.clone(),
+            name: self.record.name.clone(),
+        }
+    }
+
+    /// SQLite operations for this plan: upsert canonical + delete alternate,
+    /// or delete both rows for a deletion directive.
+    fn batch_ops(&self) -> [(CookieRecord, bool); 2] {
+        let alternate = CookieRecord {
+            host: self.alternate_host.clone(),
+            ..self.record.clone()
+        };
+        if self.expired {
+            [
+                (
+                    CookieRecord {
+                        host: self.canonical_host.clone(),
+                        ..self.record.clone()
+                    },
+                    true,
+                ),
+                (alternate, true),
+            ]
+        } else {
+            [(self.record.clone(), false), (alternate, true)]
+        }
     }
 
     fn apply(&self, storage: &Storage) -> Result<(), StorageError> {
@@ -1910,6 +2097,125 @@ mod tests {
         assert_eq!(header_value(&merged, "x-old"), Some("1"));
         assert_eq!(header_value(&merged, "x-new"), Some("2"));
         assert_eq!(header_value(&merged, "etag"), Some("\"v2\""));
+    }
+
+    fn cookie_plan(domain: &str, name: &str, value: &str, expired: bool) -> CookiePersistPlan {
+        let cookie = Cookie {
+            name: name.to_string(),
+            value: value.to_string(),
+            domain: domain.to_string(),
+            path: "/".to_string(),
+            expires: Some(1_900_000_000),
+            secure: false,
+            http_only: false,
+            same_site: SameSite::Lax,
+            host_only: true,
+        };
+        CookiePersistPlan::new(&cookie, expired).unwrap()
+    }
+
+    fn writer_without_worker() -> CookieWriter {
+        CookieWriter {
+            shared: Arc::new(CookieWriterShared {
+                queue: Mutex::new(CookieQueue::default()),
+                wake: Condvar::new(),
+            }),
+            handle: None,
+        }
+    }
+
+    #[test]
+    fn cookie_writer_coalesces_per_key_and_bounds_pending() {
+        // Without a running worker, queue behavior is deterministic.
+        let writer = writer_without_worker();
+        for index in 0..300 {
+            assert!(
+                writer
+                    .enqueue(cookie_plan(
+                        "example.com",
+                        "sid",
+                        &format!("v{index}"),
+                        false
+                    ))
+                    .is_none()
+            );
+        }
+        {
+            let queue = writer.shared.queue.lock().unwrap();
+            assert_eq!(queue.pending.len(), 1);
+            let plan = queue.pending.values().next().unwrap();
+            assert_eq!(plan.record.value, "v299");
+        }
+        // A deletion for the same key supersedes the pending upsert.
+        assert!(
+            writer
+                .enqueue(cookie_plan("example.com", "sid", "", true))
+                .is_none()
+        );
+        {
+            let queue = writer.shared.queue.lock().unwrap();
+            assert_eq!(queue.pending.len(), 1);
+            assert!(queue.pending.values().next().unwrap().expired);
+        }
+        // Distinct keys are bounded; overflow plans are handed back to the
+        // caller for synchronous application.
+        let mut overflow = Vec::new();
+        for index in 0..1100 {
+            let plan = cookie_plan("example.com", &format!("c{index}"), "v", false);
+            if let Some(old) = writer.enqueue(plan) {
+                overflow.push(old);
+            }
+        }
+        assert_eq!(overflow.len(), 77);
+        assert!(
+            overflow
+                .iter()
+                .any(|plan| plan.expired && plan.record.name == "sid")
+        );
+        {
+            let queue = writer.shared.queue.lock().unwrap();
+            assert_eq!(queue.pending.len(), COOKIE_PENDING_CAPACITY);
+            assert_eq!(queue.order.len(), COOKIE_PENDING_CAPACITY);
+        }
+        drop(writer);
+
+        // A real worker drains the coalesced latest plan to SQLite and keeps
+        // the deletion semantics.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "browser-net-cookie-writer-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("cookies.sqlite3");
+        let storage = Arc::new(Mutex::new(Storage::open(&db).unwrap()));
+        let writer = CookieWriter::spawn(Arc::clone(&storage)).unwrap();
+        for index in 0..300 {
+            assert!(
+                writer
+                    .enqueue(cookie_plan(
+                        "example.com",
+                        "sid",
+                        &format!("v{index}"),
+                        false
+                    ))
+                    .is_none()
+            );
+        }
+        let _ = writer.enqueue(cookie_plan("example.com", "gone", "1", false));
+        let _ = writer.enqueue(cookie_plan("example.com", "gone", "", true));
+        writer.flush();
+        drop(writer);
+        let storage = Storage::open(&db).unwrap();
+        let stored = storage.cookies_for_host("example.com").unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].name, "sid");
+        assert_eq!(stored[0].value, "v299");
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -2,11 +2,13 @@
 
 mod support;
 
-use browser_common::{Color, EngineToUi, Modifiers, MouseButton, Point, Size, TabId, UiToEngine};
+use browser_common::{
+    Color, EngineToUi, FrameId, Modifiers, MouseButton, Point, Size, TabId, UiToEngine,
+};
 use browser_engine::{EngineConfig, PageEngine};
 use browser_gfx::Rasterizer;
 use browser_storage::Config;
-use support::{TestResponse, TestServer, last_frame, make_net, pixel};
+use support::{TestResponse, TestServer, fixture_path, last_frame, make_net, pixel};
 
 fn tab() -> TabId {
     TabId(1)
@@ -1001,8 +1003,21 @@ fn assert_matches_reference(
             .iter()
             .zip(reference.pixels.iter())
             .position(|(a, b)| a != b);
+        let byte = mismatch.unwrap_or(0);
+        let pixel_index = byte / 4;
+        let x = pixel_index % frame.width.max(1) as usize;
+        let y = pixel_index / frame.width.max(1) as usize;
+        let at = |pixels: &[u8]| -> [u8; 4] {
+            let start = pixel_index * 4;
+            pixels
+                .get(start..start + 4)
+                .map(|slice| [slice[0], slice[1], slice[2], slice[3]])
+                .unwrap_or([0; 4])
+        };
         panic!(
-            "{label}: frame differs from full render at byte {mismatch:?} (scroll {:?})",
+            "{label}: frame differs from full render at byte {mismatch:?} ({x},{y}) got {:?} want {:?} (scroll {:?})",
+            at(&frame.pixels),
+            at(&reference.pixels),
             engine.scroll()
         );
     }
@@ -1089,6 +1104,156 @@ fn inner_scroll_wheel_preserves_unaffected_tiles_and_overlay_parity() {
     assert!(
         (1..=3).contains(&rendered),
         "only tiles intersecting the scroller should re-render, got {rendered}: {after:?}"
+    );
+}
+
+#[test]
+fn recycled_frame_buffers_are_reused_for_scroll_hover_and_selection() {
+    let server = data_server(
+        "<!doctype html><title>FramePool</title><style>\
+         html,body{margin:0;padding:0;background:#ffffff}\
+         #x{width:200px;height:60px;background:#eeeeee}\
+         #x:hover{background:#cc8844}\
+         #text{font-size:20px;line-height:28px;padding:4px 8px;width:280px}\
+         #tall{height:2400px;background:#ffffff}\
+         </style><body><div id=\"x\"></div>\
+         <div id=\"text\">Alpha beta gamma delta epsilon zeta eta theta \
+         iota kappa lambda mu nu xi omicron pi rho sigma tau</div>\
+         <div id=\"tall\"></div></body>",
+    );
+    let mut engine = make_engine(Size::new(320.0, 240.0), 1.0);
+    let load = engine.navigate(server.url("/page"), None);
+    let load_frame = last_frame(&load).expect("load frame");
+    let frame_bytes = load_frame.pixels.len();
+
+    // Invalid buffers are dropped without triggering a repaint.
+    let rejected = engine.handle_command(UiToEngine::RecycleFrameBuffer {
+        tab_id: tab(),
+        pixels: vec![0u8; 6],
+    });
+    assert!(rejected.is_empty());
+    let empty = engine.handle_command(UiToEngine::RecycleFrameBuffer {
+        tab_id: tab(),
+        pixels: Vec::new(),
+    });
+    assert!(empty.is_empty());
+    let stats = engine.frame_pool_stats();
+    assert_eq!(stats.rejected, 2);
+    assert_eq!(stats.buffered, 0);
+
+    // Recycle a sentinel-filled full-frame buffer; the next scroll tile
+    // assembly must reuse it and overwrite every byte.
+    let mut sentinel = load_frame.pixels;
+    sentinel.fill(0xEE);
+    let recycled = engine.handle_command(UiToEngine::RecycleFrameBuffer {
+        tab_id: tab(),
+        pixels: sentinel,
+    });
+    assert!(recycled.is_empty(), "recycling must not emit events");
+    let stats = engine.frame_pool_stats();
+    assert_eq!(stats.buffered, 1);
+    assert_eq!(stats.buffered_bytes, frame_bytes);
+    let reused_before_scroll = stats.reused;
+
+    let scroll = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 20.0,
+    });
+    let scroll_frame = last_frame(&scroll).expect("scroll frame");
+    assert_eq!(
+        engine.frame_pool_stats().reused,
+        reused_before_scroll + 1,
+        "scroll frame should reuse the recycled buffer"
+    );
+    assert_eq!(engine.frame_pool_stats().buffered, 0);
+    assert_matches_reference(&engine, &scroll_frame, "recycled scroll frame");
+    assert_eq!(engine.scroll_tile_stats().fallback_frames, 0);
+
+    // Recycle a sentinel-filled scroll frame, then trigger a paint-only hover
+    // repaint; it must reuse the buffer and match a fresh render.
+    let mut sentinel = scroll_frame.pixels;
+    sentinel.fill(0xEE);
+    let _ = engine.handle_command(UiToEngine::RecycleFrameBuffer {
+        tab_id: tab(),
+        pixels: sentinel,
+    });
+    let (x, y) = node_center(&engine, "x");
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x,
+        y,
+    });
+    let hover_tick = engine.tick(1_000);
+    let hover_frame = last_frame(&hover_tick).expect("hover frame");
+    assert_eq!(
+        engine.frame_pool_stats().reused,
+        reused_before_scroll + 2,
+        "hover repaint should reuse the recycled buffer"
+    );
+    assert_matches_reference(&engine, &hover_frame, "recycled hover frame");
+
+    // Recycle a sentinel-filled hover frame, then drag a text selection; the
+    // partial selection repaint must reuse the buffer without stale pixels.
+    let mut sentinel = hover_frame.pixels;
+    sentinel.fill(0xEE);
+    let _ = engine.handle_command(UiToEngine::RecycleFrameBuffer {
+        tab_id: tab(),
+        pixels: sentinel,
+    });
+    let fragments = engine.layout().text_fragments().to_vec();
+    let alpha = fragments
+        .iter()
+        .find(|fragment| fragment.text.contains("Alpha"))
+        .expect("Alpha fragment");
+    let sigma = fragments
+        .iter()
+        .find(|fragment| fragment.text.contains("sigma"))
+        .expect("sigma fragment");
+    let scroll_y = engine.scroll().y;
+    let start = (
+        alpha.rect.x + alpha.rect.width * 0.1,
+        alpha.rect.y + alpha.rect.height * 0.5 - scroll_y,
+    );
+    let end = (
+        sigma.rect.x + sigma.rect.width * 0.85,
+        sigma.rect.y + sigma.rect.height * 0.5 - scroll_y,
+    );
+    let down = engine.handle_command(UiToEngine::PointerDown {
+        tab_id: tab(),
+        x: start.0,
+        y: start.1,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    if let Some(frame) = last_frame(&down) {
+        let mut pixels = frame.pixels;
+        pixels.fill(0xEE);
+        let _ = engine.handle_command(UiToEngine::RecycleFrameBuffer {
+            tab_id: tab(),
+            pixels,
+        });
+    }
+    let reused_before_selection = engine.frame_pool_stats().reused;
+    let moved = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: end.0,
+        y: end.1,
+    });
+    let selection_frame = last_frame(&moved).expect("selection frame");
+    assert!(
+        engine.selected_text().is_some(),
+        "selection drag should select text"
+    );
+    assert_eq!(
+        engine.frame_pool_stats().reused,
+        reused_before_selection + 1,
+        "selection repaint should reuse the recycled buffer"
+    );
+    assert_matches_reference(&engine, &selection_frame, "recycled selection frame");
+    assert!(engine.frame_pool_stats().buffered <= browser_engine::FRAME_BUFFER_POOL_MAX_BUFFERS);
+    assert!(
+        engine.frame_pool_stats().buffered_bytes <= browser_engine::FRAME_BUFFER_POOL_MAX_BYTES
     );
 }
 
@@ -2310,4 +2475,1386 @@ fn child_frame_selection_drag_partial_preserves_root_tiles() {
         button: MouseButton::Left,
         modifiers: Modifiers::NONE,
     });
+}
+
+#[test]
+fn hover_opacity_and_z_index_paint_only_preserve_tiles_and_match_full_render() {
+    // z-index change reorders overlapping stacking contexts without relayout.
+    let z_server = data_server(
+        "<!doctype html><title>HoverZ</title><style>\
+         html,body{margin:0;padding:0;background:#ffffff}\
+         #a{position:relative;width:200px;height:120px;background:#00ff00;z-index:1}\
+         #b{position:absolute;left:60px;top:20px;width:200px;height:120px;background:#0000ff;z-index:2}\
+         #a:hover{background:#ff0000;z-index:3}\
+         #tall{height:2000px;background:#eeeeee}\
+         </style><body><div id=\"a\">a</div><div id=\"b\">b</div><div id=\"tall\"></div></body>",
+    );
+    let mut z_engine = make_engine(Size::new(320.0, 240.0), 1.0);
+    assert!(last_frame(&z_engine.navigate(z_server.url("/page"), None)).is_some());
+    let down = z_engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = z_engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(last_frame(&up).is_some());
+    let epoch = z_engine.layout().layout_epoch();
+    let before = z_engine.scroll_tile_stats();
+    assert_eq!(pixel(&last_frame(&up).unwrap(), 100, 60), [0, 0, 255, 255]);
+    let _ = z_engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 20.0,
+        y: 60.0,
+    });
+    let tick = z_engine.tick(1_000);
+    let frame = last_frame(&tick).expect("z-index hover frame");
+    assert_eq!(
+        z_engine.layout().layout_epoch(),
+        epoch,
+        "z-index hover must not relayout"
+    );
+    assert_eq!(pixel(&frame, 100, 60), [255, 0, 0, 255]);
+    assert_matches_reference(&z_engine, &frame, "z-index hover partial");
+    let after_hover = z_engine.scroll_tile_stats();
+    assert_eq!(
+        after_hover.tiles_seeded, before.tiles_seeded,
+        "z-index hover must not seed tiles"
+    );
+    let rendered = after_hover.tiles_rendered - before.tiles_rendered;
+    assert!(
+        rendered <= 2,
+        "z-index hover should only invalidate the changed box tiles, got {rendered}: {after_hover:?}"
+    );
+    let down_again = z_engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    let down_frame = last_frame(&down_again).expect("scroll after z-index hover");
+    assert_matches_reference(&z_engine, &down_frame, "scroll after z-index hover");
+    let after_down = z_engine.scroll_tile_stats();
+    assert!(
+        after_down.tile_hits > after_hover.tile_hits,
+        "z-index hover must preserve offscreen tiles: before {after_hover:?} after {after_down:?}"
+    );
+
+    // Opacity changes compositing for the subtree without relayout.
+    let opacity_server = data_server(
+        "<!doctype html><title>HoverOpacity</title><style>\
+         html,body{margin:0;padding:0;background:#ffffff}\
+         #box{width:120px;height:80px;background:#ff0000;opacity:1}\
+         #box:hover{opacity:0.5}\
+         #tall{height:2000px;background:#eeeeee}\
+         </style><body><div id=\"box\">box</div><div id=\"tall\"></div></body>",
+    );
+    let mut o_engine = make_engine(Size::new(320.0, 240.0), 1.0);
+    let load = o_engine.navigate(opacity_server.url("/page"), None);
+    assert_eq!(
+        pixel(&last_frame(&load).unwrap(), 100, 70),
+        [255, 0, 0, 255]
+    );
+    let down = o_engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = o_engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(last_frame(&up).is_some());
+    let epoch = o_engine.layout().layout_epoch();
+    let before = o_engine.scroll_tile_stats();
+    let _ = o_engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 60.0,
+        y: 40.0,
+    });
+    let tick = o_engine.tick(1_000);
+    let frame = last_frame(&tick).expect("opacity hover frame");
+    assert_eq!(
+        o_engine.layout().layout_epoch(),
+        epoch,
+        "opacity hover must not relayout"
+    );
+    assert_ne!(pixel(&frame, 100, 70), [255, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 100, 70)[3], 255);
+    assert_matches_reference(&o_engine, &frame, "opacity hover partial");
+    let after_hover = o_engine.scroll_tile_stats();
+    assert_eq!(
+        after_hover.tiles_seeded, before.tiles_seeded,
+        "opacity hover must not seed tiles"
+    );
+    let rendered = after_hover.tiles_rendered - before.tiles_rendered;
+    assert!(
+        rendered <= 2,
+        "opacity hover should only invalidate the changed box tiles, got {rendered}: {after_hover:?}"
+    );
+}
+
+#[test]
+fn hover_transform_paint_only_updates_hit_testing_overlay_and_pixels() {
+    let server = data_server(
+        "<!doctype html><title>HoverTransform</title><style>\
+         html,body{margin:0;padding:0;background:#ffffff}\
+         #t{position:fixed;left:20px;top:20px;width:100px;height:60px;background:#00ff00;\
+            transform:translateX(0px)}\
+         #t:hover{transform:translateX(120px);background:#ff0000}\
+         #tall{height:1200px;background:#eeeeee}\
+         </style><body><div id=\"t\">t</div><div id=\"tall\"></div></body>",
+    );
+    let mut engine = make_engine(Size::new(320.0, 240.0), 1.0);
+    let load = engine.navigate(server.url("/page"), None);
+    assert_eq!(pixel(&last_frame(&load).unwrap(), 70, 50), [0, 255, 0, 255]);
+    let t_node = engine.dom().get_element_by_id("t").unwrap();
+    assert_eq!(
+        engine.hit_target(70.0, 50.0).map(|hit| hit.node_id()),
+        Some(t_node)
+    );
+    let epoch = engine.layout().layout_epoch();
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 70.0,
+        y: 50.0,
+    });
+    let tick = engine.tick(1_000);
+    let frame = last_frame(&tick).expect("transform hover frame");
+    assert_eq!(
+        engine.layout().layout_epoch(),
+        epoch,
+        "transform hover must not relayout"
+    );
+    assert_eq!(
+        engine.hit_target(190.0, 50.0).map(|hit| hit.node_id()),
+        Some(t_node),
+        "hit testing must apply the updated transform"
+    );
+    assert_ne!(
+        engine.hit_target(70.0, 50.0).map(|hit| hit.node_id()),
+        Some(t_node),
+        "old transformed position must no longer hit the moved fixed box"
+    );
+    assert_eq!(pixel(&frame, 190, 50), [255, 0, 0, 255]);
+    assert_ne!(pixel(&frame, 70, 50), [0, 255, 0, 255]);
+    assert_matches_reference(&engine, &frame, "transform hover partial");
+
+    // Fixed overlay layer must be invalidated/repainted while scrolling.
+    let scroll = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 60.0,
+    });
+    let scroll_frame = last_frame(&scroll).expect("scroll after transform hover");
+    assert_eq!(pixel(&scroll_frame, 190, 50), [255, 0, 0, 255]);
+    assert_matches_reference(&engine, &scroll_frame, "scroll after transform hover");
+
+    // Moving off restores the transform and hit target without relayout.
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 70.0,
+        y: 50.0,
+    });
+    let off = engine.tick(1_500);
+    let off_frame = last_frame(&off).expect("transform hover-off frame");
+    assert_eq!(engine.layout().layout_epoch(), epoch);
+    assert_eq!(pixel(&off_frame, 70, 50), [0, 255, 0, 255]);
+    assert_eq!(
+        engine.hit_target(70.0, 50.0).map(|hit| hit.node_id()),
+        Some(t_node)
+    );
+    assert_matches_reference(&engine, &off_frame, "transform hover-off partial");
+}
+
+#[test]
+fn hover_background_image_url_paint_only_resolves_loaded_images() {
+    let png = std::fs::read(fixture_path("red.png")).expect("red.png fixture");
+    let page = "<!doctype html><title>HoverBackgroundUrl</title><style>\
+         html,body{margin:0;padding:0;background:#ffffff}\
+         #a{position:absolute;left:0;top:0;width:40px;height:40px;\
+            background-image:url(/red.png);background-size:40px 40px;\
+            background-repeat:no-repeat}\
+         #b{position:absolute;left:60px;top:0;width:80px;height:80px;\
+            background-color:#00ff00;background-size:80px 80px;\
+            background-repeat:no-repeat;background-position:0 0}\
+         #b:hover{background-image:url(/red.png)}\
+         #c{position:absolute;left:160px;top:0;width:80px;height:80px;\
+            background-color:#00ff00;background-size:80px 80px;\
+            background-repeat:no-repeat;background-position:0 0}\
+         #c:hover{background-image:url(/missing.png)}\
+         #tall{height:2200px;background:#eeeeee}\
+         </style><body><div id=\"a\"></div><div id=\"b\"></div>\
+         <div id=\"c\"></div><div id=\"tall\"></div></body>";
+    let full = page.replace(
+        "#b:hover{background-image:url(/red.png)}",
+        "#b{background-image:url(/red.png)}",
+    );
+    let server = TestServer::start(move |request| match request.path() {
+        "/page" => TestResponse::html(page.to_string()),
+        "/full" => TestResponse::html(full.to_string()),
+        "/red.png" => TestResponse::bytes(png.clone(), "image/png"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Size::new(320.0, 240.0), 1.0);
+    let load = engine.navigate(server.url("/page"), None);
+    let initial = last_frame(&load).expect("load frame");
+    assert_eq!(pixel(&initial, 20, 20), [255, 0, 0, 255]);
+    assert_eq!(pixel(&initial, 100, 40), [0, 255, 0, 255]);
+    let mut reference_engine = make_engine(Size::new(320.0, 240.0), 1.0);
+    let full_load = reference_engine.navigate(server.url("/full"), None);
+    let full_frame = last_frame(&full_load).expect("full reference frame");
+    assert_eq!(pixel(&full_frame, 100, 40), [255, 0, 0, 255]);
+
+    let down = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1000.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1000.0,
+    });
+    assert!(last_frame(&up).is_some());
+    let before = engine.scroll_tile_stats();
+    let epoch = engine.layout().layout_epoch();
+
+    // Hover over #b: its :hover background-image references an image already
+    // loaded for #a, so paint-only hover resolves it without relayout.
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 100.0,
+        y: 40.0,
+    });
+    let tick = engine.tick(1_000);
+    let frame = last_frame(&tick).expect("background url hover frame");
+    assert_eq!(
+        engine.layout().layout_epoch(),
+        epoch,
+        "background-image URL hover must not relayout"
+    );
+    assert_eq!(pixel(&frame, 100, 40), [255, 0, 0, 255]);
+    assert_eq!(
+        frame.pixels, full_frame.pixels,
+        "hover background-image URL frame must match a full relayout render"
+    );
+    let after_hover = engine.scroll_tile_stats();
+    assert_eq!(after_hover.tiles_seeded, before.tiles_seeded);
+    assert!(
+        after_hover.tiles_rendered - before.tiles_rendered <= 2,
+        "background url hover should invalidate only changed box tiles: {after_hover:?}"
+    );
+
+    // Hovering off clears the image again without relayout.
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 300.0,
+        y: 220.0,
+    });
+    let off = engine.tick(2_000);
+    let off_frame = last_frame(&off).expect("background url hover-off frame");
+    assert_eq!(engine.layout().layout_epoch(), epoch);
+    assert_eq!(pixel(&off_frame, 100, 40), [0, 255, 0, 255]);
+    assert_eq!(
+        off_frame.pixels, initial.pixels,
+        "hover-off must restore the initial frame pixels"
+    );
+
+    // A hover URL that was never loaded (for example only present in a
+    // :hover rule) must not trigger network fetch on hover; it renders the
+    // same as a relayout would (no image) and stays paint-only.
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 200.0,
+        y: 40.0,
+    });
+    let unloaded = engine.tick(3_000);
+    let unloaded_frame = last_frame(&unloaded).expect("unloaded background url hover frame");
+    assert_eq!(engine.layout().layout_epoch(), epoch);
+    assert_eq!(pixel(&unloaded_frame, 200, 40), [0, 255, 0, 255]);
+    assert_eq!(
+        unloaded_frame.pixels, initial.pixels,
+        "unloaded hover background URL must render like no image"
+    );
+
+    let down_again = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1000.0,
+    });
+    assert_matches_reference(
+        &engine,
+        &last_frame(&down_again).unwrap(),
+        "scroll after background url hover",
+    );
+    let after_down = engine.scroll_tile_stats();
+    assert!(
+        after_down.tile_hits > after_hover.tile_hits,
+        "background url hover must preserve offscreen tiles: {after_hover:?} -> {after_down:?}"
+    );
+}
+
+#[test]
+fn hover_transform_paint_only_preserves_offscreen_tiles_and_hit_testing() {
+    let server = data_server(
+        "<!doctype html><title>HoverTransformTiles</title><style>\
+         html,body{margin:0;padding:0;background:#ffffff}\
+         #x{position:absolute;left:20px;top:20px;width:100px;height:60px;\
+            background:#00ff00;color:#000000;transform:translateX(0px)}\
+         #x:hover{transform:translateX(140px) scale(1.1);background:#ff0000}\
+         #tall{height:2400px;background:#eeeeee}\
+         </style><body><div id=\"x\">x</div><div id=\"tall\"></div></body>",
+    );
+    let mut engine = make_engine(Size::new(320.0, 240.0), 1.0);
+    let load = engine.navigate(server.url("/page"), None);
+    assert_eq!(pixel(&last_frame(&load).unwrap(), 60, 50), [0, 255, 0, 255]);
+
+    // Populate tiles far below the hovered node, then return to the top.
+    let down = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(last_frame(&up).is_some());
+    let before = engine.scroll_tile_stats();
+    let epoch = engine.layout().layout_epoch();
+    let x_node = engine.dom().get_element_by_id("x").unwrap();
+    assert_eq!(
+        engine.hit_target(60.0, 50.0).map(|hit| hit.node_id()),
+        Some(x_node)
+    );
+
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 60.0,
+        y: 50.0,
+    });
+    let tick = engine.tick(1_000);
+    let frame = last_frame(&tick).expect("transform hover frame");
+    assert_eq!(
+        engine.layout().layout_epoch(),
+        epoch,
+        "transform hover must not relayout"
+    );
+    assert_eq!(
+        engine.hit_target(210.0, 50.0).map(|hit| hit.node_id()),
+        Some(x_node),
+        "hit testing must follow the new translated/scaled transform"
+    );
+    assert_ne!(
+        engine.hit_target(60.0, 50.0).map(|hit| hit.node_id()),
+        Some(x_node),
+        "old transformed position must no longer hit the moved box"
+    );
+    assert_eq!(pixel(&frame, 210, 50), [255, 0, 0, 255]);
+    assert_matches_reference(&engine, &frame, "transform hover partial");
+    let after_hover = engine.scroll_tile_stats();
+    assert_eq!(
+        after_hover.tiles_seeded, before.tiles_seeded,
+        "transform hover must not seed tiles"
+    );
+    let rendered = after_hover.tiles_rendered - before.tiles_rendered;
+    assert!(
+        rendered <= 4,
+        "transform hover should only invalidate old/new bounds tiles, got {rendered}: {after_hover:?}"
+    );
+
+    // Offscreen tiles from the earlier scroll remain cached.
+    let down_again = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    let down_frame = last_frame(&down_again).expect("scroll down after transform hover");
+    assert_matches_reference(&engine, &down_frame, "scroll down after transform hover");
+    let after_down = engine.scroll_tile_stats();
+    assert!(
+        after_down.tile_hits > after_hover.tile_hits,
+        "offscreen tiles must remain cached after transform hover: before {after_hover:?} after {after_down:?}"
+    );
+    let rendered = after_down.tiles_rendered - after_hover.tiles_rendered;
+    assert!(
+        rendered <= 8,
+        "transform hover should preserve offscreen tiles; re-rendered {rendered}: {after_down:?}"
+    );
+    let up_again = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert_matches_reference(
+        &engine,
+        &last_frame(&up_again).unwrap(),
+        "scroll up after transform hover",
+    );
+
+    // Hover-off restores the old transform via the partial path too.
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 300.0,
+        y: 230.0,
+    });
+    let off = engine.tick(2_000);
+    let off_frame = last_frame(&off).expect("transform hover-off frame");
+    assert_eq!(engine.layout().layout_epoch(), epoch);
+    assert_eq!(pixel(&off_frame, 60, 50), [0, 255, 0, 255]);
+    assert_eq!(
+        engine.hit_target(60.0, 50.0).map(|hit| hit.node_id()),
+        Some(x_node)
+    );
+    assert_matches_reference(&engine, &off_frame, "transform hover-off partial");
+    let after_off = engine.scroll_tile_stats();
+    let rendered = after_off.tiles_rendered - after_down.tiles_rendered;
+    assert!(
+        rendered <= 4,
+        "transform hover-off should only re-render old/new bounds tiles, got {rendered}: {after_off:?}"
+    );
+}
+
+#[test]
+fn hover_nested_transform_bounds_match_full_render() {
+    // A child box inside a rotated/scaled ancestor changes its own transform:
+    // old/new bounds must compose ancestor and own transforms.
+    let server = data_server(
+        "<!doctype html><title>HoverNestedTransform</title><style>\
+         html,body{margin:0;padding:0;background:#ffffff}\
+         #wrap{position:absolute;left:40px;top:30px;width:200px;height:120px;\
+               transform:rotate(10deg) scale(1.1);background:#dddddd}\
+         #child{position:absolute;left:20px;top:10px;width:70px;height:40px;\
+                background:#0000ff;color:#ffffff;transform:translateX(0px);\
+                box-shadow:4px 4px 4px #000000}\
+         #child:hover{transform:scale(1.15);background:#ff0000}\
+         #tall{height:2200px;background:#eeeeee}\
+         </style><body><div id=\"wrap\"><div id=\"child\">c</div></div>\
+         <div id=\"tall\"></div></body>",
+    );
+    let mut engine = make_engine(Size::new(320.0, 240.0), 1.0);
+    assert!(last_frame(&engine.navigate(server.url("/page"), None)).is_some());
+    let down = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(last_frame(&up).is_some());
+    let before = engine.scroll_tile_stats();
+    let epoch = engine.layout().layout_epoch();
+    let child_node = engine.dom().get_element_by_id("child").unwrap();
+    // Hit a point inside the child (mapped through the ancestor transform).
+    let hit = engine
+        .layout()
+        .hit_test(Point::new(75.0, 65.0), Point::ZERO);
+    assert_eq!(hit, Some(child_node), "initial transformed child hit");
+
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 75.0,
+        y: 65.0,
+    });
+    let tick = engine.tick(1_000);
+    let frame = last_frame(&tick).expect("nested transform hover frame");
+    assert_eq!(engine.layout().layout_epoch(), epoch);
+    assert_eq!(
+        engine.hit_target(75.0, 65.0).map(|hit| hit.node_id()),
+        Some(child_node),
+        "hover target remains the child while pointer stays over it"
+    );
+    assert_matches_reference(&engine, &frame, "nested transform hover");
+    let after_hover = engine.scroll_tile_stats();
+    assert_eq!(after_hover.tiles_seeded, before.tiles_seeded);
+    let rendered = after_hover.tiles_rendered - before.tiles_rendered;
+    assert!(
+        rendered <= 6,
+        "nested transform hover should invalidate bounded tiles, got {rendered}: {after_hover:?}"
+    );
+    // Offscreen tiles remain cached.
+    let down_again = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert_matches_reference(
+        &engine,
+        &last_frame(&down_again).unwrap(),
+        "nested transform hover scroll",
+    );
+    let after_down = engine.scroll_tile_stats();
+    assert!(after_down.tile_hits > after_hover.tile_hits);
+    assert!(after_down.tiles_rendered - after_hover.tiles_rendered <= 8);
+
+    // Hover a parent whose transform change moves a shadowed subtree.
+    let _ = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 300.0,
+        y: 220.0,
+    });
+    let _ = engine.tick(2_000);
+    let wrap_hover = data_server(
+        "<!doctype html><title>HoverParentTransform</title><style>\
+         html,body{margin:0;padding:0;background:#ffffff}\
+         #wrap{position:absolute;left:30px;top:30px;width:150px;height:90px;\
+               background:#00aa00;transform:translateX(0px)}\
+         #wrap:hover{transform:translateX(70px)}\
+         #child{width:60px;height:30px;background:#0000ff;box-shadow:4px 4px 6px #000000}\
+         #tall{height:2200px;background:#eeeeee}\
+         </style><body><div id=\"wrap\"><div id=\"child\">c</div></div>\
+         <div id=\"tall\"></div></body>",
+    );
+    let mut parent_engine = make_engine(Size::new(320.0, 240.0), 1.0);
+    assert!(last_frame(&parent_engine.navigate(wrap_hover.url("/page"), None)).is_some());
+    let down = parent_engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = parent_engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(last_frame(&up).is_some());
+    let before = parent_engine.scroll_tile_stats();
+    let epoch = parent_engine.layout().layout_epoch();
+    let _ = parent_engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 60.0,
+        y: 60.0,
+    });
+    let tick = parent_engine.tick(1_000);
+    let frame = last_frame(&tick).expect("parent transform hover frame");
+    assert_eq!(parent_engine.layout().layout_epoch(), epoch);
+    let moved_wrap = parent_engine.dom().get_element_by_id("wrap").unwrap();
+    assert_eq!(
+        parent_engine
+            .hit_target(130.0, 60.0)
+            .map(|hit| hit.node_id()),
+        Some(moved_wrap),
+        "parent transform hover moves the wrap under the pointer"
+    );
+    assert_matches_reference(&parent_engine, &frame, "parent transform hover");
+    let after_hover = parent_engine.scroll_tile_stats();
+    let rendered = after_hover.tiles_rendered - before.tiles_rendered;
+    assert!(
+        rendered <= 4,
+        "parent transform hover should invalidate old/new subtree tiles, got {rendered}: {after_hover:?}"
+    );
+    let down_again = parent_engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert_matches_reference(
+        &parent_engine,
+        &last_frame(&down_again).unwrap(),
+        "parent transform hover scroll",
+    );
+    assert!(parent_engine.scroll_tile_stats().tile_hits > after_hover.tile_hits);
+}
+
+#[test]
+fn hover_transform_with_fixed_or_sticky_descendant_falls_back_full() {
+    for (label, descendant_css) in [
+        (
+            "fixed",
+            "#f{position:fixed;left:0;top:0;width:20px;height:20px;background:#ff0000}",
+        ),
+        (
+            "sticky",
+            "#f{position:sticky;top:0;width:20px;height:20px;background:#ff0000}",
+        ),
+    ] {
+        let html = format!(
+            "<!doctype html><title>HoverTransformFallback</title><style>\
+             html,body{{margin:0;padding:0;background:#ffffff}}\
+             #p{{position:absolute;left:20px;top:20px;width:120px;height:80px;\
+                 background:#00ff00;transform:translateX(0px)}}\
+             #p:hover{{transform:translateX(50px);background:#0000ff}}\
+             {descendant_css}\
+             #tall{{height:2400px;background:#eeeeee}}\
+             </style><body><div id=\"p\"><div id=\"f\"></div></div>\
+             <div id=\"tall\"></div></body>"
+        );
+        let server = data_server(&html);
+        let mut engine = make_engine(Size::new(320.0, 240.0), 1.0);
+        assert!(last_frame(&engine.navigate(server.url("/page"), None)).is_some());
+        let down = engine.handle_command(UiToEngine::Scroll {
+            tab_id: tab(),
+            delta_x: 0.0,
+            delta_y: 1200.0,
+        });
+        assert!(last_frame(&down).is_some());
+        let up = engine.handle_command(UiToEngine::Scroll {
+            tab_id: tab(),
+            delta_x: 0.0,
+            delta_y: -1200.0,
+        });
+        assert!(last_frame(&up).is_some());
+        let before = engine.scroll_tile_stats();
+        let epoch = engine.layout().layout_epoch();
+        let _ = engine.handle_command(UiToEngine::PointerMove {
+            tab_id: tab(),
+            x: 60.0,
+            y: 60.0,
+        });
+        let tick = engine.tick(1_000);
+        let frame = last_frame(&tick).expect("fallback hover frame");
+        assert_eq!(
+            engine.layout().layout_epoch(),
+            epoch,
+            "{label}: fallback hover must still skip layout"
+        );
+        assert_matches_reference(&engine, &frame, label);
+        let after_hover = engine.scroll_tile_stats();
+        assert_eq!(
+            after_hover.tiles_seeded, before.tiles_seeded,
+            "{label}: fallback hover must not seed tiles"
+        );
+        // Full tile reset drops the offscreen tiles cached earlier.
+        let down_again = engine.handle_command(UiToEngine::Scroll {
+            tab_id: tab(),
+            delta_x: 0.0,
+            delta_y: 1200.0,
+        });
+        assert_matches_reference(
+            &engine,
+            &last_frame(&down_again).unwrap(),
+            &format!("{label} fallback scroll"),
+        );
+        let after_down = engine.scroll_tile_stats();
+        assert_eq!(
+            after_down.tile_hits, after_hover.tile_hits,
+            "{label}: fixed/sticky descendant must reset cached tiles: before {after_hover:?} after {after_down:?}"
+        );
+        let rendered = after_down.tiles_rendered - after_hover.tiles_rendered;
+        assert!(
+            rendered >= 4,
+            "{label}: full reset should re-render the visible grid, got {rendered}"
+        );
+    }
+}
+
+#[test]
+fn hover_transform_on_html_or_body_falls_back_full_without_relayout() {
+    for selector in ["body", "html"] {
+        let html = format!(
+            "<!doctype html><title>HoverCanvasTransform</title><style>\
+             html,body{{margin:0;padding:0;background:#ffffff}}\
+             {selector}{{transform:translateX(0px)}}\
+             {selector}:hover{{transform:translateX(12px)}}\
+             #box{{width:120px;height:60px;background:#00aa00}}\
+             #tall{{height:2200px;background:#eeeeee}}\
+             </style><body><div id=\"box\"></div><div id=\"tall\"></div></body>"
+        );
+        let server = data_server(&html);
+        let mut engine = make_engine(Size::new(320.0, 240.0), 1.0);
+        assert!(last_frame(&engine.navigate(server.url("/page"), None)).is_some());
+        let down = engine.handle_command(UiToEngine::Scroll {
+            tab_id: tab(),
+            delta_x: 0.0,
+            delta_y: 1200.0,
+        });
+        assert!(last_frame(&down).is_some());
+        let up = engine.handle_command(UiToEngine::Scroll {
+            tab_id: tab(),
+            delta_x: 0.0,
+            delta_y: -1200.0,
+        });
+        assert!(last_frame(&up).is_some());
+        let before = engine.scroll_tile_stats();
+        let epoch = engine.layout().layout_epoch();
+        let _ = engine.handle_command(UiToEngine::PointerMove {
+            tab_id: tab(),
+            x: 30.0,
+            y: 20.0,
+        });
+        let tick = engine.tick(1_000);
+        let frame = last_frame(&tick).expect("canvas transform hover frame");
+        assert_eq!(
+            engine.layout().layout_epoch(),
+            epoch,
+            "{selector}: canvas transform hover must still skip layout"
+        );
+        assert_matches_reference(&engine, &frame, selector);
+        let after_hover = engine.scroll_tile_stats();
+        assert_eq!(after_hover.tiles_seeded, before.tiles_seeded);
+        let down_again = engine.handle_command(UiToEngine::Scroll {
+            tab_id: tab(),
+            delta_x: 0.0,
+            delta_y: 1200.0,
+        });
+        assert_matches_reference(
+            &engine,
+            &last_frame(&down_again).unwrap(),
+            &format!("{selector} canvas transform scroll"),
+        );
+        let after_down = engine.scroll_tile_stats();
+        assert_eq!(
+            after_down.tile_hits, after_hover.tile_hits,
+            "{selector}: canvas transform hover must reset cached tiles"
+        );
+        assert!(after_down.tiles_rendered - after_hover.tiles_rendered >= 4);
+    }
+}
+
+fn child_point_to_root_viewport(engine: &PageEngine, frame: FrameId, point: Point) -> (f32, f32) {
+    let mut current = frame;
+    let mut mapped = point;
+    loop {
+        let doc = engine.frame_document(current).expect("frame doc");
+        let owner = doc.owner_node.expect("owner");
+        let parent = doc.parent.unwrap_or(FrameId::ROOT);
+        mapped = Point::new(mapped.x - doc.scroll.x, mapped.y - doc.scroll.y);
+        let parent_layout = if parent == FrameId::ROOT {
+            engine.layout()
+        } else {
+            &engine.frame_document(parent).expect("parent doc").layout
+        };
+        let matrix = parent_layout
+            .frame_content_matrix(owner)
+            .expect("frame content matrix");
+        mapped = matrix.transform_point(mapped);
+        if parent == FrameId::ROOT {
+            let scroll = engine.scroll();
+            let zoom = engine.zoom();
+            return ((mapped.x - scroll.x) * zoom, (mapped.y - scroll.y) * zoom);
+        }
+        current = parent;
+    }
+}
+
+#[test]
+fn nested_transformed_child_hover_and_selection_preserve_root_tiles() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             #wrap{width:300px;transform:translate(20px,10px) rotate(4deg)}\
+             iframe{display:block;width:280px;height:180px;border:0}\
+             #tall{height:2400px;background:#fff}</style>\
+             <div id=\"wrap\"><iframe name=\"outer\" src=\"/outer\"></iframe></div>\
+             <div id=\"tall\"></div>",
+        ),
+        "/outer" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#eeeeee}\
+             iframe{display:block;width:240px;height:120px;border:0;\
+                    transform:translate(10px,8px)}\
+             #otall{height:600px}</style>\
+             <iframe name=\"inner\" src=\"/inner\"></iframe><div id=\"otall\"></div>",
+        ),
+        "/inner" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             #link{display:block;width:100px;height:40px;background:#00ff00}\
+             #link:hover{background:#ff0000}\
+             #text{font-size:18px;line-height:26px;width:220px}</style>\
+             <a id=\"link\" href=\"/next\">link</a>\
+             <div id=\"text\">Child alpha beta gamma delta</div>\
+             <div style=\"height:700px\"></div>",
+        ),
+        "/next" => TestResponse::html("<!doctype html><p>next</p>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Size::new(320.0, 240.0), 1.0);
+    assert!(last_frame(&engine.navigate(server.url("/page"), None)).is_some());
+    let outer_id = engine
+        .frames()
+        .document_order()
+        .into_iter()
+        .find(|id| engine.frame_document(*id).unwrap().name == "outer")
+        .unwrap();
+    let inner_id = engine
+        .frames()
+        .document_order()
+        .into_iter()
+        .find(|id| engine.frame_document(*id).unwrap().name == "inner")
+        .unwrap();
+    assert_eq!(engine.frames().parent_of(inner_id), Some(outer_id));
+
+    let down = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(last_frame(&up).is_some());
+    assert_matches_reference(
+        &engine,
+        &last_frame(&up).unwrap(),
+        "pre-hover transformed tiles",
+    );
+    let before = engine.scroll_tile_stats();
+    let root_epoch = engine.layout().layout_epoch();
+    let outer_epoch = engine
+        .frame_document(outer_id)
+        .unwrap()
+        .layout
+        .layout_epoch();
+    let inner_epoch = engine
+        .frame_document(inner_id)
+        .unwrap()
+        .layout
+        .layout_epoch();
+
+    // Hover the inner link: child-local rects map through both transformed
+    // frames into root coordinates for partial tile invalidation.
+    let link_node = engine
+        .frame_document(inner_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("link")
+        .unwrap();
+    let link_rect = engine
+        .frame_document(inner_id)
+        .unwrap()
+        .layout
+        .node_rect(link_node)
+        .unwrap();
+    let (hx, hy) = child_point_to_root_viewport(
+        &engine,
+        inner_id,
+        Point::new(
+            link_rect.x + link_rect.width / 2.0,
+            link_rect.y + link_rect.height / 2.0,
+        ),
+    );
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: hx,
+        y: hy,
+    });
+    let tick = engine.tick(1_000);
+    let frame = last_frame(&tick).expect("transformed child hover frame");
+    assert_eq!(engine.layout().layout_epoch(), root_epoch);
+    assert_eq!(
+        engine
+            .frame_document(outer_id)
+            .unwrap()
+            .layout
+            .layout_epoch(),
+        outer_epoch
+    );
+    assert_eq!(
+        engine
+            .frame_document(inner_id)
+            .unwrap()
+            .layout
+            .layout_epoch(),
+        inner_epoch
+    );
+    assert_matches_reference(&engine, &frame, "transformed child hover");
+    let after_hover = engine.scroll_tile_stats();
+    assert_eq!(after_hover.tiles_seeded, before.tiles_seeded);
+    let rendered = after_hover.tiles_rendered - before.tiles_rendered;
+    assert!(
+        rendered <= 10,
+        "transformed child hover should invalidate bounded tiles, got {rendered}: {after_hover:?}"
+    );
+    // Move off the child frame (hover-off partial) so the wheel scrolls root.
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 310.0,
+        y: 230.0,
+    });
+    let off = engine.tick(2_000);
+    let off_frame = last_frame(&off).expect("transformed child hover-off frame");
+    assert_matches_reference(&engine, &off_frame, "transformed child hover-off");
+    let after_off = engine.scroll_tile_stats();
+    let down_again = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert_matches_reference(
+        &engine,
+        &last_frame(&down_again).unwrap(),
+        "scroll after transformed child hover",
+    );
+    let after_down = engine.scroll_tile_stats();
+    assert!(
+        after_down.tile_hits > after_off.tile_hits,
+        "transformed child hover must preserve offscreen root tiles: {after_off:?} -> {after_down:?}"
+    );
+    assert!(
+        after_down.tiles_rendered - after_off.tiles_rendered <= 8,
+        "transformed child hover should not re-render root tiles"
+    );
+    let _ = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+
+    // Selection drag inside the nested transformed frame maps through the same
+    // transform chain and keeps offscreen root tiles cached.
+    let fragments = engine
+        .frame_document(inner_id)
+        .unwrap()
+        .layout
+        .text_fragments()
+        .to_vec();
+    let alpha = fragments
+        .iter()
+        .find(|f| f.text.contains("alpha"))
+        .expect("alpha fragment");
+    let delta = fragments
+        .iter()
+        .find(|f| f.text.contains("delta"))
+        .expect("delta fragment");
+    let start = child_point_to_root_viewport(
+        &engine,
+        inner_id,
+        Point::new(
+            alpha.rect.x + alpha.rect.width * 0.1,
+            alpha.rect.y + alpha.rect.height * 0.5,
+        ),
+    );
+    let end = child_point_to_root_viewport(
+        &engine,
+        inner_id,
+        Point::new(
+            delta.rect.x + delta.rect.width * 0.85,
+            delta.rect.y + delta.rect.height * 0.5,
+        ),
+    );
+    let _ = engine.handle_command(UiToEngine::PointerDown {
+        tab_id: tab(),
+        x: start.0,
+        y: start.1,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    let before_sel = engine.scroll_tile_stats();
+    let inner_epoch_after_down = engine
+        .frame_document(inner_id)
+        .unwrap()
+        .layout
+        .layout_epoch();
+    let moved = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: end.0,
+        y: end.1,
+    });
+    let frame = last_frame(&moved).expect("transformed child selection frame");
+    assert_eq!(engine.layout().layout_epoch(), root_epoch);
+    assert_eq!(
+        engine
+            .frame_document(inner_id)
+            .unwrap()
+            .layout
+            .layout_epoch(),
+        inner_epoch_after_down,
+        "selection drag must not relayout the inner frame"
+    );
+    assert!(engine.selected_text().is_some_and(|text| !text.is_empty()));
+    assert_matches_reference(&engine, &frame, "transformed child selection");
+    let after_sel = engine.scroll_tile_stats();
+    let rendered = after_sel.tiles_rendered - before_sel.tiles_rendered;
+    assert!(
+        rendered <= 10,
+        "transformed child selection should invalidate bounded tiles, got {rendered}: {after_sel:?}"
+    );
+    let _ = engine.handle_command(UiToEngine::PointerUp {
+        tab_id: tab(),
+        x: end.0,
+        y: end.1,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 310.0,
+        y: 230.0,
+    });
+    let _ = engine.tick(3_000);
+    let before_sel_scroll = engine.scroll_tile_stats();
+    let down_sel = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert_matches_reference(
+        &engine,
+        &last_frame(&down_sel).unwrap(),
+        "scroll after transformed child selection",
+    );
+    let after_down_sel = engine.scroll_tile_stats();
+    assert!(
+        after_down_sel.tile_hits > before_sel_scroll.tile_hits,
+        "transformed child selection must preserve offscreen root tiles: {before_sel_scroll:?} -> {after_down_sel:?}"
+    );
+    assert!(
+        after_down_sel.tiles_rendered - before_sel_scroll.tiles_rendered <= 8,
+        "transformed child selection should not re-render root tiles"
+    );
+}
+
+#[test]
+fn nested_child_hover_rect_partial_accounts_for_frame_scroll_and_clipping() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             iframe{display:block;border:0}#outer{width:280px;height:180px}\
+             #tall{height:2000px;background:#eeeeee}</style>\
+             <iframe id=\"outer\" name=\"outer\" src=\"/outer\"></iframe>\
+             <div id=\"tall\"></div>",
+        ),
+        "/outer" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             iframe{display:block;border:0}#inner{width:240px;height:120px}\
+             #otall{height:800px;background:#dddddd}</style>\
+             <iframe id=\"inner\" name=\"inner\" src=\"/inner\"></iframe>\
+             <div id=\"otall\"></div>",
+        ),
+        "/inner" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             #spacer{height:100px}#link{display:block;width:40px;height:30px;background:#00ff00}\
+             #link:hover{background:#ff0000}#itall{height:600px;background:#cccccc}</style>\
+             <div id=\"spacer\"></div><a id=\"link\" href=\"/next\">x</a>\
+             <div id=\"itall\"></div>",
+        ),
+        "/next" => TestResponse::html("<!doctype html><p>next</p>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Size::new(320.0, 240.0), 1.0);
+    assert!(last_frame(&engine.navigate(server.url("/page"), None)).is_some());
+    let frame_by_name = |engine: &PageEngine, name: &str| {
+        engine
+            .frames()
+            .document_order()
+            .into_iter()
+            .find(|id| engine.frame_document(*id).unwrap().name == name)
+            .expect("frame by name")
+    };
+    let outer_id = frame_by_name(&engine, "outer");
+    let inner_id = frame_by_name(&engine, "inner");
+    let outer_owner = engine.frame_document(outer_id).unwrap().owner_node.unwrap();
+    let outer_rect = engine.layout().frame_content_rect(outer_owner).unwrap();
+    let inner_owner = engine
+        .frame_document(outer_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("inner")
+        .unwrap();
+    let inner_rect = engine
+        .frame_document(outer_id)
+        .unwrap()
+        .layout
+        .frame_content_rect(inner_owner)
+        .unwrap();
+
+    // Populate offscreen root tiles.
+    let down = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(last_frame(&up).is_some());
+
+    // Scroll the outer frame (pointer outside the inner frame).
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: outer_rect.x + 260.0,
+        y: outer_rect.y + 160.0,
+    });
+    let outer_scroll = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 30.0,
+    });
+    assert!(last_frame(&outer_scroll).is_some());
+    assert!((engine.frame_document(outer_id).unwrap().scroll.y - 30.0).abs() < 0.1);
+    // Scroll the inner frame from a point inside it but outside the link.
+    let inner_point_x = outer_rect.x + inner_rect.x + 200.0;
+    let inner_point_y = outer_rect.y + inner_rect.y + 110.0 - 30.0;
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: inner_point_x,
+        y: inner_point_y,
+    });
+    let inner_scroll = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 40.0,
+    });
+    assert!(last_frame(&inner_scroll).is_some());
+    assert!((engine.frame_document(inner_id).unwrap().scroll.y - 40.0).abs() < 0.1);
+
+    let link = engine
+        .frame_document(inner_id)
+        .unwrap()
+        .dom
+        .get_element_by_id("link")
+        .unwrap();
+    let link_rect = engine
+        .frame_document(inner_id)
+        .unwrap()
+        .layout
+        .node_rect(link)
+        .unwrap();
+    let outer_doc = engine.frame_document(outer_id).unwrap();
+    let outer_scroll_y = outer_doc.scroll.y;
+    let inner_scroll_y = engine.frame_document(inner_id).unwrap().scroll.y;
+    let root_x = outer_rect.x + inner_rect.x + link_rect.x + link_rect.width / 2.0;
+    let root_y = outer_rect.y + inner_rect.y + link_rect.y + link_rect.height / 2.0
+        - inner_scroll_y
+        - outer_scroll_y;
+
+    let root_epoch = engine.layout().layout_epoch();
+    let outer_epoch = engine
+        .frame_document(outer_id)
+        .unwrap()
+        .layout
+        .layout_epoch();
+    let inner_epoch = engine
+        .frame_document(inner_id)
+        .unwrap()
+        .layout
+        .layout_epoch();
+    let before = engine.scroll_tile_stats();
+    let moved = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: root_x,
+        y: root_y,
+    });
+    assert!(
+        !moved
+            .iter()
+            .any(|event| matches!(event, EngineToUi::FrameReady { .. })),
+        "nested child hover coalesces into tick"
+    );
+    let tick = engine.tick(1_000);
+    let frame = last_frame(&tick).expect("nested child hover frame");
+    assert_eq!(engine.layout().layout_epoch(), root_epoch);
+    assert_eq!(
+        engine
+            .frame_document(outer_id)
+            .unwrap()
+            .layout
+            .layout_epoch(),
+        outer_epoch
+    );
+    assert_eq!(
+        engine
+            .frame_document(inner_id)
+            .unwrap()
+            .layout
+            .layout_epoch(),
+        inner_epoch
+    );
+    assert_eq!(
+        pixel(&frame, root_x as u32, root_y as u32),
+        [255, 0, 0, 255]
+    );
+    assert_matches_reference(&engine, &frame, "nested child hover partial");
+    let after_hover = engine.scroll_tile_stats();
+    assert_eq!(
+        after_hover.tiles_seeded, before.tiles_seeded,
+        "nested child hover must not seed tiles"
+    );
+    let rendered = after_hover.tiles_rendered - before.tiles_rendered;
+    assert!(
+        rendered <= 2,
+        "nested child hover should invalidate only mapped link tiles, got {rendered}: {after_hover:?}"
+    );
+
+    // Hover-off and root scrolling keep offscreen tiles cached.
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 300.0,
+        y: 20.0,
+    });
+    let off = engine.tick(1_500);
+    let off_frame = last_frame(&off).expect("nested child hover-off frame");
+    assert_eq!(
+        pixel(&off_frame, root_x as u32, root_y as u32),
+        [0, 255, 0, 255]
+    );
+    assert_matches_reference(&engine, &off_frame, "nested child hover-off partial");
+    let after_off = engine.scroll_tile_stats();
+    let down_again = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    let down_frame = last_frame(&down_again).expect("scroll after nested child hover");
+    assert_matches_reference(&engine, &down_frame, "scroll after nested child hover");
+    let after_down = engine.scroll_tile_stats();
+    assert!(
+        after_down.tile_hits > after_off.tile_hits,
+        "nested child hover must preserve offscreen root tiles: before {after_off:?} after {after_down:?}"
+    );
+}
+
+#[test]
+fn child_selection_rect_partial_invalidates_only_mapped_tiles() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             iframe{display:block;border:0}#child{width:420px;height:300px}\
+             #tall{height:2000px;background:#ffffff}</style>\
+             <iframe id=\"child\" name=\"child\" src=\"/child\"></iframe>\
+             <div id=\"tall\"></div>",
+        ),
+        "/child" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}\
+             #text{font-size:16px;line-height:22px;padding:4px;width:380px}</style>\
+             <div id=\"text\">Alpha beta gamma delta epsilon zeta eta theta iota kappa</div>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Size::new(512.0, 384.0), 1.0);
+    assert!(last_frame(&engine.navigate(server.url("/page"), None)).is_some());
+    let child_id = engine
+        .frames()
+        .document_order()
+        .into_iter()
+        .find(|id| engine.frame_document(*id).unwrap().name == "child")
+        .expect("child frame");
+    let owner = engine.frame_document(child_id).unwrap().owner_node.unwrap();
+    let frame_rect = engine.layout().frame_content_rect(owner).unwrap();
+
+    // Populate offscreen root tiles.
+    let down = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    assert!(last_frame(&down).is_some());
+    let up = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: -1200.0,
+    });
+    assert!(last_frame(&up).is_some());
+
+    let doc = engine.frame_document(child_id).unwrap();
+    let fragment = doc
+        .layout
+        .text_fragments()
+        .iter()
+        .find(|fragment| fragment.text.contains("Alpha"))
+        .expect("Alpha fragment");
+    let start = (
+        frame_rect.x + fragment.rect.x + fragment.rect.width * 0.05,
+        frame_rect.y + fragment.rect.y + fragment.rect.height * 0.5,
+    );
+    let end = (
+        frame_rect.x + fragment.rect.x + fragment.rect.width * 0.35,
+        frame_rect.y + fragment.rect.y + fragment.rect.height * 0.5,
+    );
+    let root_epoch = engine.layout().layout_epoch();
+    let _ = engine.handle_command(UiToEngine::PointerDown {
+        tab_id: tab(),
+        x: start.0,
+        y: start.1,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    let child_epoch = engine
+        .frame_document(child_id)
+        .unwrap()
+        .layout
+        .layout_epoch();
+    let before_drag = engine.scroll_tile_stats();
+    let moved = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: end.0,
+        y: end.1,
+    });
+    let frame = last_frame(&moved).expect("child selection drag frame");
+    assert_eq!(engine.layout().layout_epoch(), root_epoch);
+    assert_eq!(
+        engine
+            .frame_document(child_id)
+            .unwrap()
+            .layout
+            .layout_epoch(),
+        child_epoch
+    );
+    assert!(engine.selected_text().is_some_and(|text| !text.is_empty()));
+    assert_matches_reference(&engine, &frame, "child selection rect drag partial");
+    let after_drag = engine.scroll_tile_stats();
+    assert_eq!(
+        after_drag.tiles_seeded, before_drag.tiles_seeded,
+        "child selection drag must not seed tiles"
+    );
+    let rendered = after_drag.tiles_rendered - before_drag.tiles_rendered;
+    assert!(
+        rendered <= 2,
+        "child selection drag should invalidate only mapped highlight tiles, got {rendered}: {after_drag:?}"
+    );
+
+    // Clicking the root clears the child selection via mapped old rects.
+    let cleared = engine.handle_command(UiToEngine::PointerDown {
+        tab_id: tab(),
+        x: 500.0,
+        y: 350.0,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    let cleared_frame = last_frame(&cleared).expect("child selection clear frame");
+    assert_eq!(engine.selected_text(), None);
+    assert_matches_reference(
+        &engine,
+        &cleared_frame,
+        "child selection rect clear partial",
+    );
+    let after_clear = engine.scroll_tile_stats();
+    let cleared_rendered = after_clear.tiles_rendered - after_drag.tiles_rendered;
+    assert!(
+        cleared_rendered <= 2,
+        "child selection clear should invalidate only mapped highlight tiles, got {cleared_rendered}: {after_clear:?}"
+    );
+    let _ = engine.handle_command(UiToEngine::PointerUp {
+        tab_id: tab(),
+        x: 500.0,
+        y: 350.0,
+        button: MouseButton::Left,
+        modifiers: Modifiers::NONE,
+    });
+    let down_again = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 1200.0,
+    });
+    let down_frame = last_frame(&down_again).expect("scroll after child selection clear");
+    assert_matches_reference(&engine, &down_frame, "scroll after child selection clear");
+    let after_down = engine.scroll_tile_stats();
+    assert!(
+        after_down.tile_hits > after_clear.tile_hits,
+        "child selection clear must preserve offscreen tiles: before {after_clear:?} after {after_down:?}"
+    );
 }

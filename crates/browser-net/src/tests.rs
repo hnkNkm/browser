@@ -960,6 +960,61 @@ fn background_cookie_persistence_preserves_fifo_order_and_flushes_on_drop() {
 }
 
 #[test]
+fn cookie_writer_coalesces_repeated_set_cookie_updates_and_deletions() {
+    let server = TestServer::start(handler_sync(|req| {
+        if req.target == "/delete" {
+            return reply(
+                200,
+                &[("Set-Cookie", "shared=; Path=/; Max-Age=0")],
+                "deleted",
+            );
+        }
+        let batch: usize = req.target.trim_start_matches("/set/").parse().unwrap_or(0);
+        let mut builder = Response::builder()
+            .status(200)
+            .header("Content-Type", "text/plain");
+        for index in 0..10 {
+            builder = builder.header(
+                "Set-Cookie",
+                format!("b{batch}c{index}=v; Path=/; Max-Age=3600"),
+            );
+        }
+        for index in 0..5 {
+            builder = builder.header(
+                "Set-Cookie",
+                format!("shared=v{batch}-{index}; Path=/; Max-Age=3600"),
+            );
+        }
+        builder.body(Full::new(Bytes::from_static(b"ok"))).unwrap()
+    }));
+    let temp = TempDir::new("cookie-coalesce");
+    let db_path = temp.path().join("browser.sqlite3");
+    {
+        let storage = Storage::open(&db_path).unwrap();
+        let client = NetClient::with_storage(client_config(None), storage).unwrap();
+        for batch in 0..40 {
+            let response = client
+                .fetch_blocking(FetchRequest::get(server.url(&format!("/set/{batch}"))))
+                .unwrap();
+            assert_eq!(response.status, 200);
+        }
+        let response = client
+            .fetch_blocking(FetchRequest::get(server.url("/delete")))
+            .unwrap();
+        assert_eq!(response.status, 200);
+    }
+    let storage = Storage::open(&db_path).unwrap();
+    let stored = storage.cookies_for_host("127.0.0.1").unwrap();
+    assert_eq!(stored.len(), 400);
+    assert!(stored.iter().any(|cookie| cookie.name == "b0c0"));
+    assert!(stored.iter().any(|cookie| cookie.name == "b39c9"));
+    assert!(
+        !stored.iter().any(|cookie| cookie.name == "shared"),
+        "deletion must win over earlier queued updates"
+    );
+}
+
+#[test]
 fn document_cookie_api_shares_jar_with_network_and_storage() {
     let server = TestServer::start(handler_sync(|req| match req.target.as_str() {
         "/set" => reply(
