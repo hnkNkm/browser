@@ -961,7 +961,8 @@ impl<'a> LayoutState<'a> {
 }
 
 /// Monotonic identity allocator for layout passes (cache invalidation key).
-static NEXT_LAYOUT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+pub(crate) static NEXT_LAYOUT_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
 
 /// Compute the root scrollable overflow bounds while respecting overflow
 /// clips. Descendants of an overflow hidden/clip/auto/scroll box are clipped

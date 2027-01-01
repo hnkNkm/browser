@@ -208,11 +208,12 @@ impl Default for BlockerConfig {
 pub struct JavascriptConfig {
     /// Global execution policy.
     pub mode: JsMode,
-    /// Per-isolate heap limit in MiB.
+    /// Per-isolate heap limit in MiB. `0` means unlimited (default).
     pub max_heap_mb: u64,
     /// Per-script execution watchdog in milliseconds.
     pub max_execution_ms: u64,
-    /// Per-child-frame isolate heap limit in MiB (clamped to 4..=8).
+    /// Per-child-frame isolate heap limit in MiB (`0` means unlimited; a
+    /// positive value is clamped to 4..=8).
     pub frame_max_heap_mb: u64,
 }
 
@@ -220,9 +221,9 @@ impl Default for JavascriptConfig {
     fn default() -> Self {
         Self {
             mode: JsMode::Allowlist,
-            max_heap_mb: 256,
+            max_heap_mb: 0,
             max_execution_ms: 2_000,
-            frame_max_heap_mb: 4,
+            frame_max_heap_mb: 0,
         }
     }
 }
@@ -306,9 +307,11 @@ impl Config {
         self.memory.glyph_cache_mb = self.memory.glyph_cache_mb.min(1_024);
         self.memory.web_font_cache_mb = self.memory.web_font_cache_mb.min(1_024);
         self.blocker.auto_update_days = self.blocker.auto_update_days.clamp(1, 365);
-        self.javascript.max_heap_mb = self.javascript.max_heap_mb.clamp(1, 4_096);
+        self.javascript.max_heap_mb = self.javascript.max_heap_mb.clamp(0, 4_096);
         self.javascript.max_execution_ms = self.javascript.max_execution_ms.clamp(1, 60_000);
-        self.javascript.frame_max_heap_mb = self.javascript.frame_max_heap_mb.clamp(4, 8);
+        if self.javascript.frame_max_heap_mb > 0 {
+            self.javascript.frame_max_heap_mb = self.javascript.frame_max_heap_mb.clamp(4, 8);
+        }
         if self.general.search_engine_url.trim().is_empty() {
             self.general.search_engine_url = DEFAULT_SEARCH_ENGINE_URL.to_string();
         }
@@ -415,7 +418,8 @@ mod tests {
         );
 
         assert_eq!(config.javascript.mode, JsMode::Allowlist);
-        assert_eq!(config.javascript.max_heap_mb, 256);
+        assert_eq!(config.javascript.max_heap_mb, 0);
+        assert_eq!(config.javascript.frame_max_heap_mb, 0);
         assert_eq!(config.javascript.max_execution_ms, 2_000);
 
         assert!(config.privacy.https_first);
@@ -451,7 +455,7 @@ mod tests {
         assert_eq!(parsed.memory.soft_limit_mb, 512);
         assert_eq!(parsed.memory.tab_suspend_after_secs, 300);
         assert_eq!(parsed.javascript.mode, JsMode::Enabled);
-        assert_eq!(parsed.javascript.max_heap_mb, 256);
+        assert_eq!(parsed.javascript.max_heap_mb, 0);
         assert_eq!(parsed.privacy, defaults.privacy);
         assert_eq!(parsed.blocker, defaults.blocker);
     }
@@ -562,7 +566,7 @@ mod tests {
             tab_suspend_after_secs = 2
 
             [javascript]
-            max_heap_mb = 0
+            max_heap_mb = 99999
             max_execution_ms = 0
 
             [blocker]
@@ -573,7 +577,7 @@ mod tests {
         assert_eq!(config.memory.soft_limit_mb, 32);
         assert_eq!(config.memory.tab_warm_trim_after_secs, 10);
         assert_eq!(config.memory.tab_suspend_after_secs, 10);
-        assert_eq!(config.javascript.max_heap_mb, 1);
+        assert_eq!(config.javascript.max_heap_mb, 4_096);
         assert_eq!(config.javascript.max_execution_ms, 1);
         assert_eq!(config.blocker.auto_update_days, 1);
         assert_eq!(config.general.search_engine_url, DEFAULT_SEARCH_ENGINE_URL);
@@ -582,5 +586,21 @@ mod tests {
         config.memory.tab_suspend_after_secs = 30;
         config.validate();
         assert_eq!(config.memory.tab_suspend_after_secs, 60);
+
+        // 0 means unlimited for both the root and child-frame heaps, and is
+        // preserved by validation.
+        let mut unlimited =
+            Config::from_toml_str("[javascript]\nmax_heap_mb = 0\nframe_max_heap_mb = 0\n")
+                .unwrap();
+        assert_eq!(unlimited.javascript.max_heap_mb, 0);
+        assert_eq!(unlimited.javascript.frame_max_heap_mb, 0);
+        unlimited.validate();
+        assert_eq!(unlimited.javascript.max_heap_mb, 0);
+        assert_eq!(unlimited.javascript.frame_max_heap_mb, 0);
+        let clamped =
+            Config::from_toml_str("[javascript]\nmax_heap_mb = 64\nframe_max_heap_mb = 2\n")
+                .unwrap();
+        assert_eq!(clamped.javascript.max_heap_mb, 64);
+        assert_eq!(clamped.javascript.frame_max_heap_mb, 4);
     }
 }

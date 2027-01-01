@@ -297,9 +297,15 @@ document.getElementById('seek').onclick = function () {{ v.currentTime = 0.6; re
     assert!(
         cap.starts_with("sourceended|")
             && cap.contains("updateend11:false")
-            && cap.contains("|11|11|ended|false|0.000-1.002|1.000|")
+            && cap.contains("|11|11|ended|false|0.000-1.002|1.000|1.000|")
             && cap.contains("|InvalidStateError|1|1|1:1.002"),
         "muxed append state: {cap}"
+    );
+    // Setting MediaSource.duration while the media element duration is NaN
+    // must propagate a finite duration and fire durationchange.
+    assert!(
+        cap.contains("durationchange") && cap.contains("|1.000|1.000|0.000|"),
+        "MediaSource.duration sync: {cap}"
     );
     assert!(
         cap.contains("append0:false->true")

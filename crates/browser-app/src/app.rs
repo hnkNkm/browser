@@ -2569,6 +2569,14 @@ impl App {
                 debug!(?tab_id, media_id, ?rect, visible, "media layout");
                 if let Some(media) = self.media.as_mut() {
                     media.set_layout(tab_id, media_id, rect, visible);
+                    debug!(
+                        ?tab_id,
+                        media_id,
+                        page_rect = ?self.page_rect,
+                        scale = self.scale_factor,
+                        layer = ?media.video_layer_geometry_in_window(tab_id, media_id),
+                        "media layer geometry"
+                    );
                 }
             }
             EngineToUi::OpenNewTab { .. }

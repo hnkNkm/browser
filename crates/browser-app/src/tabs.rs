@@ -889,10 +889,14 @@ impl TabManager {
     }
 
     /// Stop all workers (called on exit).
+    ///
+    /// Joins each worker for a short bounded time so the queued `CloseTab`
+    /// command can dispatch `pagehide`/`unload` and flush `sendBeacon`
+    /// requests before the process exits.
     pub fn shutdown_all(&mut self) {
         for slot in &mut self.slots {
             slot.recycle_stored_frame();
-            Self::detach_slot(slot);
+            Self::shutdown_slot(slot);
         }
     }
 }

@@ -56,6 +56,9 @@ pub(crate) fn is_inherited_property(name: &str) -> bool {
             | "list-style"
             | "list-style-type"
             | "cursor"
+            | "pointer-events"
+            | "fill"
+            | "stroke"
     )
 }
 
@@ -86,6 +89,9 @@ pub(crate) fn reset_inherited(inherited: &mut InheritedStyle, name: &str) {
         "visibility" => inherited.visibility = d.visibility,
         "list-style" | "list-style-type" => inherited.list_style_type = d.list_style_type,
         "cursor" => inherited.cursor = d.cursor,
+        "pointer-events" => inherited.pointer_events = d.pointer_events,
+        "fill" => inherited.fill = d.fill,
+        "stroke" => inherited.stroke = d.stroke,
         _ => {}
     }
 }
@@ -125,6 +131,9 @@ pub(crate) fn inherit_inherited(
                 "visibility" => inherited.visibility = pi.visibility,
                 "list-style" | "list-style-type" => inherited.list_style_type = pi.list_style_type,
                 "cursor" => inherited.cursor = pi.cursor,
+                "pointer-events" => inherited.pointer_events = pi.pointer_events,
+                "fill" => inherited.fill = pi.fill,
+                "stroke" => inherited.stroke = pi.stroke,
                 _ => {}
             }
         }
@@ -248,8 +257,17 @@ fn copy_from_parent(
         "background-repeat" => box_m.background_repeat = pb.background_repeat,
         "background-size" => box_m.background_size = pb.background_size.clone(),
         "background-position" => box_m.background_position = pb.background_position.clone(),
+        "mask" => {
+            box_m.mask_layers = pb.mask_layers.clone();
+            box_m.mask_repeat = pb.mask_repeat;
+            box_m.mask_size = pb.mask_size.clone();
+            box_m.mask_position = pb.mask_position.clone();
+        }
+        "mask-image" => box_m.mask_layers = pb.mask_layers.clone(),
+        "mask-repeat" => box_m.mask_repeat = pb.mask_repeat,
+        "mask-size" => box_m.mask_size = pb.mask_size.clone(),
+        "mask-position" => box_m.mask_position = pb.mask_position.clone(),
         "vertical-align" => box_m.vertical_align = pb.vertical_align,
-        "pointer-events" => box_m.pointer_events = pb.pointer_events,
         "content" => box_m.content = pb.content.clone(),
         "border-collapse" => box_m.border_collapse = pb.border_collapse,
         "border-spacing" => box_m.border_spacing = pb.border_spacing,
@@ -1095,6 +1113,11 @@ pub(crate) fn apply_property(
         "padding-inline-end" => "padding-right",
         "padding-block-start" => "padding-top",
         "padding-block-end" => "padding-bottom",
+        "-webkit-mask" => "mask",
+        "-webkit-mask-image" => "mask-image",
+        "-webkit-mask-repeat" => "mask-repeat",
+        "-webkit-mask-size" => "mask-size",
+        "-webkit-mask-position" => "mask-position",
         _ => name,
     };
     if let Some(w) = wide {
@@ -1555,10 +1578,58 @@ pub(crate) fn apply_property(
                 box_m.background_position = parsed.position;
             }
         }
+        // ---- mask ----
+        "mask-image" => {
+            if let Some(layers) =
+                parse_background_image_list(value, ctx, current_color, source_base)
+            {
+                box_m.mask_layers = layers;
+            }
+        }
+        "mask-repeat" => {
+            if let Some(r) = parse_background_repeat(value) {
+                box_m.mask_repeat = r;
+            }
+        }
+        "mask-size" => {
+            if let Some(s) = parse_background_size(value, ctx) {
+                box_m.mask_size = s;
+            }
+        }
+        "mask-position" => {
+            if let Some(p) = parse_background_position(value, ctx) {
+                box_m.mask_position = p;
+            }
+        }
+        "mask" => {
+            if let Some(parsed) = parse_mask_shorthand(value, ctx, current_color, source_base) {
+                box_m.mask_layers = parsed.layers;
+                box_m.mask_repeat = parsed.repeat;
+                box_m.mask_size = parsed.size;
+                box_m.mask_position = parsed.position;
+            }
+        }
         // ---- color / typography ----
         "color" => {
             if let Some(c) = parse_color_value(value, current_color) {
                 inherited.color = c;
+            }
+        }
+        "fill" | "stroke" => {
+            let paint = if matches!(
+                trim_ws(value),
+                [Token::Ident(s)] if s.eq_ignore_ascii_case("none")
+            ) {
+                Some(None)
+            } else {
+                parse_color_value(value, current_color).map(Some)
+            };
+            if let Some(paint) = paint {
+                if name == "fill" {
+                    inherited.fill = paint;
+                } else {
+                    inherited.stroke = paint;
+                }
             }
         }
         "font-family" => {
@@ -1741,8 +1812,8 @@ pub(crate) fn apply_property(
         "pointer-events" => {
             if let [Token::Ident(s)] = trim_ws(value) {
                 match ascii_lower_cow(s).as_ref() {
-                    "none" => box_m.pointer_events = PointerEvents::None,
-                    "auto" => box_m.pointer_events = PointerEvents::Auto,
+                    "none" => inherited.pointer_events = PointerEvents::None,
+                    "auto" => inherited.pointer_events = PointerEvents::Auto,
                     _ => {}
                 }
             }
@@ -3036,6 +3107,191 @@ fn legacy_image_string(toks: &[Token], image: &BackgroundImage) -> String {
         BackgroundImage::Url { url, .. } => format!("url({url})"),
         BackgroundImage::Gradient(_) => tokens_to_string(trim_ws(toks)).trim().to_string(),
     }
+}
+
+struct ParsedMaskShorthand {
+    layers: Vec<BackgroundImage>,
+    repeat: BackgroundRepeat,
+    size: BackgroundSize,
+    position: BackgroundPosition,
+}
+
+fn is_mask_keyword(part: &[Token]) -> bool {
+    let [Token::Ident(s)] = trim_ws(part) else {
+        return false;
+    };
+    matches!(
+        ascii_lower_cow(s).as_ref(),
+        "none"
+            | "match-source"
+            | "alpha"
+            | "luminance"
+            | "add"
+            | "subtract"
+            | "intersect"
+            | "exclude"
+            | "border-box"
+            | "padding-box"
+            | "content-box"
+            | "no-clip"
+            | "fill-box"
+            | "stroke-box"
+            | "view-box"
+    )
+}
+
+fn parse_mask_shorthand(
+    toks: &[Token],
+    ctx: &ResolveContext,
+    current_color: Color,
+    base: Option<&str>,
+) -> Option<ParsedMaskShorthand> {
+    let mut parsed = ParsedMaskShorthand {
+        layers: Vec::new(),
+        repeat: BackgroundRepeat::Repeat,
+        size: BackgroundSize::Auto,
+        position: BackgroundPosition::default(),
+    };
+    let layers = split_commas(toks);
+    if layers.is_empty() || layers.iter().any(|layer| trim_ws(layer).is_empty()) {
+        return None;
+    }
+    for layer in layers {
+        let (comps, slash) = split_background_components(trim_ws(layer));
+        if comps.is_empty() {
+            return None;
+        }
+        let before_end = slash.unwrap_or(comps.len());
+        let mut mut_pos: Vec<&[Token]> = Vec::new();
+        let mut layer_image = None;
+        let mut recognized = false;
+        for comp in &comps[..before_end] {
+            let part = &comp[..];
+            if let Some(r) = parse_repeat_token(part) {
+                parsed.repeat = r;
+                recognized = true;
+                continue;
+            }
+            if is_mask_keyword(part) {
+                recognized = true;
+                continue;
+            }
+            if let Some(img) = parse_background_image(part, ctx, current_color, base) {
+                layer_image = Some(img);
+                recognized = true;
+                continue;
+            }
+            if parse_pos_term(part, ctx).is_some() {
+                mut_pos.push(part);
+                recognized = true;
+                continue;
+            }
+            return None;
+        }
+        if !recognized {
+            return None;
+        }
+        if !mut_pos.is_empty() {
+            let (x, y) = parse_bg_position_parts(&mut_pos, ctx)?;
+            parsed.position = BackgroundPosition { x, y };
+        }
+        if let Some(slash_idx) = slash {
+            let after = &comps[slash_idx..];
+            if after.is_empty() {
+                return None;
+            }
+            let first = &after[0][..];
+            if parse_bg_size_value(first, ctx).is_some() {
+                let is_keyword = matches!(
+                    trim_ws(first),
+                    [Token::Ident(s)]
+                        if s.eq_ignore_ascii_case("cover") || s.eq_ignore_ascii_case("contain")
+                );
+                if is_keyword {
+                    parsed.size = parse_background_size(first, ctx)?;
+                } else if after.len() >= 2 && parse_bg_size_value(&after[1][..], ctx).is_some() {
+                    let w = parse_bg_size_value(first, ctx)?;
+                    let h = parse_bg_size_value(&after[1][..], ctx)?;
+                    parsed.size = BackgroundSize::Explicit(w, h);
+                    for comp in &after[2..] {
+                        if !parse_mask_shorthand_component(
+                            &comp[..],
+                            ctx,
+                            current_color,
+                            base,
+                            &mut parsed,
+                            &mut layer_image,
+                        ) {
+                            return None;
+                        }
+                    }
+                    if let Some(img) = layer_image.take() {
+                        parsed.layers.push(img);
+                    }
+                    continue;
+                } else {
+                    let w = parse_bg_size_value(first, ctx)?;
+                    parsed.size = if matches!(w, LengthValue::Auto) {
+                        BackgroundSize::Auto
+                    } else {
+                        BackgroundSize::Explicit(w, LengthValue::Auto)
+                    };
+                }
+                for comp in &after[1..] {
+                    if !parse_mask_shorthand_component(
+                        &comp[..],
+                        ctx,
+                        current_color,
+                        base,
+                        &mut parsed,
+                        &mut layer_image,
+                    ) {
+                        return None;
+                    }
+                }
+            } else {
+                parsed.size = parse_background_size(first, ctx)?;
+                for comp in &after[1..] {
+                    if !parse_mask_shorthand_component(
+                        &comp[..],
+                        ctx,
+                        current_color,
+                        base,
+                        &mut parsed,
+                        &mut layer_image,
+                    ) {
+                        return None;
+                    }
+                }
+            }
+        }
+        if let Some(img) = layer_image {
+            parsed.layers.push(img);
+        }
+    }
+    Some(parsed)
+}
+
+fn parse_mask_shorthand_component(
+    part: &[Token],
+    ctx: &ResolveContext,
+    current_color: Color,
+    base: Option<&str>,
+    parsed: &mut ParsedMaskShorthand,
+    layer_image: &mut Option<BackgroundImage>,
+) -> bool {
+    if let Some(r) = parse_repeat_token(part) {
+        parsed.repeat = r;
+        return true;
+    }
+    if is_mask_keyword(part) {
+        return true;
+    }
+    if let Some(img) = parse_background_image(part, ctx, current_color, base) {
+        *layer_image = Some(img);
+        return true;
+    }
+    parse_pos_term(part, ctx).is_some()
 }
 
 fn split_transform_args(toks: &[Token]) -> Vec<Vec<Token>> {

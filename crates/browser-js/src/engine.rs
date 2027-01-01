@@ -122,6 +122,16 @@ pub trait JsEngine {
     /// root/child frame JS budget). No-op for engines that cannot resize.
     fn set_max_heap_bytes(&mut self, _bytes: usize) {}
 
+    /// Updates the document visibility state (`visibilityState` / `hidden`)
+    /// and dispatches `visibilitychange`.
+    fn set_visibility(
+        &mut self,
+        _visible: bool,
+        _host: &mut dyn DomHostBridge,
+    ) -> Result<(), JsError> {
+        Ok(())
+    }
+
     /// Delivers one event for a streaming `fetch()` response to the page's
     /// `ReadableStream` / fetch Promise (headers, chunk, end or error).
     fn stream_event(

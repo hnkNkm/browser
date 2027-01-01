@@ -612,3 +612,304 @@ mod js {
         );
     }
 }
+
+fn layout_for(events: &[EngineToUi], media_id: u64) -> Option<(browser_common::Rect, bool)> {
+    media_layouts(events)
+        .into_iter()
+        .rev()
+        .find(|(id, _, _)| *id == media_id)
+        .map(|(_, rect, visible)| (rect, visible))
+}
+
+fn media_id_for_url(events: &[EngineToUi], suffix: &str) -> u64 {
+    load_events(events)
+        .into_iter()
+        .find(|(_, url, _)| url.ends_with(suffix))
+        .unwrap_or_else(|| panic!("missing Load command for {suffix}: {events:?}"))
+        .0
+}
+
+#[test]
+fn media_layout_tracks_css_transforms_and_fixed_elements_across_scroll() {
+    let html = "<!doctype html><body style=\"margin:0\">\
+        <video id=\"fixed\" src=\"fixed.mp4\" style=\"position:fixed;left:20px;top:30px;width:320px;height:180px\"></video>\
+        <video id=\"trans\" src=\"trans.mp4\" style=\"position:absolute;left:10px;top:400px;width:320px;height:180px;transform:translate(30px,40px)\"></video>\
+        <div style=\"height:3000px\"></div></body>";
+    let server = TestServer::start(move |_| TestResponse::html(html));
+    let mut engine = media_engine(false);
+    let events = engine.navigate(server.url("/"), None);
+    let fixed_id = media_id_for_url(&events, "fixed.mp4");
+    let trans_id = media_id_for_url(&events, "trans.mp4");
+    let mut ready = Vec::new();
+    for id in [fixed_id, trans_id] {
+        ready.extend(media_event(
+            &mut engine,
+            id,
+            MediaEventKind::Ready {
+                duration_ms: 2000,
+                width: 320,
+                height: 180,
+            },
+        ));
+    }
+    ready.extend(engine.tick(1_000_000));
+    let (rect, visible) = layout_for(&ready, fixed_id).expect("fixed layout");
+    assert_eq!(rect, browser_common::Rect::new(20.0, 30.0, 320.0, 180.0));
+    assert!(visible);
+    let (rect, visible) = layout_for(&ready, trans_id).expect("transform layout");
+    assert_eq!(rect, browser_common::Rect::new(40.0, 440.0, 320.0, 180.0));
+    assert!(visible);
+
+    // Fixed stays pinned at the same viewport rect; the transformed element
+    // moves with the page and eventually leaves the viewport.
+    let scrolled = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 500.0,
+    });
+    // The fixed element's rect is unchanged, so the engine dedups the update.
+    if let Some((rect, visible)) = layout_for(&scrolled, fixed_id) {
+        assert_eq!(rect, browser_common::Rect::new(20.0, 30.0, 320.0, 180.0));
+        assert!(visible);
+    }
+    let (rect, visible) = layout_for(&scrolled, trans_id).expect("transform layout after scroll");
+    assert_eq!(rect, browser_common::Rect::new(40.0, -60.0, 320.0, 180.0));
+    assert!(visible, "partially visible transformed video stays visible");
+
+    let scrolled = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 200.0,
+    });
+    let (rect, visible) = layout_for(&scrolled, trans_id).expect("transform layout offscreen");
+    assert_eq!(rect, browser_common::Rect::new(40.0, -260.0, 320.0, 180.0));
+    assert!(
+        !visible,
+        "fully offscreen transformed video must hide the overlay"
+    );
+    if let Some((rect, visible)) = layout_for(&scrolled, fixed_id) {
+        assert_eq!(rect, browser_common::Rect::new(20.0, 30.0, 320.0, 180.0));
+        assert!(visible);
+    }
+}
+
+#[test]
+fn media_layout_scales_with_page_zoom() {
+    let html = "<!doctype html><body style=\"margin:0\">\
+        <video id=\"v\" src=\"movie.mp4\" style=\"position:absolute;left:20px;top:30px;width:320px;height:180px\"></video></body>";
+    let server = TestServer::start(move |_| TestResponse::html(html));
+    let mut engine = media_engine(false);
+    let events = engine.navigate(server.url("/"), None);
+    let media_id = load_events(&events)[0].0;
+    let mut ready = media_event(
+        &mut engine,
+        media_id,
+        MediaEventKind::Ready {
+            duration_ms: 2000,
+            width: 320,
+            height: 180,
+        },
+    );
+    ready.extend(engine.tick(1_000_000));
+    let (rect, visible) = layout_for(&ready, media_id).expect("initial layout");
+    assert_eq!(rect, browser_common::Rect::new(20.0, 30.0, 320.0, 180.0));
+    assert!(visible);
+
+    let zoomed = engine.handle_command(UiToEngine::SetZoom {
+        tab_id: tab(),
+        zoom: 1.5,
+    });
+    let (rect, visible) = layout_for(&zoomed, media_id).expect("zoomed layout");
+    assert_eq!(rect, browser_common::Rect::new(30.0, 45.0, 480.0, 270.0));
+    assert!(visible);
+}
+
+#[test]
+fn media_layout_visibility_updates_on_resize() {
+    let html = "<!doctype html><body style=\"margin:0\"><div style=\"height:1000px\"></div>\
+        <video id=\"v\" src=\"movie.mp4\" style=\"width:320px;height:180px\"></video></body>";
+    let server = TestServer::start(move |_| TestResponse::html(html));
+    let mut engine = media_engine(false);
+    let events = engine.navigate(server.url("/"), None);
+    let media_id = load_events(&events)[0].0;
+    let mut ready = media_event(
+        &mut engine,
+        media_id,
+        MediaEventKind::Ready {
+            duration_ms: 2000,
+            width: 320,
+            height: 180,
+        },
+    );
+    ready.extend(engine.tick(1_000_000));
+    let (rect, visible) = layout_for(&ready, media_id).expect("below-fold layout");
+    assert_eq!(rect, browser_common::Rect::new(0.0, 1000.0, 320.0, 180.0));
+    assert!(!visible, "below-fold video must hide the overlay");
+
+    let taller = engine.handle_command(UiToEngine::Resize {
+        tab_id: tab(),
+        width: 1024,
+        height: 2000,
+        scale_factor: 1.0,
+    });
+    let (rect, visible) = layout_for(&taller, media_id).expect("taller layout");
+    assert_eq!(rect, browser_common::Rect::new(0.0, 1000.0, 320.0, 180.0));
+    assert!(
+        visible,
+        "resizing the viewport must reveal the video overlay"
+    );
+
+    let shorter = engine.handle_command(UiToEngine::Resize {
+        tab_id: tab(),
+        width: 1024,
+        height: 600,
+        scale_factor: 1.0,
+    });
+    let (_, visible) = layout_for(&shorter, media_id).expect("shorter layout");
+    assert!(
+        !visible,
+        "shrinking the viewport must hide the overlay again"
+    );
+}
+
+#[test]
+fn media_layout_hides_visibility_hidden_and_zero_opacity_ancestors() {
+    let html = "<!doctype html><body style=\"margin:0\">\
+        <video id=\"vis\" src=\"vis.mp4\" style=\"width:320px;height:180px;visibility:hidden\"></video>\
+        <div style=\"opacity:0\"><video id=\"op\" src=\"op.mp4\" style=\"width:320px;height:180px\"></video></div>\
+        <video id=\"shown\" src=\"shown.mp4\" style=\"width:320px;height:180px\"></video></body>";
+    let server = TestServer::start(move |_| TestResponse::html(html));
+    let mut engine = media_engine(false);
+    let events = engine.navigate(server.url("/"), None);
+    let ids = [
+        media_id_for_url(&events, "vis.mp4"),
+        media_id_for_url(&events, "op.mp4"),
+        media_id_for_url(&events, "shown.mp4"),
+    ];
+    let mut ready = events;
+    for id in ids {
+        ready.extend(media_event(
+            &mut engine,
+            id,
+            MediaEventKind::Ready {
+                duration_ms: 2000,
+                width: 320,
+                height: 180,
+            },
+        ));
+    }
+    ready.extend(engine.tick(1_000_000));
+    // Hidden elements never emit a visible overlay layout (they stay at the
+    // initial hidden ZERO layout, which is deduplicated).
+    let layouts = media_layouts(&ready);
+    assert!(
+        !layouts
+            .iter()
+            .any(|(id, _, visible)| (*id == ids[0] || *id == ids[1]) && *visible),
+        "visibility:hidden / opacity:0 videos must not show the overlay: {layouts:?}"
+    );
+    let shown = layouts
+        .iter()
+        .rev()
+        .find(|(id, _, _)| *id == ids[2])
+        .copied()
+        .expect("visible layout");
+    assert!(shown.2);
+}
+
+#[cfg(feature = "js-engine")]
+#[test]
+fn media_removed_with_ancestor_destroys_player_and_hides_overlay() {
+    let html = r#"<!doctype html><body style="margin:0">
+        <div id="wrap"><video id="v" src="movie.mp4" autoplay muted style="width:320px;height:180px"></video></div>
+        <button id="rm">remove</button>
+        <script>
+          document.getElementById('rm').addEventListener('click', function () {
+            document.getElementById('wrap').remove();
+          });
+        </script></body>"#;
+    let server = TestServer::start(move |_| TestResponse::html(html));
+    let mut engine = media_engine(true);
+    let events = engine.navigate(server.url("/"), None);
+    let media_id = media_id_for_url(&events, "movie.mp4");
+    let mut ready = media_event(
+        &mut engine,
+        media_id,
+        MediaEventKind::Ready {
+            duration_ms: 2000,
+            width: 320,
+            height: 180,
+        },
+    );
+    ready.extend(engine.tick(1_000_000));
+    let (_, visible) = layout_for(&ready, media_id).expect("initial layout");
+    assert!(visible);
+
+    // Removing an ancestor subtree does not queue the video node itself; the
+    // engine must still prune the disconnected element and destroy its player.
+    let button = engine.dom().get_element_by_id("rm").unwrap();
+    let mut removed = click_node(&mut engine, button);
+    removed.extend(engine.tick(1_000_020));
+    assert!(
+        media_commands(&removed)
+            .iter()
+            .any(|(id, cmd)| *id == media_id && matches!(cmd, MediaCommand::Destroy)),
+        "removing the video subtree must destroy the platform player: {removed:?}"
+    );
+    assert!(
+        !media_layouts(&removed)
+            .iter()
+            .any(|(id, _, visible)| *id == media_id && *visible),
+        "stale overlay must not remain visible: {removed:?}"
+    );
+    // Late platform events for the destroyed media id must not resurrect it.
+    let late = media_event(
+        &mut engine,
+        media_id,
+        MediaEventKind::Ready {
+            duration_ms: 2000,
+            width: 320,
+            height: 180,
+        },
+    );
+    assert!(
+        !media_layouts(&late)
+            .iter()
+            .any(|(id, _, visible)| *id == media_id && *visible),
+        "late Ready must not show a destroyed overlay: {late:?}"
+    );
+}
+
+#[test]
+fn media_layout_tracks_sticky_position_across_scroll() {
+    let html = "<!doctype html><body style=\"margin:0\"><div style=\"height:100px\"></div>\
+        <div style=\"position:sticky;top:10px;height:180px\">\
+        <video id=\"v\" src=\"movie.mp4\" style=\"display:block;width:320px;height:180px\"></video></div>\
+        <div style=\"height:3000px\"></div></body>";
+    let server = TestServer::start(move |_| TestResponse::html(html));
+    let mut engine = media_engine(false);
+    let events = engine.navigate(server.url("/"), None);
+    let media_id = load_events(&events)[0].0;
+    let mut ready = media_event(
+        &mut engine,
+        media_id,
+        MediaEventKind::Ready {
+            duration_ms: 2000,
+            width: 320,
+            height: 180,
+        },
+    );
+    ready.extend(engine.tick(1_000_000));
+    let (rect, visible) = layout_for(&ready, media_id).expect("initial sticky layout");
+    assert_eq!(rect, browser_common::Rect::new(0.0, 100.0, 320.0, 180.0));
+    assert!(visible);
+
+    let scrolled = engine.handle_command(UiToEngine::Scroll {
+        tab_id: tab(),
+        delta_x: 0.0,
+        delta_y: 500.0,
+    });
+    let (rect, visible) = layout_for(&scrolled, media_id).expect("sticky layout after scroll");
+    assert_eq!(rect, browser_common::Rect::new(0.0, 10.0, 320.0, 180.0));
+    assert!(visible, "sticky video pinned at top stays visible");
+}

@@ -838,13 +838,26 @@ impl NetClient {
 
             let status = response.status().as_u16();
             let headers = collect_headers(response.headers());
-            for (name, value) in &headers {
-                if name.eq_ignore_ascii_case("set-cookie") {
-                    self.handle_set_cookie(value, &used_url, now);
+            // Fetch `redirect: "manual"` exposes an opaque redirect response;
+            // browsers do not store Set-Cookie from it (YouTube's cookieless
+            // `youtube.com/` 301 would otherwise overwrite the identity cookie
+            // with one inconsistent with the visitor cookie).
+            if !(is_redirect_status(status) && req.redirect_mode == crate::RedirectMode::Manual) {
+                for (name, value) in &headers {
+                    if name.eq_ignore_ascii_case("set-cookie") {
+                        self.handle_set_cookie(value, &used_url, now);
+                    }
                 }
             }
 
-            if is_redirect_status(status)
+            if is_redirect_status(status) && req.redirect_mode != crate::RedirectMode::Follow {
+                if req.redirect_mode == crate::RedirectMode::Error {
+                    return Err(NetError::Network(
+                        "redirect blocked by redirect mode".to_string(),
+                    ));
+                }
+                // Manual: return the redirect response without following Location.
+            } else if is_redirect_status(status)
                 && let Some(location) = header_value(&headers, "location").map(str::to_string)
             {
                 drop(response);

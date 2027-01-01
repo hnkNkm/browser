@@ -275,6 +275,124 @@ fn color_mix_and_property_registration_render() {
 }
 
 #[test]
+fn css_mask_image_renders_icon_shape_not_solid_square() {
+    let server = TestServer::start(|request| {
+        match request.path() {
+        "/page" => TestResponse::html(
+            r#"<!doctype html><style>
+                html, body { margin: 0; padding: 0; background: #fff; }
+                .icon {
+                    display: block;
+                    width: 24px;
+                    height: 24px;
+                    color: #0f0f0f;
+                    background-color: currentcolor;
+                    -webkit-mask: url(menu.svg) no-repeat center / cover;
+                    mask: url(menu.svg) no-repeat center / cover;
+                }
+                #blue { width: 32px; height: 32px; color: #065fd4; }
+                #longhand {
+                    width: 24px;
+                    height: 24px;
+                    color: #ff0000;
+                    background-color: currentcolor;
+                    -webkit-mask-image: url(menu.svg);
+                    mask-image: url(menu.svg);
+                    mask-repeat: no-repeat;
+                    mask-position: center;
+                    mask-size: cover;
+                }
+            </style>
+            <div id="black" class="icon"></div>
+            <div id="blue" class="icon"></div>
+            <div id="longhand" class="icon"></div>"#,
+        ),
+        // YouTube-style mask SVG: currentColor paths on a transparent canvas.
+        "/menu.svg" => TestResponse::bytes(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" fill="currentColor" height="24" viewBox="0 0 24 24" width="24"><path d="M20 5H4a1 1 0 000 2h16a1 1 0 100-2Zm0 6H4a1 1 0 000 2h16a1 1 0 100-2Zm0 6H4a1 1 0 000 2h16a1 1 0 100-2Z"/></svg>"##.to_vec(),
+            "image/svg+xml",
+        ),
+        _ => TestResponse::not_found(),
+    }
+    });
+    let mut engine = make_engine(Config::default());
+    let events = engine.navigate(server.url("/page"), None);
+    let frame = last_frame(&events).expect("load frame");
+    assert!(
+        !server.requests_for("/menu.svg").is_empty(),
+        "CSS mask URL must be fetched"
+    );
+
+    // Three horizontal bars, not a filled square.
+    assert_eq!(
+        pixel(&frame, 12, 6),
+        [15, 15, 15, 255],
+        "first mask bar must paint with currentColor"
+    );
+    assert_eq!(pixel(&frame, 12, 12), [15, 15, 15, 255]);
+    assert_eq!(pixel(&frame, 12, 18), [15, 15, 15, 255]);
+    assert_eq!(
+        pixel(&frame, 2, 2),
+        [255, 255, 255, 255],
+        "masked-out corner must stay transparent (not a solid square)"
+    );
+    assert_eq!(pixel(&frame, 2, 12), [255, 255, 255, 255]);
+
+    // Blue icon at y=24..56 (32x32 mask scaled by cover).
+    assert_eq!(pixel(&frame, 16, 32), [6, 95, 212, 255]);
+    assert_eq!(pixel(&frame, 1, 25), [255, 255, 255, 255]);
+
+    // Longhand mask properties on the red icon at y=56..80.
+    assert_eq!(pixel(&frame, 12, 62), [255, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 2, 58), [255, 255, 255, 255]);
+}
+
+#[test]
+fn inline_svg_uses_content_box_and_css_fill() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            r##"<!doctype html><style>
+                html, body { margin: 0; padding: 0; background: #fff; }
+                #menu {
+                    display: block;
+                    width: 40px;
+                    height: 40px;
+                    padding: 8px;
+                    box-sizing: border-box;
+                    color: #606060;
+                    fill: currentColor;
+                }
+                #red { display: block; width: 10px; height: 10px; }
+            </style>
+            <svg id="menu" preserveAspectRatio="xMidYMid meet">
+                <g viewBox="0 0 24 24"><path d="M21,6H3V5h18V6z M21,11H3v1h18V11z M21,17H3v1h18V17z"/></g>
+            </svg>
+            <svg id="red" width="10" height="10" fill="#ff0000"><rect width="10" height="10"/></svg>"##,
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(Config::default());
+    let events = engine.navigate(server.url("/page"), None);
+    let frame = last_frame(&events).expect("load frame");
+
+    // Border box is 40px with 8px padding: the 24x24 path coordinates must
+    // map 1:1 into the content box (x=8..32) instead of being shrunk into
+    // the padded border box.
+    assert_eq!(
+        pixel(&frame, 15, 13),
+        [96, 96, 96, 255],
+        "CSS fill: currentColor must color the inline SVG path"
+    );
+    assert_eq!(pixel(&frame, 15, 19), [96, 96, 96, 255]);
+    assert_eq!(pixel(&frame, 15, 25), [96, 96, 96, 255]);
+    assert_eq!(pixel(&frame, 9, 9), [255, 255, 255, 255]);
+
+    // Root presentation `fill` attributes must not be overridden by the
+    // default CSS fill.
+    assert_eq!(pixel(&frame, 3, 43), [255, 0, 0, 255]);
+}
+
+#[test]
 fn individual_transforms_paint_and_hit_test_in_engine() {
     let server = TestServer::start(|request| match request.path() {
         "/page" => TestResponse::html(

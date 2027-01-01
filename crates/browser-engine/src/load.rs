@@ -3,12 +3,12 @@
 
 use browser_common::url::{is_local_host, is_private_ipv4, origin_of, site_key};
 use browser_common::{
-    EngineToUi, FrameId, ImageId, LoadError, NodeId, Point, ResourceType, SecurityState,
+    Color, EngineToUi, FrameId, ImageId, LoadError, NodeId, Point, ResourceType, SecurityState,
     SessionHistoryEntry, Size, Url,
 };
 use browser_css::{
-    BackgroundImage, Display, FontFace, FontFaceSource, LengthValue, MediaContext, Origin,
-    StyleSheet, Token,
+    BackgroundImage, BorderStyle, BoxSizing, Display, FontFace, FontFaceSource, LengthValue,
+    MediaContext, Origin, StyleSheet, Token,
 };
 use browser_dom::DomTree;
 use browser_gfx::Rasterizer;
@@ -352,6 +352,10 @@ impl PageEngine {
         post: Option<PostRequest>,
         mode: LoadMode,
     ) -> Vec<EngineToUi> {
+        // The old document leaves before the new navigation commits: fire
+        // visibilitychange, beforeunload, pagehide and unload while its JS
+        // runtime and DOM are still intact (beacons are sent synchronously).
+        self.dispatch_unload_events();
         if let Some(old) = self.take_cancellation() {
             old.cancel();
         }
@@ -392,6 +396,7 @@ impl PageEngine {
         self.js = None;
         self.js_enabled = false;
         self.js_disabled_for_load = false;
+        self.unload_events_dispatched = false;
         self.timer_origin = None;
         self.pending_js_nav.clear();
         self.pending_js_title = None;
@@ -800,6 +805,7 @@ impl PageEngine {
         // runtime was paused or disabled during them.
         js_events.extend(self.load_dynamic_images(&final_url, Some(&token)));
         self.settle_js_observers(3);
+        self.ensure_backgrounds_loaded(&final_url, Some(&token));
         if self.dom.generation() != self.last_built_generation {
             forms::ensure_form_states(&mut self.dom);
             self.rebuild_styles();
@@ -1185,10 +1191,21 @@ impl PageEngine {
         }
     }
 
-    /// Fetch and decode unique CSS `background-image: url(...)` resources
-    /// referenced by the current computed style tree.
+    /// Fetch and decode unique CSS `background-image` / `mask-image` URL
+    /// resources referenced by the current computed style tree.
     fn load_background_images(&mut self, doc_url: &Url, token: &CancellationToken) {
         self.image_loader(doc_url, Some(token)).load_backgrounds();
+    }
+
+    /// Scan computed styles, stylesheets and inline style attributes for new
+    /// background/mask URLs after DOM or stylesheet mutations.
+    fn ensure_backgrounds_loaded(&mut self, doc_url: &Url, token: Option<&CancellationToken>) {
+        if self.dom.generation() == self.last_built_generation {
+            return;
+        }
+        if self.image_loader(doc_url, token).load_backgrounds() {
+            self.dom.bump_generation();
+        }
     }
 
     pub(crate) fn load_dynamic_images(
@@ -1197,6 +1214,7 @@ impl PageEngine {
         token: Option<&CancellationToken>,
     ) -> Vec<EngineToUi> {
         self.load_dynamic_stylesheets(doc_url, token);
+        self.ensure_backgrounds_loaded(doc_url, token);
         let mut seen = rustc_hash::FxHashSet::default();
         let mut budget = 200u32;
         let mut svg_styles_refreshed = false;
@@ -1309,6 +1327,7 @@ impl PageEngine {
             }
         }
         self.load_dynamic_stylesheets(doc_url, token);
+        self.ensure_backgrounds_loaded(doc_url, token);
         Vec::new()
     }
 
@@ -1845,6 +1864,7 @@ impl PageEngine {
             selection: &mut self.selection,
             frame_id: FrameId::ROOT,
             opaque_origin: false,
+            security: self.security,
             world: Some(crate::js_host::HostWorld {
                 root: None,
                 frames: &mut self.frames,
@@ -1855,6 +1875,7 @@ impl PageEngine {
                 local_url,
                 local_name: String::new(),
                 local_title,
+                local_sandbox: None,
                 local_children: None,
                 local_child_order: None,
                 messages: Vec::new(),
@@ -2304,9 +2325,21 @@ impl PageEngine {
         }
         let navs = std::mem::take(&mut self.pending_js_nav);
         if !navs.is_empty() {
-            let has_document_nav = navs
-                .iter()
-                .any(|request| !matches!(request, NavRequest::OpenTab(_)));
+            // Only actions that replace or navigate the document interrupt
+            // the current JS turn. Same-document history updates and new-tab
+            // requests must let the settle/tick loop continue draining fetch
+            // streams and other queued work.
+            let has_document_nav = navs.iter().any(|request| {
+                matches!(
+                    request,
+                    NavRequest::Navigate(_)
+                        | NavRequest::Replace(_)
+                        | NavRequest::Reload
+                        | NavRequest::Back
+                        | NavRequest::Forward
+                        | NavRequest::FormSubmit { .. }
+                )
+            });
             if has_document_nav {
                 // Navigation replaces the document, so queued scroll requests no
                 // longer apply to the current page.
@@ -2453,6 +2486,44 @@ impl PageEngine {
         events.append(&mut frame_messages);
         self.process_pending_frame_focus();
         (prevented, events)
+    }
+
+    /// Dispatch `visibilitychange` for the root document when tab visibility
+    /// changes.
+    pub(crate) fn dispatch_visibility(&mut self, visible: bool) {
+        if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
+            return;
+        }
+        let result = self.with_js_host(|js, host| js.set_visibility(visible, host));
+        if let Some(Err(error)) = result {
+            self.note_js_error_with_context(error, "visibilitychange");
+        }
+    }
+
+    /// Dispatch `visibilitychange` (hidden), `beforeunload`, `pagehide` and
+    /// `unload` once for the current document before navigation/tab close.
+    pub(crate) fn dispatch_unload_events(&mut self) {
+        if self.unload_events_dispatched {
+            return;
+        }
+        self.unload_events_dispatched = true;
+        if self.js.is_none() || !self.js_enabled || self.js_disabled_for_load {
+            return;
+        }
+        self.dispatch_visibility(false);
+        for phase in [
+            LifecyclePhase::BeforeUnload,
+            LifecyclePhase::PageHide,
+            LifecyclePhase::Unload,
+        ] {
+            let result = self.with_js_host(|js, host| js.dispatch_lifecycle(phase, host));
+            if let Some(Err(error)) = result {
+                self.note_js_error_with_context(error, phase.as_str());
+            }
+        }
+        // Ignore navigations requested by unload handlers: this document is
+        // already being torn down/replaced.
+        self.pending_js_nav.clear();
     }
 
     /// Disables the root JS runtime for the remainder of this load while
@@ -3236,8 +3307,42 @@ impl DocumentImageLoader<'_> {
         let view_box = self
             .svg_attr(node, "viewBox")
             .and_then(|s| parse_view_box(&s));
-        let css_w = style.as_ref().and_then(|s| fixed_px_length(s.width()));
-        let css_h = style.as_ref().and_then(|s| fixed_px_length(s.height()));
+        let mut css_w = style.as_ref().and_then(|s| fixed_px_length(s.width()));
+        let mut css_h = style.as_ref().and_then(|s| fixed_px_length(s.height()));
+        if let Some(s) = style.as_ref()
+            && matches!(s.box_sizing(), BoxSizing::BorderBox)
+        {
+            // `width`/`height` with `box-sizing: border-box` include padding
+            // and borders; an inline SVG's viewport is its content box, so
+            // strip them before choosing the rasterization size. This matters
+            // for SVGs without a root viewBox (YouTube's icon markup relies on
+            // a 24px content box inside a 40px padded border box).
+            let pad = s.padding();
+            let pad_x = fixed_px_length(&pad.left).unwrap_or(0.0)
+                + fixed_px_length(&pad.right).unwrap_or(0.0);
+            let pad_y = fixed_px_length(&pad.top).unwrap_or(0.0)
+                + fixed_px_length(&pad.bottom).unwrap_or(0.0);
+            let bw = s.border_width();
+            let bs = s.border_style();
+            let border_px = |width: f32, style: BorderStyle| {
+                if matches!(style, BorderStyle::None | BorderStyle::Hidden)
+                    || !width.is_finite()
+                    || width < 0.0
+                {
+                    0.0
+                } else {
+                    width
+                }
+            };
+            let border_x = border_px(bw.left, bs.left) + border_px(bw.right, bs.right);
+            let border_y = border_px(bw.top, bs.top) + border_px(bw.bottom, bs.bottom);
+            css_w = css_w
+                .map(|width| (width - pad_x - border_x).max(0.0))
+                .filter(|width| *width > 0.0);
+            css_h = css_h
+                .map(|height| (height - pad_y - border_y).max(0.0))
+                .filter(|height| *height > 0.0);
+        }
         let mut w = css_w.or(width_attr);
         let mut h = css_h.or(height_attr);
         if let Some((_, _, vb_w, vb_h)) = view_box {
@@ -3278,12 +3383,35 @@ impl DocumentImageLoader<'_> {
         }
         if let Some(style) = style.as_ref() {
             let color = style.color();
-            let color_css = format!("color:#{:02x}{:02x}{:02x}", color.r, color.g, color.b);
+            // The initial CSS fill (black) matches SVG's default; omit it so
+            // root `fill="..."` presentation attributes (for example on
+            // standalone SVG documents) are not overridden.
+            let fill_css = match style.fill() {
+                Some(c) if c != Color::BLACK => {
+                    format!("fill:#{:02x}{:02x}{:02x}", c.r, c.g, c.b)
+                }
+                Some(_) => String::new(),
+                None => "fill:none".to_string(),
+            };
+            let stroke_css = match style.stroke() {
+                Some(c) => format!("stroke:#{:02x}{:02x}{:02x}", c.r, c.g, c.b),
+                None => String::new(),
+            };
+            let mut injected = format!("color:#{:02x}{:02x}{:02x}", color.r, color.g, color.b);
+            if !fill_css.is_empty() {
+                injected.push(';');
+                injected.push_str(&fill_css);
+            }
+            if !stroke_css.is_empty() {
+                injected.push(';');
+                injected.push_str(&stroke_css);
+            }
             let existing = self.svg_attr(node, "style").unwrap_or_default();
-            let merged = if existing.trim().is_empty() {
-                color_css
+            let existing = existing.trim().trim_end_matches(';');
+            let merged = if existing.is_empty() {
+                injected
             } else {
-                format!("{};{color_css}", existing.trim_end_matches(';'))
+                format!("{injected};{existing}")
             };
             extra.push(("style", merged));
         }
@@ -3440,52 +3568,68 @@ impl DocumentImageLoader<'_> {
         outcomes
     }
 
-    pub(crate) fn load_backgrounds(&mut self) {
+    pub(crate) fn load_backgrounds(&mut self) -> bool {
         let mut seen = FxHashSet::default();
         let mut pending: Vec<(String, Url)> = Vec::new();
+        let mut candidates: Vec<(String, Option<String>)> = Vec::new();
+        for style in self
+            .styles
+            .iter()
+            .map(|(_, style)| style)
+            .chain(self.styles.iter_pseudo().map(|(_, style)| style))
         {
-            let style_layers = self
-                .styles
+            if matches!(style.display(), Display::None | Display::Contents) {
+                continue;
+            }
+            for layer in style
+                .box_model
+                .background_layers
                 .iter()
-                .flat_map(|(_, style)| {
-                    let rendered = !matches!(style.display(), Display::None | Display::Contents);
-                    style
-                        .box_model
-                        .background_layers
-                        .iter()
-                        .filter(move |_| rendered)
-                })
-                .chain(self.styles.iter_pseudo().flat_map(|(_, style)| {
-                    let rendered = !matches!(style.display(), Display::None | Display::Contents);
-                    style
-                        .box_model
-                        .background_layers
-                        .iter()
-                        .filter(move |_| rendered)
-                }));
-            for layer in style_layers {
-                let BackgroundImage::Url { url, base } = layer else {
-                    continue;
-                };
-                let base_url = base
-                    .as_deref()
-                    .and_then(|b| Url::parse(b).ok())
-                    .unwrap_or_else(|| self.base_url.clone());
-                let Some(abs) = resolve_url(&base_url, url) else {
-                    continue;
-                };
-                let key = abs.as_str().to_string();
-                if self.url_images.contains_key(&key)
-                    || self.failed_background_urls.contains(&key)
-                    || !seen.insert(key.clone())
-                {
-                    continue;
-                }
-                pending.push((key, abs));
-                if pending.len() >= MAX_BACKGROUND_IMAGES {
-                    break;
+                .chain(style.box_model.mask_layers.iter())
+            {
+                if let BackgroundImage::Url { url, base } = layer {
+                    candidates.push((url.clone(), base.clone()));
                 }
             }
+        }
+        for node in collect_nodes_with_shadows(self.dom, NodeId::ROOT) {
+            let Some(style_attr) = self.dom.get_attribute(node, "style") else {
+                continue;
+            };
+            if !style_attr.contains("url(") && !style_attr.contains("URL(") {
+                continue;
+            }
+            let toks = browser_css::tokenize(style_attr);
+            for decl in browser_css::parse_declaration_list(&toks) {
+                if !is_image_url_declaration(&decl.name) {
+                    continue;
+                }
+                let mut urls = Vec::new();
+                collect_background_urls(&decl.value, &mut urls);
+                for raw in urls {
+                    candidates.push((raw, None));
+                }
+            }
+        }
+        for (url, base) in candidates {
+            if pending.len() >= MAX_BACKGROUND_IMAGES {
+                break;
+            }
+            let base_url = base
+                .as_deref()
+                .and_then(|b| Url::parse(b).ok())
+                .unwrap_or_else(|| self.base_url.clone());
+            let Some(abs) = resolve_url(&base_url, &url) else {
+                continue;
+            };
+            let key = abs.as_str().to_string();
+            if self.url_images.contains_key(&key)
+                || self.failed_background_urls.contains(&key)
+                || !seen.insert(key.clone())
+            {
+                continue;
+            }
+            pending.push((key, abs));
         }
         if pending.len() < MAX_BACKGROUND_IMAGES
             && let Some(sheets) = self.sheets
@@ -3504,9 +3648,7 @@ impl DocumentImageLoader<'_> {
                         continue;
                     }
                     for decl in &rule.declarations {
-                        if !decl.name.eq_ignore_ascii_case("background-image")
-                            && !decl.name.eq_ignore_ascii_case("background")
-                        {
+                        if !is_image_url_declaration(&decl.name) {
                             continue;
                         }
                         let base_url = sheet_base.clone().unwrap_or_else(|| self.base_url.clone());
@@ -3532,6 +3674,7 @@ impl DocumentImageLoader<'_> {
                 }
             }
         }
+        let mut loaded_any = false;
         let mut eligible: Vec<(String, Url, FetchRequest)> = Vec::new();
         for (count, (key, abs)) in pending.into_iter().enumerate() {
             if count >= MAX_BACKGROUND_IMAGES
@@ -3583,6 +3726,7 @@ impl DocumentImageLoader<'_> {
                             let size = Size::new(image.width as f32, image.height as f32);
                             self.rasterizer.insert_image(id, image);
                             self.url_images.insert(key, (id, size));
+                            loaded_any = true;
                         }
                         Err(_) => {
                             self.failed_background_urls.insert(key);
@@ -3598,6 +3742,7 @@ impl DocumentImageLoader<'_> {
                 }
             }
         }
+        loaded_any
     }
 }
 
@@ -3669,7 +3814,21 @@ fn fixed_px_length(lv: &LengthValue) -> Option<f32> {
     (v.is_finite() && v > 0.0).then_some(v)
 }
 
-/// Extract raw URL arguments from a `background`/`background-image`
+/// Whether a declaration can carry an image URL loaded for backgrounds or
+/// CSS masks.
+fn is_image_url_declaration(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "background"
+            | "background-image"
+            | "mask"
+            | "mask-image"
+            | "-webkit-mask"
+            | "-webkit-mask-image"
+    )
+}
+
+/// Extract raw URL arguments from a `background`/`background-image`/`mask`
 /// declaration value token stream (`url(...)` or function form).
 fn collect_background_urls(tokens: &[Token], out: &mut Vec<String>) {
     let mut index = 0usize;

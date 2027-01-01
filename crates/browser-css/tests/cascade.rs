@@ -1089,6 +1089,49 @@ fn text_and_table_properties_and_shorthands() {
 }
 
 #[test]
+fn pointer_events_inherits_and_supports_wide_keywords() {
+    let (mut dom, _, body) = make_dom();
+    let parent = add(&mut dom, body, "div", &[("id", "parent")]);
+    let child = add(&mut dom, parent, "div", &[("id", "child")]);
+    let auto = add(&mut dom, parent, "div", &[("id", "auto")]);
+    let reset = add(&mut dom, auto, "div", &[("id", "reset")]);
+    let inherited = add(&mut dom, parent, "div", &[("id", "inherited")]);
+    let css = "#parent { pointer-events: none; }
+        #auto { pointer-events: auto; }
+        #reset { pointer-events: initial; }
+        #inherited { pointer-events: inherit; }";
+    let tree = compute(&dom, css);
+    assert_eq!(
+        tree.get(parent).unwrap().pointer_events(),
+        PointerEvents::None
+    );
+    // Unspecified child inherits `none` from its parent.
+    assert_eq!(
+        tree.get(child).unwrap().pointer_events(),
+        PointerEvents::None
+    );
+    // Explicit `auto` overrides inheritance; `initial` resets to auto.
+    assert_eq!(
+        tree.get(auto).unwrap().pointer_events(),
+        PointerEvents::Auto
+    );
+    assert_eq!(
+        tree.get(reset).unwrap().pointer_events(),
+        PointerEvents::Auto
+    );
+    assert_eq!(
+        tree.get(inherited).unwrap().pointer_events(),
+        PointerEvents::None
+    );
+    let (fresh_dom, _, fresh_body) = make_dom();
+    let fresh = compute(&fresh_dom, "");
+    assert_eq!(
+        fresh.get(fresh_body).unwrap().pointer_events(),
+        PointerEvents::Auto
+    );
+}
+
+#[test]
 fn presentational_ua_sheet_is_cached_and_exposed() {
     assert!(default_ua_css().contains("display: block"));
     let (dom, _, _) = make_dom();
@@ -2171,4 +2214,59 @@ fn defined_pseudo_class_drives_computed_display() {
     assert!(supports_declaration("display", "flex"));
     assert!(!supports_declaration("not-a-property", "x"));
     assert!(supports_declaration("--custom", "1"));
+}
+
+#[test]
+fn mask_shorthand_and_webkit_aliases_parse() {
+    let (mut dom, _html, body) = make_dom();
+    let icon = add(&mut dom, body, "div", &[("class", "icon")]);
+    let css = ".icon { color: rgb(6, 95, 212); background-color: currentcolor; \
+               -webkit-mask: url(menu.svg) no-repeat center / cover; \
+               mask: url(menu.svg) no-repeat center / cover; }";
+    let tree = compute(&dom, css);
+    let style = tree.get(icon).unwrap();
+    assert_eq!(style.background_color(), Color::rgb(6, 95, 212));
+    assert_eq!(style.box_model.mask_layers.len(), 1);
+    match &style.box_model.mask_layers[0] {
+        BackgroundImage::Url { url, .. } => assert_eq!(url, "menu.svg"),
+        other => panic!("expected mask URL layer, got {other:?}"),
+    }
+    assert_eq!(style.box_model.mask_repeat, BackgroundRepeat::NoRepeat);
+    assert_eq!(style.box_model.mask_size, BackgroundSize::Cover);
+    assert_eq!(
+        style.box_model.mask_position,
+        BackgroundPosition {
+            x: LengthValue::Percent(50.0),
+            y: LengthValue::Percent(50.0),
+        }
+    );
+
+    // Longhands and vendor-prefixed longhands override the shorthand.
+    let css = ".icon { -webkit-mask-image: url(a.svg); mask-image: url(b.svg); \
+               -webkit-mask-repeat: repeat-x; mask-repeat: repeat-y; \
+               mask-size: 10px 20px; mask-position: 1px 2px; }";
+    let tree = compute(&dom, css);
+    let style = tree.get(icon).unwrap();
+    match &style.box_model.mask_layers[0] {
+        BackgroundImage::Url { url, .. } => assert_eq!(url, "b.svg"),
+        other => panic!("expected mask URL layer, got {other:?}"),
+    }
+    assert_eq!(style.box_model.mask_repeat, BackgroundRepeat::RepeatY);
+    assert_eq!(
+        style.box_model.mask_size,
+        BackgroundSize::Explicit(LengthValue::Px(10.0), LengthValue::Px(20.0))
+    );
+    assert_eq!(
+        style.box_model.mask_position,
+        BackgroundPosition {
+            x: LengthValue::Px(1.0),
+            y: LengthValue::Px(2.0),
+        }
+    );
+
+    assert!(supports_declaration("mask-image", "url(a.svg)"));
+    assert!(supports_declaration(
+        "-webkit-mask",
+        "url(a.svg) no-repeat center / cover"
+    ));
 }

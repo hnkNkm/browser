@@ -891,7 +891,7 @@ impl DomHostBridge for MockHost {
 #[test]
 fn limits_defaults_and_builders() {
     let limits = JsLimits::default();
-    assert_eq!(limits.max_heap_bytes, 256 * 1024 * 1024);
+    assert_eq!(limits.max_heap_bytes, 0);
     assert_eq!(limits.max_execution_ms, 2_000);
     assert_eq!(limits.max_call_stack_depth, 256);
     let custom = JsLimits::new()
@@ -1406,6 +1406,30 @@ requestAnimationFrame(t => seen.push('raf' + t));
             &mut host,
         );
         assert_eq!(result, Err(JsError::OutOfMemory));
+    }
+
+    #[test]
+    fn default_heap_limit_is_unlimited_and_can_be_cleared() {
+        let mut host = MockHost::with_html("<body></body>");
+        let engine = new_engine(JsLimits::default());
+        assert_eq!(engine.max_heap_bytes(), 0);
+        let mut capped = new_engine(
+            JsLimits::default()
+                .with_max_heap_bytes(1024 * 1024)
+                .with_max_execution_ms(3000),
+        );
+        assert_eq!(capped.max_heap_bytes(), 1024 * 1024);
+        capped.set_max_heap_bytes(0);
+        assert_eq!(capped.max_heap_bytes(), 0);
+        let result = capped.eval_script(
+            "var big = new Uint8Array(8 * 1024 * 1024); big[0] = 1; big[big.length - 1] = 2; big[0] + big[big.length - 1];",
+            "unlimited.js",
+            &mut host,
+        );
+        assert!(
+            result.is_ok(),
+            "unlimited heap rejected allocation: {result:?}"
+        );
     }
 
     #[test]

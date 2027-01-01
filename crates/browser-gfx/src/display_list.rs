@@ -155,6 +155,18 @@ pub struct GradientStop {
     pub position: f32,
 }
 
+/// One CSS `mask-image` layer used by [`DisplayItem::PushMask`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MaskLayer {
+    /// Decoded mask image sampled for alpha coverage.
+    pub image_id: ImageId,
+    /// Destination tiles in current local coordinates; empty masks the
+    /// element completely (for example an unresolved mask URL).
+    pub tiles: Vec<Rect>,
+    /// Resampling filter used when sampling the mask image.
+    pub sampling: ImageSampling,
+}
+
 /// Resolved gradient geometry in current local logical coordinates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GradientKind {
@@ -273,6 +285,16 @@ pub enum DisplayItem {
     },
     /// Restore the opacity saved by the matching `PushOpacity`.
     PopOpacity,
+    /// Apply CSS `mask-image` alpha layers to subsequent drawing until the
+    /// matching [`DisplayItem::PopMask`]. Mask coverage is clipped to `rect`.
+    PushMask {
+        /// Mask-clip border box in logical pixels.
+        rect: Rect,
+        /// Mask image layers (bottom-to-top, alpha-composited additively).
+        layers: Vec<MaskLayer>,
+    },
+    /// Restore the mask saved by the matching [`DisplayItem::PushMask`].
+    PopMask,
     /// Push a local affine transform (`current = current * matrix`).
     PushTransform {
         /// Transform applied to subsequent items.
@@ -640,6 +662,21 @@ impl DisplayList {
                             .capacity()
                             .saturating_mul(std::mem::size_of::<GradientStop>()),
                     );
+                }
+                DisplayItem::PushMask { layers, .. } => {
+                    bytes = bytes.saturating_add(
+                        layers
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<MaskLayer>()),
+                    );
+                    for layer in layers {
+                        bytes = bytes.saturating_add(
+                            layer
+                                .tiles
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<Rect>()),
+                        );
+                    }
                 }
                 DisplayItem::SubList(sub) => {
                     bytes = bytes.saturating_add(sub.estimated_bytes());

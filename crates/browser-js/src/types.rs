@@ -8,8 +8,8 @@ use browser_common::{KeyEvent, Modifiers, MouseButton, NodeId};
 /// Default User-Agent exposed to scripts; matches the browser default.
 pub const DEFAULT_USER_AGENT: &str = browser_common::app_info::USER_AGENT;
 
-/// Default JavaScript heap cap per tab (256 MiB).
-pub const DEFAULT_MAX_HEAP_BYTES: usize = 256 * 1024 * 1024;
+/// Default JavaScript heap cap per tab (`0` = unlimited).
+pub const DEFAULT_MAX_HEAP_BYTES: usize = 0;
 /// Default watchdog limit for one script/event/timer turn (2000 ms).
 ///
 /// Large SPA bundles spend most of their time in timer/microtask/event turns
@@ -24,7 +24,7 @@ pub const DEFAULT_MAX_CALL_STACK_DEPTH: usize = 256;
 /// Resource limits applied to a JavaScript runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsLimits {
-    /// Maximum QuickJS heap allocation in bytes.
+    /// Maximum QuickJS heap allocation in bytes. `0` means unlimited (default).
     pub max_heap_bytes: usize,
     /// Maximum wall-clock time for one script, event dispatch, microtask
     /// drain or timer turn, in milliseconds. `0` disables the watchdog.
@@ -38,7 +38,8 @@ pub struct JsLimits {
 }
 
 impl JsLimits {
-    /// Creates limits with the documented defaults (256 MiB / 2000 ms / 256).
+    /// Creates limits with the documented defaults (unlimited heap / 2000 ms /
+    /// 256 call-stack depth).
     pub fn new() -> Self {
         Self {
             max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
@@ -350,6 +351,12 @@ pub enum LifecyclePhase {
     Interactive,
     /// Document and subresources finished loading (`load`).
     Complete,
+    /// Navigation is leaving the document (`beforeunload`).
+    BeforeUnload,
+    /// Document is being hidden/unloaded (`pagehide`).
+    PageHide,
+    /// Document is being unloaded (`unload`).
+    Unload,
 }
 
 impl LifecyclePhase {
@@ -359,6 +366,9 @@ impl LifecyclePhase {
             Self::InteractiveReady => "interactive-ready",
             Self::Interactive => "interactive",
             Self::Complete => "complete",
+            Self::BeforeUnload => "beforeunload",
+            Self::PageHide => "pagehide",
+            Self::Unload => "unload",
         }
     }
 }

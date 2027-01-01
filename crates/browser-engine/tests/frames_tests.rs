@@ -2491,6 +2491,9 @@ fn child_js_oom_disables_child_realm_only() {
     });
     let mut config = Config::default();
     config.javascript.mode = JsMode::Enabled;
+    // Child heaps are unlimited by default; opt into the explicit 4 MiB cap
+    // to exercise per-realm OOM isolation.
+    config.javascript.frame_max_heap_mb = 4;
     let mut engine = make_engine(config);
     let _ = engine.navigate(server.url("/page"), None);
     let child_id = engine.frames().root_children()[0];

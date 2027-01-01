@@ -154,7 +154,9 @@ impl PageEngine {
             };
             match queued.event {
                 NetStreamEvent::Headers(headers) => {
-                    if headers.redirected && redirect.eq_ignore_ascii_case("error") {
+                    let is_redirect =
+                        headers.redirected || matches!(headers.status, 301 | 302 | 303 | 307 | 308);
+                    if is_redirect && redirect.eq_ignore_ascii_case("error") {
                         if let Some(active) = self.streams.remove(&stream_id) {
                             active.control.cancel();
                         }
@@ -168,7 +170,7 @@ impl PageEngine {
                         );
                         continue;
                     }
-                    if headers.redirected && redirect.eq_ignore_ascii_case("manual") {
+                    if is_redirect && redirect.eq_ignore_ascii_case("manual") {
                         if let Some(active) = self.streams.remove(&stream_id) {
                             active.control.cancel();
                         }

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use browser_common::{
-    Affine2D, BorderRadii, Color, CornerRadii, EdgeSizes, NodeId, Point, Rect, Size,
+    Affine2D, BorderRadii, Color, CornerRadii, EdgeSizes, ImageId, NodeId, Point, Rect, Size,
 };
 use browser_css::{
     BackgroundImage, BackgroundPosition, BackgroundRepeat, BackgroundSize, BorderStyle,
@@ -14,8 +14,8 @@ use browser_css::{
 use browser_dom::DomTree;
 use browser_gfx::{
     BorderColors, BorderLineStyle, BorderStyles, DisplayItem, DisplayList, GradientKind,
-    GradientSpec, GradientStop as DisplayGradientStop, ImageSampling, ScrollbarAxis, TextStyle,
-    compute_sticky_offset, scrollbar_tracks, viewport_scrollbar_tracks,
+    GradientSpec, GradientStop as DisplayGradientStop, ImageSampling, MaskLayer, ScrollbarAxis,
+    TextStyle, compute_sticky_offset, scrollbar_tracks, viewport_scrollbar_tracks,
 };
 
 use crate::boxtree::{BoxId, BoxKind, FormWidget, LayoutBox};
@@ -237,6 +237,14 @@ impl<'a> Painter<'a> {
         if opacity_group {
             self.list.push(DisplayItem::PushOpacity { alpha: opacity });
         }
+        let mask_layers = box_mask_layers(b);
+        let mask_group = !mask_layers.is_empty();
+        if mask_group {
+            self.list.push(DisplayItem::PushMask {
+                rect: b.rect,
+                layers: mask_layers,
+            });
+        }
 
         if visible {
             self.paint_own(b);
@@ -378,6 +386,9 @@ impl<'a> Painter<'a> {
         }
         if visible {
             self.paint_outline(b);
+        }
+        if mask_group {
+            self.list.push(DisplayItem::PopMask);
         }
         if opacity_group {
             self.list.push(DisplayItem::PopOpacity);
@@ -1291,6 +1302,75 @@ fn find_canvas_background(tree: &LayoutTree) -> (Option<BoxId>, Option<NodeId>) 
         return (None, None);
     }
     (Some(body_id), Some(body_box.node))
+}
+
+/// Resolve CSS `mask-image` layers for a box into display-list mask layers.
+///
+/// Mask URL images are sampled for alpha over tiled destinations matching
+/// `mask-size`/`mask-position`/`mask-repeat`. An unresolved URL produces an
+/// empty layer so the element is masked out (transparent mask) rather than
+/// painted as an opaque rectangle. Gradient masks are not yet supported and
+/// are ignored.
+fn box_mask_layers(b: &LayoutBox) -> Vec<MaskLayer> {
+    let bm = &b.style.box_model;
+    if bm.mask_layers.is_empty() {
+        return Vec::new();
+    }
+    let rect = b.rect;
+    let mut layers = Vec::new();
+    for (idx, layer) in bm.mask_layers.iter().enumerate() {
+        match layer {
+            BackgroundImage::Url { .. } => {
+                let Some(img) = b.mask_images.get(idx).and_then(|v| *v) else {
+                    layers.push(MaskLayer {
+                        image_id: ImageId(0),
+                        tiles: Vec::new(),
+                        sampling: ImageSampling::Nearest,
+                    });
+                    continue;
+                };
+                let mut tiles = Vec::new();
+                if let Some((tile_w, tile_h)) = resolve_bg_size(&bm.mask_size, img.size, rect)
+                    && tile_w.is_finite()
+                    && tile_h.is_finite()
+                    && tile_w > 0.0
+                    && tile_h > 0.0
+                {
+                    let (offset_x, offset_y) =
+                        resolve_bg_position(&bm.mask_position, rect, (tile_w, tile_h));
+                    let repeat = bm.mask_repeat;
+                    let repeat_x =
+                        matches!(repeat, BackgroundRepeat::Repeat | BackgroundRepeat::RepeatX);
+                    let repeat_y =
+                        matches!(repeat, BackgroundRepeat::Repeat | BackgroundRepeat::RepeatY);
+                    let xs = tile_positions(rect.x, rect.width, tile_w, offset_x, repeat_x);
+                    let ys = tile_positions(rect.y, rect.height, tile_h, offset_y, repeat_y);
+                    'tiles: for &y in &ys {
+                        for &x in &xs {
+                            if tiles.len() >= MAX_BACKGROUND_TILES {
+                                break 'tiles;
+                            }
+                            let tile = Rect::new(x, y, tile_w, tile_h);
+                            if tile.right() > rect.x
+                                && tile.x < rect.right()
+                                && tile.bottom() > rect.y
+                                && tile.y < rect.bottom()
+                            {
+                                tiles.push(tile);
+                            }
+                        }
+                    }
+                }
+                layers.push(MaskLayer {
+                    image_id: img.id,
+                    tiles,
+                    sampling: ImageSampling::Linear,
+                });
+            }
+            BackgroundImage::Gradient(_) => {}
+        }
+    }
+    layers
 }
 
 fn paint_background_layers(list: &mut DisplayList, b: &LayoutBox, rect: Rect, radius: BorderRadii) {

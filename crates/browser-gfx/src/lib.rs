@@ -19,7 +19,8 @@ pub mod webfont;
 
 pub use display_list::{
     BorderColors, BorderLineStyle, BorderStyles, DisplayItem, DisplayList, EdgeColors, EdgeStyles,
-    GradientKind, GradientSpec, GradientStop, ImageSampling, StickyInsets, compute_sticky_offset,
+    GradientKind, GradientSpec, GradientStop, ImageSampling, MaskLayer, StickyInsets,
+    compute_sticky_offset,
 };
 pub use error::GfxError;
 pub use image::{

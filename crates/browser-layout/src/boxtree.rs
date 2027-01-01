@@ -110,6 +110,8 @@ pub(crate) struct LayoutBox {
     pub image: Option<ImageInfo>,
     /// Resolved background URL images parallel to `style.background_layers`.
     pub background_images: Vec<Option<ImageInfo>>,
+    /// Resolved mask URL images parallel to `style.mask_layers`.
+    pub mask_images: Vec<Option<ImageInfo>>,
     pub disabled: bool,
     /// Inline fragments (border boxes) for inline-level boxes.
     pub inline_fragments: Vec<browser_common::Rect>,
@@ -160,6 +162,7 @@ impl LayoutBox {
             form: None,
             image: None,
             background_images: Vec::new(),
+            mask_images: Vec::new(),
             disabled: false,
             inline_fragments: Vec::new(),
             baseline: 0.0,

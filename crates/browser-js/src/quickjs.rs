@@ -240,10 +240,12 @@ fn ids(list: Vec<NodeId>) -> Vec<u32> {
 ///   default.
 ///   The embedding engine keeps the runtime alive after a single timeout and
 ///   disables it after repeated timeouts; heap-limit errors still discard it.
-///   The engine also pauses JS gracefully at 85% heap usage to preserve the
-///   rendered DOM instead of tripping QuickJS's hard OOM limit.
-/// - The bootstrap API surface may use up to 8 MiB while initializing; the
-///   configured `max_heap_bytes` is applied once bootstrap completes.
+///   When an explicit positive `max_heap_bytes` is configured, the embedding
+///   engine pauses JS gracefully at 85% heap usage to preserve the rendered
+///   DOM instead of tripping QuickJS's hard OOM limit; the default (`0`) is
+///   unlimited and leaves QuickJS's memory limit unset.
+/// - The bootstrap API surface may use up to 8 MiB while initializing; a
+///   configured positive `max_heap_bytes` is applied once bootstrap completes.
 /// - Timer scheduling is driven by the caller-provided `now_ms` passed to
 ///   [`JsEngine::run_due_timers`]; timers scheduled between calls are relative
 ///   to the previous `now_ms` (0 before the first call).
@@ -275,7 +277,9 @@ impl QuickJsEngine {
         // heap cap once the bootstrap has run so a 1 MiB cap still boots and
         // then constrains page scripts.
         const BOOTSTRAP_HEAP_FLOOR: usize = 8 * 1024 * 1024;
-        runtime.set_memory_limit(limits.max_heap_bytes.max(BOOTSTRAP_HEAP_FLOOR));
+        if limits.max_heap_bytes > 0 {
+            runtime.set_memory_limit(limits.max_heap_bytes.max(BOOTSTRAP_HEAP_FLOOR));
+        }
         // QuickJS allocates each JS frame's locals/operand stack on the C
         // stack via alloca; keep the guard at 1 MiB so deep recursion throws a
         // catchable RangeError before the 2 MiB test-thread / 8 MiB worker and
@@ -331,9 +335,11 @@ impl QuickJsEngine {
                     }
                 },
             )));
-        engine
-            .runtime
-            .set_memory_limit(engine.limits.max_heap_bytes);
+        if engine.limits.max_heap_bytes > 0 {
+            engine
+                .runtime
+                .set_memory_limit(engine.limits.max_heap_bytes);
+        }
         engine.runtime.run_gc();
         Ok(engine)
     }
@@ -844,6 +850,33 @@ impl JsEngine for QuickJsEngine {
         self.reclassify_oom(result)
     }
 
+    fn set_visibility(
+        &mut self,
+        visible: bool,
+        host: &mut dyn DomHostBridge,
+    ) -> Result<(), JsError> {
+        let _scope = HostScope::new(host);
+        let _guard = self.begin_execution();
+        let interrupted = self.interrupted.clone();
+        let canvas_dirty = self.canvas_dirty.clone();
+        let context = self.context.clone();
+        let result = context.with(|ctx| {
+            refresh_stack_top(&ctx);
+            let hook: Function = match ctx.globals().get("__browser_visibility_change") {
+                Ok(hook) => hook,
+                Err(_) => return Ok(()),
+            };
+            match hook.call::<_, ()>((visible,)) {
+                Ok(()) => {
+                    drain_jobs(&ctx, &interrupted)?;
+                    flush_canvas_hook(&ctx, &interrupted, &canvas_dirty)
+                }
+                Err(err) => Err(map_eval_error(&ctx, err, interrupted.get())),
+            }
+        });
+        self.reclassify_oom(result)
+    }
+
     fn has_pending_work(&self) -> bool {
         let context = self.context.clone();
         context.with(|ctx| {
@@ -1068,11 +1101,11 @@ impl JsEngine for QuickJsEngine {
     }
 
     fn set_max_heap_bytes(&mut self, bytes: usize) {
-        let bytes = bytes.max(1);
         if self.limits.max_heap_bytes == bytes {
             return;
         }
         self.limits.max_heap_bytes = bytes;
+        // QuickJS treats a 0 memory limit as unlimited.
         self.runtime.set_memory_limit(bytes);
     }
 
@@ -1568,6 +1601,22 @@ fn register_native<'js>(
         host_or(String::new(), |h| h.media_can_play_type(&media_type))
     })?;
     native.set("mediaCanPlayType", f)?;
+
+    let f = Function::new(
+        ctx.clone(),
+        |url: String, body_base64: String, content_type: Option<String>| -> bool {
+            let body = decode_base64(&body_base64).unwrap_or_default();
+            host_or(false, |h| {
+                h.send_beacon(&url, &body, content_type.as_deref())
+            })
+        },
+    )?;
+    native.set("sendBeacon", f)?;
+
+    let f = Function::new(ctx.clone(), |node: u32| -> bool {
+        host_or(false, |h| h.element_click(node_id(node)))
+    })?;
+    native.set("elementClick", f)?;
 
     let f = Function::new(
         ctx.clone(),

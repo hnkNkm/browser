@@ -1576,6 +1576,62 @@
     }
   }
 
+  // Minimal Web Animations API. YouTube's ripple feedback constructs
+  // KeyframeEffect/Animation objects on click; keep them as inert objects so
+  // visual feedback code runs without errors (no animation timeline is
+  // rendered yet).
+  class KeyframeEffect {
+    constructor(target, keyframes, options) {
+      this.target = target || null;
+      this._keyframes = keyframes;
+      this._options = options;
+      this.pseudoElement = null;
+      this.composite = 'replace';
+    }
+    getTiming() {
+      if (this._options && typeof this._options === 'object') return { ...this._options };
+      return { duration: Number(this._options) || 0 };
+    }
+    getComputedTiming() {
+      const timing = this.getTiming();
+      return {
+        duration: Number(timing.duration) || 0,
+        delay: Number(timing.delay) || 0,
+        endTime: (Number(timing.delay) || 0) + (Number(timing.duration) || 0),
+        activeDuration: Number(timing.duration) || 0,
+        iterations: timing.iterations === undefined ? 1 : Number(timing.iterations) || 0,
+        progress: 0,
+        currentIteration: 0,
+      };
+    }
+    updateTiming() {}
+  }
+
+  class Animation extends EventTarget {
+    constructor(effect, timeline) {
+      super();
+      this.effect = effect || null;
+      this.timeline = timeline || null;
+      this.playState = 'idle';
+      this.currentTime = 0;
+      this.startTime = null;
+      this.playbackRate = 1;
+      this.pending = false;
+      this.onfinish = null;
+      this.oncancel = null;
+      this.onremove = null;
+      this.id = '';
+    }
+    play() { this.playState = 'running'; return this; }
+    pause() { this.playState = 'paused'; }
+    cancel() { this.playState = 'idle'; this.currentTime = 0; }
+    finish() { this.playState = 'finished'; }
+    reverse() { return this; }
+    updatePlaybackRate(rate) { this.playbackRate = Number(rate) || 1; }
+    commitStyles() {}
+    persist() {}
+  }
+
   function targetKeyOf(obj) {
     if (obj === windowObj || obj === WINDOW_TARGET) return WINDOW_TARGET;
     if (typeof documentObj !== 'undefined' && (obj === documentObj || obj === DOCUMENT_TARGET)) {
@@ -1729,6 +1785,52 @@
     }
   }
 
+  function legacyKeyboardKeyCode(key, code) {
+    const k = String(key === undefined || key === null ? '' : key);
+    const c = String(code === undefined || code === null ? '' : code);
+    if (k.length === 1) {
+      const upper = k.toUpperCase();
+      if (upper >= 'A' && upper <= 'Z') return upper.charCodeAt(0);
+      if (upper >= '0' && upper <= '9') return upper.charCodeAt(0);
+    }
+    if (c.length === 4 && c.startsWith('Key')) return c.charCodeAt(3);
+    if (c.length === 6 && c.startsWith('Digit')) return c.charCodeAt(5);
+    switch (k) {
+      case 'Enter': return 13;
+      case 'Backspace': return 8;
+      case 'Tab': return 9;
+      case 'Escape': case 'Esc': return 27;
+      case ' ': case 'Spacebar': return 32;
+      case 'PageUp': return 33;
+      case 'PageDown': return 34;
+      case 'End': return 35;
+      case 'Home': return 36;
+      case 'ArrowLeft': case 'Left': return 37;
+      case 'ArrowUp': case 'Up': return 38;
+      case 'ArrowRight': case 'Right': return 39;
+      case 'ArrowDown': case 'Down': return 40;
+      case 'Delete': case 'Del': return 46;
+      default: break;
+    }
+    switch (c) {
+      case 'Enter': case 'NumpadEnter': return 13;
+      case 'Space': return 32;
+      case 'Escape': return 27;
+      case 'Backspace': return 8;
+      case 'Tab': return 9;
+      case 'PageUp': return 33;
+      case 'PageDown': return 34;
+      case 'End': return 35;
+      case 'Home': return 36;
+      case 'ArrowLeft': return 37;
+      case 'ArrowUp': return 38;
+      case 'ArrowRight': return 39;
+      case 'ArrowDown': return 40;
+      case 'Delete': return 46;
+      default: return 0;
+    }
+  }
+
   function createNativeEvent(type, bubbles, cancelable, detail) {
     if (detail && detail.mouse) {
       const m = detail.mouse;
@@ -1749,11 +1851,14 @@
     }
     if (detail && detail.key) {
       const k = detail.key;
+      const keyCode = legacyKeyboardKeyCode(k.key, k.code);
       return new KeyboardEvent(type, {
         bubbles: !!bubbles,
         cancelable: !!cancelable,
         key: k.key === undefined || k.key === null ? '' : String(k.key),
         code: k.code === undefined || k.code === null ? '' : String(k.code),
+        keyCode: keyCode,
+        which: keyCode,
         shiftKey: !!k.shiftKey,
         ctrlKey: !!k.ctrlKey,
         altKey: !!k.altKey,
@@ -2203,6 +2308,8 @@
   };
 
   let readyState = 'loading';
+  let documentVisibility = 'visible';
+  let documentHidden = false;
   let perfTiming = null;
   let domContentLoadedDispatched = false;
 
@@ -2239,9 +2346,32 @@
       event.isTrusted = true;
       dispatchEventObject(WINDOW_TARGET, event, true);
       if (perfTiming) perfTiming.loadEventEnd = Date.now();
+    } else if (phase === 'beforeunload') {
+      const event = new Event('beforeunload', { bubbles: false, cancelable: true });
+      event.isTrusted = true;
+      dispatchEventObject(WINDOW_TARGET, event, true);
+    } else if (phase === 'pagehide') {
+      const event = new Event('pagehide', { bubbles: false, cancelable: false });
+      try { event.persisted = false; } catch (_e) {}
+      event.isTrusted = true;
+      dispatchEventObject(WINDOW_TARGET, event, true);
+    } else if (phase === 'unload') {
+      const event = new Event('unload', { bubbles: false, cancelable: false });
+      event.isTrusted = true;
+      dispatchEventObject(WINDOW_TARGET, event, true);
     }
   }
   windowObj.__browser_lifecycle = lifecycle;
+  windowObj.__browser_visibility_change = function (visible) {
+    const next = visible ? 'visible' : 'hidden';
+    const hidden = !visible;
+    if (documentVisibility === next && documentHidden === hidden) return;
+    documentVisibility = next;
+    documentHidden = hidden;
+    const event = new Event('visibilitychange', { bubbles: true, cancelable: false });
+    event.isTrusted = true;
+    dispatchEventObject(DOCUMENT_TARGET, event, true);
+  };
   windowObj.__browser_has_pending_work = function () {
     return timers.size > 0 || nativeStreamRecords.size > 0;
   };
@@ -3697,7 +3827,19 @@
         clientY: 0,
         button: 0,
       });
-      dispatchEventObject(this, event, false);
+      const prevented = dispatchEventObject(this, event, false);
+      if (!prevented && typeof __native.elementClick === 'function') {
+        __native.elementClick(nodeIdOf(this));
+      }
+    },
+    animate(keyframes, options) {
+      const effect = new KeyframeEffect(this, keyframes, options);
+      const animation = new Animation(effect, documentTimeline);
+      animation.play();
+      return animation;
+    },
+    getAnimations() {
+      return [];
     },
     toString() {
       const id = nodeIdOf(this);
@@ -5149,6 +5291,15 @@
         const current = Number(__native.activeElement());
         if (current === id) return;
         if (!__native.setActiveElement(id)) return;
+        if (current > 0) {
+          __native.setActiveElement(-1);
+          const previous = wrapNode(current);
+          if (previous) {
+            dispatchEventObject(previous, new Event('blur', { bubbles: false, cancelable: false, composed: true }), false);
+            dispatchEventObject(previous, new Event('focusout', { bubbles: true, cancelable: false, composed: true }), false);
+          }
+          __native.setActiveElement(id);
+        }
         dispatchEventObject(this, new Event('focus', { bubbles: false, cancelable: false, composed: true }), false);
         dispatchEventObject(this, new Event('focusin', { bubbles: true, cancelable: false, composed: true }), false);
       },
@@ -9596,6 +9747,9 @@
         setDocumentTitleElement(this, asString(value));
       }
     },
+    get timeline() {
+      return nodeIdOf(this) === DOCUMENT_TARGET ? documentTimeline : null;
+    },
     get activeElement() {
       if (nodeIdOf(this) !== DOCUMENT_TARGET) return null;
       const found = Number(__native.activeElement());
@@ -9719,10 +9873,10 @@
       return this.__contentType || 'text/html';
     },
     get visibilityState() {
-      return 'visible';
+      return documentVisibility;
     },
     get hidden() {
-      return false;
+      return documentHidden;
     },
     get implementation() {
       return implementationObj;
@@ -9859,6 +10013,16 @@
     'append', 'prepend', 'replaceChildren', 'children', 'firstElementChild',
     'lastElementChild', 'childElementCount',
   ]);
+  const documentTimeline = {
+    get currentTime() {
+      return Math.max(0, Date.now() - perfTimeOriginWall);
+    },
+    get playbackRate() { return 1; },
+    play() {},
+    pause() {},
+    cancel() {},
+    finish() {},
+  };
   const documentObj = Object.create(Document.prototype);
   defineHidden(documentObj, '__nodeId', DOCUMENT_TARGET, false);
 
@@ -10570,6 +10734,33 @@
     };
   }
 
+  const performanceObservers = [];
+
+  function notifyPerformanceObservers(entry) {
+    for (let i = 0; i < performanceObservers.length; i++) {
+      const obs = performanceObservers[i];
+      if (!obs._active) continue;
+      let match = false;
+      if (obs._type) match = obs._type === entry.entryType;
+      else if (obs._entryTypes.length) match = obs._entryTypes.indexOf(entry.entryType) >= 0;
+      if (!match) continue;
+      obs._queue.push(performanceEntryObject(entry));
+      if (!obs._scheduled) {
+        obs._scheduled = true;
+        queueMicrotaskFn(function () {
+          obs._scheduled = false;
+          const records = obs._queue.splice(0);
+          if (!records.length || !obs._active) return;
+          try {
+            obs._callback.call(obs, records, obs);
+          } catch (err) {
+            reportErrorEvent(err, null);
+          }
+        });
+      }
+    }
+  }
+
   function PerformanceObserver(callback) {
     if (!(this instanceof PerformanceObserver)) {
       throw new TypeError("Failed to construct 'PerformanceObserver': Please use the 'new' operator.");
@@ -10577,11 +10768,35 @@
     if (typeof callback !== 'function') {
       throw new TypeError("Failed to construct 'PerformanceObserver': parameter 1 is not a function.");
     }
-    this._callback = callback;
+    defineHidden(this, '_callback', callback, false);
+    defineHidden(this, '_type', '', true);
+    defineHidden(this, '_entryTypes', [], true);
+    defineHidden(this, '_queue', [], true);
+    defineHidden(this, '_active', false, true);
+    defineHidden(this, '_scheduled', false, true);
+    performanceObservers.push(this);
   }
-  PerformanceObserver.prototype.observe = function () {};
-  PerformanceObserver.prototype.disconnect = function () {};
-  PerformanceObserver.prototype.takeRecords = function () { return []; };
+  PerformanceObserver.prototype.observe = function (options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const entryTypes = Array.isArray(opts.entryTypes) ? opts.entryTypes.map(String) : [];
+    const type = opts.type !== undefined && opts.type !== null ? String(opts.type) : '';
+    if (!type && entryTypes.length === 0) {
+      throw new TypeError("Failed to execute 'observe' on 'PerformanceObserver': The options object must have a 'type' or 'entryTypes' member.");
+    }
+    if (type && entryTypes.length > 0) {
+      throw new TypeError("Failed to execute 'observe' on 'PerformanceObserver': The options object cannot have both 'type' and 'entryTypes'.");
+    }
+    this._type = type;
+    this._entryTypes = entryTypes;
+    this._active = true;
+  };
+  PerformanceObserver.prototype.disconnect = function () {
+    this._active = false;
+    this._queue = [];
+  };
+  PerformanceObserver.prototype.takeRecords = function () {
+    return this._queue.splice(0);
+  };
 
   const performanceObj = {
     timeOrigin: perfTimeOriginWall,
@@ -10599,6 +10814,7 @@
         detail: options && typeof options === 'object' && options.detail !== undefined ? options.detail : null,
       };
       perfEntries.push(entry);
+      notifyPerformanceObservers(entry);
       return performanceEntryObject(entry);
     },
     measure(name, startOrOptions, endMark) {
@@ -10629,6 +10845,7 @@
         detail: detail,
       };
       perfEntries.push(entry);
+      notifyPerformanceObservers(entry);
       return performanceEntryObject(entry);
     },
     getEntries() {
@@ -11611,6 +11828,18 @@
     }
   }
 
+  // Expose standard Request members on the prototype so feature detection
+  // such as `'keepalive' in Request.prototype` behaves like browsers.
+  Request.prototype.keepalive = false;
+  Request.prototype.credentials = 'same-origin';
+  Request.prototype.mode = 'cors';
+  Request.prototype.cache = 'default';
+  Request.prototype.redirect = 'follow';
+  Request.prototype.referrer = 'about:client';
+  Request.prototype.referrerPolicy = '';
+  Request.prototype.integrity = '';
+  Request.prototype.signal = null;
+
   // -------------------------------------------------------------------
   // ReadableStream (default reader, pull/cancel/tee) + native fetch stream
   // -------------------------------------------------------------------
@@ -12264,7 +12493,8 @@
     if (request.signal && request.signal.aborted) {
       return Promise.reject(request.signal.reason || new DOMException('The operation was aborted.', 'AbortError'));
     }
-    const streaming = typeof __native.streamingFetchSupported === 'function' &&
+    const streaming = !request.keepalive &&
+      typeof __native.streamingFetchSupported === 'function' &&
       !!__native.streamingFetchSupported();
     if (streaming) {
       const raw = nativeFetchStartRaw(
@@ -12916,6 +13146,26 @@
   // -------------------------------------------------------------------
 
   const navigatorObj = {
+    sendBeacon(url, data) {
+      if (arguments.length < 1 || typeof __native.sendBeacon !== 'function') return false;
+      let converted;
+      try {
+        converted = bodyToBytes(data === undefined ? null : data);
+      } catch (_e) {
+        return false;
+      }
+      const bytes = converted.bytes || new Uint8Array(0);
+      if (bytes.length > 65536) return false;
+      try {
+        return !!__native.sendBeacon(
+          String(url),
+          bytesToBase64(bytes),
+          converted.contentType || null
+        );
+      } catch (_e) {
+        return false;
+      }
+    },
     userAgent: __userAgent || '',
     language: 'en-US',
     languages: ['en-US'],
@@ -13353,6 +13603,59 @@
     return remoteNode(parentFrame, ownerNode);
   }
 
+  function makeRemoteHistory(frameId) {
+    const isRootReceiver = function (receiver) {
+      return receiver === historyObj || receiver === windowObj.history;
+    };
+    const history = {
+      get state() {
+        if (isRootReceiver(this)) return historyObj.state;
+        const raw = frameCall(frameId, 'frameHistoryState', []);
+        if (raw === null || raw === undefined) return null;
+        try {
+          return JSON.parse(String(raw));
+        } catch (_e) {
+          return null;
+        }
+      },
+      get length() {
+        if (isRootReceiver(this)) return historyObj.length;
+        const value = frameCall(frameId, 'frameHistoryLength', []);
+        return typeof value === 'number' && value > 0 ? value : 1;
+      },
+      pushState(state, _title, url) {
+        if (isRootReceiver(this)) {
+          historyObj.pushState(state, _title, url);
+          return;
+        }
+        frameCall(frameId, 'frameHistoryPushState', [
+          historyArgs(state),
+          url === undefined || url === null ? null : String(url),
+        ]);
+      },
+      replaceState(state, _title, url) {
+        if (isRootReceiver(this)) {
+          historyObj.replaceState(state, _title, url);
+          return;
+        }
+        frameCall(frameId, 'frameHistoryReplaceState', [
+          historyArgs(state),
+          url === undefined || url === null ? null : String(url),
+        ]);
+      },
+      back() {
+        if (isRootReceiver(this)) historyObj.back();
+      },
+      forward() {
+        if (isRootReceiver(this)) historyObj.forward();
+      },
+      go(delta) {
+        if (isRootReceiver(this)) historyObj.go(delta);
+      },
+    };
+    return history;
+  }
+
   function makeWindowProxy(frameId) {
     frameId = Number(frameId);
     if (!Number.isFinite(frameId)) return null;
@@ -13414,6 +13717,13 @@
     Object.defineProperty(target, 'origin', {
       enumerable: true, configurable: true,
       get: function () { return frameOriginValue(frameId); },
+    });
+    Object.defineProperty(target, 'history', {
+      enumerable: true, configurable: true,
+      get: function () {
+        if (!sameOriginFrame(frameId)) throw crossOriginError();
+        return makeRemoteHistory(frameId);
+      },
     });
     Object.defineProperty(target, 'localStorage', {
       enumerable: true, configurable: true,
@@ -14442,6 +14752,8 @@
   windowObj.DragEvent = DragEvent;
   windowObj.TouchEvent = TouchEvent;
   windowObj.AnimationEvent = AnimationEvent;
+  windowObj.Animation = Animation;
+  windowObj.KeyframeEffect = KeyframeEffect;
   windowObj.TransitionEvent = TransitionEvent;
   windowObj.SubmitEvent = SubmitEvent;
   windowObj.PopStateEvent = PopStateEvent;
@@ -14526,6 +14838,70 @@
   windowObj.AbortSignal = AbortSignal;
   windowObj.PerformanceObserver = PerformanceObserver;
 
+  // Minimal Trusted Types API: identity policies that preserve the string
+  // value while satisfying libraries (e.g. Polymer sanitizers) that feature
+  // detect `window.trustedTypes`.
+  function TrustedHTML(value) {
+    defineHidden(this, '_value', String(value), true);
+  }
+  TrustedHTML.prototype.toString = function () { return this._value; };
+  TrustedHTML.prototype.valueOf = function () { return this._value; };
+  function TrustedScript(value) {
+    defineHidden(this, '_value', String(value), true);
+  }
+  TrustedScript.prototype.toString = function () { return this._value; };
+  TrustedScript.prototype.valueOf = function () { return this._value; };
+  function TrustedScriptURL(value) {
+    defineHidden(this, '_value', String(value), true);
+  }
+  TrustedScriptURL.prototype.toString = function () { return this._value; };
+  TrustedScriptURL.prototype.valueOf = function () { return this._value; };
+  function makeTrustedTypePolicy(name, rules) {
+    function invoke(kind, input) {
+      const fn = rules && typeof rules[kind] === 'function' ? rules[kind] : null;
+      if (fn) {
+        const result = fn.call(rules, String(input));
+        if (result !== null && result !== undefined) return String(result);
+      }
+      return String(input);
+    }
+    return {
+      name: String(name),
+      createHTML(value) { return new TrustedHTML(invoke('createHTML', value)); },
+      createScript(value) { return new TrustedScript(invoke('createScript', value)); },
+      createScriptURL(value) { return new TrustedScriptURL(invoke('createScriptURL', value)); },
+    };
+  }
+  const trustedTypePolicies = new Map();
+  const trustedTypesObj = {
+    createPolicy(name, rules) {
+      if (arguments.length < 1) {
+        throw new TypeError("Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': 1 argument required.");
+      }
+      const key = String(name);
+      const policy = makeTrustedTypePolicy(key, rules && typeof rules === 'object' ? rules : {});
+      trustedTypePolicies.set(key, policy);
+      return policy;
+    },
+    getPolicy(name) {
+      const policy = trustedTypePolicies.get(String(name));
+      return policy || null;
+    },
+    isHTML(value) { return value instanceof TrustedHTML; },
+    isScript(value) { return value instanceof TrustedScript; },
+    isScriptURL(value) { return value instanceof TrustedScriptURL; },
+  };
+  Object.defineProperty(trustedTypesObj, 'defaultPolicy', {
+    enumerable: true,
+    configurable: true,
+    get: function () { return trustedTypePolicies.get('default') || null; },
+  });
+  windowObj.trustedTypes = trustedTypesObj;
+  windowObj.TrustedHTML = TrustedHTML;
+  windowObj.TrustedScript = TrustedScript;
+  windowObj.TrustedScriptURL = TrustedScriptURL;
+  windowObj.TrustedTypePolicy = function TrustedTypePolicy() { throw new TypeError('Illegal constructor'); };
+
   windowObj.__browser_mse_event = function (sourceId, sbId, eventType) {
     const sid = Number(sourceId);
     const type = String(eventType);
@@ -14568,7 +14944,7 @@
     event.isTrusted = true;
     dispatchEventObject(WINDOW_TARGET, event, true);
   };
-  const windowHandlerNames = ['load', 'error', 'unhandledrejection', 'rejectionhandled', 'resize', 'scroll', 'message', 'pageshow', 'pagehide'];
+  const windowHandlerNames = ['load', 'error', 'unhandledrejection', 'rejectionhandled', 'resize', 'scroll', 'message', 'pageshow', 'pagehide', 'beforeunload', 'unload', 'visibilitychange', 'focus', 'blur'];
   for (let i = 0; i < windowHandlerNames.length; i++) {
     if (!(windowHandlerNames[i] in windowObj)) windowObj['on' + windowHandlerNames[i]] = null;
   }

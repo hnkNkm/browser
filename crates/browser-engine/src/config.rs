@@ -36,8 +36,8 @@ pub const DEFAULT_MAX_FRAME_TOTAL_DISPLAY_ITEMS: usize = 250_000;
 pub const DEFAULT_FRAME_LOAD_DEADLINE_MS: u64 = 8_000;
 /// Default offscreen child display-list trim interval (10 seconds).
 pub const DEFAULT_OFFSCREEN_FRAME_TRIM_MS: u64 = 10_000;
-/// Default per-child-frame JavaScript heap limit (4 MiB).
-pub const DEFAULT_FRAME_JS_MAX_HEAP_BYTES: usize = 4 * 1024 * 1024;
+/// Default per-child-frame JavaScript heap limit (0 = unlimited).
+pub const DEFAULT_FRAME_JS_MAX_HEAP_BYTES: usize = 0;
 /// Default aggregate child-frame JavaScript pool (16 MiB).
 pub const DEFAULT_FRAME_JS_POOL_BYTES: usize = 16 * 1024 * 1024;
 /// Default maximum number of child frames with an active JS realm.
@@ -90,7 +90,8 @@ pub struct EngineConfig {
     pub frame_load_deadline_ms: u64,
     /// Offscreen child display-list trim interval in milliseconds.
     pub offscreen_frame_trim_ms: u64,
-    /// Per-child-frame JavaScript heap limit in bytes (clamped to 4..=8 MiB).
+    /// Per-child-frame JavaScript heap limit in bytes (`0` = unlimited;
+    /// positive values are clamped to 4..=8 MiB).
     pub frame_js_max_heap_bytes: usize,
     /// Aggregate child-frame JavaScript heap pool in bytes.
     pub frame_js_pool_bytes: usize,
@@ -145,7 +146,11 @@ impl Default for EngineConfig {
 impl EngineConfig {
     /// Build an engine configuration from the persistent browser config.
     pub fn from_config(config: Config) -> Self {
-        let frame_js_max_heap_bytes = mib(config.javascript.frame_max_heap_mb.clamp(4, 8));
+        let frame_js_max_heap_bytes = if config.javascript.frame_max_heap_mb == 0 {
+            0
+        } else {
+            mib(config.javascript.frame_max_heap_mb.clamp(4, 8))
+        };
         let user_agent = if config.general.user_agent.trim().is_empty() {
             USER_AGENT.to_string()
         } else {

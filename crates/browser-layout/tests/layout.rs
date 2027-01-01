@@ -1401,20 +1401,21 @@ fn opacity_and_border_paint_items() {
 fn hit_test_pointer_events_and_abs() {
     let f = html_doc(
         r#"<div id="under"><div id="over"></div><div id="pe" style="pointer-events:none"></div>
-        <div id="peparent" style="pointer-events:none"><div id="pechild"></div></div></div>"#,
+        <div id="peparent" style="pointer-events:none"><div id="pechild"></div><div id="pechildauto" style="pointer-events:auto"></div></div></div>"#,
         r#"
         #under { width: 200px; height: 100px; }
         #over { position: absolute; left: 10px; top: 10px; width: 40px; height: 40px; }
         #pe { width: 200px; height: 20px; }
         #peparent { position: absolute; left: 100px; top: 10px; width: 50px; height: 50px; }
         #pechild { width: 20px; height: 20px; }
+        #pechildauto { position: absolute; left: 30px; top: 30px; width: 15px; height: 15px; }
         "#,
         400.0,
         400.0,
     );
     let over = f.dom.get_element_by_id("over").unwrap();
     let under = f.dom.get_element_by_id("under").unwrap();
-    let pechild = f.dom.get_element_by_id("pechild").unwrap();
+    let pechildauto = f.dom.get_element_by_id("pechildauto").unwrap();
     assert_eq!(
         f.layout
             .hit_test(Point::new(20.0, 20.0), Point::new(0.0, 0.0)),
@@ -1425,16 +1426,23 @@ fn hit_test_pointer_events_and_abs() {
             .hit_test(Point::new(80.0, 80.0), Point::new(0.0, 0.0)),
         Some(under)
     );
-    // pointer-events:none parent, auto child still receives.
+    // pointer-events is inherited: an unspecified child of a
+    // pointer-events:none parent is also none and falls through to #under.
     assert_eq!(
         f.layout
             .hit_test(Point::new(105.0, 15.0), Point::new(0.0, 0.0)),
-        Some(pechild)
+        Some(under)
     );
-    // Point on pe parent outside child falls through to #under.
+    // An explicit `pointer-events: auto` child receives events again.
     assert_eq!(
         f.layout
-            .hit_test(Point::new(140.0, 50.0), Point::new(0.0, 0.0)),
+            .hit_test(Point::new(135.0, 45.0), Point::new(0.0, 0.0)),
+        Some(pechildauto)
+    );
+    // Point on pe parent outside children falls through to #under.
+    assert_eq!(
+        f.layout
+            .hit_test(Point::new(140.0, 15.0), Point::new(0.0, 0.0)),
         Some(under)
     );
 }

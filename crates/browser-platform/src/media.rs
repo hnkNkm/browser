@@ -11,7 +11,55 @@
 //! `docs/adr/0009-media-playback.md`.
 
 use browser_common::media::MediaEventKind;
-use browser_common::{MediaCapabilities, TabId};
+use browser_common::{MediaCapabilities, Rect, Size, TabId};
+
+/// Frame of the page-clipping container layer in root-layer coordinates.
+///
+/// `page_rect` is in top-left-origin window logical points and `root_size` is
+/// the root layer's bounds size. Winit's flipped `NSView` gives the root layer
+/// top-left-origin coordinates (`root_flipped == true`); a plain AppKit
+/// `NSView` layer uses bottom-left-origin coordinates.
+pub(crate) fn container_frame(page_rect: Rect, root_size: Size, root_flipped: bool) -> Rect {
+    let y = if root_flipped {
+        page_rect.y
+    } else {
+        root_size.height - page_rect.y - page_rect.height
+    };
+    Rect::new(page_rect.x, y, page_rect.width, page_rect.height)
+}
+
+/// Whether the page container must be geometry-flipped so its sublayers use
+/// top-left-origin page coordinates.
+///
+/// `CALayer.geometryFlipped` is relative to the superlayer: flip the container
+/// only when the root layer is not already flipped. Flipping both mirrors
+/// every video layer vertically inside the page rect.
+pub(crate) fn container_geometry_flipped(root_flipped: bool) -> bool {
+    !root_flipped
+}
+
+/// Whether a page-viewport-relative video rect is at least partially inside
+/// the page viewport. The container's `masksToBounds` clips partial overlap.
+pub(crate) fn rect_visible_in_page(rect: Rect, page_size: Size) -> bool {
+    rect.width > 0.0
+        && rect.height > 0.0
+        && rect.x + rect.width > 0.0
+        && rect.y + rect.height > 0.0
+        && rect.x < page_size.width
+        && rect.y < page_size.height
+}
+
+/// Expected top-left-origin window rect of a video layer positioned at `rect`
+/// inside the page viewport `page_rect`. Used by diagnostics and tests to
+/// verify the container/layer transform chain.
+pub fn window_rect_for_layer(page_rect: Rect, rect: Rect) -> Rect {
+    Rect::new(
+        page_rect.x + rect.x,
+        page_rect.y + rect.y,
+        rect.width,
+        rect.height,
+    )
+}
 
 /// Error returned when the media service cannot be created or attached.
 #[derive(Debug, thiserror::Error)]
@@ -84,7 +132,7 @@ mod macos {
     use std::time::{Duration, Instant};
 
     use browser_common::media::{MediaCommand, MediaEventKind, MediaKind, MseStreamKind};
-    use browser_common::{Rect, TabId};
+    use browser_common::{Rect, Size, TabId};
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{AllocAnyThread, MainThreadMarker};
@@ -104,7 +152,10 @@ mod macos {
     use objc2_quartz_core::CALayer;
     use raw_window_handle::{AppKitWindowHandle, HasWindowHandle, RawWindowHandle};
 
-    use super::{MediaError, MediaNotification};
+    use super::{
+        MediaError, MediaNotification, container_frame, container_geometry_flipped,
+        rect_visible_in_page,
+    };
 
     /// Minimum interval between throttled `timeupdate` notifications.
     const TIMEUPDATE_INTERVAL: Duration = Duration::from_millis(180);
@@ -734,7 +785,6 @@ mod macos {
             let root_layer = view.layer().ok_or(MediaError::MissingLayer)?;
             let container = CALayer::new();
             container.setAnchorPoint(CGPoint::new(0.0, 0.0));
-            container.setGeometryFlipped(true);
             container.setMasksToBounds(true);
             container.setHidden(true);
             root_layer.addSublayer(&container);
@@ -817,7 +867,6 @@ mod macos {
                                 layer.setVideoGravity(gravity);
                             }
                             layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
-                            layer.setGeometryFlipped(true);
                             layer.setHidden(true);
                             if let Some(container) = self.container.as_ref() {
                                 container.addSublayer(&layer);
@@ -897,7 +946,6 @@ mod macos {
                                 layer.setVideoGravity(gravity);
                             }
                             layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
-                            layer.setGeometryFlipped(true);
                             layer.setHidden(true);
                             if let Some(container) = self.container.as_ref() {
                                 container.addSublayer(&layer);
@@ -1409,6 +1457,43 @@ mod macos {
             ))
         }
 
+        /// Current native overlay layer frame in top-left-origin window
+        /// logical points (matching `App::page_rect`/`MediaLayout` coordinates)
+        /// and hidden state. Resolves the full layer transform chain so tests
+        /// and diagnostics catch root/container geometry flips.
+        pub fn video_layer_geometry_in_window(
+            &self,
+            tab_id: TabId,
+            media_id: u64,
+        ) -> Option<(Rect, bool)> {
+            let entry = self.entries.get(&(tab_id, media_id))?;
+            let layer = entry.layer.as_ref()?;
+            let root = self.root_layer.as_ref()?;
+            let hidden = layer.isHidden();
+            if hidden {
+                return Some((Rect::ZERO, true));
+            }
+            let bounds = layer.bounds();
+            let p0 = layer.convertPoint_toLayer(CGPoint::new(0.0, 0.0), Some(root));
+            let p1 = layer.convertPoint_toLayer(
+                CGPoint::new(bounds.size.width, bounds.size.height),
+                Some(root),
+            );
+            let x0 = p0.x.min(p1.x);
+            let x1 = p0.x.max(p1.x);
+            let y0 = p0.y.min(p1.y);
+            let y1 = p0.y.max(p1.y);
+            let y_top = if root.isGeometryFlipped() {
+                y0
+            } else {
+                root.bounds().size.height - y1
+            };
+            Some((
+                Rect::new(x0 as f32, y_top as f32, (x1 - x0) as f32, (y1 - y0) as f32),
+                false,
+            ))
+        }
+
         pub fn has_active_media(&self) -> bool {
             self.entries.values().any(|entry| {
                 (!entry.ready && !entry.failed) || entry.wants_play || entry.pending_seek.is_some()
@@ -1454,17 +1539,21 @@ mod macos {
             }
             let root_bounds = root_layer.bounds();
             let root_flipped = root_layer.isGeometryFlipped();
-            let x = page.x as f64;
-            let y = if root_flipped {
-                page.y as f64
-            } else {
-                root_bounds.size.height - page.y as f64 - page.height as f64
-            };
-            let frame = CGRect::new(
-                CGPoint::new(x, y),
-                CGSize::new(page.width as f64, page.height as f64),
+            // The container's sublayers always use top-left-origin page
+            // coordinates. Flip the container only when the root layer itself
+            // is not flipped (plain NSView); winit's flipped NSView already
+            // has a top-left root layer, so flipping the container there would
+            // mirror every video layer vertically inside the page rect.
+            container.setGeometryFlipped(container_geometry_flipped(root_flipped));
+            let root_size = Size::new(
+                root_bounds.size.width as f32,
+                root_bounds.size.height as f32,
             );
-            container.setFrame(frame);
+            let frame = container_frame(page, root_size, root_flipped);
+            container.setFrame(CGRect::new(
+                CGPoint::new(frame.x as f64, frame.y as f64),
+                CGSize::new(frame.width as f64, frame.height as f64),
+            ));
             container.setContentsScale(self.scale as f64);
             let keys: Vec<(TabId, u64)> = self.entries.keys().copied().collect();
             for key in keys {
@@ -1483,13 +1572,11 @@ mod macos {
                 return;
             };
             let rect = entry.rect;
-            let inside = rect.x + rect.width > 0.0
-                && rect.y + rect.height > 0.0
-                && rect.x < page.width
-                && rect.y < page.height
-                && rect.width > 0.0
-                && rect.height > 0.0;
-            let visible = entry.layout_visible && active && inside && !entry.failed;
+            let page_size = Size::new(page.width, page.height);
+            let visible = entry.layout_visible
+                && active
+                && rect_visible_in_page(rect, page_size)
+                && !entry.failed;
             layer.setHidden(!visible);
             if visible {
                 let frame = CGRect::new(
@@ -1650,6 +1737,14 @@ mod stub {
             None
         }
 
+        pub fn video_layer_geometry_in_window(
+            &self,
+            _tab_id: TabId,
+            _media_id: u64,
+        ) -> Option<(Rect, bool)> {
+            None
+        }
+
         pub fn has_active_media(&self) -> bool {
             false
         }
@@ -1660,3 +1755,86 @@ mod stub {
 
 #[cfg(not(target_os = "macos"))]
 pub use stub::MediaService;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn container_geometry_matches_root_flip_and_keeps_layers_aligned() {
+        let page = Rect::new(0.0, 70.0, 1200.0, 600.0);
+        let root = Size::new(1200.0, 800.0);
+        let rect = Rect::new(100.0, 50.0, 640.0, 360.0);
+
+        // Winit's flipped NSView: root coordinates are top-left origin, so the
+        // container sits at page.y and must NOT be flipped again.
+        assert_eq!(
+            container_frame(page, root, true),
+            Rect::new(0.0, 70.0, 1200.0, 600.0)
+        );
+        assert!(!container_geometry_flipped(true));
+
+        // Plain AppKit NSView: root coordinates are bottom-left origin, so the
+        // container frame converts y and the container is flipped so its
+        // sublayers still use top-left-origin page coordinates.
+        assert_eq!(
+            container_frame(page, root, false),
+            Rect::new(0.0, 130.0, 1200.0, 600.0)
+        );
+        assert!(container_geometry_flipped(false));
+
+        // Both root layouts place the layer at page-relative rect in window coords.
+        assert_eq!(
+            window_rect_for_layer(page, rect),
+            Rect::new(100.0, 120.0, 640.0, 360.0)
+        );
+        // Full-page video at the top of the page must stay at the top, not be
+        // mirrored to the bottom of the page rect.
+        assert_eq!(
+            window_rect_for_layer(
+                Rect::new(0.0, 70.0, 849.0, 974.0),
+                Rect::new(0.0, 56.0, 849.0, 637.0)
+            ),
+            Rect::new(0.0, 126.0, 849.0, 637.0)
+        );
+    }
+
+    #[test]
+    fn rect_visible_in_page_clips_partial_overlap_and_hides_offscreen() {
+        let page = Size::new(1200.0, 600.0);
+        assert!(rect_visible_in_page(
+            Rect::new(0.0, 0.0, 640.0, 360.0),
+            page
+        ));
+        assert!(rect_visible_in_page(
+            Rect::new(100.0, -200.0, 640.0, 360.0),
+            page
+        ));
+        assert!(rect_visible_in_page(
+            Rect::new(100.0, 500.0, 640.0, 360.0),
+            page
+        ));
+        assert!(rect_visible_in_page(
+            Rect::new(1199.0, 0.0, 640.0, 360.0),
+            page
+        ));
+        assert!(!rect_visible_in_page(
+            Rect::new(100.0, -360.0, 640.0, 360.0),
+            page
+        ));
+        assert!(!rect_visible_in_page(
+            Rect::new(100.0, 600.0, 640.0, 360.0),
+            page
+        ));
+        assert!(!rect_visible_in_page(
+            Rect::new(-640.0, 50.0, 640.0, 360.0),
+            page
+        ));
+        assert!(!rect_visible_in_page(
+            Rect::new(1200.0, 50.0, 640.0, 360.0),
+            page
+        ));
+        assert!(!rect_visible_in_page(Rect::ZERO, page));
+    }
+}

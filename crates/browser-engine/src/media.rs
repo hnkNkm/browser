@@ -900,7 +900,7 @@ impl PageEngine {
             .media_states
             .keys()
             .copied()
-            .filter(|node| self.dom.node(*node).is_none())
+            .filter(|node| !self.dom.is_connected(*node))
             .collect();
         for node in removed {
             self.media_destroy_node(node);
@@ -920,8 +920,22 @@ impl PageEngine {
     }
 
     /// Process media nodes queued by JS DOM mutations (`src` changes, dynamic
-    /// elements, `<source>` children).
+    /// elements, `<source>` children) and destroy players whose elements were
+    /// detached from the document.
     pub(crate) fn media_sync_dynamic(&mut self) {
+        // Whole-subtree removal during SPA navigation does not queue the
+        // individual media node, so prune disconnected elements on every
+        // flush. Otherwise the old AVPlayer keeps playing audio behind a
+        // hidden layer and leaks its platform entry.
+        let removed: Vec<NodeId> = self
+            .media_states
+            .keys()
+            .copied()
+            .filter(|node| !self.dom.is_connected(*node))
+            .collect();
+        for node in removed {
+            self.media_destroy_node(node);
+        }
         let queued = std::mem::take(&mut self.pending_dynamic_media);
         if queued.is_empty() {
             return;
@@ -962,16 +976,6 @@ impl PageEngine {
                     }
                 }
             }
-        }
-        // Remove state for nodes that were deleted from the DOM.
-        let removed: Vec<NodeId> = self
-            .media_states
-            .keys()
-            .copied()
-            .filter(|node| self.dom.node(*node).is_none())
-            .collect();
-        for node in removed {
-            self.media_destroy_node(node);
         }
     }
 
@@ -1258,8 +1262,8 @@ impl PageEngine {
                 self.display_list_valid = false;
             }
             if let Some(duration) = duration
-                && (!state.duration.is_finite() || state.duration == 0.0)
-                && (state.duration - duration).abs() > 1e-6
+                && (!state.duration.is_finite()
+                    || (state.duration == 0.0 && (state.duration - duration).abs() > 1e-6))
             {
                 state.duration = duration;
                 self.pending_media_dom_events.push((node, "durationchange"));
@@ -1292,6 +1296,7 @@ impl PageEngine {
         let zoom = self.zoom;
         let scroll = self.scroll;
         let tab_visible = self.visible && !self.suspended;
+        let visual_viewport = browser_layout::VisualViewport::root(scroll);
         let nodes: Vec<NodeId> = self.media_states.keys().copied().collect();
         for node in nodes {
             let Some((media_id, kind, error_code, ready_state, last)) =
@@ -1314,15 +1319,21 @@ impl PageEngine {
                 && error_code == 0
                 && ready_state >= HAVE_METADATA
                 && self.dom.is_connected(node)
+                && self.media_node_painted(node)
             {
-                self.layout.node_visual_rect(node).map(|r| {
-                    Rect::new(
-                        (r.x - scroll.x) * zoom,
-                        (r.y - scroll.y) * zoom,
-                        r.width * zoom,
-                        r.height * zoom,
-                    )
-                })
+                // Use visual bounds (inner scroll, CSS transforms, sticky and
+                // fixed translations) rather than the bare layout rect, then
+                // map root content coordinates to page-viewport logical px.
+                self.layout
+                    .node_visual_bounds(node, visual_viewport)
+                    .map(|r| {
+                        Rect::new(
+                            (r.x - scroll.x) * zoom,
+                            (r.y - scroll.y) * zoom,
+                            r.width * zoom,
+                            r.height * zoom,
+                        )
+                    })
             } else {
                 None
             };
@@ -1347,6 +1358,35 @@ impl PageEngine {
                 visible,
             });
         }
+    }
+
+    /// Whether the media element's own style and ancestor opacity let it paint.
+    /// `display: none` is already handled by `node_visual_bounds` returning
+    /// `None`; `visibility: hidden`/`collapse` and `opacity: 0` must hide the
+    /// native overlay because it is painted above the page.
+    fn media_node_painted(&self, node: NodeId) -> bool {
+        if !self.styles.get(node).is_some_and(|style| {
+            matches!(style.visibility(), browser_css::Visibility::Visible) && style.opacity() > 0.0
+        }) {
+            return false;
+        }
+        let mut current = self.dom.parent(node);
+        let mut guard = 0usize;
+        while let Some(ancestor) = current {
+            guard += 1;
+            if guard > 2048 || ancestor == NodeId::ROOT {
+                break;
+            }
+            if self
+                .styles
+                .get(ancestor)
+                .is_some_and(|style| style.opacity() <= 0.0)
+            {
+                return false;
+            }
+            current = self.dom.parent(ancestor);
+        }
+        true
     }
 }
 

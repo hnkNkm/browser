@@ -636,6 +636,21 @@ pub trait DomHostBridge {
     /// which reject the JavaScript promise.
     fn fetch(&mut self, req: &FetchBridgeRequest) -> Result<FetchBridgeResponse, String>;
 
+    /// Performs the default activation for `HTMLElement.click()` after the
+    /// synthetic click event was not prevented (anchor navigation, form
+    /// control activation, form submit/reset). Returns `true` when an action
+    /// was queued.
+    fn element_click(&mut self, _node: NodeId) -> bool {
+        false
+    }
+
+    /// Sends a `navigator.sendBeacon` request. The host resolves `url`,
+    /// applies CORS/credentials/CSP rules and performs the POST. Returns
+    /// `true` when the request was accepted.
+    fn send_beacon(&mut self, _url: &str, _body: &[u8], _content_type: Option<&str>) -> bool {
+        false
+    }
+
     /// Whether the host supports asynchronous streaming `fetch()`.
     fn streaming_fetch_supported(&mut self) -> bool {
         false

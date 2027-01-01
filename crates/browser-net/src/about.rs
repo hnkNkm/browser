@@ -188,11 +188,12 @@ fn settings_body(ctx: &AboutContext) -> String {
 
     out.push_str("<h2>JavaScript</h2><table>");
     row(&mut out, "Mode", js_mode);
-    row(
-        &mut out,
-        "Max heap (MiB)",
-        &config.javascript.max_heap_mb.to_string(),
-    );
+    let max_heap = if config.javascript.max_heap_mb == 0 {
+        "unlimited".to_string()
+    } else {
+        config.javascript.max_heap_mb.to_string()
+    };
+    row(&mut out, "Max heap (MiB)", &max_heap);
     row(
         &mut out,
         "Max execution (ms)",

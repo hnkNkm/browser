@@ -13,6 +13,18 @@ use crate::util::{
     parse_content_disposition_filename, parse_content_disposition_type, parse_content_type,
 };
 
+/// How the network layer handles HTTP redirects for a fetch request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RedirectMode {
+    /// Follow redirects (default browser navigation/fetch behavior).
+    #[default]
+    Follow,
+    /// Return the redirect response without following it (fetch `redirect: "manual"`).
+    Manual,
+    /// Treat a redirect response as a network error (`redirect: "error"`).
+    Error,
+}
+
 /// HTTP method supported by the fetcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HttpMethod {
@@ -168,6 +180,8 @@ pub struct FetchRequest {
     pub use_credentials: bool,
     /// Optional CORS policy. `None` keeps non-CORS internal request behavior.
     pub cors: Option<CorsRequest>,
+    /// Redirect handling mode (`follow` by default).
+    pub redirect_mode: RedirectMode,
     /// Optional cancellation token.
     pub cancellation: Option<CancellationToken>,
 }
@@ -214,6 +228,7 @@ impl FetchRequest {
             upgrade_https: true,
             use_credentials: true,
             cors: None,
+            redirect_mode: RedirectMode::Follow,
             cancellation: None,
         }
     }
@@ -281,6 +296,12 @@ impl FetchRequest {
     /// Attach a cancellation token.
     pub fn with_cancellation(mut self, token: CancellationToken) -> Self {
         self.cancellation = Some(token);
+        self
+    }
+
+    /// Set the HTTP redirect handling mode.
+    pub fn with_redirect_mode(mut self, mode: RedirectMode) -> Self {
+        self.redirect_mode = mode;
         self
     }
 }

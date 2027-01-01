@@ -190,13 +190,24 @@ fn run_case(
                 MediaEventKind::Playing => {
                     saw_playing = true;
                     let geometry = service.video_layer_geometry(tab, media_id);
-                    println!("[{}] layer geometry: {geometry:?}", case.name);
-                    if let Some((rect, hidden)) = geometry {
+                    let window_geometry = service.video_layer_geometry_in_window(tab, media_id);
+                    println!(
+                        "[{}] layer geometry: {geometry:?} window: {window_geometry:?}",
+                        case.name
+                    );
+                    if let (Some((rect, hidden)), Some((window, window_hidden))) =
+                        (geometry, window_geometry)
+                    {
                         geometry_ok = !hidden
+                            && !window_hidden
                             && (rect.x - 80.0).abs() < 0.5
                             && (rect.y - 60.0).abs() < 0.5
                             && (rect.width - 640.0).abs() < 0.5
-                            && (rect.height - 360.0).abs() < 0.5;
+                            && (rect.height - 360.0).abs() < 0.5
+                            && (window.x - 80.0).abs() < 0.5
+                            && (window.y - 130.0).abs() < 0.5
+                            && (window.width - 640.0).abs() < 0.5
+                            && (window.height - 360.0).abs() < 0.5;
                     }
                 }
                 MediaEventKind::TimeUpdate { time_ms } => {
@@ -314,7 +325,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "macos")]
     let (_test_window, _test_view) = attach_test_view(&mut service)?;
     let tab = TabId(1);
-    service.set_page_rect(Rect::new(0.0, 0.0, 800.0, 600.0), 1.0);
+    service.set_page_rect(Rect::new(0.0, 70.0, 800.0, 530.0), 1.0);
     service.set_active_tab(Some(tab));
 
     let muxed = Case {

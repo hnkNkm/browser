@@ -16,8 +16,8 @@ use browser_common::{
 };
 use browser_gfx::{
     BorderColors, BorderLineStyle, BorderStyles, CanvasBackend, DisplayItem, DisplayList, GfxError,
-    ImageCache, ImageData, ImageSampling, Rasterizer, TextDecorations, TextEngine, TextStyle,
-    decode_image, decode_svg,
+    ImageCache, ImageData, ImageSampling, MaskLayer, Rasterizer, TextDecorations, TextEngine,
+    TextStyle, decode_image, decode_svg,
 };
 
 fn pixel(frame: &browser_common::RenderedFrame, x: u32, y: u32) -> [u8; 4] {
@@ -849,6 +849,54 @@ fn decodes_simple_svg() {
     ));
     let scaled = decode_svg(huge, Some(16), Some(16)).unwrap();
     assert_eq!((scaled.width, scaled.height), (16, 16));
+}
+
+#[test]
+fn push_mask_alpha_masks_fill_and_clips_to_mask_rect() {
+    let mut raster = Rasterizer::new();
+    // 2x2 alpha mask: left column opaque, right column transparent.
+    let mask = ImageData {
+        width: 2,
+        height: 2,
+        pixels: vec![
+            0, 0, 0, 255, 0, 0, 0, 0, //
+            0, 0, 0, 255, 0, 0, 0, 0,
+        ],
+    };
+    raster.insert_image(ImageId(9), mask);
+    let mut list = DisplayList::new();
+    list.push(DisplayItem::PushMask {
+        rect: Rect::new(0.0, 0.0, 4.0, 4.0),
+        layers: vec![MaskLayer {
+            image_id: ImageId(9),
+            tiles: vec![Rect::new(0.0, 0.0, 4.0, 4.0)],
+            sampling: ImageSampling::Nearest,
+        }],
+    });
+    // Larger than the mask rect: the mask clips drawing to its rect.
+    list.push(fill(Rect::new(0.0, 0.0, 8.0, 8.0), Color::rgb(255, 0, 0)));
+    list.push(DisplayItem::PopMask);
+    let frame = raster.render(&list, Size::new(8.0, 8.0), Point::ZERO, 1.0, Color::WHITE);
+    assert_eq!(pixel(&frame, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 1, 3), [255, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 3, 0), [255, 255, 255, 255]);
+    assert_eq!(pixel(&frame, 3, 3), [255, 255, 255, 255]);
+    assert_eq!(pixel(&frame, 6, 0), [255, 255, 255, 255]);
+
+    // Empty mask tiles mask the element completely (failed/unresolved URL).
+    let mut empty = DisplayList::new();
+    empty.push(DisplayItem::PushMask {
+        rect: Rect::new(0.0, 0.0, 4.0, 4.0),
+        layers: vec![MaskLayer {
+            image_id: ImageId(0),
+            tiles: Vec::new(),
+            sampling: ImageSampling::Nearest,
+        }],
+    });
+    empty.push(fill(Rect::new(0.0, 0.0, 4.0, 4.0), Color::rgb(255, 0, 0)));
+    empty.push(DisplayItem::PopMask);
+    let frame = raster.render(&empty, Size::new(4.0, 4.0), Point::ZERO, 1.0, Color::WHITE);
+    assert_eq!(pixel(&frame, 1, 1), [255, 255, 255, 255]);
 }
 
 #[cfg(feature = "svg")]

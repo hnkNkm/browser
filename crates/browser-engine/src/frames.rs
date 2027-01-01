@@ -1068,6 +1068,24 @@ fn placeholder_document(
     prefers_dark: bool,
 ) -> FrameDocument {
     let (dom, styles, layout) = empty_layout_for(meta.viewport, text_engine, prefers_dark);
+    placeholder_document_with(
+        meta, load, url, base_url, origin, security, csp, dom, styles, layout,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn placeholder_document_with(
+    meta: FrameMeta,
+    load: FrameLoadState,
+    url: Url,
+    base_url: Url,
+    origin: FrameOrigin,
+    security: SecurityState,
+    csp: Option<CspPolicy>,
+    dom: DomTree,
+    styles: StyleTree,
+    layout: LayoutTree,
+) -> FrameDocument {
     let generation = dom.generation();
     FrameDocument {
         id: meta.id,
@@ -1128,6 +1146,196 @@ fn placeholder_document(
         html_bytes: 0,
         owner_fingerprint: meta.owner_fingerprint,
     }
+}
+
+/// Parsed `<iframe>` / `<frame>` owner attributes for synchronous frame
+/// materialization (before the next layout/sync pass).
+pub(crate) struct PendingFrameOwner {
+    pub owner: NodeId,
+    pub kind: FrameKind,
+    pub name: String,
+    pub sandbox: Option<SandboxFlags>,
+    pub src: Option<String>,
+    pub lazy: LazyState,
+    pub fingerprint: u64,
+}
+
+impl PendingFrameOwner {
+    pub(crate) fn from_dom(dom: &DomTree, node: NodeId) -> Option<Self> {
+        let tag = dom.tag_name(node)?;
+        let tag_lower = tag.to_ascii_lowercase();
+        if tag_lower != "frame" && tag_lower != "iframe" {
+            return None;
+        }
+        let tag_frame = tag_lower == "frame";
+        let srcdoc = dom.get_attribute(node, "srcdoc").map(str::to_string);
+        let src = dom
+            .get_attribute(node, "src")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let kind = if srcdoc.is_some() {
+            FrameKind::Srcdoc
+        } else if src
+            .as_deref()
+            .is_none_or(|raw| raw.eq_ignore_ascii_case("about:blank"))
+        {
+            FrameKind::AboutBlank
+        } else if tag_frame {
+            FrameKind::Frame
+        } else {
+            FrameKind::Iframe
+        };
+        let name = dom
+            .get_attribute(node, "name")
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let sandbox = dom
+            .get_attribute(node, "sandbox")
+            .map(SandboxFlags::from_attribute);
+        let lazy = if !tag_frame
+            && dom
+                .get_attribute(node, "loading")
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("lazy"))
+        {
+            LazyState::Lazy {
+                near_viewport: false,
+            }
+        } else {
+            LazyState::Eager
+        };
+        let fingerprint = owner_fingerprint(tag_frame, kind, src.as_deref(), srcdoc.as_deref());
+        Some(Self {
+            owner: node,
+            kind,
+            name,
+            sandbox,
+            src,
+            lazy,
+            fingerprint,
+        })
+    }
+}
+
+/// Create a placeholder child browsing context immediately so
+/// `iframe.contentWindow` / `contentDocument` are non-null right after a
+/// dynamic insertion, before the next layout-driven frame sync. The next
+/// `sync_frames_after_layout` pass reuses this frame id and loads it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn materialize_pending_child_frame(
+    tree: &mut FrameTree,
+    parent: FrameId,
+    owner: &PendingFrameOwner,
+    parent_base_url: &Url,
+    parent_origin: &FrameOrigin,
+    parent_security: SecurityState,
+    parent_csp: Option<&CspPolicy>,
+    _parent_viewport: Size,
+    parent_sandbox: Option<SandboxFlags>,
+    prefers_dark: bool,
+    local_children: Option<(&mut FxHashMap<NodeId, FrameId>, &mut Vec<FrameId>)>,
+) -> Option<FrameId> {
+    let mut local_children = local_children;
+    // Reuse an existing frame id for this owner when present.
+    let existing = if let Some((children, _)) = local_children.as_mut() {
+        children.get(&owner.owner).copied()
+    } else if parent == FrameId::ROOT {
+        tree.root_children_by_node.get(&owner.owner).copied()
+    } else {
+        tree.get(parent)
+            .and_then(|doc| doc.children.get(&owner.owner).copied())
+    };
+    if let Some(id) = existing {
+        if tree.frames.contains_key(&id) {
+            return Some(id);
+        }
+        // Drop stale mappings left by a removed frame.
+        if let Some((children, _)) = local_children.as_mut() {
+            children.remove(&owner.owner);
+        } else if parent == FrameId::ROOT {
+            tree.root_children_by_node.remove(&owner.owner);
+            tree.root_children.retain(|child| *child != id);
+        } else if let Some(doc) = tree.get_mut(parent) {
+            doc.children.remove(&owner.owner);
+            doc.child_order.retain(|child| *child != id);
+        }
+    }
+    if tree.frames.len() >= HARD_MAX_FRAME_COUNT {
+        return None;
+    }
+    let id = tree.allocate_id();
+    let sandbox = merge_sandbox(parent_sandbox, owner.sandbox);
+    let url = if matches!(owner.kind, FrameKind::Srcdoc | FrameKind::AboutBlank) {
+        crate::util::about_blank_url()
+    } else {
+        owner
+            .src
+            .as_deref()
+            .and_then(|raw| crate::load::resolve_url(parent_base_url, raw))
+            .filter(|url| matches!(url.scheme(), "http" | "https" | "file" | "about" | "data"))
+            .unwrap_or_else(crate::util::about_blank_url)
+    };
+    let base_url = if matches!(owner.kind, FrameKind::Srcdoc | FrameKind::AboutBlank) {
+        parent_base_url.clone()
+    } else {
+        url.clone()
+    };
+    let origin = compute_origin(owner.kind, &url, parent_origin, sandbox);
+    let viewport = Size::new(300.0, 150.0);
+    let meta = FrameMeta {
+        id,
+        parent: if parent == FrameId::ROOT {
+            None
+        } else {
+            Some(parent)
+        },
+        owner_node: Some(owner.owner),
+        name: owner.name.clone(),
+        kind: owner.kind,
+        sandbox,
+        viewport,
+        lazy: owner.lazy,
+        owner_fingerprint: owner.fingerprint,
+        js_budget_allowed: false,
+    };
+    let dom = DomTree::new();
+    let media = media_context_for(viewport, prefers_dark);
+    let styles = browser_css::compute_styles(&dom, &[], &media);
+    let layout = LayoutTree::empty(viewport);
+    let doc = placeholder_document_with(
+        meta,
+        FrameLoadState::Pending,
+        url,
+        base_url,
+        origin,
+        parent_security,
+        parent_csp.cloned(),
+        dom,
+        styles,
+        layout,
+    );
+    tree.frames.insert(id, doc);
+    if let Some((children, order)) = local_children {
+        children.insert(owner.owner, id);
+        if !order.contains(&id) {
+            order.push(id);
+        }
+    } else if parent == FrameId::ROOT {
+        tree.root_children_by_node.insert(owner.owner, id);
+        if !tree.root_children.contains(&id) {
+            tree.root_children.push(id);
+        }
+    } else if let Some(parent_doc) = tree.get_mut(parent) {
+        parent_doc.children.insert(owner.owner, id);
+        if !parent_doc.child_order.contains(&id) {
+            parent_doc.child_order.push(id);
+        }
+    } else {
+        tree.frames.remove(&id);
+        return None;
+    }
+    Some(id)
 }
 
 fn compute_origin(
@@ -1694,6 +1902,7 @@ fn scope_push_kind(item: &DisplayItem) -> Option<u8> {
         DisplayItem::PushViewport { .. } => Some(3),
         DisplayItem::PushSticky { .. } => Some(4),
         DisplayItem::PushFixed => Some(5),
+        DisplayItem::PushMask { .. } => Some(6),
         _ => None,
     }
 }
@@ -1706,6 +1915,7 @@ fn scope_pop_kind(item: &DisplayItem) -> Option<u8> {
         DisplayItem::PopViewport => Some(3),
         DisplayItem::PopSticky => Some(4),
         DisplayItem::PopFixed => Some(5),
+        DisplayItem::PopMask => Some(6),
         _ => None,
     }
 }
@@ -1717,7 +1927,8 @@ fn scope_pop_item(kind: u8) -> DisplayItem {
         2 => DisplayItem::PopOpacity,
         3 => DisplayItem::PopViewport,
         4 => DisplayItem::PopSticky,
-        _ => DisplayItem::PopFixed,
+        5 => DisplayItem::PopFixed,
+        _ => DisplayItem::PopMask,
     }
 }
 
@@ -2541,16 +2752,24 @@ fn js_allowed_for_url_with(
 
 fn effective_child_js_pool(cfg: &EngineConfig) -> usize {
     let total = crate::config::mib(cfg.config.javascript.max_heap_mb);
+    if total == 0 {
+        return 0;
+    }
     cfg.frame_js_pool_bytes.min(total / 2)
 }
 
 fn effective_child_js_frames(cfg: &EngineConfig) -> usize {
-    let heap = cfg
-        .frame_js_max_heap_bytes
-        .clamp(4 * 1024 * 1024, 8 * 1024 * 1024);
+    let max_realms = cfg.max_frame_js_frames.clamp(1, 4);
+    let heap = cfg.frame_js_max_heap_bytes;
     let pool = effective_child_js_pool(cfg);
+    if heap == 0 || pool == 0 {
+        // Unlimited child heap (or an unlimited root heap) imposes no
+        // aggregate pool limit; the realm-count cap still applies.
+        return max_realms;
+    }
+    let heap = heap.clamp(4 * 1024 * 1024, 8 * 1024 * 1024);
     let by_pool = pool / heap.max(1);
-    cfg.max_frame_js_frames.clamp(1, 4).min(by_pool)
+    max_realms.min(by_pool)
 }
 
 fn child_js_quota_available(
@@ -5733,6 +5952,8 @@ impl crate::page::PageEngine {
             child_order,
             js,
             viewport,
+            security,
+            sandbox,
             current_script,
             pending_dynamic_scripts,
             pending_dynamic_images,
@@ -5758,8 +5979,8 @@ impl crate::page::PageEngine {
         let local_owner_node = *owner_node;
         let local_parent = Some(local_parent_frame);
         let local_owner = local_owner_node;
-        let local_children = &*children;
-        let local_child_order = &*child_order;
+        let local_children = &mut *children;
+        let local_child_order = &mut *child_order;
         let root_focused = self.focused;
         let scale_factor = self.scale_factor;
         let prefers_dark = self.cfg.prefers_dark;
@@ -5807,6 +6028,7 @@ impl crate::page::PageEngine {
             selection,
             frame_id: *id,
             opaque_origin: *origin == FrameOrigin::Opaque,
+            security: *security,
             world: Some(HostWorld {
                 root: Some(RootDocRefs {
                     dom: &mut self.dom,
@@ -5818,6 +6040,8 @@ impl crate::page::PageEngine {
                     title: &mut self.title,
                     focused: root_focused,
                     scroll: self.scroll,
+                    security: self.security,
+                    csp: self.csp.as_ref(),
                 }),
                 frames: tree,
                 local_frame: *id,
@@ -5827,6 +6051,7 @@ impl crate::page::PageEngine {
                 local_url,
                 local_name,
                 local_title,
+                local_sandbox: *sandbox,
                 local_children: Some(local_children),
                 local_child_order: Some(local_child_order),
                 messages: Vec::new(),
@@ -6626,10 +6851,13 @@ impl crate::page::PageEngine {
         let mut tree = std::mem::take(&mut self.frames);
         let ids = tree.document_order();
         let max_realms = effective_child_js_frames(&self.cfg);
-        let child_heap = self
-            .cfg
-            .frame_js_max_heap_bytes
-            .clamp(4 * 1024 * 1024, 8 * 1024 * 1024);
+        let child_heap = if self.cfg.frame_js_max_heap_bytes == 0 {
+            0
+        } else {
+            self.cfg
+                .frame_js_max_heap_bytes
+                .clamp(4 * 1024 * 1024, 8 * 1024 * 1024)
+        };
         let mut pending_navs: Vec<(FrameId, Url, Vec<NavRequest>)> = Vec::new();
         let mut dirty_frames: Vec<FrameId> = Vec::new();
         let mut any_child_mutated = false;
@@ -6729,7 +6957,9 @@ impl crate::page::PageEngine {
         let active_child_realms = self.frames.iter().filter(|doc| doc.js.is_some()).count();
         let root_total = crate::config::mib(self.cfg.config.javascript.max_heap_mb);
         let pool = effective_child_js_pool(&self.cfg);
-        let limit = if active_child_realms > 0 && root_total > pool {
+        let limit = if root_total == 0 {
+            0
+        } else if active_child_realms > 0 && root_total > pool {
             root_total - pool
         } else {
             root_total
@@ -6784,14 +7014,20 @@ impl crate::page::PageEngine {
                         }
                     }
                     NavRequest::PushState(url, state) | NavRequest::ReplaceState(url, state) => {
-                        if let Some(doc) = self.frames.get_mut(frame_id)
-                            && crate::load::same_origin(&doc.url, &url)
-                        {
-                            doc.url = url.clone();
-                            if !doc.has_base_element {
-                                doc.base_url = url;
+                        if let Some(doc) = self.frames.get_mut(frame_id) {
+                            let allowed = match &doc.origin {
+                                FrameOrigin::Tuple(tuple) => {
+                                    origin_of(&url).is_some_and(|origin| origin == *tuple)
+                                }
+                                FrameOrigin::Opaque => false,
+                            };
+                            if allowed {
+                                doc.url = url.clone();
+                                if !doc.has_base_element {
+                                    doc.base_url = url;
+                                }
+                                doc.history_state = state;
                             }
-                            doc.history_state = state;
                         }
                     }
                     NavRequest::Back | NavRequest::Forward => {}

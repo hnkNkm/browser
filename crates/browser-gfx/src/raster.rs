@@ -35,7 +35,7 @@ use tiny_skia::{
 
 use crate::display_list::{
     BorderColors, BorderLineStyle, BorderStyles, DisplayItem, DisplayList, GradientKind,
-    GradientSpec, ImageSampling, compute_sticky_offset,
+    GradientSpec, ImageSampling, MaskLayer, compute_sticky_offset,
 };
 use crate::error::GfxError;
 use crate::image::{DEFAULT_IMAGE_CACHE_BYTES, ImageCache, ImageData};
@@ -2093,6 +2093,29 @@ impl Rasterizer {
                 DisplayItem::PopOpacity => {
                     *current_opacity = scratch.opacity_stack.pop().unwrap_or(1.0);
                 }
+                DisplayItem::PushMask { rect, layers } => {
+                    let (next_clip, mask_bytes) = self.push_mask_clip(
+                        current_clip,
+                        *rect,
+                        layers,
+                        *current_transform,
+                        width,
+                        height,
+                    );
+                    if mask_bytes > 0 {
+                        stats.clip_masks_allocated = stats.clip_masks_allocated.saturating_add(1);
+                        stats.clip_mask_bytes_allocated =
+                            stats.clip_mask_bytes_allocated.saturating_add(mask_bytes);
+                    }
+                    scratch.clip_stack.push(current_clip.clone());
+                    *current_clip = next_clip;
+                }
+                DisplayItem::PopMask => {
+                    *current_clip = scratch
+                        .clip_stack
+                        .pop()
+                        .unwrap_or_else(|| ClipState::full(width, height));
+                }
                 DisplayItem::PushTransform { matrix } => {
                     scratch.transform_stack.push(*current_transform);
                     if transform_is_finite(*matrix) {
@@ -2783,6 +2806,132 @@ impl Rasterizer {
         }
         stats.images_drawn = stats.images_drawn.saturating_add(1);
         stats.items_drawn = stats.items_drawn.saturating_add(1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_mask_clip(
+        &mut self,
+        current: &ClipState,
+        rect: Rect,
+        layers: &[MaskLayer],
+        transform: Affine2D,
+        width: u32,
+        height: u32,
+    ) -> (ClipState, u64) {
+        if !rect_is_valid(rect) || !transform_is_finite(transform) || current.is_empty() {
+            return (ClipState::empty(), 0);
+        }
+        let physical = transform.transform_rect(rect);
+        if !physical.x.is_finite()
+            || !physical.y.is_finite()
+            || !physical.right().is_finite()
+            || !physical.bottom().is_finite()
+        {
+            return (ClipState::empty(), 0);
+        }
+        let physical =
+            PhysicalRect::new(physical.x, physical.y, physical.right(), physical.bottom())
+                .intersect(PhysicalRect::from_viewport(width, height));
+        if physical.is_empty() {
+            return (ClipState::empty(), 0);
+        }
+        let new_rect = current.rect.intersect(physical);
+        if new_rect.is_empty() {
+            return (ClipState::empty(), 0);
+        }
+        let bounds = current
+            .bounds
+            .intersect(new_rect.pixel_bounds(width, height));
+        if bounds.is_empty() {
+            return (ClipState::empty(), 0);
+        }
+        let mw = bounds.width();
+        let mh = bounds.height();
+        let Some(len) = (mw as usize).checked_mul(mh as usize) else {
+            return (ClipState::empty(), 0);
+        };
+        if len == 0 || len > MAX_FRAME_PIXELS {
+            return (ClipState::empty(), 0);
+        }
+        let mut data = vec![0u8; len];
+        let Some(inverse) = invert_affine(transform) else {
+            return (ClipState::empty(), 0);
+        };
+        for layer in layers {
+            if layer.tiles.is_empty() {
+                continue;
+            }
+            let Some((image, _)) = self.images.get_with_version(layer.image_id) else {
+                continue;
+            };
+            let iw = image.width as usize;
+            let ih = image.height as usize;
+            let Some(expected) = iw.checked_mul(ih).and_then(|count| count.checked_mul(4)) else {
+                continue;
+            };
+            if iw == 0 || ih == 0 || image.pixels.len() < expected {
+                continue;
+            }
+            for y in bounds.y0..bounds.y1 {
+                let cy = y as f32 + 0.5;
+                let row = (y - bounds.y0) as usize * mw as usize;
+                for x in bounds.x0..bounds.x1 {
+                    let cx = x as f32 + 0.5;
+                    let local = inverse.transform_point(Point::new(cx, cy));
+                    let mut layer_alpha = 0.0f32;
+                    for tile in &layer.tiles {
+                        if !rect_is_valid(*tile)
+                            || local.x < tile.x
+                            || local.x >= tile.right()
+                            || local.y < tile.y
+                            || local.y >= tile.bottom()
+                        {
+                            continue;
+                        }
+                        let u = ((local.x - tile.x) / tile.width).clamp(0.0, 1.0);
+                        let v = ((local.y - tile.y) / tile.height).clamp(0.0, 1.0);
+                        let sampled = match layer.sampling {
+                            ImageSampling::Nearest => sample_nearest(image, u, v),
+                            ImageSampling::Linear => sample_bilinear(image, u, v),
+                        };
+                        layer_alpha = layer_alpha.max((sampled[3] / 255.0).clamp(0.0, 1.0));
+                    }
+                    if layer_alpha <= 0.0 {
+                        continue;
+                    }
+                    let idx = row + (x - bounds.x0) as usize;
+                    let combined = (f32::from(data[idx]) / 255.0 + layer_alpha).min(1.0);
+                    data[idx] = (combined * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        if let Some(parent) = current.mask.as_deref() {
+            for y in bounds.y0..bounds.y1 {
+                let row = (y - bounds.y0) as usize * mw as usize;
+                for x in bounds.x0..bounds.x1 {
+                    let idx = row + (x - bounds.x0) as usize;
+                    data[idx] = mul255(data[idx], parent.alpha_at(x, y));
+                }
+            }
+        }
+        let mask = ClipMask {
+            x0: bounds.x0 as i32,
+            y0: bounds.y0 as i32,
+            width: mw,
+            height: mh,
+            data,
+        };
+        let mask_bytes = u64::from(mw).saturating_mul(u64::from(mh));
+        (
+            ClipState {
+                rect: new_rect,
+                bounds,
+                mask: Some(Arc::new(mask)),
+                rect_aligned: new_rect.is_pixel_aligned(),
+                full: false,
+            },
+            mask_bytes,
+        )
     }
 
     fn enforce_glyph_budget(&mut self) {

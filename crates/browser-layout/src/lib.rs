@@ -143,6 +143,12 @@ pub trait ImageResolver {
     ) -> Option<(ImageId, Size)> {
         None
     }
+
+    /// Return the decoded image for a CSS `url(...)` mask declared on `node`.
+    /// The engine shares one URL image cache between backgrounds and masks.
+    fn mask_image(&self, node: NodeId, url: &str, base: Option<&str>) -> Option<(ImageId, Size)> {
+        self.background_image(node, url, base)
+    }
 }
 
 /// Image resolver that never resolves images.
@@ -403,21 +409,34 @@ impl LayoutTree {
         let capped = builder.capped;
         // Resolve CSS background URL layers once per box before painting.
         for b in &mut builder.boxes {
-            if b.style.box_model.background_layers.is_empty() {
-                continue;
+            if !b.style.box_model.background_layers.is_empty() {
+                b.background_images = b
+                    .style
+                    .box_model
+                    .background_layers
+                    .iter()
+                    .map(|layer| match layer {
+                        browser_css::BackgroundImage::Url { url, base } => images
+                            .background_image(b.node, url, base.as_deref())
+                            .map(|(id, size)| boxtree::ImageInfo { id, size }),
+                        browser_css::BackgroundImage::Gradient(_) => None,
+                    })
+                    .collect();
             }
-            b.background_images = b
-                .style
-                .box_model
-                .background_layers
-                .iter()
-                .map(|layer| match layer {
-                    browser_css::BackgroundImage::Url { url, base } => images
-                        .background_image(b.node, url, base.as_deref())
-                        .map(|(id, size)| boxtree::ImageInfo { id, size }),
-                    browser_css::BackgroundImage::Gradient(_) => None,
-                })
-                .collect();
+            if !b.style.box_model.mask_layers.is_empty() {
+                b.mask_images = b
+                    .style
+                    .box_model
+                    .mask_layers
+                    .iter()
+                    .map(|layer| match layer {
+                        browser_css::BackgroundImage::Url { url, base } => images
+                            .mask_image(b.node, url, base.as_deref())
+                            .map(|(id, size)| boxtree::ImageInfo { id, size }),
+                        browser_css::BackgroundImage::Gradient(_) => None,
+                    })
+                    .collect();
+            }
         }
         let mut state = LayoutState {
             dom,
@@ -437,6 +456,49 @@ impl LayoutTree {
         let mut tree = state.finish(root, viewport, logical, zoom);
         tree.capped = capped;
         tree
+    }
+
+    /// Create an empty layout tree for a placeholder document (no boxes).
+    ///
+    /// Used when a child browsing context must exist (for example
+    /// `iframe.contentWindow` immediately after insertion) before its first
+    /// real layout pass.
+    pub fn empty(viewport: Size) -> LayoutTree {
+        let width = if viewport.width.is_finite() {
+            viewport.width.max(1.0)
+        } else {
+            1.0
+        };
+        let height = if viewport.height.is_finite() {
+            viewport.height.max(1.0)
+        } else {
+            1.0
+        };
+        let size = Size::new(width, height);
+        LayoutTree {
+            boxes: Vec::new(),
+            fragments: Vec::new(),
+            root: 0,
+            viewport: size,
+            logical_viewport: size,
+            zoom: 1.0,
+            content_size: Size::ZERO,
+            capped: false,
+            has_overlay: false,
+            has_transforms: false,
+            has_scroll_snapshot: false,
+            layout_epoch: state::NEXT_LAYOUT_EPOCH
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            scroll_revision: 0,
+            scroll_offsets: FxHashMap::default(),
+            scroll_extents: FxHashMap::default(),
+            box_scroll_shifts: Vec::new(),
+            fragment_scroll_shifts: Vec::new(),
+            node_to_primary_box: Vec::new(),
+            node_extra_boxes: FxHashMap::default(),
+            selection_model: std::sync::OnceLock::new(),
+            text_hit_index: std::cell::RefCell::new(None),
+        }
     }
 
     /// Layout viewport in unzoomed CSS pixels (`ctx.viewport / zoom`).
@@ -1129,6 +1191,18 @@ impl LayoutTree {
                     browser_css::BackgroundImage::Gradient(_) => None,
                 })
                 .collect();
+            b.mask_images = b
+                .style
+                .box_model
+                .mask_layers
+                .iter()
+                .map(|layer| match layer {
+                    browser_css::BackgroundImage::Url { url, base } => images
+                        .mask_image(b.node, url, base.as_deref())
+                        .map(|(id, size)| boxtree::ImageInfo { id, size }),
+                    browser_css::BackgroundImage::Gradient(_) => None,
+                })
+                .collect();
             if b.marker.is_some()
                 && let Some(marker) = b.marker.as_mut()
             {
@@ -1502,6 +1576,7 @@ impl LayoutTree {
                 || a.form != b.form
                 || a.image != b.image
                 || a.background_images != b.background_images
+                || a.mask_images != b.mask_images
                 || a.disabled != b.disabled;
             let fragments_changed =
                 a.frag_indices

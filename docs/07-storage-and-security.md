@@ -55,9 +55,9 @@ filter_list_urls = [
 
 [javascript]
 mode = "allowlist" # "disabled" | "allowlist" | "enabled"（デフォルト allowlist で最小メモリ）
-max_heap_mb = 256 # ルート JS ヒープ上限（MiB）。既定 256（YouTube のサムネイル水和に必要）
+max_heap_mb = 0 # ルート JS ヒープ上限（MiB）。既定 0 = 無制限（正の値で上限）
 max_execution_ms = 2000 # 1 ターンの基本 Watchdog（+ 512B あたり 1ms、上限 8 秒）
-frame_max_heap_mb = 4 # 子フレーム 1 つの QuickJS ヒープ上限（4〜8 MiB に clamp。タブ合計は max_heap_mb）
+frame_max_heap_mb = 0 # 子フレーム 1 つの QuickJS ヒープ上限（0 = 無制限、正の値は 4〜8 MiB に clamp。タブ合計は max_heap_mb）
 
 [privacy]
 https_first = true
@@ -184,12 +184,12 @@ CREATE TABLE IF NOT EXISTS session_tabs (
 | 画像デコンプレッションボム | 展開後 64 MB / 辺長 16,384 px | ヘッダ検査時点でデコード拒否（プレースホルダ表示） |
 | HTTP 圧縮ボム（gzip/br） | 展開後上限 64 MB | ストリーム即時中断 |
 | リダイレクトループ | 最大 10 回 | 読み込みエラー |
-| JS 無限ループ / メモリ枯渇 | 基本 2000 ms + ソース比例予算（512B あたり 1ms、上限 8 秒）/ 256 MiB ヒープ（`javascript.max_heap_mb`） | Watchdog でスクリプト中断。同一ロードで 3 回タイムアウトまたは OOM で JS を無効化。ヒープ使用量が現行上限の 85% に達した場合は GC 後にそのロードの JS を停止して描画済み DOM を保持。1 ms 超の OS スケジューリング停止は実行時間から差し引く |
+| JS 無限ループ / メモリ枯渇 | 基本 2000 ms + ソース比例予算（512B あたり 1ms、上限 8 秒）/ 256 MiB ヒープ（`javascript.max_heap_mb`） | Watchdog でスクリプト中断。同一ロードで 3 回タイムアウトまたは OOM で JS を無効化。明示的な正のヒープ上限時のみ、使用量が上限の 85% に達したら GC 後にそのロードの JS を停止して描画済み DOM を保持（既定 0 = 無制限・ガードなし）。1 ms 超の OS スケジューリング停止は実行時間から差し引く |
 | 子フレーム数 / ネスト深さ | 16 既定 / 32 ハード、深さ 8（root=0） | 超過分は `Failed(CountCap)` / `Failed(DepthCap)` placeholder |
 | フレーム HTML / `srcdoc` / 合計 | 8 MiB/フレーム、1 MiB `srcdoc`、合計 16 MiB | 超過フレームは `Failed(TooLarge)` placeholder（`FrameBudget` で clamp） |
 | フレーム DOM / レイアウト / display list | 子 1 フレーム 100k、子合計 250k（展開後 display list を含む） | 超過フレームは placeholder。ルートは既存上限（500k / 500k / 深さ 512）を維持 |
 | フレーム eager ロード / オフスクリーン | 8 秒締切 / 10 秒で display list 破棄 | 締切超過は `Failed(Timeout)` placeholder。再可視化時に子 display list を再構築 |
-| 子フレーム JS | 子 1 つ 4 MiB 既定（`javascript.frame_max_heap_mb` 4〜8 MiB）、最大 4 リアルム、子プール 16 MiB、タブ合計 256 MiB | 子リアルムは 3 回タイムアウトまたは OOM でその子のみ無効化（ルートは継続）。1 tick の子 JS は 16 ms 上限。サイト JS 無効・`allow-scripts` なし・予算超過は静的表示 |
+| 子フレーム JS | 子 1 つ 0 = 無制限既定（`javascript.frame_max_heap_mb` 正の値は 4〜8 MiB）、最大 4 リアルム、子プール 16 MiB、タブ合計 0 = 無制限既定（正の値で上限） | 子リアルムは 3 回タイムアウトまたは OOM でその子のみ無効化（ルートは継続）。1 tick の子 JS は 16 ms 上限。サイト JS 無効・`allow-scripts` なし・予算超過は静的表示 |
 | Canvas 2D ピクセルコミット | 展開後 64 MiB / 辺長 16,384 px（base64 経由） | 上限超過はコミット拒否（描画されない）。`toDataURL` / `toBlob` も同じ上限 |
 | CORS プリフライトキャッシュ | 256 エントリ / `Access-Control-Max-Age` は最大 7,200 秒 | 期限切れ・上限超過分は破棄。資格情報モード別にキーを分離 |
 

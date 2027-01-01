@@ -39,6 +39,6 @@ pub use download::{
     sanitize_filename, unique_path,
 };
 pub use error::NetError;
-pub use request::{CancellationToken, FetchRequest, HttpMethod, ResourceResponse};
+pub use request::{CancellationToken, FetchRequest, HttpMethod, RedirectMode, ResourceResponse};
 pub use stream::{NetStreamEvent, StreamControl, StreamHeaders};
 pub use xfo::{XFrameOptions, x_frame_options_allows};

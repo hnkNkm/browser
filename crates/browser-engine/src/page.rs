@@ -1088,6 +1088,9 @@ pub struct PageEngine {
     pub(crate) js: Option<Box<dyn JsEngine>>,
     pub(crate) js_enabled: bool,
     pub(crate) js_disabled_for_load: bool,
+    /// Whether `beforeunload`/`pagehide`/`unload` were already dispatched for
+    /// the current document.
+    pub(crate) unload_events_dispatched: bool,
     pub(crate) last_built_generation: u64,
     pub(crate) timer_origin: Option<u64>,
     pub(crate) local_storage: FxHashMap<String, FxHashMap<String, String>>,
@@ -1282,6 +1285,7 @@ impl PageEngine {
             js: None,
             js_enabled: false,
             js_disabled_for_load: false,
+            unload_events_dispatched: false,
             last_built_generation: dom_generation,
             timer_origin: None,
             local_storage: FxHashMap::default(),

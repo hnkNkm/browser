@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use browser_common::{
     Color, EngineToUi, KeyEvent, Modifiers, MouseButton, NodeId, Size, TabId, UiToEngine,
 };
-use browser_engine::headless::{HeadlessOptions, dump_dom};
+use browser_engine::headless::{HeadlessOptions, dump_dom, load_page};
 use browser_engine::{EngineConfig, PageEngine};
 use browser_gfx::ScrollbarAxis;
 use browser_layout::ScrollbarOwner;
@@ -5429,4 +5429,555 @@ try { f(0); } catch (e) { document.getElementById('out').textContent = e.name + 
     let _ = engine.navigate(server.url("/recurse"), None);
     let dom = engine.dump_dom();
     assert!(dom.contains("id=\"out\">RangeError:true<"), "{dom}");
+}
+
+#[test]
+fn js_pointer_events_inheritance_and_hit_testing() {
+    let server = TestServer::start(|request| {
+        match request.path() {
+        "/pe" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0}\
+#under{position:absolute;left:0;top:0;width:200px;height:100px;background:#eee}\
+#parent{position:absolute;left:0;top:0;width:200px;height:100px;pointer-events:none}\
+#child{width:200px;height:50px;background:#ccc}\
+#auto{width:200px;height:50px;background:#999;pointer-events:auto}</style>\
+<div id='under'></div><div id='parent'><div id='child'></div><div id='auto'></div></div>\
+<p id='out'>init</p><script type='module'>\
+var log=[]; var out=document.getElementById('out');\
+var cs=getComputedStyle(document.getElementById('child')).pointerEvents;\
+var cs2=getComputedStyle(document.getElementById('auto')).pointerEvents;\
+function upd(){ out.textContent = cs + '|' + cs2 + '|' + log.join(','); }\
+document.getElementById('child').addEventListener('click', function(){ log.push('child'); upd(); });\
+document.getElementById('auto').addEventListener('click', function(){ log.push('auto'); upd(); });\
+document.getElementById('under').addEventListener('click', function(){ log.push('under'); upd(); });\
+upd();\
+</script></body>".to_string(),
+        ),
+        _ => TestResponse::not_found(),
+    }
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/pe"), None);
+    let dom = engine.dump_dom();
+    assert!(dom.contains("id=\"out\">none|auto|<"), "{dom}");
+    let child = engine.dom().get_element_by_id("child").unwrap();
+    let _ = click_node(&mut engine, child);
+    let auto = engine.dom().get_element_by_id("auto").unwrap();
+    let _ = click_node(&mut engine, auto);
+    let dom = engine.dump_dom();
+    assert!(
+        dom.contains("id=\"out\">none|auto|under,auto<"),
+        "pointer-events inheritance hit test: {dom}"
+    );
+}
+
+#[test]
+fn js_pushstate_fetch_resolves_in_headless_settle_and_tick() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><body><p id='out'>init</p><script>\
+document.addEventListener('DOMContentLoaded', function(){\
+  history.pushState({a:1}, '', '/pushed');\
+  fetch('/data').then(function(r){ return r.text(); }).then(function(t){\
+    document.getElementById('out').textContent = location.pathname + ':' + t;\
+  });\
+});\
+</script></body>",
+        ),
+        "/data" => TestResponse::bytes(b"hello-fetch".to_vec(), "text/plain"),
+        _ => TestResponse::not_found(),
+    });
+    let opts = HeadlessOptions {
+        config: js_config(JsMode::Enabled, 2_000),
+        ..HeadlessOptions::default()
+    };
+    let engine = load_page(server.url("/page").as_ref(), &opts).unwrap();
+    assert_eq!(engine.url().path(), "/pushed");
+    assert!(
+        engine
+            .dump_dom()
+            .contains("id=\"out\">/pushed:hello-fetch<"),
+        "headless settle: {}",
+        engine.dump_dom()
+    );
+
+    // GUI-style tick loop: pushState must not short-circuit stream pumping.
+    let mut engine = make_engine(js_config(JsMode::Enabled, 2_000));
+    let _ = engine.navigate(server.url("/page"), None);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut dom = engine.dump_dom();
+    while !dom.contains("id=\"out\">/pushed:hello-fetch<") && Instant::now() < deadline {
+        let _ = engine.tick(now_ms());
+        let _ = engine.handle_command(UiToEngine::StreamWake { tab_id: tab() });
+        std::thread::sleep(Duration::from_millis(5));
+        dom = engine.dump_dom();
+    }
+    assert!(
+        dom.contains("id=\"out\">/pushed:hello-fetch<"),
+        "tick loop: {dom}"
+    );
+}
+
+#[test]
+fn js_unload_visibility_and_sendbeacon_delivery() {
+    let server = TestServer::start(|request| match request.path() {
+        "/page" => TestResponse::html(
+            "<!doctype html><body><p id='out'>init</p><script>\
+var log=[];\
+function upd(){ document.getElementById('out').textContent = log.join(','); }\
+document.addEventListener('visibilitychange', function(){\
+  log.push('vis:' + document.visibilityState + ':' + document.hidden); upd();\
+  navigator.sendBeacon('/beacon-vis', 'vis-body');\
+});\
+window.addEventListener('beforeunload', function(){ navigator.sendBeacon('/beacon', 'before'); });\
+window.addEventListener('pagehide', function(e){\
+  navigator.sendBeacon('/beacon', 'pagehide:' + (e.persisted === false));\
+});\
+window.addEventListener('unload', function(){\
+  navigator.sendBeacon('/beacon', new Blob(['unload-body'], {type: 'text/plain'}));\
+});\
+</script></body>",
+        ),
+        "/next" => TestResponse::html("<!doctype html><body><p>next</p></body>"),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/page"), None);
+    let _ = engine.handle_command(UiToEngine::SetVisibility {
+        tab_id: tab(),
+        visible: false,
+    });
+    let dom = engine.dump_dom();
+    assert!(dom.contains("vis:hidden:true"), "{dom}");
+    assert_eq!(server.requests_for("/beacon-vis").len(), 1);
+    assert_eq!(server.requests_for("/beacon-vis")[0].method, "POST");
+    assert_eq!(
+        server.requests_for("/beacon-vis")[0].body_string(),
+        "vis-body"
+    );
+
+    let _ = engine.handle_command(UiToEngine::SetVisibility {
+        tab_id: tab(),
+        visible: true,
+    });
+    let dom = engine.dump_dom();
+    assert!(
+        dom.contains("vis:hidden:true,vis:visible:false"),
+        "visibility transition: {dom}"
+    );
+
+    let _ = engine.navigate(server.url("/next"), None);
+    let beacons = server.requests_for("/beacon");
+    let bodies: Vec<String> = beacons
+        .iter()
+        .map(|request| request.body_string())
+        .collect();
+    assert_eq!(bodies, vec!["before", "pagehide:true", "unload-body"]);
+    assert!(beacons.iter().all(|request| request.method == "POST"));
+    assert!(
+        beacons[2]
+            .header("content-type")
+            .is_some_and(|value| value.starts_with("text/plain"))
+    );
+
+    // Tab close dispatches the same unload lifecycle and flushes beacons.
+    let _ = engine.navigate(server.url("/page"), None);
+    let _ = engine.handle_command(UiToEngine::CloseTab { tab_id: tab() });
+    let beacons = server.requests_for("/beacon");
+    assert_eq!(beacons.len(), 6, "unload beacons on close: {beacons:?}");
+    let close_bodies: Vec<String> = beacons[3..]
+        .iter()
+        .map(|request| request.body_string())
+        .collect();
+    assert_eq!(close_bodies, vec!["before", "pagehide:true", "unload-body"]);
+}
+
+#[test]
+fn js_dynamic_iframe_contentwindow_and_history() {
+    let server = TestServer::start(|request| match request.path() {
+        "/iframe" => TestResponse::html(
+            "<!doctype html><body><p id='out'>init</p><script>\
+var f = document.createElement('iframe');\
+document.body.appendChild(f);\
+var out = [];\
+var w = f.contentWindow;\
+var d = f.contentDocument;\
+out.push(w ? 'win' : 'null');\
+out.push(d ? 'doc' : 'null');\
+out.push(typeof w.history.replaceState);\
+w.history.replaceState({a: 1}, '', '/frame-state?x=1');\
+out.push(w.location.pathname + w.location.search);\
+out.push(JSON.stringify(w.history.state));\
+w.history.pushState({b: 2}, '', '/frame-push');\
+out.push(w.location.pathname);\
+out.push(JSON.stringify(w.history.state));\
+document.getElementById('out').textContent = out.join('|');\
+</script></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/iframe"), None);
+    let dom = engine.dump_dom();
+    assert!(
+        dom.contains(
+            "id=\"out\">win|doc|function|/frame-state?x=1|{\"a\":1}|/frame-push|{\"b\":2}<"
+        ),
+        "dynamic iframe contentWindow/history: {dom}"
+    );
+    assert_eq!(engine.frames().root_children().len(), 1);
+}
+
+#[test]
+fn js_trusted_types_performance_observer_and_entries() {
+    let server = TestServer::start(|request| match request.path() {
+        "/apis" => TestResponse::html(
+            "<!doctype html><body><div id='el'></div><p id='out'>init</p><p id='obs'>none</p><script>\
+var out = [];\
+out.push(typeof trustedTypes, typeof TrustedHTML);\
+var p = trustedTypes.createPolicy('t', {\
+  createHTML: function(s){ return s + '!'; },\
+  createScript: function(s){ return s; },\
+  createScriptURL: function(s){ return s; }\
+});\
+var h = p.createHTML('<b>x</b>');\
+out.push(String(h));\
+out.push(trustedTypes.isHTML(h), trustedTypes.isHTML('x'),\
+  trustedTypes.isScript(p.createScript('s')), trustedTypes.isScriptURL(p.createScriptURL('/u')));\
+document.getElementById('el').innerHTML = h;\
+out.push(document.getElementById('el').innerHTML);\
+var d = trustedTypes.createPolicy('default', { createHTML: function(s){ return s; } });\
+out.push(trustedTypes.defaultPolicy === d);\
+var seen = [];\
+var obs = new PerformanceObserver(function(list){\
+  for (var i = 0; i < list.length; i++) seen.push(list[i].name + ':' + list[i].entryType);\
+  document.getElementById('obs').textContent = seen.join(',');\
+});\
+obs.observe({ type: 'mark' });\
+performance.mark('m1');\
+var m = performance.measure('meas', 'm1');\
+out.push(performance.getEntriesByName('m1').length, performance.getEntriesByType('measure').length,\
+  performance.getEntries().length, m.duration >= 0);\
+out.push('keepalive' in Request.prototype, typeof navigator.sendBeacon === 'function');\
+document.getElementById('out').textContent = out.join('|');\
+</script></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let opts = HeadlessOptions {
+        config: js_config(JsMode::Enabled, 1_000),
+        ..HeadlessOptions::default()
+    };
+    let engine = load_page(server.url("/apis").as_ref(), &opts).unwrap();
+    let out_node = engine.dom().get_element_by_id("out").unwrap();
+    let out = engine.dom().text_content(out_node);
+    assert_eq!(
+        out,
+        "object|function|<b>x</b>!|true|false|true|true|<b>x</b>!|true|1|1|2|true|true|true"
+    );
+    let obs_node = engine.dom().get_element_by_id("obs").unwrap();
+    assert_eq!(engine.dom().text_content(obs_node), "m1:mark");
+}
+
+#[test]
+fn js_mouse_pointer_events_hover_and_auxclick() {
+    let server = TestServer::start(|request| match request.path() {
+        "/events" => TestResponse::html(
+            "<!doctype html><style>html,body{margin:0}#area{width:120px;height:120px;background:#ccc}</style>\
+<div id='area'></div><p id='out'>init</p><script>\
+var log = [];\
+var out = document.getElementById('out');\
+function rec(name){ log.push(name); out.textContent = log.join(','); }\
+['mousedown','mouseup','mousemove','mouseover','mouseout','mouseenter','mouseleave',\
+ 'pointerdown','pointerup','pointermove','pointerover','pointerout','pointerenter','pointerleave',\
+ 'click','auxclick','contextmenu'].forEach(function(t){\
+  document.getElementById('area').addEventListener(t, function(){ rec(t); });\
+});\
+</script></body>",
+        ),
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/events"), None);
+    let area = engine.dom().get_element_by_id("area").unwrap();
+    let (x, y) = node_center(&engine, area);
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x,
+        y,
+    });
+    let _ = click_node(&mut engine, area);
+    let dom = engine.dump_dom();
+    for expected in [
+        "mouseover",
+        "mouseenter",
+        "pointerover",
+        "pointerenter",
+        "mousemove",
+        "pointermove",
+        "mousedown",
+        "pointerdown",
+        "mouseup",
+        "pointerup",
+        "click",
+    ] {
+        assert!(dom.contains(expected), "missing {expected} in {dom}");
+    }
+    let _ = engine.handle_command(UiToEngine::PointerDown {
+        tab_id: tab(),
+        x,
+        y,
+        button: MouseButton::Right,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = engine.handle_command(UiToEngine::PointerUp {
+        tab_id: tab(),
+        x,
+        y,
+        button: MouseButton::Right,
+        modifiers: Modifiers::NONE,
+    });
+    let dom = engine.dump_dom();
+    assert!(dom.contains("contextmenu"), "contextmenu missing: {dom}");
+    assert!(dom.contains("auxclick"), "auxclick missing: {dom}");
+    let _ = engine.handle_command(UiToEngine::PointerMove {
+        tab_id: tab(),
+        x: 300.0,
+        y: 300.0,
+    });
+    let dom = engine.dump_dom();
+    for expected in ["mouseout", "mouseleave", "pointerout", "pointerleave"] {
+        assert!(dom.contains(expected), "missing {expected} in {dom}");
+    }
+}
+
+#[test]
+fn js_element_click_default_activation_navigates_and_toggles() {
+    let server = TestServer::start(|request| match request.path() {
+        "/click" => TestResponse::html(
+            "<!doctype html><body>\
+<a id='link' href='/target'>go</a>\
+<input id='cb' type='checkbox'>\
+<button id='toggle' type='button'>toggle</button>\
+<button id='btn' type='button'>go</button>\
+<form id='f' action='/submitted' method='get'><input name='q' value='x'><button id='sbtn' type='submit'>send</button></form>\
+<button id='subtrigger' type='button'>sub</button>\
+<p id='out'>init</p>\
+<script type='module'>\
+document.getElementById('toggle').onclick = function(){\
+  document.getElementById('cb').click();\
+  document.getElementById('out').textContent = 'checked:' + document.getElementById('cb').checked;\
+};\
+document.getElementById('btn').onclick = function(){ document.getElementById('link').click(); };\
+document.getElementById('subtrigger').onclick = function(){ document.getElementById('sbtn').click(); };\
+</script></body>",
+        ),
+        "/target" => {
+            TestResponse::html("<!doctype html><body><p id='target'>target-page</p></body>")
+        }
+        "/submitted" => {
+            TestResponse::html("<!doctype html><body><p id='submitted'>submitted-page</p></body>")
+        }
+        _ => TestResponse::not_found(),
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/click"), None);
+
+    let toggle = engine.dom().get_element_by_id("toggle").unwrap();
+    let _ = click_node(&mut engine, toggle);
+    let dom = engine.dump_dom();
+    assert!(
+        dom.contains("id=\"out\">checked:true<"),
+        "checkbox click: {dom}"
+    );
+
+    let btn = engine.dom().get_element_by_id("btn").unwrap();
+    let _ = click_node(&mut engine, btn);
+    assert_eq!(engine.url().path(), "/target");
+    assert!(engine.dump_dom().contains("target-page"));
+
+    let _ = engine.navigate(server.url("/click"), None);
+    let subtrigger = engine.dom().get_element_by_id("subtrigger").unwrap();
+    let _ = click_node(&mut engine, subtrigger);
+    assert_eq!(engine.url().path(), "/submitted");
+    assert_eq!(engine.url().query(), Some("q=x"));
+    assert!(engine.dump_dom().contains("submitted-page"));
+}
+
+#[test]
+fn js_default_heap_is_unlimited_for_root_and_child_realms() {
+    let root_html = "<!doctype html><body><p id='out'>init</p><script>\
+try {\
+  var b = new Uint8Array(270 * 1024 * 1024);\
+  b[0] = 1; b[b.length - 1] = 2;\
+  document.getElementById('out').textContent = 'ok:' + b[0] + b[b.length - 1];\
+} catch (e) {\
+  document.getElementById('out').textContent = 'err:' + e.name;\
+}\
+</script></body>";
+    let child_html = "<!doctype html><body><iframe srcdoc=\"<!doctype html><body><p id='cout'>init</p><script>try { var b = new Uint8Array(8 * 1024 * 1024); b[0] = 3; document.getElementById('cout').textContent = 'cok:' + b[0]; } catch (e) { document.getElementById('cout').textContent = 'cerr:' + e.name; }</script></body>\"></iframe></body>";
+    let server = TestServer::start(move |request| match request.path() {
+        "/big" => TestResponse::html(root_html.to_string()),
+        "/childbig" => TestResponse::html(child_html.to_string()),
+        _ => TestResponse::not_found(),
+    });
+    let mut config = Config::default();
+    config.javascript.mode = JsMode::Enabled;
+    assert_eq!(config.javascript.max_heap_mb, 0);
+    assert_eq!(config.javascript.frame_max_heap_mb, 0);
+    let engine_cfg = EngineConfig::from_config(config.clone());
+    assert_eq!(engine_cfg.frame_js_max_heap_bytes, 0);
+    let mut engine = make_engine(config.clone());
+    let _ = engine.navigate(server.url("/big"), None);
+    assert!(engine.js_enabled_for_current());
+    let dom = engine.dump_dom();
+    assert!(
+        dom.contains("id=\"out\">ok:12<"),
+        "root heap unlimited: {dom}"
+    );
+
+    let mut engine = make_engine(config);
+    let _ = engine.navigate(server.url("/childbig"), None);
+    let child_id = engine.frames().root_children()[0];
+    let child = engine.frame_document(child_id).unwrap();
+    let node = child.dom.get_element_by_id("cout").unwrap();
+    assert_eq!(child.dom.text_content(node), "cok:3");
+}
+
+#[test]
+fn js_native_focus_blur_events_and_legacy_keycode() {
+    let html = "<!doctype html><body>\
+<input id='in'><button id='btn'>b</button><p id='out'>init</p><script>\
+var log = [];\
+var out = document.getElementById('out');\
+function rec(s) { log.push(s); out.textContent = log.join(','); }\
+var inp = document.getElementById('in');\
+var btn = document.getElementById('btn');\
+inp.addEventListener('focus', function(){ rec('in-focus'); });\
+inp.addEventListener('focusin', function(){ rec('in-focusin'); });\
+inp.addEventListener('blur', function(){ rec('in-blur'); });\
+inp.addEventListener('focusout', function(){ rec('in-focusout'); });\
+inp.addEventListener('keydown', function(e){ rec('key:' + e.key + ':' + e.keyCode + ':' + e.which); });\
+btn.addEventListener('focus', function(){ rec('btn-focus'); });\
+btn.addEventListener('focusin', function(){ rec('btn-focusin'); });\
+</script></body>";
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/"), None);
+    let input = engine.dom().get_element_by_id("in").unwrap();
+    let _ = click_node(&mut engine, input);
+    let dom = engine.dump_dom();
+    assert!(dom.contains("in-focus,in-focusin"), "focus events: {dom}");
+
+    let _ = engine.handle_command(UiToEngine::KeyInput {
+        tab_id: tab(),
+        key: KeyEvent::new("Enter", "Enter", Some("\r".into()), Modifiers::NONE),
+    });
+    let dom = engine.dump_dom();
+    assert!(
+        dom.contains("in-focus,in-focusin,key:Enter:13:13"),
+        "legacy keyCode/which: {dom}"
+    );
+
+    let btn = engine.dom().get_element_by_id("btn").unwrap();
+    let _ = click_node(&mut engine, btn);
+    let dom = engine.dump_dom();
+    assert!(
+        dom.contains("in-blur,in-focusout,btn-focus,btn-focusin"),
+        "blur/focus switch events: {dom}"
+    );
+}
+
+#[test]
+fn js_iframe_history_method_bound_to_root_history() {
+    let html = "<!doctype html><body><p id='out'>init</p><script>\
+var f = document.createElement('iframe');\
+document.body.appendChild(f);\
+var w = f.contentWindow;\
+w.history.replaceState.bind(window.history)({root: 1}, '', '/root-replaced');\
+var a = location.pathname + '|' + JSON.stringify(history.state);\
+w.history.pushState({child: 1}, '', '/child-pushed');\
+var b = w.location.pathname + '|' + JSON.stringify(w.history.state);\
+var c = location.pathname + '|' + JSON.stringify(history.state);\
+document.getElementById('out').textContent = a + ';' + b + ';' + c;\
+</script></body>";
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/"), None);
+    let dom = engine.dump_dom();
+    assert!(
+        dom.contains(
+            "id=\"out\">/root-replaced|{\"root\":1};/child-pushed|{\"child\":1};/root-replaced|{\"root\":1}<"
+        ),
+        "iframe history bound to root: {dom}"
+    );
+    assert_eq!(engine.url().path(), "/root-replaced");
+}
+
+#[test]
+fn js_created_mask_icon_loads_and_paints() {
+    let server = TestServer::start(|request| {
+        match request.path() {
+        "/page" => TestResponse::html(
+            r#"<!doctype html><style>
+                html, body { margin: 0; padding: 0; background: #fff; }
+            </style><body><script>
+                window.addEventListener('DOMContentLoaded', function () {
+                    var d = document.createElement('div');
+                    d.id = 'icon';
+                    d.style.cssText = 'width:24px;height:24px;display:block;color:#0f0f0f;' +
+                        'background-color:currentcolor;' +
+                        '-webkit-mask:url(menu.svg) no-repeat center / cover;' +
+                        'mask:url(menu.svg) no-repeat center / cover';
+                    document.body.appendChild(d);
+                });
+            </script></body>"#,
+        ),
+        "/menu.svg" => TestResponse::bytes(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" fill="currentColor" height="24" viewBox="0 0 24 24" width="24"><path d="M20 5H4a1 1 0 000 2h16a1 1 0 100-2Zm0 6H4a1 1 0 000 2h16a1 1 0 100-2Zm0 6H4a1 1 0 000 2h16a1 1 0 100-2Z"/></svg>"##.to_vec(),
+            "image/svg+xml",
+        ),
+        _ => TestResponse::not_found(),
+    }
+    });
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let mut events = engine.navigate(server.url("/page"), None);
+    events.extend(engine.tick(now_ms().saturating_add(50)));
+    assert!(
+        !server.requests_for("/menu.svg").is_empty(),
+        "JS-inserted CSS mask URL must be fetched dynamically"
+    );
+    let frame = last_frame(&events).expect("mask icon frame");
+    assert_eq!(support::pixel(&frame, 12, 6), [15, 15, 15, 255]);
+    assert_eq!(support::pixel(&frame, 12, 12), [15, 15, 15, 255]);
+    assert_eq!(support::pixel(&frame, 12, 18), [15, 15, 15, 255]);
+    assert_eq!(
+        support::pixel(&frame, 2, 2),
+        [255, 255, 255, 255],
+        "masked-out corner must stay transparent"
+    );
+}
+
+#[test]
+fn js_web_animations_minimal_stubs_and_duplicate_trusted_policies() {
+    let html = "<!doctype html><body><div id='box'></div><p id='out'>init</p><script>\
+var el = document.getElementById('box');\
+var effect = new KeyframeEffect(el, [{opacity: 0}], {duration: 100});\
+var a = new Animation(effect, document.timeline);\
+a.play();\
+var b = el.animate([{opacity: 1}], 200);\
+var p1 = trustedTypes.createPolicy('ad', {});\
+var p2 = trustedTypes.createPolicy('ad', {});\
+document.getElementById('out').textContent = typeof Animation + '|' + typeof KeyframeEffect + '|' +\
+  a.playState + '|' + b.playState + '|' + (document.timeline.currentTime >= 0) + '|' +\
+  el.getAnimations().length + '|' + (p1 !== p2) + '|' + p2.name;\
+</script></body>";
+    let server = serve_page(html.to_string());
+    let mut engine = make_engine(js_config(JsMode::Enabled, 200));
+    let _ = engine.navigate(server.url("/"), None);
+    let dom = engine.dump_dom();
+    assert!(
+        dom.contains("id=\"out\">function|function|running|running|true|0|true|ad<"),
+        "WAAPI/trustedTypes stubs: {dom}"
+    );
 }

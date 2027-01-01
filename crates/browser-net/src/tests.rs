@@ -30,7 +30,7 @@ use tokio::net::TcpListener;
 use crate::download::{DownloadEvent, DownloadManager, DownloadState, DownloadStatusSnapshot};
 use crate::{
     CancellationToken, CorsMode, CorsRequest, CredentialsMode, FetchRequest, HttpMethod, NetClient,
-    NetConfig, NetError,
+    NetConfig, NetError, RedirectMode,
 };
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -771,6 +771,40 @@ fn cookies_set_send_redirect_and_third_party_policy() {
     assert_eq!(cookie_headers.len(), 2);
     assert_eq!(cookie_headers[0], "a=1; b=2");
     assert!(cookie_headers[1].contains("r=9"));
+}
+
+#[test]
+fn manual_redirect_response_does_not_store_cookies() {
+    let server = TestServer::start(handler_sync(|req| match req.target.as_str() {
+        "/manual" => reply(
+            301,
+            &[("Location", "/check"), ("Set-Cookie", "manual=1; Path=/")],
+            "",
+        ),
+        "/check" => reply(
+            200,
+            &[("Cache-Control", "no-store")],
+            req.header("cookie")
+                .unwrap_or("none")
+                .to_string()
+                .into_bytes(),
+        ),
+        _ => reply(404, &[], "missing"),
+    }));
+    let client = NetClient::new(client_config(None)).unwrap();
+    let response = client
+        .fetch_blocking(
+            FetchRequest::get(server.url("/manual")).with_redirect_mode(RedirectMode::Manual),
+        )
+        .unwrap();
+    assert_eq!(response.status, 301);
+    // Like Chrome's opaque redirect response, Set-Cookie on a manual redirect
+    // must not enter the cookie jar.
+    let response = client
+        .fetch_blocking(FetchRequest::get(server.url("/check")))
+        .unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(String::from_utf8_lossy(&response.body), "none");
 }
 
 #[test]

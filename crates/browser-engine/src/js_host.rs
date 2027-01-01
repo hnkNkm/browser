@@ -2,7 +2,10 @@
 //! network client, CSP and per-origin in-memory `localStorage`.
 
 use browser_common::url::origin_of;
-use browser_common::{Color, EdgeSizes, FrameId, NodeId, Point, Rect, ResourceType, Size, Url};
+use browser_common::{
+    Color, EdgeSizes, FrameId, NodeId, Point, Rect, ResourceType, SandboxFlags, SecurityState,
+    Size, Url,
+};
 use browser_css::{
     AlignContent, AlignItems, AlignSelf, BackgroundRepeat, BackgroundSize, BorderCollapse,
     BorderStyle, BoxSizing, Clear, ComputedStyle, ContainerType, Content, ContentItem, Cursor,
@@ -17,13 +20,15 @@ use browser_js::{DomHostBridge, FetchBridgeRequest, FetchBridgeResponse};
 use browser_layout::{LayoutTree, ScrollAlign, TextSelection};
 use browser_net::{
     CorsMode, CorsRequest, CredentialsMode, CspPolicy, FetchRequest, HttpMethod, NetClient,
-    NetError,
+    NetError, RedirectMode,
 };
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::frames::{FrameDocument, FrameOrigin, FrameTree};
+use crate::frames::{
+    FrameDocument, FrameOrigin, FrameTree, PendingFrameOwner, materialize_pending_child_frame,
+};
 
 /// Navigation or history mutation requested by JavaScript, applied by the
 /// engine after the script/event dispatch returns.
@@ -332,6 +337,9 @@ pub(crate) struct JsHost<'a> {
     /// Whether this document has an opaque origin (sandbox without
     /// `allow-same-origin`).
     pub opaque_origin: bool,
+    /// Transport security state of this document (used when materializing
+    /// child frames synchronously).
+    pub security: SecurityState,
     /// Cross-frame access to the root document and sibling/child frames.
     pub world: Option<HostWorld<'a>>,
 }
@@ -347,6 +355,8 @@ pub(crate) struct RootDocRefs<'a> {
     pub title: &'a mut String,
     pub focused: Option<NodeId>,
     pub scroll: Point,
+    pub security: SecurityState,
+    pub csp: Option<&'a CspPolicy>,
 }
 
 /// Frame-scoped operation queued by `window.postMessage`.
@@ -379,8 +389,9 @@ pub(crate) struct HostWorld<'a> {
     pub local_url: String,
     pub local_name: String,
     pub local_title: String,
-    pub local_children: Option<&'a FxHashMap<NodeId, FrameId>>,
-    pub local_child_order: Option<&'a [FrameId]>,
+    pub local_sandbox: Option<SandboxFlags>,
+    pub local_children: Option<&'a mut FxHashMap<NodeId, FrameId>>,
+    pub local_child_order: Option<&'a mut Vec<FrameId>>,
     pub messages: Vec<PendingFrameMessage>,
     pub remote_navs: Vec<RemoteFrameNav>,
     pub focus_requests: Vec<(FrameId, Option<NodeId>)>,
@@ -535,7 +546,7 @@ impl<'a> HostWorld<'a> {
 
     fn frame_children(&self, frame: FrameId) -> Vec<FrameId> {
         if frame == self.local_frame {
-            if let Some(order) = self.local_child_order {
+            if let Some(order) = self.local_child_order.as_deref() {
                 return order.to_vec();
             }
             if frame == FrameId::ROOT {
@@ -629,7 +640,7 @@ impl<'a> HostWorld<'a> {
 
     fn frame_for_owner(&self, parent: FrameId, owner: NodeId) -> Option<FrameId> {
         if parent == self.local_frame {
-            if let Some(children) = self.local_children {
+            if let Some(children) = self.local_children.as_deref() {
                 return children.get(&owner).copied();
             }
             if parent == FrameId::ROOT {
@@ -762,6 +773,14 @@ fn parse_http_method(raw: &str) -> Option<HttpMethod> {
         "PATCH" => Some(HttpMethod::Patch),
         "OPTIONS" => Some(HttpMethod::Options),
         _ => None,
+    }
+}
+
+fn parse_redirect_mode(mode: &str) -> RedirectMode {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "manual" => RedirectMode::Manual,
+        "error" => RedirectMode::Error,
+        _ => RedirectMode::Follow,
     }
 }
 
@@ -1814,7 +1833,7 @@ fn computed_style_value_for(
         "white-space" => Some(white_space_name(style.inherited.white_space).to_string()),
         "cursor" => Some(cursor_name(style.inherited.cursor).to_string()),
         "pointer-events" => Some(
-            match box_model.pointer_events {
+            match style.pointer_events() {
                 browser_css::PointerEvents::Auto => "auto",
                 browser_css::PointerEvents::None => "none",
             }
@@ -1826,6 +1845,138 @@ fn computed_style_value_for(
 }
 
 impl JsHost<'_> {
+    /// Materialize a placeholder child browsing context for a newly connected
+    /// `<iframe>` / `<frame>` so `contentWindow` / `contentDocument` are
+    /// available in the same JS turn as the insertion.
+    fn materialize_frame_for_owner(&mut self, parent: FrameId, owner: NodeId) -> Option<FrameId> {
+        let JsHost {
+            dom,
+            base_url,
+            security,
+            csp,
+            viewport,
+            prefers_dark,
+            world,
+            ..
+        } = self;
+        let prefers_dark = *prefers_dark;
+        let world = world.as_mut()?;
+        let local_frame = world.local_frame;
+        if parent == local_frame {
+            let owner_info = PendingFrameOwner::from_dom(dom, owner)?;
+            if !dom.is_connected(owner) {
+                return None;
+            }
+            let parent_base = Url::parse(base_url).ok()?;
+            let parent_origin = world.local_origin.clone();
+            let parent_security = *security;
+            let parent_csp = csp.as_ref();
+            let parent_viewport = *viewport;
+            let parent_sandbox = world.local_sandbox;
+            let children = world.local_children.as_deref_mut();
+            let order = world.local_child_order.as_deref_mut();
+            let local_children = match (children, order) {
+                (Some(children), Some(order)) => Some((children, order)),
+                _ => None,
+            };
+            materialize_pending_child_frame(
+                world.frames,
+                parent,
+                &owner_info,
+                &parent_base,
+                &parent_origin,
+                parent_security,
+                parent_csp,
+                parent_viewport,
+                parent_sandbox,
+                prefers_dark,
+                local_children,
+            )
+        } else if parent == FrameId::ROOT {
+            let (
+                owner_info,
+                parent_base,
+                parent_origin,
+                parent_security,
+                parent_csp,
+                parent_viewport,
+            ) = {
+                let root = world.root.as_mut()?;
+                let owner_info = PendingFrameOwner::from_dom(root.dom, owner)?;
+                if !root.dom.is_connected(owner) {
+                    return None;
+                }
+                let parent_origin = FrameOrigin::from_url(root.url);
+                if world.local_origin == FrameOrigin::Opaque || parent_origin != world.local_origin
+                {
+                    return None;
+                }
+                (
+                    owner_info,
+                    root.base_url.clone(),
+                    parent_origin,
+                    root.security,
+                    root.csp.cloned(),
+                    root.layout.viewport(),
+                )
+            };
+            materialize_pending_child_frame(
+                world.frames,
+                parent,
+                &owner_info,
+                &parent_base,
+                &parent_origin,
+                parent_security,
+                parent_csp.as_ref(),
+                parent_viewport,
+                None,
+                prefers_dark,
+                None,
+            )
+        } else {
+            let (
+                owner_info,
+                parent_base,
+                parent_origin,
+                parent_security,
+                parent_csp,
+                parent_viewport,
+                parent_sandbox,
+            ) = {
+                let doc = world.frames.get(parent)?;
+                if world.local_origin == FrameOrigin::Opaque || doc.origin != world.local_origin {
+                    return None;
+                }
+                let owner_info = PendingFrameOwner::from_dom(&doc.dom, owner)?;
+                if !doc.dom.is_connected(owner) {
+                    return None;
+                }
+                (
+                    owner_info,
+                    doc.base_url.clone(),
+                    doc.origin.clone(),
+                    doc.security,
+                    doc.csp.clone(),
+                    doc.viewport,
+                    doc.sandbox,
+                )
+            };
+            materialize_pending_child_frame(
+                world.frames,
+                parent,
+                &owner_info,
+                &parent_base,
+                &parent_origin,
+                parent_security,
+                parent_csp.as_ref(),
+                parent_viewport,
+                parent_sandbox,
+                prefers_dark,
+                None,
+            )
+        }
+    }
+
     fn is_connected(&self, node: NodeId) -> bool {
         self.dom.is_connected(node)
     }
@@ -1886,7 +2037,8 @@ impl JsHost<'_> {
             .with_method(method)
             .with_resource_type(resource_type)
             .with_source_url(source.clone())
-            .with_credentials(true);
+            .with_credentials(true)
+            .with_redirect_mode(parse_redirect_mode(redirect));
         if let Some(body) = body
             && method.allows_body()
         {
@@ -1906,7 +2058,8 @@ impl JsHost<'_> {
         }
         match self.net.fetch_blocking(request) {
             Ok(response) => {
-                let redirected = response.url.as_str() != target.as_str();
+                let is_redirect_status = matches!(response.status, 301 | 302 | 303 | 307 | 308);
+                let redirected = response.url.as_str() != target.as_str() || is_redirect_status;
                 let redirect_mode = redirect.trim().to_ascii_lowercase();
                 if redirect_mode == "error" && redirected {
                     return Err("Failed to fetch: redirect blocked by redirect mode".to_string());
@@ -3550,6 +3703,41 @@ impl DomHostBridge for JsHost<'_> {
         )
     }
 
+    fn send_beacon(&mut self, url: &str, body: &[u8], content_type: Option<&str>) -> bool {
+        let source = Url::parse(&self.base_url).unwrap_or_else(|_| self.current_url.clone());
+        let Some(target) = resolve_against(&source, url) else {
+            return false;
+        };
+        if !matches!(target.scheme(), "http" | "https") {
+            return false;
+        }
+        if matches!(source.scheme(), "http" | "https")
+            && !matches!(target.scheme(), "http" | "https")
+        {
+            return false;
+        }
+        if let Some(csp) = &self.csp
+            && !csp.allows(ResourceType::Xhr, &target, &source)
+        {
+            return false;
+        }
+        let headers = content_type
+            .map(|value| vec![("content-type".to_string(), value.to_string())])
+            .unwrap_or_default();
+        self.fetch_cors(
+            target,
+            source,
+            HttpMethod::Post,
+            headers,
+            Some(body.to_vec()),
+            CorsMode::Cors,
+            CredentialsMode::Include,
+            "follow",
+            ResourceType::Xhr,
+        )
+        .is_ok()
+    }
+
     fn streaming_fetch_supported(&mut self) -> bool {
         self.stream.is_some()
     }
@@ -3602,7 +3790,8 @@ impl DomHostBridge for JsHost<'_> {
             .with_method(method)
             .with_resource_type(ResourceType::Xhr)
             .with_source_url(source.clone())
-            .with_credentials(true);
+            .with_credentials(true)
+            .with_redirect_mode(parse_redirect_mode(&req.redirect));
         if let Some(body) = &req.body
             && method.allows_body()
         {
@@ -3942,6 +4131,117 @@ impl DomHostBridge for JsHost<'_> {
         false
     }
 
+    fn element_click(&mut self, node: NodeId) -> bool {
+        if !self.dom.is_connected(node) {
+            return false;
+        }
+        let anchor = crate::forms::nearest_ancestor(self.dom, node, |dom, id| {
+            dom.tag_name(id)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("a"))
+                && dom.has_attribute(id, "href")
+        });
+        if let Some(anchor) = anchor {
+            let href = self
+                .dom
+                .get_attribute(anchor, "href")
+                .map(str::to_string)
+                .unwrap_or_default();
+            let target = self
+                .dom
+                .get_attribute(anchor, "target")
+                .map(str::to_string)
+                .unwrap_or_default();
+            let ok = if target.trim().eq_ignore_ascii_case("_blank") {
+                self.open_new_tab(&href)
+            } else {
+                self.navigate(&href)
+            };
+            if ok {
+                self.dom.bump_generation();
+                return true;
+            }
+        }
+        let tag = self.dom.tag_name(node).map(|tag| tag.to_ascii_lowercase());
+        match tag.as_deref() {
+            Some("input") => {
+                let kind = self
+                    .dom
+                    .get_attribute(node, "type")
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| "text".to_string());
+                match kind.as_str() {
+                    "checkbox" => {
+                        crate::forms::toggle_checkbox(self.dom, node);
+                        self.dom.bump_generation();
+                        true
+                    }
+                    "radio" => {
+                        crate::forms::select_radio(self.dom, node);
+                        self.dom.bump_generation();
+                        true
+                    }
+                    "submit" | "image" => {
+                        if let Some(form) = crate::forms::owning_form(self.dom, node) {
+                            self.form_submit(form, Some(node))
+                        } else {
+                            false
+                        }
+                    }
+                    "reset" => {
+                        if let Some(form) = crate::forms::owning_form(self.dom, node) {
+                            self.form_reset(form)
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            Some("button") => {
+                let kind = self
+                    .dom
+                    .get_attribute(node, "type")
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if kind == "button" {
+                    false
+                } else if kind == "reset" {
+                    if let Some(form) = crate::forms::owning_form(self.dom, node) {
+                        self.form_reset(form)
+                    } else {
+                        false
+                    }
+                } else if let Some(form) = crate::forms::owning_form(self.dom, node) {
+                    self.form_submit(form, Some(node))
+                } else {
+                    false
+                }
+            }
+            Some("label") => {
+                let scope = self.dom.tree_root(node).unwrap_or(NodeId::ROOT);
+                let control = self
+                    .dom
+                    .get_attribute(node, "for")
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .and_then(|id| self.dom.get_element_by_id_in(scope, id))
+                    .or_else(|| {
+                        self.dom.descendants(node).into_iter().find(|candidate| {
+                            self.dom.tag_name(*candidate).is_some_and(|tag| {
+                                matches!(
+                                    tag.to_ascii_lowercase().as_str(),
+                                    "input" | "button" | "select" | "textarea"
+                                )
+                            })
+                        })
+                    });
+                control.is_some_and(|control| self.element_click(control))
+            }
+            _ => false,
+        }
+    }
+
     fn form_submit(&mut self, form: NodeId, submitter: Option<NodeId>) -> bool {
         if !self
             .dom
@@ -4097,12 +4397,87 @@ impl DomHostBridge for JsHost<'_> {
                 .unwrap_or(serde_json::Value::Null),
             "frameForOwner" => {
                 let owner = NodeId(arg_u32(0).unwrap_or(0));
-                let value = self
+                let existing = self
                     .world
                     .as_ref()
-                    .and_then(|world| world.frame_for_owner(target, owner))
+                    .and_then(|world| world.frame_for_owner(target, owner));
+                let value = existing
+                    .or_else(|| self.materialize_frame_for_owner(target, owner))
                     .map_or(-1, |id| id.raw() as i64);
                 serde_json::json!(value)
+            }
+            "frameHistoryState" => {
+                let value = if let Some(world) = self.world.as_ref() {
+                    if target == world.local_frame {
+                        self.history_state.clone()
+                    } else {
+                        world
+                            .frames
+                            .get(target)
+                            .map(|doc| doc.history_state.clone())
+                            .unwrap_or_else(|| "null".to_string())
+                    }
+                } else {
+                    "null".to_string()
+                };
+                serde_json::json!(value)
+            }
+            "frameHistoryLength" => {
+                serde_json::json!(1u32)
+            }
+            "frameHistoryPushState" | "frameHistoryReplaceState" => {
+                let state = arg_str(0);
+                let raw_url = args
+                    .get(1)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                let ok = if let Some(world) = self.world.as_mut() {
+                    if target == world.local_frame || target == FrameId::ROOT {
+                        false
+                    } else {
+                        let local_origin = world.local_origin.clone();
+                        let target_origin = world.frame_origin(target);
+                        let same = local_origin != FrameOrigin::Opaque
+                            && target_origin.as_ref() == Some(&local_origin);
+                        if !same {
+                            false
+                        } else {
+                            let current_url = world.frames.get(target).map(|doc| doc.url.clone());
+                            let base = world.frame_base_url(target);
+                            match (current_url, base) {
+                                (Some(current_url), Some(base)) => {
+                                    let new_url = match raw_url {
+                                        Some(raw) => match resolve_against(&base, &raw) {
+                                            Some(url) => url,
+                                            None => return "false".to_string(),
+                                        },
+                                        None => current_url,
+                                    };
+                                    let url_origin_ok = match &local_origin {
+                                        FrameOrigin::Tuple(tuple) => origin_of(&new_url)
+                                            .is_some_and(|origin| origin == *tuple),
+                                        FrameOrigin::Opaque => false,
+                                    };
+                                    if url_origin_ok && let Some(doc) = world.frames.get_mut(target)
+                                    {
+                                        doc.url = new_url.clone();
+                                        if !doc.has_base_element {
+                                            doc.base_url = new_url;
+                                        }
+                                        doc.history_state = state;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                _ => false,
+                            }
+                        }
+                    }
+                } else {
+                    false
+                };
+                serde_json::json!(ok)
             }
             "frameChildByName" => {
                 let name = arg_str(0);

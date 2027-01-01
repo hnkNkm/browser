@@ -9,13 +9,15 @@
 //! - [`InheritedStyle`]: `color`, `font_family`, `font_size`, `font_weight`,
 //!   `font_style`, `line_height`, `text_align`, `text_indent`, `white_space`,
 //!   `letter_spacing`, `word_spacing`, `text_decoration`, `text_transform`,
-//!   `visibility`, `list_style_type`, `cursor`, and `custom_props` (`--*`
+//!   `visibility`, `list_style_type`, `cursor`, `pointer_events`, and
+//!   `custom_props` (`--*`
 //!   declarations, stored in a persistent parent-chained [`CustomProps`]
 //!   allocation shared across descendants without full-map clones).
 //! - [`BoxModelStyle`]: `display`, `position`, `float`, `clear`, sizing,
 //!   margins/paddings/borders/radius, insets, `box_sizing`, `overflow_x/y`,
 //!   `z_index`, `opacity`, `background_color`, `background_image`,
-//!   `vertical_align`, `pointer_events`, `content`, table properties.
+//!   `mask_layers`/`mask_repeat`/`mask_size`/`mask_position`,
+//!   `vertical_align`, `content`, table properties.
 //! - [`FlexStyle`]: flex direction/wrap/alignment, grow/shrink/basis, order, gaps.
 //! - [`GridStyle`]: parsed template tracks, line placement, auto-flow.
 //!
@@ -921,6 +923,12 @@ pub struct InheritedStyle {
     pub visibility: Visibility,
     pub list_style_type: ListStyleType,
     pub cursor: Cursor,
+    /// Inherited CSS `pointer-events` (`auto` by default).
+    pub pointer_events: PointerEvents,
+    /// Inherited CSS `fill` paint (`None` means `none`; initial black).
+    pub fill: Option<Color>,
+    /// Inherited CSS `stroke` paint (`None` means `none`; initial none).
+    pub stroke: Option<Color>,
     /// Raw (unexpanded) custom property values, inherited down the tree.
     ///
     /// Persistent shared storage: elements without custom declarations reuse
@@ -961,6 +969,9 @@ impl PartialEq for InheritedStyle {
             && self.visibility == other.visibility
             && self.list_style_type == other.list_style_type
             && self.cursor == other.cursor
+            && self.pointer_events == other.pointer_events
+            && self.fill == other.fill
+            && self.stroke == other.stroke
     }
 }
 
@@ -983,6 +994,9 @@ impl Default for InheritedStyle {
             visibility: Visibility::Visible,
             list_style_type: ListStyleType::Disc,
             cursor: Cursor::Auto,
+            pointer_events: PointerEvents::Auto,
+            fill: Some(Color::BLACK),
+            stroke: None,
             custom_props: Arc::clone(&EMPTY_CUSTOM_PROPS),
         }
     }
@@ -1026,8 +1040,12 @@ pub struct BoxModelStyle {
     pub background_repeat: BackgroundRepeat,
     pub background_size: BackgroundSize,
     pub background_position: BackgroundPosition,
+    /// Structured CSS mask image layers (bottom-to-top).
+    pub mask_layers: Vec<BackgroundImage>,
+    pub mask_repeat: BackgroundRepeat,
+    pub mask_size: BackgroundSize,
+    pub mask_position: BackgroundPosition,
     pub vertical_align: VerticalAlign,
-    pub pointer_events: PointerEvents,
     pub content: Content,
     pub border_collapse: BorderCollapse,
     pub border_spacing: (f32, f32),
@@ -1091,8 +1109,11 @@ impl Default for BoxModelStyle {
             background_repeat: BackgroundRepeat::Repeat,
             background_size: BackgroundSize::Auto,
             background_position: BackgroundPosition::default(),
+            mask_layers: Vec::new(),
+            mask_repeat: BackgroundRepeat::Repeat,
+            mask_size: BackgroundSize::Auto,
+            mask_position: BackgroundPosition::default(),
             vertical_align: VerticalAlign::Baseline,
-            pointer_events: PointerEvents::Auto,
             content: Content::Normal,
             border_collapse: BorderCollapse::Separate,
             border_spacing: (0.0, 0.0),
@@ -1360,7 +1381,10 @@ impl ComputedStyle {
             && (inh_a.color != inh_b.color
                 || inh_a.text_decoration != inh_b.text_decoration
                 || inh_a.visibility != inh_b.visibility
-                || inh_a.cursor != inh_b.cursor))
+                || inh_a.cursor != inh_b.cursor
+                || inh_a.pointer_events != inh_b.pointer_events
+                || inh_a.fill != inh_b.fill
+                || inh_a.stroke != inh_b.stroke))
             || (!Arc::ptr_eq(&self.box_model, &other.box_model)
                 && (box_a.border_style != box_b.border_style
                     || box_a.border_color != box_b.border_color
@@ -1373,7 +1397,10 @@ impl ComputedStyle {
                     || box_a.background_repeat != box_b.background_repeat
                     || box_a.background_size != box_b.background_size
                     || box_a.background_position != box_b.background_position
-                    || box_a.pointer_events != box_b.pointer_events
+                    || box_a.mask_layers != box_b.mask_layers
+                    || box_a.mask_repeat != box_b.mask_repeat
+                    || box_a.mask_size != box_b.mask_size
+                    || box_a.mask_position != box_b.mask_position
                     || box_a.transform != box_b.transform
                     || box_a.transform_origin != box_b.transform_origin
                     || box_a.translate != box_b.translate
@@ -1461,6 +1488,16 @@ impl ComputedStyle {
     }
     pub fn color(&self) -> Color {
         self.inherited.color
+    }
+
+    /// Computed CSS `fill` paint (`None` for `none`).
+    pub fn fill(&self) -> Option<Color> {
+        self.inherited.fill
+    }
+
+    /// Computed CSS `stroke` paint (`None` for `none`).
+    pub fn stroke(&self) -> Option<Color> {
+        self.inherited.stroke
     }
     pub fn font_family(&self) -> &[String] {
         &self.inherited.font_family
@@ -1555,7 +1592,7 @@ impl ComputedStyle {
             || self.box_model.scale.is_some()
     }
     pub fn pointer_events(&self) -> PointerEvents {
-        self.box_model.pointer_events
+        self.inherited.pointer_events
     }
     pub fn cursor(&self) -> Cursor {
         self.inherited.cursor
